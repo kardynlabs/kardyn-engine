@@ -1,0 +1,11 @@
+[package]
+name = "kardyn-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Embedded QuickJS-ng runtime and TypeScript scripting host for Kardyn."
+
+[dependencies]
+kardyn-core = { path = "../kardyn-core" }

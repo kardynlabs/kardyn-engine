@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kardyn-core",
+    "crates/kardyn-physics",
+    "crates/kardyn-script",
+    "crates/kardyn-render",
+    "crates/kardyn-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Youhana Sheriff <youhanasheriff@gmail.com>"]
+repository = "https://github.com/youhanasheriff/kardyn"
+description = "Lightweight headless-first 2D and 3D game engine with a Rust core and TypeScript scripting."

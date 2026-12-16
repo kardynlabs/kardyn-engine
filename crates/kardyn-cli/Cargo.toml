@@ -1,0 +1,18 @@
+[package]
+name = "kardyn-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Headless CLI and MCP server for Kardyn."
+
+[[bin]]
+name = "kardyn"
+path = "src/main.rs"
+
+[dependencies]
+kardyn-core = { path = "../kardyn-core" }
+kardyn-physics = { path = "../kardyn-physics" }
+kardyn-script = { path = "../kardyn-script" }
+kardyn-render = { path = "../kardyn-render" }

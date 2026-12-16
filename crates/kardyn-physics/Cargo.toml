@@ -1,0 +1,11 @@
+[package]
+name = "kardyn-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Unified deterministic 2D (Box2D) and 3D (Jolt Physics) physics layer for Kardyn."
+
+[dependencies]
+kardyn-core = { path = "../kardyn-core" }

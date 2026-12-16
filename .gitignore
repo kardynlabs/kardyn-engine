@@ -1,0 +1,21 @@
+# Rust / Cargo
+/target
+Cargo.lock
+
+# Node / TypeScript
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Engine outputs and captures
+/captures/
+/out/
+*.capture.png
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
