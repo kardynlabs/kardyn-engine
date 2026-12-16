@@ -6,3 +6,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Core simulation types, entity handles, clock, RNG, and scene schema for Kardyn."
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true

@@ -8,4 +8,8 @@ repository.workspace = true
 description = "Unified deterministic 2D (Box2D) and 3D (Jolt Physics) physics layer for Kardyn."
 
 [dependencies]
+boxdd.workspace = true
+glam.workspace = true
 kardyn-core = { path = "../kardyn-core" }
+oxijolt.workspace = true
+thiserror.workspace = true
