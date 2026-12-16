@@ -1,0 +1,17 @@
+[entity]
+tags = ["crate"]
+[entity.body]
+body_type = "dynamic"
+mass = 2.0
+friction = 0.6
+restitution = 0.15
+linear_damping = 0.04
+angular_damping = 0.04
+[entity.collider]
+shape = "box"
+half_extents = [0.48, 0.48, 0.48]
+[entity.render]
+primitive = "box"
+color = [0.86, 0.44, 0.26, 1.0]
+metallic = 0.15
+roughness = 0.45

@@ -1,0 +1,221 @@
+//! Project scaffolding command (`kardyn init`).
+
+use anyhow::{bail, Context, Result};
+use kardyn_core::PhysicsMode;
+use std::path::Path;
+
+const SDK_DTS: &str = include_str!("../../../sdk/kardyn.d.ts");
+
+pub fn scaffold_project(dir: &Path, mode: PhysicsMode, name: Option<&str>) -> Result<()> {
+    let project_name = name
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "kardyn-game".to_string());
+
+    if dir.join("scene.toml").exists() {
+        bail!("{} already contains a scene.toml", dir.display());
+    }
+
+    std::fs::create_dir_all(dir.join("sdk"))
+        .with_context(|| format!("failed to create {}", dir.display()))?;
+
+    std::fs::write(dir.join("sdk/kardyn.d.ts"), SDK_DTS)?;
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["*.ts", "sdk/**/*.d.ts"]
+}
+"#,
+    )?;
+
+    let (scene_toml, script_ts) = match mode {
+        PhysicsMode::Mode2D => (
+            format!(
+                r#"[scene]
+name = "{project_name}"
+mode = "2d"
+fixed_dt = 0.016666668
+gravity = [0.0, -9.81, 0.0]
+seed = 1
+background = [0.07, 0.09, 0.14, 1.0]
+default_ticks = 120
+
+[camera]
+position = [0.0, 1.0, 10.0]
+target = [0.0, 1.0, 0.0]
+ortho_height = 8.0
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "floor"
+[entities.transform]
+position = [0.0, -1.5, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.5
+restitution = 0.6
+[entities.collider]
+shape = "plane"
+normal = [0.0, 1.0, 0.0]
+half_extent = 12.0
+[entities.render]
+primitive = "plane"
+color = [0.24, 0.30, 0.40, 1.0]
+
+[[entities]]
+name = "player"
+tags = ["player"]
+[entities.transform]
+position = [0.0, 2.5, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 1.0
+friction = 0.3
+restitution = 0.65
+[entities.collider]
+shape = "circle"
+radius = 0.5
+[entities.render]
+primitive = "circle"
+color = [0.95, 0.42, 0.28, 1.0]
+"#
+            ),
+            r#"import type { CollisionEvent, WorldApi } from "./sdk/kardyn";
+
+let hits: number = 0;
+
+export function onInit(world: WorldApi): void {
+  const player = world.getEntity("player");
+  world.assert(player !== null, "player entity must exist");
+  world.log("init complete");
+}
+
+export function onFixedUpdate(world: WorldApi, _dt: number): void {
+  const moveX = world.input.axis("horizontal");
+  if (moveX !== 0) {
+    world.applyImpulse("player", moveX * 0.25, 0, 0);
+  }
+  if (world.input.wasKeyPressed("Space")) {
+    world.applyImpulse("player", 0, 5.5, 0);
+  }
+  const player = world.getEntity("player");
+  world.assert(player !== null && player.position.y > -2.0, "player stayed above floor");
+  if (world.tick === 120) {
+    world.assert(hits >= 1, `expected >= 1 floor hit, got ${hits}`);
+  }
+}
+
+export function onCollision(world: WorldApi, event: CollisionEvent): void {
+  hits += 1;
+  if (hits <= 3) {
+    world.log(`collision ${event.entityA}<->${event.entityB} at tick ${event.tick}`);
+  }
+}
+"#,
+        ),
+        PhysicsMode::Mode3D => (
+            format!(
+                r#"[scene]
+name = "{project_name}"
+mode = "3d"
+fixed_dt = 0.016666668
+gravity = [0.0, -9.81, 0.0]
+seed = 1
+background = [0.09, 0.12, 0.18, 1.0]
+default_ticks = 120
+
+[camera]
+position = [4.5, 3.5, 6.0]
+target = [0.0, 1.0, 0.0]
+fov_deg = 45.0
+
+[lighting]
+direction = [0.45, 0.85, 0.55]
+color = [1.0, 0.96, 0.90]
+intensity = 1.25
+shadows = true
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "floor"
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.6
+restitution = 0.2
+[entities.collider]
+shape = "plane"
+normal = [0.0, 1.0, 0.0]
+half_extent = 20.0
+[entities.render]
+primitive = "plane"
+color = [0.34, 0.38, 0.45, 1.0]
+roughness = 0.85
+
+[[entities]]
+name = "crate"
+tags = ["prop"]
+[entities.transform]
+position = [0.0, 2.5, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 1.5
+friction = 0.5
+restitution = 0.2
+[entities.collider]
+shape = "box"
+half_extents = [0.5, 0.5, 0.5]
+[entities.render]
+primitive = "box"
+color = [0.90, 0.55, 0.24, 1.0]
+metallic = 0.1
+roughness = 0.45
+"#
+            ),
+            r#"import type { CollisionEvent, WorldApi } from "./sdk/kardyn";
+
+let contacts: number = 0;
+
+export function onInit(world: WorldApi): void {
+  world.assert(world.getEntity("crate") !== null, "crate entity must exist");
+  world.log("3d scene initialized");
+}
+
+export function onFixedUpdate(world: WorldApi, _dt: number): void {
+  const crate = world.getEntity("crate");
+  world.assert(crate !== null && crate.position.y >= -0.05, "crate stayed above floor");
+  if (world.tick === 120) {
+    world.assert(contacts >= 1, "expected crate to contact floor");
+  }
+}
+
+export function onCollision(world: WorldApi, event: CollisionEvent): void {
+  contacts += 1;
+  if (contacts <= 3) {
+    world.log(`contact ${event.entityA}<->${event.entityB} at tick ${event.tick}`);
+  }
+}
+"#,
+        ),
+    };
+
+    std::fs::write(dir.join("scene.toml"), scene_toml)?;
+    std::fs::write(dir.join("script.ts"), script_ts)?;
+    Ok(())
+}

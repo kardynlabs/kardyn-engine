@@ -1,0 +1,13 @@
+{
+  "scene": "platformer-2d",
+  "seed": 7,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    { "tick": 10, "keys_down": ["KeyD"], "axes": {} },
+    { "tick": 32, "keys_down": ["KeyD", "Space"], "axes": {} },
+    { "tick": 38, "keys_down": ["KeyD"], "axes": {} },
+    { "tick": 88, "keys_down": ["KeyD", "Space"], "axes": {} },
+    { "tick": 94, "keys_down": ["KeyD"], "axes": {} },
+    { "tick": 152, "keys_down": [], "axes": {} }
+  ]
+}
