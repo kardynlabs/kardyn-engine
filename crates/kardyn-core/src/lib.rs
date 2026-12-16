@@ -8,7 +8,10 @@ pub mod rng;
 pub mod scene;
 pub mod snapshot;
 
-pub use audio::{mix_events_pcm, write_wav_mono_i16, AudioClipDesc, AudioEvent};
+pub use audio::{
+    AudioClipDesc, AudioError, AudioEvent, DecodedAudio, decode_wav_bytes, decode_wav_file,
+    mix_events_pcm, write_wav_mono_i16,
+};
 pub use clock::SimClock;
 pub use entity::{EntityAllocator, EntityId};
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
@@ -20,6 +23,8 @@ pub use scene::{
     SceneMeta, ScriptDesc, SpriteAtlasDesc, TileColliderSpan, TileRenderCell, TilemapDesc,
     TransformDesc, ValidationIssue,
 };
-pub use snapshot::{CollisionEvent, EntitySnapshot, RaycastHit, WorldSnapshot};
+pub use snapshot::{
+    CollisionEvent, EntitySnapshot, RaycastHit, SnapshotDiff, TileVisualQuad, WorldSnapshot,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

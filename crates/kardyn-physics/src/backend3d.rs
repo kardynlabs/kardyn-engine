@@ -72,7 +72,10 @@ impl Physics3D {
             ColliderShape::Sphere { radius } => {
                 Shape::new_sphere(*radius).map_err(|e| PhysicsError::Jolt3D(e.to_string()))?
             }
-            ColliderShape::Plane { normal, half_extent } => {
+            ColliderShape::Plane {
+                normal,
+                half_extent,
+            } => {
                 let n = Vec3::from_array(*normal).normalize_or(Vec3::Y);
                 Shape::new_plane(to_jvec3(n), 0.0, *half_extent)
                     .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?
@@ -101,7 +104,17 @@ impl Physics3D {
                 .linear_damping(body.linear_damping)
                 .angular_damping(body.angular_damping)
                 .gravity_factor(body.gravity_scale),
-            BodyType::Kinematic => BodySettings::new_kinematic(),
+            BodyType::Kinematic => BodySettings::new_kinematic()
+                .linear_velocity(JVec3::new(
+                    body.linear_velocity[0],
+                    body.linear_velocity[1],
+                    body.linear_velocity[2],
+                ))
+                .angular_velocity(JVec3::new(
+                    body.angular_velocity[0],
+                    body.angular_velocity[1],
+                    body.angular_velocity[2],
+                )),
         };
 
         settings = settings
@@ -112,7 +125,9 @@ impl Physics3D {
             .user_data(id.to_u64());
         if body.fixed_rotation {
             settings = settings.allowed_dofs(
-                AllowedDofs::TRANSLATION_X | AllowedDofs::TRANSLATION_Y | AllowedDofs::TRANSLATION_Z,
+                AllowedDofs::TRANSLATION_X
+                    | AllowedDofs::TRANSLATION_Y
+                    | AllowedDofs::TRANSLATION_Z,
             );
         }
 
@@ -132,16 +147,22 @@ impl Physics3D {
             .step(dt)
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
         if !report.is_complete() {
-            return Err(PhysicsError::Jolt3D(format!("incomplete physics step: {report:?}")));
+            return Err(PhysicsError::Jolt3D(format!(
+                "incomplete physics step: {report:?}"
+            )));
         }
         let events = self.world.take_events();
         let mut out = Vec::new();
         for ev in events.contacts {
             if let ContactEvent::Added { manifold, .. } = ev {
-                let Some((entity_a, name_a)) = self.body_to_entity.get(&manifold.pair.body1).cloned() else {
+                let Some((entity_a, name_a)) =
+                    self.body_to_entity.get(&manifold.pair.body1).cloned()
+                else {
                     continue;
                 };
-                let Some((entity_b, name_b)) = self.body_to_entity.get(&manifold.pair.body2).cloned() else {
+                let Some((entity_b, name_b)) =
+                    self.body_to_entity.get(&manifold.pair.body2).cloned()
+                else {
                     continue;
                 };
                 let point = manifold

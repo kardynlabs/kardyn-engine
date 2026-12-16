@@ -1,9 +1,9 @@
 //! Fast in-process TypeScript-to-JavaScript transpilation via SWC.
 
 use crate::ScriptError;
+use swc_common::SourceMap;
 use swc_common::errors::{EmitterWriter, Handler};
 use swc_common::sync::Lrc;
-use swc_common::SourceMap;
 use swc_ts_fast_strip::{Mode, Options};
 
 /// Transpile TypeScript source into JavaScript ready for QuickJS-ng.
@@ -40,7 +40,9 @@ pub fn transpile_typescript(filename: &str, source: &str) -> Result<String, Scri
     }) {
         Ok(out) => Ok(out.code),
         Err(err) => {
-            let details = String::from_utf8_lossy(&buf.lock().unwrap()).trim().to_string();
+            let details = String::from_utf8_lossy(&buf.lock().unwrap())
+                .trim()
+                .to_string();
             if details.is_empty() {
                 Err(ScriptError::Transpile(err.to_string()))
             } else {

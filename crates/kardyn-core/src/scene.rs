@@ -378,9 +378,15 @@ fn default_gravity_scale() -> f32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "shape", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ColliderShape {
-    Box { half_extents: [f32; 3] },
-    Sphere { radius: f32 },
-    Circle { radius: f32 },
+    Box {
+        half_extents: [f32; 3],
+    },
+    Sphere {
+        radius: f32,
+    },
+    Circle {
+        radius: f32,
+    },
     Plane {
         #[serde(default = "default_plane_normal")]
         normal: [f32; 3],
@@ -482,9 +488,12 @@ impl Scene {
             path: path.display().to_string(),
             source,
         })?;
-        let mut scene = match path.extension().and_then(|e| e.to_str()) {
-            Some("toml") => toml::from_str::<Self>(&raw)?,
-            Some("json") => serde_json::from_str::<Self>(&raw)?,
+        let mut root_val: serde_json::Value = match path.extension().and_then(|e| e.to_str()) {
+            Some("toml") => {
+                let tv: toml::Value = toml::from_str(&raw)?;
+                serde_json::to_value(tv)?
+            }
+            Some("json") => serde_json::from_str(&raw)?,
             other => {
                 return Err(SceneError::UnsupportedFormat(
                     other.unwrap_or("<none>").to_string(),
@@ -492,9 +501,24 @@ impl Scene {
             }
         };
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        scene.resolve_prefabs(base_dir)?;
+        merge_prefab_values(&mut root_val, base_dir)?;
+        let scene: Self = serde_json::from_value(root_val)?;
         scene.validate()?;
         Ok(scene)
+    }
+
+    /// Return resolved paths of all prefab files referenced by entities in this scene.
+    pub fn referenced_prefabs(&self, base_dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for ent in &self.entities {
+            if let Some(rel) = &ent.prefab
+                && seen.insert(rel.as_str())
+            {
+                out.push(base_dir.join(rel));
+            }
+        }
+        out
     }
 
     pub fn from_toml_str(raw: &str) -> Result<Self, SceneError> {
@@ -509,64 +533,6 @@ impl Scene {
         Ok(scene)
     }
 
-    /// Resolve any `prefab` references on entities relative to `base_dir`, merging prefab defaults with entity overrides.
-    pub fn resolve_prefabs(&mut self, base_dir: &Path) -> Result<(), SceneError> {
-        let mut cache: HashMap<String, PrefabTemplate> = HashMap::new();
-        for entity in &mut self.entities {
-            let Some(prefab_rel) = entity.prefab.clone() else {
-                continue;
-            };
-            let tmpl = if let Some(cached) = cache.get(&prefab_rel) {
-                cached.clone()
-            } else {
-                let full_path = base_dir.join(&prefab_rel);
-                let raw = std::fs::read_to_string(&full_path).map_err(|e| SceneError::Prefab {
-                    path: full_path.display().to_string(),
-                    message: e.to_string(),
-                })?;
-                let parsed: PrefabFile = match full_path.extension().and_then(|e| e.to_str()) {
-                    Some("toml") => toml::from_str(&raw).map_err(|e| SceneError::Prefab {
-                        path: full_path.display().to_string(),
-                        message: e.to_string(),
-                    })?,
-                    Some("json") => serde_json::from_str(&raw).map_err(|e| SceneError::Prefab {
-                        path: full_path.display().to_string(),
-                        message: e.to_string(),
-                    })?,
-                    other => {
-                        return Err(SceneError::Prefab {
-                            path: full_path.display().to_string(),
-                            message: format!("unsupported prefab extension: {}", other.unwrap_or("<none>")),
-                        });
-                    }
-                };
-                cache.insert(prefab_rel, parsed.entity.clone());
-                parsed.entity
-            };
-
-            if entity.body.is_none() {
-                entity.body = tmpl.body;
-            }
-            if entity.collider.is_none() {
-                entity.collider = tmpl.collider;
-            }
-            if entity.render.is_none() {
-                entity.render = tmpl.render;
-            }
-            if let Some(t) = tmpl.transform
-                && entity.transform == TransformDesc::default()
-            {
-                entity.transform = t;
-            }
-            for tag in tmpl.tags {
-                if !entity.tags.contains(&tag) {
-                    entity.tags.push(tag);
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn validate(&self) -> Result<(), SceneError> {
         let mut issues = Vec::new();
 
@@ -576,7 +542,10 @@ impl Scene {
                 message: "must not be empty".into(),
             });
         }
-        if !self.scene.fixed_dt.is_finite() || self.scene.fixed_dt <= 0.0 || self.scene.fixed_dt > 0.5 {
+        if !self.scene.fixed_dt.is_finite()
+            || self.scene.fixed_dt <= 0.0
+            || self.scene.fixed_dt > 0.5
+        {
             issues.push(ValidationIssue {
                 path: "scene.fixed_dt".into(),
                 message: "must be finite and in (0.0, 0.5]".into(),
@@ -606,6 +575,21 @@ impl Scene {
                     message: "position, target, up, and follow_offset must be finite".into(),
                 });
             }
+            if Vec3::from_array(cam.up).length_squared() < 1e-6 {
+                issues.push(ValidationIssue {
+                    path: "camera.up".into(),
+                    message: "up vector must be non-zero".into(),
+                });
+            }
+            if self.scene.mode == PhysicsMode::Mode3D
+                && (Vec3::from_array(cam.position) - Vec3::from_array(cam.target)).length_squared()
+                    < 1e-6
+            {
+                issues.push(ValidationIssue {
+                    path: "camera.position".into(),
+                    message: "position and target must not coincide in 3d mode".into(),
+                });
+            }
             if !cam.fov_deg.is_finite() || cam.fov_deg <= 1.0 || cam.fov_deg >= 179.0 {
                 issues.push(ValidationIssue {
                     path: "camera.fov_deg".into(),
@@ -628,9 +612,42 @@ impl Scene {
                     message: "must be finite and non-zero".into(),
                 });
             }
+            if !all_finite(&light.color) || light.color.iter().any(|&c| c < 0.0) {
+                issues.push(ValidationIssue {
+                    path: "lighting.color".into(),
+                    message: "components must be finite and >= 0.0".into(),
+                });
+            }
             if !light.intensity.is_finite() || light.intensity < 0.0 {
                 issues.push(ValidationIssue {
                     path: "lighting.intensity".into(),
+                    message: "must be finite and >= 0.0".into(),
+                });
+            }
+        }
+
+        for (idx, clip) in self.audio.iter().enumerate() {
+            if clip.name.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    path: format!("audio[{idx}].name"),
+                    message: "must not be empty".into(),
+                });
+            }
+            if !clip.frequency_hz.is_finite() || clip.frequency_hz <= 0.0 {
+                issues.push(ValidationIssue {
+                    path: format!("audio[{idx}].frequency_hz"),
+                    message: "must be finite and > 0.0".into(),
+                });
+            }
+            if !clip.duration_secs.is_finite() || clip.duration_secs <= 0.0 {
+                issues.push(ValidationIssue {
+                    path: format!("audio[{idx}].duration_secs"),
+                    message: "must be finite and > 0.0".into(),
+                });
+            }
+            if !clip.gain.is_finite() || clip.gain < 0.0 {
+                issues.push(ValidationIssue {
+                    path: format!("audio[{idx}].gain"),
                     message: "must be finite and >= 0.0".into(),
                 });
             }
@@ -647,6 +664,30 @@ impl Scene {
 
         for (idx, tm) in self.tilemaps.iter().enumerate() {
             let prefix = format!("tilemaps[{idx}]");
+            if tm.name.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.name"),
+                    message: "must not be empty".into(),
+                });
+            }
+            if !all_finite(&tm.origin) {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.origin"),
+                    message: "origin must be finite".into(),
+                });
+            }
+            if !tm.friction.is_finite() || tm.friction < 0.0 {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.friction"),
+                    message: "must be finite and >= 0.0".into(),
+                });
+            }
+            if !tm.restitution.is_finite() || tm.restitution < 0.0 || tm.restitution > 2.0 {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.restitution"),
+                    message: "must be finite and in [0.0, 2.0]".into(),
+                });
+            }
             if tm.width == 0 || tm.height == 0 {
                 issues.push(ValidationIssue {
                     path: format!("{prefix}.dimensions"),
@@ -692,6 +733,12 @@ impl Scene {
                     path: format!("{prefix}.name"),
                     message: "must not be empty".into(),
                 });
+            } else if entity.name.contains("__col_") || entity.name.contains("__tile_") {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.name"),
+                    message: "entity names must not contain reserved '__col_' or '__tile_' tokens"
+                        .into(),
+                });
             } else if !seen_names.insert(entity.name.as_str()) {
                 issues.push(ValidationIssue {
                     path: format!("{prefix}.name"),
@@ -722,10 +769,33 @@ impl Scene {
                         message: "must be finite and >= 0.0".into(),
                     });
                 }
-                if !body.restitution.is_finite() || body.restitution < 0.0 || body.restitution > 2.0 {
+                if !body.restitution.is_finite() || body.restitution < 0.0 || body.restitution > 2.0
+                {
                     issues.push(ValidationIssue {
                         path: format!("{prefix}.body.restitution"),
                         message: "must be finite and in [0.0, 2.0]".into(),
+                    });
+                }
+                if !all_finite(&body.linear_velocity) || !all_finite(&body.angular_velocity) {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.body.velocity"),
+                        message: "linear_velocity and angular_velocity must be finite".into(),
+                    });
+                }
+                if !body.linear_damping.is_finite()
+                    || body.linear_damping < 0.0
+                    || !body.angular_damping.is_finite()
+                    || body.angular_damping < 0.0
+                {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.body.damping"),
+                        message: "damping values must be finite and >= 0.0".into(),
+                    });
+                }
+                if !body.gravity_scale.is_finite() {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.body.gravity_scale"),
+                        message: "gravity_scale must be finite".into(),
                     });
                 }
                 if entity.collider.is_none() {
@@ -744,7 +814,8 @@ impl Scene {
                             PhysicsMode::Mode2D => hz.is_finite() && hz >= 0.0,
                             PhysicsMode::Mode3D => hz.is_finite() && hz > 0.0,
                         };
-                        if !hx.is_finite() || hx <= 0.0 || !hy.is_finite() || hy <= 0.0 || !valid_z {
+                        if !hx.is_finite() || hx <= 0.0 || !hy.is_finite() || hy <= 0.0 || !valid_z
+                        {
                             issues.push(ValidationIssue {
                                 path: format!("{prefix}.collider.half_extents"),
                                 message: "box half_extents must be positive and finite".into(),
@@ -755,7 +826,9 @@ impl Scene {
                         if self.scene.mode == PhysicsMode::Mode2D {
                             issues.push(ValidationIssue {
                                 path: format!("{prefix}.collider.shape"),
-                                message: "sphere collider is only valid in 3d mode (use circle in 2d)".into(),
+                                message:
+                                    "sphere collider is only valid in 3d mode (use circle in 2d)"
+                                        .into(),
                             });
                         }
                         if !radius.is_finite() || *radius <= 0.0 {
@@ -769,7 +842,9 @@ impl Scene {
                         if self.scene.mode == PhysicsMode::Mode3D {
                             issues.push(ValidationIssue {
                                 path: format!("{prefix}.collider.shape"),
-                                message: "circle collider is only valid in 2d mode (use sphere in 3d)".into(),
+                                message:
+                                    "circle collider is only valid in 2d mode (use sphere in 3d)"
+                                        .into(),
                             });
                         }
                         if !radius.is_finite() || *radius <= 0.0 {
@@ -779,7 +854,10 @@ impl Scene {
                             });
                         }
                     }
-                    ColliderShape::Plane { normal, half_extent } => {
+                    ColliderShape::Plane {
+                        normal,
+                        half_extent,
+                    } => {
                         let n = Vec3::from_array(*normal);
                         if !all_finite(normal) || n.length_squared() < 1e-6 {
                             issues.push(ValidationIssue {
@@ -830,7 +908,10 @@ impl Scene {
         if issues.is_empty() {
             Ok(())
         } else {
-            Err(SceneError::Validation(issues.len(), ValidationReport(issues)))
+            Err(SceneError::Validation(
+                issues.len(),
+                ValidationReport(issues),
+            ))
         }
     }
 }
@@ -929,6 +1010,108 @@ impl TilemapDesc {
             }
         }
         cells
+    }
+}
+
+fn merge_prefab_values(root: &mut serde_json::Value, base_dir: &Path) -> Result<(), SceneError> {
+    let Some(entities) = root.get_mut("entities").and_then(|v| v.as_array_mut()) else {
+        return Ok(());
+    };
+    let mut cache: HashMap<String, serde_json::Value> = HashMap::new();
+    for entity in entities.iter_mut() {
+        let Some(prefab_rel) = entity
+            .get("prefab")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+        else {
+            continue;
+        };
+        if prefab_rel.trim().is_empty() {
+            return Err(SceneError::Prefab {
+                path: prefab_rel,
+                message: "prefab path must not be empty".into(),
+            });
+        }
+        let tmpl_val = if let Some(cached) = cache.get(&prefab_rel) {
+            cached.clone()
+        } else {
+            let full_path = base_dir.join(&prefab_rel);
+            let raw = std::fs::read_to_string(&full_path).map_err(|e| SceneError::Prefab {
+                path: full_path.display().to_string(),
+                message: e.to_string(),
+            })?;
+            let parsed_val: serde_json::Value = match full_path.extension().and_then(|e| e.to_str())
+            {
+                Some("toml") => {
+                    let tv: toml::Value = toml::from_str(&raw).map_err(|e| SceneError::Prefab {
+                        path: full_path.display().to_string(),
+                        message: e.to_string(),
+                    })?;
+                    serde_json::to_value(tv)?
+                }
+                Some("json") => serde_json::from_str(&raw).map_err(|e| SceneError::Prefab {
+                    path: full_path.display().to_string(),
+                    message: e.to_string(),
+                })?,
+                other => {
+                    return Err(SceneError::Prefab {
+                        path: full_path.display().to_string(),
+                        message: format!(
+                            "unsupported prefab extension: {}",
+                            other.unwrap_or("<none>")
+                        ),
+                    });
+                }
+            };
+            // Validate prefab structure against PrefabFile schema.
+            let _: PrefabFile =
+                serde_json::from_value(parsed_val.clone()).map_err(|e| SceneError::Prefab {
+                    path: full_path.display().to_string(),
+                    message: e.to_string(),
+                })?;
+            let ent_val = parsed_val
+                .get("entity")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+            cache.insert(prefab_rel, ent_val.clone());
+            ent_val
+        };
+
+        let mut merged = tmpl_val;
+        deep_merge_entity(&mut merged, entity.clone());
+        *entity = merged;
+    }
+    Ok(())
+}
+
+/// Deep-merge `override_val` into `base`, preserving inherited sibling fields (e.g. prefab rotation/scale when overriding position)
+/// and forming the deduplicated union of `tags`.
+fn deep_merge_entity(base: &mut serde_json::Value, override_val: serde_json::Value) {
+    match (base, override_val) {
+        (serde_json::Value::Object(b_map), serde_json::Value::Object(o_map)) => {
+            for (k, v) in o_map {
+                if k == "tags" {
+                    let mut combined: Vec<serde_json::Value> = b_map
+                        .get("tags")
+                        .and_then(|t| t.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(ov_tags) = v.as_array() {
+                        for tag in ov_tags {
+                            if !combined.contains(tag) {
+                                combined.push(tag.clone());
+                            }
+                        }
+                    }
+                    b_map.insert(k, serde_json::Value::Array(combined));
+                } else if let Some(existing) = b_map.get_mut(&k) {
+                    deep_merge_entity(existing, v);
+                } else {
+                    b_map.insert(k, v);
+                }
+            }
+        }
+        (b, o) => *b = o,
     }
 }
 
@@ -1040,8 +1223,9 @@ name = "dup"
     }
 
     #[test]
-    fn resolves_prefabs_with_overrides() {
+    fn resolves_prefabs_with_field_level_overrides() {
         let dir = std::env::temp_dir().join("kardyn_prefab_test");
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let prefab_path = dir.join("crate.toml");
         std::fs::write(
@@ -1049,6 +1233,10 @@ name = "dup"
             r#"
 [entity]
 tags = ["crate", "destructible"]
+[entity.transform]
+position = [5.0, 5.0, 5.0]
+rotation_deg = [0.0, 45.0, 0.0]
+scale = [2.0, 2.0, 2.0]
 [entity.body]
 body_type = "dynamic"
 mass = 2.0
@@ -1058,6 +1246,7 @@ half_extents = [0.5, 0.5, 0.5]
 [entity.render]
 primitive = "box"
 color = [0.9, 0.5, 0.2, 1.0]
+metallic = 0.7
 "#,
         )
         .unwrap();
@@ -1075,7 +1264,9 @@ name = "crate_1"
 prefab = "crate.toml"
 tags = ["special"]
 [entities.transform]
-position = [1.0, 2.0, 0.0]
+position = [0.0, 0.0, 0.0]
+[entities.render]
+color = [0.2, 0.8, 0.3, 1.0]
 "#,
         )
         .unwrap();
@@ -1084,8 +1275,14 @@ position = [1.0, 2.0, 0.0]
         let e = &scene.entities[0];
         assert!(e.body.is_some());
         assert!(e.collider.is_some());
-        assert!(e.render.is_some());
-        assert_eq!(e.transform.position, [1.0, 2.0, 0.0]);
+        // Explicit [0,0,0] position override must override prefab's [5,5,5],
+        // while rotation_deg and scale are inherited cleanly!
+        assert_eq!(e.transform.position, [0.0, 0.0, 0.0]);
+        assert_eq!(e.transform.rotation_deg, [0.0, 45.0, 0.0]);
+        assert_eq!(e.transform.scale, [2.0, 2.0, 2.0]);
+        let r = e.render.as_ref().unwrap();
+        assert_eq!(r.color, [0.2, 0.8, 0.3, 1.0]);
+        assert!((r.metallic - 0.7).abs() < 1e-6);
         assert!(e.tags.contains(&"special".to_string()));
         assert!(e.tags.contains(&"crate".to_string()));
 

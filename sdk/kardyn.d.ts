@@ -65,15 +65,17 @@ export interface WorldApi {
   readonly tick: number;
   readonly dt: number;
   readonly elapsedSecs: number;
+  readonly hasReplay: boolean;
+  readonly isTest: boolean;
   readonly input: InputApi;
 
   getEntity(name: string): EntityState | null;
   listEntities(): EntityState[];
   findByTag(tag: string): EntityState[];
 
-  setPosition(name: string, x: number, y: number, z?: number): void;
-  setVelocity(name: string, x: number, y: number, z?: number): void;
-  applyImpulse(name: string, x: number, y: number, z?: number): void;
+  setPosition(name: string, x: number, y: number, z?: number): boolean;
+  setVelocity(name: string, x: number, y: number, z?: number): boolean;
+  applyImpulse(name: string, x: number, y: number, z?: number): boolean;
 
   spawnEntity(spec: SpawnEntitySpec): boolean;
   despawnEntity(name: string): boolean;

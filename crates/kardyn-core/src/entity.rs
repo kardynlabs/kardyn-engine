@@ -100,10 +100,10 @@ impl EntityAllocator {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = EntityId> + '_ {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| slot.alive.then_some(EntityId::new(idx as u32, slot.generation)))
+        self.slots.iter().enumerate().filter_map(|(idx, slot)| {
+            slot.alive
+                .then_some(EntityId::new(idx as u32, slot.generation))
+        })
     }
 }
 

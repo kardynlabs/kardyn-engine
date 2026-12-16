@@ -104,7 +104,10 @@ impl Physics2D {
                     .create_polygon_shape(b2_body, shape_def, poly)
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
             }
-            ColliderShape::Plane { normal, half_extent } => {
+            ColliderShape::Plane {
+                normal,
+                half_extent,
+            } => {
                 let n = glam::Vec2::new(normal[0], normal[1]).normalize_or(glam::Vec2::Y);
                 let tangent = glam::Vec2::new(n.y, -n.x) * *half_extent;
                 let seg = Segment::new([-tangent.x, -tangent.y], [tangent.x, tangent.y]);
@@ -137,15 +140,11 @@ impl Physics2D {
             }
         }
 
-        // Also capture begin-touch pairs that did not exceed hit threshold.
+        // Also capture begin-touch pairs that did not exceed hit threshold, using real manifold geometry.
         for begin in &raw_events.begin {
-            if let Some(ev) = self.map_shape_pair(
-                tick,
-                begin.shape_a,
-                begin.shape_b,
-                [0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-            ) {
+            let (point, normal) = self.contact_geometry_for_shapes(begin.shape_a, begin.shape_b);
+            if let Some(ev) = self.map_shape_pair(tick, begin.shape_a, begin.shape_b, point, normal)
+            {
                 let already = out.iter().any(|e| {
                     (e.entity_a == ev.entity_a && e.entity_b == ev.entity_b)
                         || (e.entity_a == ev.entity_b && e.entity_b == ev.entity_a)
@@ -157,6 +156,48 @@ impl Physics2D {
         }
 
         out
+    }
+
+    fn contact_geometry_for_shapes(
+        &self,
+        shape_a: boxdd::ShapeId,
+        shape_b: boxdd::ShapeId,
+    ) -> ([f32; 3], [f32; 3]) {
+        if let Some(sa) = self.world.shape(shape_a) {
+            for cd in sa.contact_data() {
+                let forward = cd.shape_a == shape_a && cd.shape_b == shape_b;
+                let reverse = cd.shape_a == shape_b && cd.shape_b == shape_a;
+                if forward || reverse {
+                    let sign = if forward { 1.0 } else { -1.0 };
+                    let n = cd.manifold.normal;
+                    let normal = [n.x * sign, n.y * sign, 0.0];
+                    if let Some(pt) = cd.manifold.points().first()
+                        && let Some(body_a) = self
+                            .world
+                            .shape(cd.shape_a)
+                            .and_then(|s| self.world.body(s.body_id()))
+                    {
+                        let p = body_a.position();
+                        let wp = [p.x + pt.anchor_a.x, p.y + pt.anchor_a.y, 0.0];
+                        return (wp, normal);
+                    }
+                    return ([0.0, 0.0, 0.0], normal);
+                }
+            }
+        }
+        // Fallback: direction between body centers if contact already separated within the step.
+        if let (Some(sa), Some(sb)) = (self.world.shape(shape_a), self.world.shape(shape_b))
+            && let (Some(ba), Some(bb)) =
+                (self.world.body(sa.body_id()), self.world.body(sb.body_id()))
+        {
+            let pa = glam::Vec2::new(ba.position().x, ba.position().y);
+            let pb = glam::Vec2::new(bb.position().x, bb.position().y);
+            let delta = pb - pa;
+            let mid = (pa + pb) * 0.5;
+            let n = delta.normalize_or(glam::Vec2::Y);
+            return ([mid.x, mid.y, 0.0], [n.x, n.y, 0.0]);
+        }
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
     }
 
     fn map_shape_pair(

@@ -14,7 +14,10 @@ pub struct SimClock {
 impl SimClock {
     /// Create a clock with a fixed timestep in seconds (for example `1.0 / 60.0`).
     pub fn new(fixed_dt: f32) -> Self {
-        assert!(fixed_dt.is_finite() && fixed_dt > 0.0, "fixed_dt must be positive and finite");
+        assert!(
+            fixed_dt.is_finite() && fixed_dt > 0.0,
+            "fixed_dt must be positive and finite"
+        );
         Self {
             fixed_dt,
             tick: 0,

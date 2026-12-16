@@ -110,7 +110,11 @@ impl PhysicsWorld {
         }
     }
 
-    pub fn set_linear_velocity(&mut self, id: EntityId, velocity: Vec3) -> Result<(), PhysicsError> {
+    pub fn set_linear_velocity(
+        &mut self,
+        id: EntityId,
+        velocity: Vec3,
+    ) -> Result<(), PhysicsError> {
         match &mut self.backend {
             Backend::Mode2D(w) => w.set_linear_velocity(id, velocity),
             Backend::Mode3D(w) => w.set_linear_velocity(id, velocity),
@@ -216,7 +220,12 @@ mod tests {
         (state, all_events, hit)
     }
 
-    fn run_3d_sim() -> (BodyState, BodyState, Vec<CollisionEvent>, Option<RaycastHit>) {
+    fn run_3d_sim() -> (
+        BodyState,
+        BodyState,
+        Vec<CollisionEvent>,
+        Option<RaycastHit>,
+    ) {
         let mut alloc = EntityAllocator::new();
         let floor_id = alloc.spawn();
         let box_a = alloc.spawn();
@@ -322,13 +331,23 @@ mod tests {
         let (state1, events1, hit1) = run_2d_sim();
         let (state2, events2, hit2) = run_2d_sim();
 
-        assert_eq!(state1.position.to_array().map(f32::to_bits), state2.position.to_array().map(f32::to_bits));
-        assert_eq!(state1.linear_velocity.to_array().map(f32::to_bits), state2.linear_velocity.to_array().map(f32::to_bits));
+        assert_eq!(
+            state1.position.to_array().map(f32::to_bits),
+            state2.position.to_array().map(f32::to_bits)
+        );
+        assert_eq!(
+            state1.linear_velocity.to_array().map(f32::to_bits),
+            state2.linear_velocity.to_array().map(f32::to_bits)
+        );
         assert_eq!(events1, events2);
         assert_eq!(hit1, hit2);
 
         assert!(!events1.is_empty(), "expected 2D ball-floor collisions");
-        assert!(state1.position.y >= 0.4, "ball should stay above floor, got {}", state1.position.y);
+        assert!(
+            state1.position.y >= 0.4,
+            "ball should stay above floor, got {}",
+            state1.position.y
+        );
         assert!(state1.position.x > 1.0, "ball should travel right");
         let hit = hit1.expect("raycast should hit floor");
         assert_eq!(hit.name, "floor");
@@ -340,13 +359,23 @@ mod tests {
         let (box1, sph1, events1, hit1) = run_3d_sim();
         let (box2, sph2, events2, hit2) = run_3d_sim();
 
-        assert_eq!(box1.position.to_array().map(f32::to_bits), box2.position.to_array().map(f32::to_bits));
-        assert_eq!(sph1.position.to_array().map(f32::to_bits), sph2.position.to_array().map(f32::to_bits));
+        assert_eq!(
+            box1.position.to_array().map(f32::to_bits),
+            box2.position.to_array().map(f32::to_bits)
+        );
+        assert_eq!(
+            sph1.position.to_array().map(f32::to_bits),
+            sph2.position.to_array().map(f32::to_bits)
+        );
         assert_eq!(events1, events2);
         assert_eq!(hit1, hit2);
 
         assert!(!events1.is_empty(), "expected 3D collision events");
-        assert!(box1.position.y >= 0.45 && box1.position.y <= 0.65, "crate should rest on floor, got {}", box1.position.y);
+        assert!(
+            box1.position.y >= 0.45 && box1.position.y <= 0.65,
+            "crate should rest on floor, got {}",
+            box1.position.y
+        );
         assert!(hit1.is_some(), "expected 3D downward raycast hit");
     }
 
@@ -389,6 +418,142 @@ mod tests {
             world.remove_entity(id).unwrap();
             assert_eq!(world.body_count(), 0);
             assert!(world.body_state(id).is_none());
+        }
+    }
+
+    #[test]
+    fn box2d_wall_begin_contact_reports_real_horizontal_normal() {
+        let mut alloc = EntityAllocator::new();
+        let wall = alloc.spawn();
+        let mover = alloc.spawn();
+        let mut world = PhysicsWorld::new(PhysicsMode::Mode2D, Vec3::ZERO).unwrap();
+
+        world
+            .add_entity(
+                wall,
+                "wall".into(),
+                &TransformDesc {
+                    position: [1.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                &BodyDesc {
+                    body_type: BodyType::Static,
+                    mass: 1.0,
+                    friction: 0.3,
+                    restitution: 0.0,
+                    linear_velocity: [0.0; 3],
+                    angular_velocity: [0.0; 3],
+                    linear_damping: 0.0,
+                    angular_damping: 0.0,
+                    gravity_scale: 0.0,
+                    fixed_rotation: true,
+                },
+                &ColliderDesc {
+                    shape: ColliderShape::Box {
+                        half_extents: [0.2, 2.0, 0.1],
+                    },
+                },
+            )
+            .unwrap();
+
+        // Slow velocity below hit_event_threshold (0.1) so it triggers begin-touch rather than hit-event.
+        world
+            .add_entity(
+                mover,
+                "mover".into(),
+                &TransformDesc {
+                    position: [0.28, 0.0, 0.0],
+                    ..Default::default()
+                },
+                &BodyDesc {
+                    body_type: BodyType::Dynamic,
+                    mass: 1.0,
+                    friction: 0.3,
+                    restitution: 0.0,
+                    linear_velocity: [0.08, 0.0, 0.0],
+                    angular_velocity: [0.0; 3],
+                    linear_damping: 0.0,
+                    angular_damping: 0.0,
+                    gravity_scale: 0.0,
+                    fixed_rotation: true,
+                },
+                &ColliderDesc {
+                    shape: ColliderShape::Box {
+                        half_extents: [0.5, 0.5, 0.1],
+                    },
+                },
+            )
+            .unwrap();
+
+        let mut found = None;
+        for tick in 1..=90 {
+            for ev in world.step(1.0 / 60.0, tick).unwrap() {
+                found = Some(ev);
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let ev = found.expect("expected wall begin contact");
+        assert!(
+            ev.normal[0].abs() > 0.9 && ev.normal[1].abs() < 0.1,
+            "expected horizontal wall normal, got {:?}",
+            ev.normal
+        );
+        assert!(
+            (ev.point[0] - 0.8).abs() < 0.15,
+            "expected contact point near x=0.8, got {:?}",
+            ev.point
+        );
+    }
+
+    #[test]
+    fn kinematic_initial_velocity_moves_in_both_2d_and_3d() {
+        for mode in [PhysicsMode::Mode2D, PhysicsMode::Mode3D] {
+            let mut alloc = EntityAllocator::new();
+            let id = alloc.spawn();
+            let mut world = PhysicsWorld::new(mode, Vec3::ZERO).unwrap();
+            let shape = match mode {
+                PhysicsMode::Mode2D => ColliderShape::Box {
+                    half_extents: [0.5, 0.5, 0.1],
+                },
+                PhysicsMode::Mode3D => ColliderShape::Box {
+                    half_extents: [0.5, 0.5, 0.5],
+                },
+            };
+            world
+                .add_entity(
+                    id,
+                    "plat".into(),
+                    &TransformDesc {
+                        position: [10.0, 0.0, 0.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Kinematic,
+                        mass: 1.0,
+                        friction: 0.5,
+                        restitution: 0.0,
+                        linear_velocity: [1.0, 0.0, 0.0],
+                        angular_velocity: [0.0; 3],
+                        linear_damping: 0.0,
+                        angular_damping: 0.0,
+                        gravity_scale: 0.0,
+                        fixed_rotation: true,
+                    },
+                    &ColliderDesc { shape },
+                )
+                .unwrap();
+            for tick in 1..=5 {
+                world.step(1.0 / 60.0, tick).unwrap();
+            }
+            let pos = world.body_state(id).unwrap().position;
+            let expected_x = 10.0 + 5.0 / 60.0;
+            assert!(
+                (pos.x - expected_x).abs() < 1e-3,
+                "mode={mode:?} expected x~{expected_x}, got {}",
+                pos.x
+            );
         }
     }
 }
