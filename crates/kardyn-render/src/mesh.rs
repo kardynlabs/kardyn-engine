@@ -1,6 +1,6 @@
 //! Procedural geometry builders for 2D and 3D primitives and mesh batching.
 
-use crate::assets::LoadedMesh;
+use crate::assets::{MeshSection, normal_matrix_from_mat4};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 
@@ -47,20 +47,21 @@ impl MeshBatch {
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
-    pub fn append_loaded_mesh(
+    pub fn append_mesh_section(
         &mut self,
-        mesh: &LoadedMesh,
+        section: &MeshSection,
         pos: Vec3,
         rot: Quat,
         scale: Vec3,
         tint: [f32; 4],
-        material_override: [f32; 2],
     ) {
         let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+        let normal_mat = normal_matrix_from_mat4(model);
+        let flip_winding = model.determinant() < 0.0;
         let base = self.vertices.len() as u32;
-        for v in &mesh.vertices {
+        for v in &section.vertices {
             let p = model.transform_point3(Vec3::from_array(v.position));
-            let n = (rot * Vec3::from_array(v.normal)).normalize_or(Vec3::Y);
+            let n = (normal_mat * Vec3::from_array(v.normal)).normalize_or(Vec3::Y);
             self.vertices.push(Vertex {
                 position: p.to_array(),
                 normal: n.to_array(),
@@ -71,14 +72,17 @@ impl MeshBatch {
                     v.color[2] * tint[2],
                     v.color[3] * tint[3],
                 ],
-                material: [
-                    material_override[0].max(v.material[0]),
-                    material_override[1].min(v.material[1]).clamp(0.04, 1.0),
-                ],
+                material: v.material,
             });
         }
-        for &idx in &mesh.indices {
-            self.indices.push(base + idx);
+        for tri in section.indices.as_chunks::<3>().0 {
+            if flip_winding {
+                self.indices
+                    .extend_from_slice(&[base + tri[0], base + tri[2], base + tri[1]]);
+            } else {
+                self.indices
+                    .extend_from_slice(&[base + tri[0], base + tri[1], base + tri[2]]);
+            }
         }
     }
 
@@ -240,10 +244,34 @@ impl MeshBatch {
                 ];
                 let y = pos.y;
                 self.push_quad(
-                    Vertex { position: [x0, y, z1], normal: n, uv: [0.0, 1.0], color, material },
-                    Vertex { position: [x1, y, z1], normal: n, uv: [1.0, 1.0], color, material },
-                    Vertex { position: [x1, y, z0], normal: n, uv: [1.0, 0.0], color, material },
-                    Vertex { position: [x0, y, z0], normal: n, uv: [0.0, 0.0], color, material },
+                    Vertex {
+                        position: [x0, y, z1],
+                        normal: n,
+                        uv: [0.0, 1.0],
+                        color,
+                        material,
+                    },
+                    Vertex {
+                        position: [x1, y, z1],
+                        normal: n,
+                        uv: [1.0, 1.0],
+                        color,
+                        material,
+                    },
+                    Vertex {
+                        position: [x1, y, z0],
+                        normal: n,
+                        uv: [1.0, 0.0],
+                        color,
+                        material,
+                    },
+                    Vertex {
+                        position: [x0, y, z0],
+                        normal: n,
+                        uv: [0.0, 0.0],
+                        color,
+                        material,
+                    },
                 );
             }
         }
@@ -268,7 +296,6 @@ impl MeshBatch {
             Vec3::new(half_w, half_h, 0.0),
             Vec3::new(-half_w, half_h, 0.0),
         ];
-        // Note: PNG V=0 is top edge, V=1 is bottom edge.
         let [u0, v0, u1, v1] = uv_rect;
         let uvs = [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
         let vs: [Vertex; 4] = std::array::from_fn(|i| Vertex {
@@ -324,7 +351,6 @@ impl MeshBatch {
             );
         }
 
-        // Small orientation marker strip so angular motion is readable in 2D captures.
         let marker_color = [
             (color[0] * 0.45).min(1.0),
             (color[1] * 0.45).min(1.0),
@@ -333,10 +359,10 @@ impl MeshBatch {
         ];
         let strip_h = (radius * 0.14).max(0.03);
         let strip_corners = [
-            Vec3::new(0.0, -strip_h, 0.01),
-            Vec3::new(radius * 0.88, -strip_h, 0.01),
-            Vec3::new(radius * 0.88, strip_h, 0.01),
-            Vec3::new(0.0, strip_h, 0.01),
+            Vec3::new(0.0, -strip_h, 0.0005),
+            Vec3::new(radius * 0.88, -strip_h, 0.0005),
+            Vec3::new(radius * 0.88, strip_h, 0.0005),
+            Vec3::new(0.0, strip_h, 0.0005),
         ];
         let vs = strip_corners.map(|c| Vertex {
             position: model.transform_point3(c).to_array(),
@@ -370,7 +396,7 @@ impl MeshBatch {
             [half_extent, 0.03],
             top_color,
             [0.0, 0.0, 1.0, 1.0],
-            z + 0.01,
+            z + 0.005,
         );
     }
 }

@@ -1,0 +1,1454 @@
+//! Reusable deterministic simulation runtime wiring core, physics, scripting,
+//! tilemaps, input replay, profiling, per-tick determinism verification, and hot reload.
+
+use anyhow::{Context, Result};
+use glam::{Quat, Vec3};
+use kardyn_core::{
+    AudioClipDesc, AudioEvent, BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape,
+    CollisionEvent, DeterministicRng, EntityAllocator, EntityDesc, EntityId, EntitySnapshot,
+    InputLog, InputState, PhysicsMode, RaycastHit, RenderPrimitive, Scene, SimClock, SnapshotDiff,
+    TileVisualQuad, TransformDesc, WorldSnapshot,
+};
+use kardyn_physics::PhysicsWorld;
+use kardyn_render::WindowHost;
+use kardyn_script::{ScriptEntityView, ScriptHost, ScriptRuntime, SpawnEntitySpec};
+use serde::Serialize;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Instant, SystemTime};
+use thiserror::Error;
+
+const MAX_LOG_HISTORY: usize = 2048;
+
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error("replay log mismatch: {0}")]
+    ReplayMismatch(String),
+    #[error("unknown entity '{0}'")]
+    UnknownEntity(String),
+    #[error("entity '{0}' has no dynamic/kinematic physics body for '{1}'")]
+    ImmovableEntity(String, &'static str),
+    #[error("invalid non-finite vector for '{0}'")]
+    InvalidVector(&'static str),
+    #[error("physics error on '{0}': {1}")]
+    Physics(String, String),
+}
+
+struct EntityRecord {
+    id: EntityId,
+    name: String,
+    tags: Vec<String>,
+    static_pos: Vec3,
+    static_rot: Quat,
+    scale: Vec3,
+    body_type: Option<BodyType>,
+    primitive: Option<RenderPrimitive>,
+    color: [f32; 4],
+    render_size: [f32; 3],
+    mesh_path: Option<String>,
+    texture_path: Option<String>,
+    uv_rect: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    cast_shadow: bool,
+}
+
+struct SimCore {
+    scene: Scene,
+    camera: CameraDesc,
+    clock: SimClock,
+    rng: DeterministicRng,
+    allocator: EntityAllocator,
+    entities: Vec<EntityRecord>,
+    name_to_idx: HashMap<String, usize>,
+    tag_index: HashMap<String, Vec<usize>>,
+    tile_visuals: Vec<TileVisualQuad>,
+    physics: PhysicsWorld,
+    input: InputState,
+    has_replay: bool,
+    is_test: bool,
+    last_collisions: Vec<CollisionEvent>,
+    total_collisions: usize,
+    audio_events: Vec<AudioEvent>,
+    logs: Vec<String>,
+    assertion_failure: Option<String>,
+}
+
+impl SimCore {
+    fn entity_view(&self, rec: &EntityRecord) -> ScriptEntityView {
+        if rec.body_type.is_some()
+            && let Some(state) = self.physics.body_state(rec.id)
+        {
+            return ScriptEntityView {
+                name: rec.name.clone(),
+                tags: rec.tags.clone(),
+                position: state.position.to_array(),
+                rotation: state.rotation.to_array(),
+                linear_velocity: state.linear_velocity.to_array(),
+                angular_velocity: state.angular_velocity.to_array(),
+            };
+        }
+        ScriptEntityView {
+            name: rec.name.clone(),
+            tags: rec.tags.clone(),
+            position: rec.static_pos.to_array(),
+            rotation: rec.static_rot.to_array(),
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+        }
+    }
+
+    fn update_camera_follow(&mut self) {
+        let Some(target_name) = self.camera.follow.clone() else {
+            return;
+        };
+        let Some(&idx) = self.name_to_idx.get(&target_name) else {
+            return;
+        };
+        let pos = {
+            let rec = &self.entities[idx];
+            if rec.body_type.is_some()
+                && let Some(state) = self.physics.body_state(rec.id)
+            {
+                state.position
+            } else {
+                rec.static_pos
+            }
+        };
+        let off = Vec3::from_array(self.camera.follow_offset);
+        match self.scene.scene.mode {
+            PhysicsMode::Mode2D => {
+                self.camera.target = [pos.x + off.x, pos.y + off.y, 0.0];
+                self.camera.position = [pos.x + off.x, pos.y + off.y, self.camera.position[2]];
+            }
+            PhysicsMode::Mode3D => {
+                self.camera.target = [pos.x, pos.y, pos.z];
+                self.camera.position = [pos.x + off.x, pos.y + off.y, pos.z + off.z];
+            }
+        }
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.name_to_idx.clear();
+        self.tag_index.clear();
+        for (i, rec) in self.entities.iter().enumerate() {
+            self.name_to_idx.insert(rec.name.clone(), i);
+            for tag in &rec.tags {
+                self.tag_index.entry(tag.clone()).or_default().push(i);
+            }
+        }
+    }
+
+    fn push_log(&mut self, message: String) {
+        if self.logs.len() >= MAX_LOG_HISTORY {
+            self.logs.remove(0);
+        }
+        self.logs.push(message);
+    }
+
+    fn set_position_checked(&mut self, name: &str, pos: [f32; 3]) -> Result<(), RuntimeError> {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return Err(RuntimeError::InvalidVector("set_position"));
+        }
+        let &idx = self
+            .name_to_idx
+            .get(name)
+            .ok_or_else(|| RuntimeError::UnknownEntity(name.to_string()))?;
+        let rec = &mut self.entities[idx];
+        if rec.body_type.is_some() {
+            self.physics
+                .set_position(rec.id, Vec3::from_array(pos))
+                .map_err(|e| RuntimeError::Physics(name.to_string(), e.to_string()))?;
+        } else {
+            rec.static_pos = Vec3::from_array(pos);
+        }
+        Ok(())
+    }
+
+    fn set_velocity_checked(&mut self, name: &str, vel: [f32; 3]) -> Result<(), RuntimeError> {
+        if !vel.iter().all(|v| v.is_finite()) {
+            return Err(RuntimeError::InvalidVector("set_velocity"));
+        }
+        let &idx = self
+            .name_to_idx
+            .get(name)
+            .ok_or_else(|| RuntimeError::UnknownEntity(name.to_string()))?;
+        let rec = &self.entities[idx];
+        match rec.body_type {
+            Some(BodyType::Dynamic | BodyType::Kinematic) => self
+                .physics
+                .set_linear_velocity(rec.id, Vec3::from_array(vel))
+                .map_err(|e| RuntimeError::Physics(name.to_string(), e.to_string())),
+            _ => Err(RuntimeError::ImmovableEntity(
+                name.to_string(),
+                "set_velocity",
+            )),
+        }
+    }
+
+    fn apply_impulse_checked(&mut self, name: &str, impulse: [f32; 3]) -> Result<(), RuntimeError> {
+        if !impulse.iter().all(|v| v.is_finite()) {
+            return Err(RuntimeError::InvalidVector("apply_impulse"));
+        }
+        let &idx = self
+            .name_to_idx
+            .get(name)
+            .ok_or_else(|| RuntimeError::UnknownEntity(name.to_string()))?;
+        let rec = &self.entities[idx];
+        match rec.body_type {
+            Some(BodyType::Dynamic) => self
+                .physics
+                .apply_impulse(rec.id, Vec3::from_array(impulse))
+                .map_err(|e| RuntimeError::Physics(name.to_string(), e.to_string())),
+            _ => Err(RuntimeError::ImmovableEntity(
+                name.to_string(),
+                "apply_impulse",
+            )),
+        }
+    }
+
+    fn spawn_dynamic_spec(&mut self, spec: SpawnEntitySpec) -> bool {
+        if spec.name.trim().is_empty()
+            || spec.name.contains("__col_")
+            || spec.name.contains("__tile_")
+            || self.name_to_idx.contains_key(&spec.name)
+            || !spec.position.iter().all(|v| v.is_finite())
+            || !spec.rotation_deg.iter().all(|v| v.is_finite())
+            || !spec.linear_velocity.iter().all(|v| v.is_finite())
+            || !spec.mass.is_finite()
+            || spec.mass <= 0.0
+            || !spec.friction.is_finite()
+            || spec.friction < 0.0
+            || !spec.restitution.is_finite()
+        {
+            return false;
+        }
+        let mode = self.scene.scene.mode;
+        let shape_kind = spec.shape.as_deref().unwrap_or(match mode {
+            PhysicsMode::Mode2D => "circle",
+            PhysicsMode::Mode3D => "box",
+        });
+
+        let (collider_shape, render_prim, render_size) = match shape_kind {
+            "box" => {
+                let he = spec.half_extents.unwrap_or([0.5, 0.5, 0.5]);
+                if !he.iter().all(|v| v.is_finite()) || he[0] <= 0.0 || he[1] <= 0.0 {
+                    return false;
+                }
+                if mode == PhysicsMode::Mode3D && he[2] <= 0.0 {
+                    return false;
+                }
+                (
+                    ColliderShape::Box { half_extents: he },
+                    RenderPrimitive::Box,
+                    he,
+                )
+            }
+            "circle" if mode == PhysicsMode::Mode2D => {
+                let r = spec.radius.unwrap_or(0.4);
+                if !r.is_finite() || r <= 0.0 {
+                    return false;
+                }
+                (
+                    ColliderShape::Circle { radius: r },
+                    RenderPrimitive::Circle,
+                    [r, r, r],
+                )
+            }
+            "sphere" if mode == PhysicsMode::Mode3D => {
+                let r = spec.radius.unwrap_or(0.4);
+                if !r.is_finite() || r <= 0.0 {
+                    return false;
+                }
+                (
+                    ColliderShape::Sphere { radius: r },
+                    RenderPrimitive::Sphere,
+                    [r, r, r],
+                )
+            }
+            _ => return false,
+        };
+
+        let transform = TransformDesc {
+            position: spec.position,
+            rotation_deg: spec.rotation_deg,
+            scale: [1.0, 1.0, 1.0],
+        };
+
+        let id = self.allocator.spawn();
+        let body_type = if let Some(bt_str) = &spec.body_type {
+            let bt = match bt_str.as_str() {
+                "static" => BodyType::Static,
+                "kinematic" => BodyType::Kinematic,
+                "dynamic" => BodyType::Dynamic,
+                _ => {
+                    self.allocator.despawn(id);
+                    return false;
+                }
+            };
+            let body = BodyDesc {
+                body_type: bt,
+                mass: spec.mass,
+                friction: spec.friction,
+                restitution: spec.restitution.clamp(0.0, 2.0),
+                linear_velocity: spec.linear_velocity,
+                angular_velocity: [0.0; 3],
+                linear_damping: 0.02,
+                angular_damping: 0.02,
+                gravity_scale: 1.0,
+                fixed_rotation: spec.fixed_rotation,
+            };
+            let collider = ColliderDesc {
+                shape: collider_shape,
+            };
+            if self
+                .physics
+                .add_entity(id, spec.name.clone(), &transform, &body, &collider)
+                .is_err()
+            {
+                self.allocator.despawn(id);
+                return false;
+            }
+            Some(bt)
+        } else {
+            None
+        };
+
+        let idx = self.entities.len();
+        self.name_to_idx.insert(spec.name.clone(), idx);
+        for tag in &spec.tags {
+            self.tag_index.entry(tag.clone()).or_default().push(idx);
+        }
+        self.entities.push(EntityRecord {
+            id,
+            name: spec.name,
+            tags: spec.tags,
+            static_pos: transform.position_vec(),
+            static_rot: transform.rotation_quat(),
+            scale: Vec3::ONE,
+            body_type,
+            primitive: Some(render_prim),
+            color: spec.color,
+            render_size,
+            mesh_path: None,
+            texture_path: None,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            metallic: 0.05,
+            roughness: 0.55,
+            cast_shadow: mode == PhysicsMode::Mode3D,
+        });
+        true
+    }
+
+    fn despawn_by_name(&mut self, name: &str) -> bool {
+        let Some(&idx) = self.name_to_idx.get(name) else {
+            return false;
+        };
+        let rec = self.entities.remove(idx);
+        if rec.body_type.is_some() {
+            let _ = self.physics.remove_entity(rec.id);
+        }
+        self.allocator.despawn(rec.id);
+        self.rebuild_indices();
+        true
+    }
+
+    fn snapshot(&self) -> WorldSnapshot {
+        let entities = self
+            .entities
+            .iter()
+            .map(|rec| {
+                let (pos, rot, lin, ang) = if rec.body_type.is_some()
+                    && let Some(state) = self.physics.body_state(rec.id)
+                {
+                    (
+                        state.position.to_array(),
+                        state.rotation.to_array(),
+                        state.linear_velocity.to_array(),
+                        state.angular_velocity.to_array(),
+                    )
+                } else {
+                    (
+                        rec.static_pos.to_array(),
+                        rec.static_rot.to_array(),
+                        [0.0; 3],
+                        [0.0; 3],
+                    )
+                };
+                EntitySnapshot {
+                    id: rec.id,
+                    name: rec.name.clone(),
+                    tags: rec.tags.clone(),
+                    position: pos,
+                    rotation: rot,
+                    scale: rec.scale.to_array(),
+                    linear_velocity: lin,
+                    angular_velocity: ang,
+                    primitive: rec.primitive,
+                    color: rec.color,
+                    render_size: rec.render_size,
+                    mesh_path: rec.mesh_path.clone(),
+                    texture_path: rec.texture_path.clone(),
+                    uv_rect: rec.uv_rect,
+                    metallic: rec.metallic,
+                    roughness: rec.roughness,
+                    cast_shadow: rec.cast_shadow,
+                }
+            })
+            .collect();
+
+        WorldSnapshot {
+            scene_name: self.scene.scene.name.clone(),
+            mode: self.scene.scene.mode,
+            tick: self.clock.tick(),
+            elapsed_secs: self.clock.elapsed_secs(),
+            background: self.scene.scene.background,
+            camera: self.camera.clone(),
+            lighting: self.scene.lighting.clone().unwrap_or_default(),
+            entities,
+            tile_visuals: self.tile_visuals.clone(),
+            collisions: self.last_collisions.clone(),
+            audio_events: self.audio_events.clone(),
+            logs: self.logs.clone(),
+        }
+    }
+}
+
+impl ScriptHost for SimCore {
+    fn tick(&self) -> u64 {
+        self.clock.tick()
+    }
+
+    fn dt(&self) -> f32 {
+        self.clock.fixed_dt()
+    }
+
+    fn elapsed_secs(&self) -> f64 {
+        self.clock.elapsed_secs()
+    }
+
+    fn has_replay(&self) -> bool {
+        self.has_replay
+    }
+
+    fn is_test(&self) -> bool {
+        self.is_test
+    }
+
+    fn get_entity(&self, name: &str) -> Option<ScriptEntityView> {
+        let &idx = self.name_to_idx.get(name)?;
+        Some(self.entity_view(&self.entities[idx]))
+    }
+
+    fn list_entities(&self) -> Vec<ScriptEntityView> {
+        self.entities.iter().map(|r| self.entity_view(r)).collect()
+    }
+
+    fn find_by_tag(&self, tag: &str) -> Vec<ScriptEntityView> {
+        let Some(indices) = self.tag_index.get(tag) else {
+            return Vec::new();
+        };
+        indices
+            .iter()
+            .filter_map(|&idx| self.entities.get(idx))
+            .map(|r| self.entity_view(r))
+            .collect()
+    }
+
+    fn set_position(&mut self, name: &str, pos: [f32; 3]) -> bool {
+        self.set_position_checked(name, pos).is_ok()
+    }
+
+    fn set_velocity(&mut self, name: &str, vel: [f32; 3]) -> bool {
+        self.set_velocity_checked(name, vel).is_ok()
+    }
+
+    fn apply_impulse(&mut self, name: &str, impulse: [f32; 3]) -> bool {
+        self.apply_impulse_checked(name, impulse).is_ok()
+    }
+
+    fn spawn_entity(&mut self, spec: SpawnEntitySpec) -> bool {
+        self.spawn_dynamic_spec(spec)
+    }
+
+    fn despawn_entity(&mut self, name: &str) -> bool {
+        self.despawn_by_name(name)
+    }
+
+    fn set_camera(&mut self, pos: [f32; 3], target: [f32; 3], ortho_height: Option<f32>) {
+        if pos.iter().all(|v| v.is_finite()) {
+            self.camera.position = pos;
+        }
+        if target.iter().all(|v| v.is_finite()) {
+            self.camera.target = target;
+        }
+        if let Some(h) = ortho_height
+            && h.is_finite()
+            && h > 0.0
+        {
+            self.camera.ortho_height = h;
+        }
+    }
+
+    fn play_sound(&mut self, clip: String, volume: f32, pitch: f32) {
+        self.audio_events.push(AudioEvent {
+            tick: self.clock.tick(),
+            clip,
+            volume,
+            pitch,
+        });
+    }
+
+    fn is_key_down(&self, key: &str) -> bool {
+        self.input.is_key_down(key)
+    }
+
+    fn was_key_pressed(&self, key: &str) -> bool {
+        self.input.was_key_pressed(key)
+    }
+
+    fn was_key_released(&self, key: &str) -> bool {
+        self.input.was_key_released(key)
+    }
+
+    fn input_axis(&self, name: &str) -> f32 {
+        self.input.axis(name)
+    }
+
+    fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_distance: f32) -> Option<RaycastHit> {
+        self.physics
+            .raycast(
+                Vec3::from_array(origin),
+                Vec3::from_array(dir),
+                max_distance,
+            )
+            .ok()
+            .flatten()
+    }
+
+    fn next_rand(&mut self) -> f32 {
+        self.rng.next_f32()
+    }
+
+    fn log(&mut self, message: String) {
+        self.push_log(message);
+    }
+
+    fn record_assertion_failure(&mut self, message: String) {
+        if self.assertion_failure.is_none() {
+            self.assertion_failure = Some(message);
+        }
+    }
+
+    fn take_assertion_failure(&mut self) -> Option<String> {
+        self.assertion_failure.take()
+    }
+}
+
+/// Per-subsystem timing breakdown returned by `profile`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileStats {
+    pub scene_name: String,
+    pub mode: PhysicsMode,
+    pub ticks: u64,
+    pub total_ms: f64,
+    pub script_ms: f64,
+    pub physics_ms: f64,
+    pub ticks_per_sec: f64,
+    pub entity_count: usize,
+    pub tile_visual_count: usize,
+    pub total_collisions: usize,
+    pub audio_events: usize,
+}
+
+/// Result of per-tick bit-exact determinism verification across two independent runs.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeterminismReport {
+    pub deterministic: bool,
+    pub scene: String,
+    pub ticks_checked: u64,
+    pub first_diff: Option<SnapshotDiff>,
+}
+
+#[derive(Default)]
+struct ProfileAccum {
+    script_ns: u128,
+    physics_ns: u128,
+}
+
+/// Complete deterministic simulation session with replay validation, recording, and hot reload.
+pub struct Simulation {
+    scene_path: Option<PathBuf>,
+    base_dir: PathBuf,
+    script_paths: Vec<PathBuf>,
+    prefab_paths: Vec<PathBuf>,
+    watched_mtimes: HashMap<PathBuf, Option<SystemTime>>,
+    core: Rc<RefCell<SimCore>>,
+    scripts: ScriptRuntime,
+    replay: Option<InputLog>,
+    recorder: Option<InputLog>,
+}
+
+impl Simulation {
+    pub fn from_scene_file(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_scene_file_with_options(path, false, None)
+    }
+
+    pub fn from_scene_file_with_options(
+        path: impl AsRef<Path>,
+        is_test: bool,
+        replay: Option<InputLog>,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let scene = Scene::from_file(path)
+            .with_context(|| format!("failed to load scene {}", path.display()))?;
+        let base_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut sim = Self::from_scene_with_options(scene, &base_dir, is_test, replay)?;
+        sim.scene_path = Some(path.to_path_buf());
+        sim.refresh_watched_mtimes();
+        Ok(sim)
+    }
+
+    pub fn from_scene(scene: Scene, base_dir: &Path) -> Result<Self> {
+        Self::from_scene_with_options(scene, base_dir, false, None)
+    }
+
+    pub fn from_scene_with_options(
+        scene: Scene,
+        base_dir: &Path,
+        is_test: bool,
+        replay: Option<InputLog>,
+    ) -> Result<Self> {
+        if let Some(log) = &replay {
+            validate_replay_metadata(&scene, log)?;
+        }
+
+        let clock = SimClock::new(scene.scene.fixed_dt);
+        let rng = DeterministicRng::from_seed(scene.scene.seed);
+        let mut allocator = EntityAllocator::new();
+        let mut physics =
+            PhysicsWorld::new(scene.scene.mode, Vec3::from_array(scene.scene.gravity))?;
+
+        let mut tile_visuals = Vec::new();
+        for tm in &scene.tilemaps {
+            for (span_idx, span) in tm.build_collider_spans().into_iter().enumerate() {
+                let id = allocator.spawn();
+                let name = format!("{}__col_{}", tm.name, span_idx);
+                let transform = TransformDesc {
+                    position: [span.center[0], span.center[1], 0.0],
+                    ..Default::default()
+                };
+                let body = BodyDesc {
+                    body_type: BodyType::Static,
+                    mass: 1.0,
+                    friction: tm.friction,
+                    restitution: tm.restitution,
+                    linear_velocity: [0.0; 3],
+                    angular_velocity: [0.0; 3],
+                    linear_damping: 0.0,
+                    angular_damping: 0.0,
+                    gravity_scale: 1.0,
+                    fixed_rotation: true,
+                };
+                let collider = ColliderDesc {
+                    shape: ColliderShape::Box {
+                        half_extents: [span.half_extents[0], span.half_extents[1], 0.1],
+                    },
+                };
+                physics.add_entity(id, name, &transform, &body, &collider)?;
+            }
+
+            for cell in tm.build_render_cells() {
+                tile_visuals.push(TileVisualQuad {
+                    position: cell.center,
+                    half_size: cell.half_size,
+                    color: cell.color,
+                    texture_path: tm.texture.clone(),
+                    uv_rect: cell.uv_rect,
+                });
+            }
+        }
+
+        let mut entities = Vec::with_capacity(scene.entities.len());
+        let mut name_to_idx = HashMap::with_capacity(scene.entities.len());
+        let mut tag_index: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for ent in &scene.entities {
+            let id = allocator.spawn();
+            let body_type = if let (Some(body), Some(collider)) = (&ent.body, &ent.collider) {
+                physics.add_entity(id, ent.name.clone(), &ent.transform, body, collider)?;
+                Some(body.body_type)
+            } else {
+                None
+            };
+
+            let props = derive_render_props(ent, scene.scene.mode);
+            let idx = entities.len();
+            name_to_idx.insert(ent.name.clone(), idx);
+            for tag in &ent.tags {
+                tag_index.entry(tag.clone()).or_default().push(idx);
+            }
+            entities.push(EntityRecord {
+                id,
+                name: ent.name.clone(),
+                tags: ent.tags.clone(),
+                static_pos: ent.transform.position_vec(),
+                static_rot: ent.transform.rotation_quat(),
+                scale: ent.transform.scale_vec(),
+                body_type,
+                primitive: props.primitive,
+                color: props.color,
+                render_size: props.render_size,
+                mesh_path: props.mesh_path,
+                texture_path: props.texture_path,
+                uv_rect: props.uv_rect,
+                metallic: props.metallic,
+                roughness: props.roughness,
+                cast_shadow: props.cast_shadow,
+            });
+        }
+
+        let script_paths: Vec<PathBuf> = scene
+            .scripts
+            .iter()
+            .map(|s| base_dir.join(&s.path))
+            .collect();
+        let prefab_paths = scene.referenced_prefabs(base_dir);
+        let camera = scene.camera.clone().unwrap_or_default();
+
+        let core = Rc::new(RefCell::new(SimCore {
+            scene,
+            camera,
+            clock,
+            rng,
+            allocator,
+            entities,
+            name_to_idx,
+            tag_index,
+            tile_visuals,
+            physics,
+            input: InputState::new(),
+            has_replay: replay.is_some(),
+            is_test,
+            last_collisions: Vec::new(),
+            total_collisions: 0,
+            audio_events: Vec::new(),
+            logs: Vec::new(),
+            assertion_failure: None,
+        }));
+        core.borrow_mut().update_camera_follow();
+
+        let mut scripts = ScriptRuntime::new(core.clone())?;
+        for sp in &script_paths {
+            scripts
+                .load_file(sp)
+                .with_context(|| format!("failed to load script {}", sp.display()))?;
+        }
+        scripts.call_init()?;
+
+        Ok(Self {
+            scene_path: None,
+            base_dir: base_dir.to_path_buf(),
+            script_paths,
+            prefab_paths,
+            watched_mtimes: HashMap::new(),
+            core,
+            scripts,
+            replay,
+            recorder: None,
+        })
+    }
+
+    /// Run two independent passes for `ticks` and compare bit-exact snapshots on every single tick.
+    pub fn verify_determinism(
+        scene_path: impl AsRef<Path>,
+        ticks: u64,
+        replay: Option<InputLog>,
+        is_test: bool,
+    ) -> Result<(WorldSnapshot, usize, DeterminismReport)> {
+        let mut sim_a = Self::from_scene_file_with_options(&scene_path, is_test, replay.clone())?;
+        let mut sim_b = Self::from_scene_file_with_options(&scene_path, is_test, replay)?;
+
+        let scene_name = sim_a.snapshot().scene_name;
+        if let Some(diff) = sim_a.snapshot().first_bit_diff(&sim_b.snapshot()) {
+            return Ok((
+                sim_a.snapshot(),
+                sim_a.total_collisions(),
+                DeterminismReport {
+                    deterministic: false,
+                    scene: scene_name,
+                    ticks_checked: 0,
+                    first_diff: Some(diff),
+                },
+            ));
+        }
+
+        for _ in 0..ticks {
+            sim_a.step_once()?;
+            sim_b.step_once()?;
+            if let Some(diff) = sim_a.snapshot().first_bit_diff(&sim_b.snapshot()) {
+                return Ok((
+                    sim_a.snapshot(),
+                    sim_a.total_collisions(),
+                    DeterminismReport {
+                        deterministic: false,
+                        scene: scene_name,
+                        ticks_checked: diff.tick,
+                        first_diff: Some(diff),
+                    },
+                ));
+            }
+        }
+
+        Ok((
+            sim_a.snapshot(),
+            sim_a.total_collisions(),
+            DeterminismReport {
+                deterministic: true,
+                scene: scene_name,
+                ticks_checked: ticks,
+                first_diff: None,
+            },
+        ))
+    }
+
+    pub fn has_replay(&self) -> bool {
+        self.replay.is_some()
+    }
+
+    pub fn enable_recording(&mut self) {
+        let core = self.core.borrow();
+        self.recorder = Some(InputLog::new(
+            core.scene.scene.name.clone(),
+            core.scene.scene.seed,
+            core.scene.scene.fixed_dt,
+        ));
+    }
+
+    pub fn take_recorded_log(&mut self) -> Option<InputLog> {
+        self.recorder.take()
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    pub fn fixed_dt(&self) -> f32 {
+        self.core.borrow().clock.fixed_dt()
+    }
+
+    pub fn default_ticks(&self) -> u64 {
+        self.core.borrow().scene.scene.default_ticks
+    }
+
+    pub fn audio_clips(&self) -> Vec<AudioClipDesc> {
+        self.core.borrow().scene.audio.clone()
+    }
+
+    pub fn camera(&self) -> CameraDesc {
+        self.core.borrow().camera.clone()
+    }
+
+    pub fn total_collisions(&self) -> usize {
+        self.core.borrow().total_collisions
+    }
+
+    fn all_script_watch_paths(&self) -> BTreeSet<PathBuf> {
+        let mut set: BTreeSet<PathBuf> = self
+            .script_paths
+            .iter()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
+        for dep in self.scripts.loaded_dependencies() {
+            set.insert(dep);
+        }
+        set
+    }
+
+    fn refresh_watched_mtimes(&mut self) {
+        self.watched_mtimes.clear();
+        if let Some(sp) = &self.scene_path {
+            self.watched_mtimes.insert(sp.clone(), file_mtime(sp));
+        }
+        for p in &self.prefab_paths {
+            self.watched_mtimes.insert(p.clone(), file_mtime(p));
+        }
+        for p in self.all_script_watch_paths() {
+            self.watched_mtimes.insert(p.clone(), file_mtime(&p));
+        }
+    }
+
+    /// Transactionally reload all TypeScript scripts in place without resetting physics state.
+    pub fn reload_scripts(&mut self) -> Result<()> {
+        let t0 = Instant::now();
+        self.scripts.reload_files(&self.script_paths)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.core.borrow_mut().push_log(format!(
+            "hot-reloaded {} script(s) in {:.2}ms",
+            self.script_paths.len(),
+            elapsed_ms
+        ));
+        self.refresh_watched_mtimes();
+        Ok(())
+    }
+
+    /// Poll scene, prefab, and script (including relative import) modification times and hot-reload on change.
+    /// Modification timestamps are only updated after reload succeeds.
+    pub fn check_hot_reload(&mut self) -> Result<bool> {
+        let scene_or_prefab_changed = {
+            let mut changed = false;
+            if let Some(sp) = &self.scene_path {
+                let cur = file_mtime(sp);
+                let prev = self.watched_mtimes.get(sp).copied().flatten();
+                if cur != prev {
+                    changed = true;
+                }
+            }
+            for p in &self.prefab_paths {
+                let cur = file_mtime(p);
+                let prev = self.watched_mtimes.get(p).copied().flatten();
+                if cur != prev {
+                    changed = true;
+                }
+            }
+            changed
+        };
+
+        if scene_or_prefab_changed && let Some(scene_path) = self.scene_path.clone() {
+            let is_test = self.core.borrow().is_test;
+            let mut fresh =
+                Self::from_scene_file_with_options(&scene_path, is_test, self.replay.clone())?;
+            // Keep recording active on a clean monotonic timeline after scene reload.
+            if self.recorder.is_some() {
+                fresh.enable_recording();
+            }
+            *self = fresh;
+            return Ok(true);
+        }
+
+        let watched_scripts = self.all_script_watch_paths();
+        let script_changed = watched_scripts.iter().any(|p| {
+            let cur = file_mtime(p);
+            let prev = self.watched_mtimes.get(p).copied().flatten();
+            cur != prev
+        });
+        if script_changed {
+            self.reload_scripts()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn step_tick_impl(
+        &mut self,
+        keys_down: BTreeSet<String>,
+        axes: BTreeMap<String, f32>,
+        mut prof: Option<&mut ProfileAccum>,
+    ) -> Result<Vec<CollisionEvent>> {
+        let (tick, dt) = {
+            let mut core = self.core.borrow_mut();
+            let tick = core.clock.advance_tick();
+            core.input.advance(keys_down.clone(), axes.clone());
+            (tick, core.clock.fixed_dt())
+        };
+
+        if let Some(rec) = &mut self.recorder {
+            rec.record_if_changed(tick, &keys_down, &axes);
+        }
+
+        let s0 = prof.is_some().then(Instant::now);
+        self.scripts.call_fixed_update(dt)?;
+        if let (Some(t0), Some(p)) = (s0, prof.as_deref_mut()) {
+            p.script_ns += t0.elapsed().as_nanos();
+        }
+
+        let p0 = prof.is_some().then(Instant::now);
+        let collisions = {
+            let mut core = self.core.borrow_mut();
+            let events = core.physics.step(dt, tick)?;
+            core.total_collisions += events.len();
+            core.last_collisions = events.clone();
+            core.update_camera_follow();
+            events
+        };
+        if let (Some(t0), Some(p)) = (p0, prof.as_deref_mut()) {
+            p.physics_ns += t0.elapsed().as_nanos();
+        }
+
+        let c0 = prof.is_some().then(Instant::now);
+        for ev in &collisions {
+            self.scripts.call_collision(ev)?;
+        }
+        if let (Some(t0), Some(p)) = (c0, prof) {
+            p.script_ns += t0.elapsed().as_nanos();
+        }
+
+        Ok(collisions)
+    }
+
+    pub fn step_once_with_input(
+        &mut self,
+        keys_down: BTreeSet<String>,
+        axes: BTreeMap<String, f32>,
+    ) -> Result<Vec<CollisionEvent>> {
+        self.step_tick_impl(keys_down, axes, None)
+    }
+
+    pub fn step_once(&mut self) -> Result<Vec<CollisionEvent>> {
+        let next_tick = self.core.borrow().clock.tick() + 1;
+        let (keys, axes) = self
+            .replay
+            .as_ref()
+            .and_then(|log| log.sample(next_tick))
+            .map(|f| (f.keys_down.clone(), f.axes.clone()))
+            .unwrap_or_default();
+        self.step_tick_impl(keys, axes, None)
+    }
+
+    pub fn step_ticks(&mut self, ticks: u64) -> Result<()> {
+        for _ in 0..ticks {
+            self.step_once()?;
+        }
+        Ok(())
+    }
+
+    pub fn profile_ticks(&mut self, ticks: u64) -> Result<ProfileStats> {
+        let total_t0 = Instant::now();
+        let mut accum = ProfileAccum::default();
+
+        for _ in 0..ticks {
+            let next_tick = self.core.borrow().clock.tick() + 1;
+            let (keys, axes) = self
+                .replay
+                .as_ref()
+                .and_then(|log| log.sample(next_tick))
+                .map(|f| (f.keys_down.clone(), f.axes.clone()))
+                .unwrap_or_default();
+            self.step_tick_impl(keys, axes, Some(&mut accum))?;
+        }
+
+        let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
+        let core = self.core.borrow();
+        Ok(ProfileStats {
+            scene_name: core.scene.scene.name.clone(),
+            mode: core.scene.scene.mode,
+            ticks,
+            total_ms,
+            script_ms: accum.script_ns as f64 / 1_000_000.0,
+            physics_ms: accum.physics_ns as f64 / 1_000_000.0,
+            ticks_per_sec: if total_ms > 0.0 {
+                (ticks as f64) / (total_ms / 1000.0)
+            } else {
+                0.0
+            },
+            entity_count: core.entities.len(),
+            tile_visual_count: core.tile_visuals.len(),
+            total_collisions: core.total_collisions,
+            audio_events: core.audio_events.len(),
+        })
+    }
+
+    pub fn set_position(&mut self, name: &str, pos: [f32; 3]) -> Result<(), RuntimeError> {
+        self.core.borrow_mut().set_position_checked(name, pos)
+    }
+
+    pub fn set_velocity(&mut self, name: &str, vel: [f32; 3]) -> Result<(), RuntimeError> {
+        self.core.borrow_mut().set_velocity_checked(name, vel)
+    }
+
+    pub fn apply_impulse(&mut self, name: &str, impulse: [f32; 3]) -> Result<(), RuntimeError> {
+        self.core.borrow_mut().apply_impulse_checked(name, impulse)
+    }
+
+    pub fn spawn_entity(&mut self, spec: SpawnEntitySpec) -> bool {
+        self.core.borrow_mut().spawn_dynamic_spec(spec)
+    }
+
+    pub fn despawn_entity(&mut self, name: &str) -> bool {
+        self.core.borrow_mut().despawn_by_name(name)
+    }
+
+    pub fn raycast(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_distance: f32,
+    ) -> Option<RaycastHit> {
+        self.core.borrow().raycast(origin, dir, max_distance)
+    }
+
+    pub fn snapshot(&self) -> WorldSnapshot {
+        self.core.borrow().snapshot()
+    }
+}
+
+/// Adapter exposing [`Simulation`] to the `winit` interactive window loop.
+pub struct InteractiveHost {
+    scene_path: PathBuf,
+    sim: Simulation,
+    replay: Option<InputLog>,
+    record_out: Option<PathBuf>,
+}
+
+impl InteractiveHost {
+    pub fn new(
+        scene_path: PathBuf,
+        sim: Simulation,
+        replay: Option<InputLog>,
+        record_out: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            scene_path,
+            sim,
+            replay,
+            record_out,
+        }
+    }
+}
+
+impl WindowHost for InteractiveHost {
+    fn fixed_dt(&self) -> f32 {
+        self.sim.fixed_dt()
+    }
+
+    fn step_tick(&mut self, keys_down: &BTreeSet<String>) -> Result<()> {
+        if self.sim.has_replay() {
+            self.sim.step_once()?;
+        } else {
+            self.sim
+                .step_once_with_input(keys_down.clone(), BTreeMap::new())?;
+        }
+        Ok(())
+    }
+
+    fn check_hot_reload(&mut self) -> Result<bool> {
+        let changed = self.sim.check_hot_reload()?;
+        if changed {
+            println!("[hot-reload] reloaded {}", self.scene_path.display());
+        }
+        Ok(changed)
+    }
+
+    fn snapshot(&self) -> WorldSnapshot {
+        self.sim.snapshot()
+    }
+
+    fn on_reset(&mut self) -> Result<()> {
+        let mut fresh =
+            Simulation::from_scene_file_with_options(&self.scene_path, false, self.replay.clone())?;
+        if self.record_out.is_some() {
+            fresh.enable_recording();
+        }
+        self.sim = fresh;
+        println!("[reset] restarted {}", self.scene_path.display());
+        Ok(())
+    }
+
+    fn on_exit(&mut self) {
+        if let (Some(path), Some(log)) = (&self.record_out, self.sim.take_recorded_log()) {
+            match log.to_file(path) {
+                Ok(()) => println!(
+                    "Saved input recording ({} keyframes) to {}",
+                    log.frames.len(),
+                    path.display()
+                ),
+                Err(e) => eprintln!("Failed to save input recording: {e}"),
+            }
+        }
+    }
+}
+
+fn validate_replay_metadata(scene: &Scene, log: &InputLog) -> Result<(), RuntimeError> {
+    if log.scene != scene.scene.name {
+        return Err(RuntimeError::ReplayMismatch(format!(
+            "replay is for scene '{}', loaded scene is '{}'",
+            log.scene, scene.scene.name
+        )));
+    }
+    if log.seed != scene.scene.seed {
+        return Err(RuntimeError::ReplayMismatch(format!(
+            "replay seed {} does not match scene seed {}",
+            log.seed, scene.scene.seed
+        )));
+    }
+    if (log.fixed_dt - scene.scene.fixed_dt).abs() > 1e-6 {
+        return Err(RuntimeError::ReplayMismatch(format!(
+            "replay fixed_dt {} does not match scene fixed_dt {}",
+            log.fixed_dt, scene.scene.fixed_dt
+        )));
+    }
+    Ok(())
+}
+
+struct DerivedRenderProps {
+    primitive: Option<RenderPrimitive>,
+    color: [f32; 4],
+    render_size: [f32; 3],
+    mesh_path: Option<String>,
+    texture_path: Option<String>,
+    uv_rect: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    cast_shadow: bool,
+}
+
+fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProps {
+    let collider_size = ent.collider.as_ref().map(|c| match &c.shape {
+        ColliderShape::Box { half_extents } => *half_extents,
+        ColliderShape::Sphere { radius } | ColliderShape::Circle { radius } => {
+            [*radius, *radius, *radius]
+        }
+        ColliderShape::Plane { half_extent, .. } => [*half_extent, 0.1, *half_extent],
+    });
+    let collider_prim = ent.collider.as_ref().map(|c| match &c.shape {
+        ColliderShape::Box { .. } => RenderPrimitive::Box,
+        ColliderShape::Sphere { .. } => RenderPrimitive::Sphere,
+        ColliderShape::Circle { .. } => RenderPrimitive::Circle,
+        ColliderShape::Plane { .. } => RenderPrimitive::Plane,
+    });
+
+    if let Some(render) = &ent.render {
+        let default_size = if render.primitive == RenderPrimitive::Mesh {
+            [1.0, 1.0, 1.0]
+        } else {
+            collider_size.unwrap_or([0.5, 0.5, 0.5])
+        };
+        let size = render.size.unwrap_or(default_size);
+        let uv_rect = render
+            .atlas
+            .map(|a| a.uv_rect())
+            .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let cast_shadow = render
+            .cast_shadow
+            .unwrap_or(mode == PhysicsMode::Mode3D && render.primitive != RenderPrimitive::Plane);
+        DerivedRenderProps {
+            primitive: Some(render.primitive),
+            color: render.color,
+            render_size: size,
+            mesh_path: render.mesh.clone(),
+            texture_path: render.texture.clone(),
+            uv_rect,
+            metallic: render.metallic,
+            roughness: render.roughness,
+            cast_shadow,
+        }
+    } else {
+        let cast_shadow =
+            mode == PhysicsMode::Mode3D && collider_prim != Some(RenderPrimitive::Plane);
+        DerivedRenderProps {
+            primitive: collider_prim,
+            color: [0.82, 0.84, 0.88, 1.0],
+            render_size: collider_size.unwrap_or([0.5, 0.5, 0.5]),
+            mesh_path: None,
+            texture_path: None,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            metallic: 0.05,
+            roughness: 0.55,
+            cast_shadow,
+        }
+    }
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_mismatched_replay_metadata_and_immovable_mutations() {
+        let scene = Scene::from_toml_str(
+            r#"
+[scene]
+name = "meta-test"
+mode = "2d"
+seed = 12
+
+[[entities]]
+name = "coin"
+[entities.transform]
+position = [0.0, 1.0, 0.0]
+"#,
+        )
+        .unwrap();
+
+        let bad_replay = InputLog::new("other-scene", 12, 1.0 / 60.0);
+        let err = Simulation::from_scene_with_options(
+            scene.clone(),
+            Path::new("."),
+            false,
+            Some(bad_replay),
+        );
+        assert!(err.is_err());
+
+        let mut sim = Simulation::from_scene(scene, Path::new(".")).unwrap();
+        assert!(sim.set_velocity("coin", [1.0, 0.0, 0.0]).is_err());
+        assert!(sim.apply_impulse("coin", [1.0, 0.0, 0.0]).is_err());
+        assert!(sim.set_position("missing", [0.0, 0.0, 0.0]).is_err());
+        assert!(sim.set_position("coin", [2.0, 3.0, 0.0]).is_ok());
+    }
+
+    #[test]
+    fn hot_reload_tracks_imported_modules_and_recovers_from_syntax_errors() {
+        let dir = std::env::temp_dir().join("kardyn_rt_hot_reload_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let scene_path = dir.join("scene.toml");
+        let consts_path = dir.join("consts.ts");
+        let script_path = dir.join("script.ts");
+
+        std::fs::write(
+            &scene_path,
+            r#"
+[scene]
+name = "hr-test"
+mode = "2d"
+seed = 1
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "marker"
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+"#,
+        )
+        .unwrap();
+        std::fs::write(&consts_path, "export const STEP = 1.0;\n").unwrap();
+        std::fs::write(
+            &script_path,
+            r#"
+import { STEP } from "./consts";
+export function onFixedUpdate(world: any, _dt: number): void {
+  const m = world.getEntity("marker");
+  if (m !== null) {
+    world.setPosition("marker", m.position.x + STEP, 0, 0);
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut sim = Simulation::from_scene_file(&scene_path).unwrap();
+        sim.step_ticks(2).unwrap();
+        let x1 = sim
+            .snapshot()
+            .entities
+            .iter()
+            .find(|e| e.name == "marker")
+            .unwrap()
+            .position[0];
+        assert!((x1 - 2.0).abs() < 1e-4);
+
+        // Wait briefly so filesystem mtime advances cleanly, then write broken syntax.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&consts_path, "export const STEP = @@@;\n").unwrap();
+        assert!(sim.check_hot_reload().is_err());
+
+        // Previously working hooks must still run intact after a failed reload.
+        sim.step_once().unwrap();
+        let x2 = sim
+            .snapshot()
+            .entities
+            .iter()
+            .find(|e| e.name == "marker")
+            .unwrap()
+            .position[0];
+        assert!((x2 - 3.0).abs() < 1e-4);
+
+        // Fixing the imported module triggers reload and applies new STEP = 5.0.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&consts_path, "export const STEP = 5.0;\n").unwrap();
+        assert!(sim.check_hot_reload().unwrap());
+        sim.step_once().unwrap();
+        let x3 = sim
+            .snapshot()
+            .entities
+            .iter()
+            .find(|e| e.name == "marker")
+            .unwrap()
+            .position[0];
+        assert!((x3 - 8.0).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_host_drives_attached_replay_and_ignores_live_keys() {
+        let dir = std::env::temp_dir().join("kardyn_rt_interactive_replay_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let scene_path = dir.join("scene.toml");
+        let script_path = dir.join("script.ts");
+        std::fs::write(
+            &scene_path,
+            r#"
+[scene]
+name = "replay-host"
+mode = "2d"
+seed = 3
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "mover"
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &script_path,
+            r#"
+export function onFixedUpdate(world: any, _dt: number): void {
+  const m = world.getEntity("mover");
+  if (m === null) return;
+  const dx = world.input.axis("horizontal");
+  world.setPosition("mover", m.position.x + dx, 0, 0);
+}
+"#,
+        )
+        .unwrap();
+
+        let mut replay = InputLog::new("replay-host", 3, 1.0 / 60.0);
+        let mut keys = BTreeSet::new();
+        keys.insert("KeyD".to_string());
+        replay.record_if_changed(1, &keys, &BTreeMap::new());
+
+        let sim =
+            Simulation::from_scene_file_with_options(&scene_path, false, Some(replay.clone()))
+                .unwrap();
+        let mut host = InteractiveHost::new(scene_path.clone(), sim, Some(replay), None);
+
+        // Pass opposite live key (KeyA); attached replay (KeyD) must take precedence.
+        let mut live_keys = BTreeSet::new();
+        live_keys.insert("KeyA".to_string());
+        host.step_tick(&live_keys).unwrap();
+        host.step_tick(&live_keys).unwrap();
+
+        let x = host
+            .snapshot()
+            .entities
+            .iter()
+            .find(|e| e.name == "mover")
+            .unwrap()
+            .position[0];
+        assert!(
+            (x - 2.0).abs() < 1e-4,
+            "expected replay KeyD movement, got x={x}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

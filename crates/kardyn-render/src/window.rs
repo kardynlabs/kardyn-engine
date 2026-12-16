@@ -1,7 +1,7 @@
 //! Interactive `winit` + `wgpu` swapchain runtime loop with fixed-timestep stepping,
-//! live keyboard capture, and hot-reload polling.
+//! focus-safe input buffering, timestep-synchronized hot reload, and fault isolation.
 
-use crate::{request_best_adapter, RenderCore, RenderError};
+use crate::{RenderCore, RenderError, request_best_adapter};
 use kardyn_core::{SimClock, WorldSnapshot};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -45,6 +45,9 @@ struct WindowRunner<H: WindowHost> {
     host: H,
     clock: SimClock,
     keys_down: BTreeSet<String>,
+    /// Keys pressed between fixed ticks so brief taps are never missed.
+    buffered_presses: BTreeSet<String>,
+    paused_on_error: bool,
     last_frame: Instant,
     last_reload_poll: Instant,
     gpu: Option<GpuSurfaceState>,
@@ -126,16 +129,39 @@ impl<H: WindowHost> WindowRunner<H> {
 
         if now.duration_since(self.last_reload_poll) >= Duration::from_millis(150) {
             self.last_reload_poll = now;
-            if let Err(err) = self.host.check_hot_reload() {
-                eprintln!("[hot-reload] error: {err}");
+            match self.host.check_hot_reload() {
+                Ok(true) => {
+                    let new_dt = self.host.fixed_dt();
+                    if (new_dt - self.clock.fixed_dt()).abs() > 1e-6 {
+                        self.clock = SimClock::new(new_dt);
+                    }
+                    self.paused_on_error = false;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("[hot-reload] error (keeping previous state): {err}");
+                }
             }
         }
 
-        let steps = self.clock.accumulate(frame_dt);
-        for _ in 0..steps {
-            if let Err(err) = self.host.step_tick(&self.keys_down) {
-                eprintln!("[sim] error: {err}");
-                break;
+        if !self.paused_on_error {
+            let steps = self.clock.accumulate(frame_dt);
+            for step_idx in 0..steps {
+                let effective_keys = if step_idx == 0 && !self.buffered_presses.is_empty() {
+                    let mut merged = self.keys_down.clone();
+                    merged.extend(self.buffered_presses.iter().cloned());
+                    self.buffered_presses.clear();
+                    merged
+                } else {
+                    self.keys_down.clone()
+                };
+                if let Err(err) = self.host.step_tick(&effective_keys) {
+                    eprintln!(
+                        "[sim] paused on error (press R to reset or edit script to hot-reload): {err}"
+                    );
+                    self.paused_on_error = true;
+                    break;
+                }
             }
         }
 
@@ -199,6 +225,10 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 self.host.on_exit();
                 event_loop.exit();
             }
+            WindowEvent::Focused(false) => {
+                self.keys_down.clear();
+                self.buffered_presses.clear();
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut()
                     && new_size.width > 0
@@ -225,10 +255,14 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     return;
                 }
                 if state == ElementState::Pressed && code == KeyCode::KeyR {
-                    if let Err(err) = self.host.on_reset() {
-                        eprintln!("[reset] error: {err}");
-                    } else {
-                        self.clock.reset();
+                    match self.host.on_reset() {
+                        Ok(()) => {
+                            self.clock = SimClock::new(self.host.fixed_dt());
+                            self.paused_on_error = false;
+                            self.keys_down.clear();
+                            self.buffered_presses.clear();
+                        }
+                        Err(err) => eprintln!("[reset] error: {err}"),
                     }
                     return;
                 }
@@ -236,6 +270,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     match state {
                         ElementState::Pressed => {
                             self.keys_down.insert(name.to_string());
+                            self.buffered_presses.insert(name.to_string());
                         }
                         ElementState::Released => {
                             self.keys_down.remove(name);
@@ -268,6 +303,8 @@ pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), Ren
         host,
         clock: SimClock::new(fixed_dt),
         keys_down: BTreeSet::new(),
+        buffered_presses: BTreeSet::new(),
+        paused_on_error: false,
         last_frame: Instant::now(),
         last_reload_poll: Instant::now(),
         gpu: None,

@@ -5,6 +5,7 @@ members = [
     "crates/kardyn-physics",
     "crates/kardyn-script",
     "crates/kardyn-render",
+    "crates/kardyn-runtime",
     "crates/kardyn-cli",
 ]
 
