@@ -8,4 +8,10 @@ repository.workspace = true
 description = "Headless and windowed wgpu renderer for Kardyn."
 
 [dependencies]
+bytemuck.workspace = true
+glam.workspace = true
 kardyn-core = { path = "../kardyn-core" }
+png.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

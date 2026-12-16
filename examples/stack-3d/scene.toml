@@ -1,0 +1,124 @@
+[scene]
+name = "stack-3d"
+mode = "3d"
+fixed_dt = 0.016666668
+gravity = [0.0, -9.81, 0.0]
+seed = 101
+background = [0.09, 0.12, 0.18, 1.0]
+default_ticks = 180
+
+[camera]
+position = [6.0, 4.4, 7.6]
+target = [0.0, 1.5, 0.0]
+up = [0.0, 1.0, 0.0]
+fov_deg = 45.0
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "floor"
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.65
+restitution = 0.15
+[entities.collider]
+shape = "plane"
+normal = [0.0, 1.0, 0.0]
+half_extent = 24.0
+[entities.render]
+primitive = "plane"
+color = [0.34, 0.38, 0.45, 1.0]
+
+[[entities]]
+name = "crate_base_left"
+[entities.transform]
+position = [-0.85, 0.60, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 2.5
+friction = 0.65
+restitution = 0.1
+linear_damping = 0.05
+angular_damping = 0.05
+[entities.collider]
+shape = "box"
+half_extents = [0.55, 0.55, 0.55]
+[entities.render]
+primitive = "box"
+color = [0.88, 0.42, 0.28, 1.0]
+
+[[entities]]
+name = "crate_base_right"
+[entities.transform]
+position = [0.85, 0.60, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 2.5
+friction = 0.65
+restitution = 0.1
+linear_damping = 0.05
+angular_damping = 0.05
+[entities.collider]
+shape = "box"
+half_extents = [0.55, 0.55, 0.55]
+[entities.render]
+primitive = "box"
+color = [0.92, 0.64, 0.24, 1.0]
+
+[[entities]]
+name = "crate_bridge"
+[entities.transform]
+position = [0.0, 1.70, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 2.0
+friction = 0.65
+restitution = 0.1
+linear_damping = 0.05
+angular_damping = 0.05
+[entities.collider]
+shape = "box"
+half_extents = [1.25, 0.40, 0.55]
+[entities.render]
+primitive = "box"
+color = [0.22, 0.72, 0.68, 1.0]
+
+[[entities]]
+name = "crate_top"
+[entities.transform]
+position = [0.0, 2.75, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 1.4
+friction = 0.65
+restitution = 0.1
+linear_damping = 0.05
+angular_damping = 0.05
+[entities.collider]
+shape = "box"
+half_extents = [0.48, 0.48, 0.48]
+[entities.render]
+primitive = "box"
+color = [0.34, 0.58, 0.94, 1.0]
+
+[[entities]]
+name = "striker_sphere"
+[entities.transform]
+position = [-3.4, 2.7, 0.25]
+[entities.body]
+body_type = "dynamic"
+mass = 3.2
+friction = 0.4
+restitution = 0.35
+linear_velocity = [5.2, 1.2, -0.22]
+linear_damping = 0.02
+angular_damping = 0.02
+[entities.collider]
+shape = "sphere"
+radius = 0.52
+[entities.render]
+primitive = "sphere"
+color = [0.92, 0.88, 0.28, 1.0]

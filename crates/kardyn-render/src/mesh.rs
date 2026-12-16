@@ -1,0 +1,302 @@
+//! Procedural geometry builders for 2D and 3D primitives.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Quat, Vec3};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+}
+
+#[derive(Debug, Default)]
+pub struct MeshBatch {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+}
+
+impl MeshBatch {
+    pub fn push_tri(&mut self, a: Vertex, b: Vertex, c: Vertex) {
+        let base = self.vertices.len() as u32;
+        self.vertices.push(a);
+        self.vertices.push(b);
+        self.vertices.push(c);
+        self.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+
+    pub fn push_quad(&mut self, v0: Vertex, v1: Vertex, v2: Vertex, v3: Vertex) {
+        let base = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&[v0, v1, v2, v3]);
+        self.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    pub fn append_box_3d(
+        &mut self,
+        pos: Vec3,
+        rot: Quat,
+        half_extents: Vec3,
+        color: [f32; 4],
+    ) {
+        let model = Mat4::from_rotation_translation(rot, pos);
+        let hx = half_extents.x;
+        let hy = half_extents.y;
+        let hz = half_extents.z;
+
+        let faces: [([Vec3; 4], Vec3); 6] = [
+            // +Z
+            (
+                [
+                    Vec3::new(-hx, -hy, hz),
+                    Vec3::new(hx, -hy, hz),
+                    Vec3::new(hx, hy, hz),
+                    Vec3::new(-hx, hy, hz),
+                ],
+                Vec3::Z,
+            ),
+            // -Z
+            (
+                [
+                    Vec3::new(hx, -hy, -hz),
+                    Vec3::new(-hx, -hy, -hz),
+                    Vec3::new(-hx, hy, -hz),
+                    Vec3::new(hx, hy, -hz),
+                ],
+                Vec3::NEG_Z,
+            ),
+            // +X
+            (
+                [
+                    Vec3::new(hx, -hy, hz),
+                    Vec3::new(hx, -hy, -hz),
+                    Vec3::new(hx, hy, -hz),
+                    Vec3::new(hx, hy, hz),
+                ],
+                Vec3::X,
+            ),
+            // -X
+            (
+                [
+                    Vec3::new(-hx, -hy, -hz),
+                    Vec3::new(-hx, -hy, hz),
+                    Vec3::new(-hx, hy, hz),
+                    Vec3::new(-hx, hy, -hz),
+                ],
+                Vec3::NEG_X,
+            ),
+            // +Y
+            (
+                [
+                    Vec3::new(-hx, hy, hz),
+                    Vec3::new(hx, hy, hz),
+                    Vec3::new(hx, hy, -hz),
+                    Vec3::new(-hx, hy, -hz),
+                ],
+                Vec3::Y,
+            ),
+            // -Y
+            (
+                [
+                    Vec3::new(-hx, -hy, -hz),
+                    Vec3::new(hx, -hy, -hz),
+                    Vec3::new(hx, -hy, hz),
+                    Vec3::new(-hx, -hy, hz),
+                ],
+                Vec3::NEG_Y,
+            ),
+        ];
+
+        for (corners, local_n) in faces {
+            let n = (rot * local_n).normalize_or(Vec3::Y).to_array();
+            let vs = corners.map(|c| {
+                let p = model.transform_point3(c);
+                Vertex {
+                    position: p.to_array(),
+                    normal: n,
+                    color,
+                }
+            });
+            self.push_quad(vs[0], vs[1], vs[2], vs[3]);
+        }
+    }
+
+    pub fn append_sphere_3d(
+        &mut self,
+        pos: Vec3,
+        rot: Quat,
+        radius: f32,
+        color: [f32; 4],
+        stacks: u32,
+        slices: u32,
+    ) {
+        let base = self.vertices.len() as u32;
+        for i in 0..=stacks {
+            let v = i as f32 / stacks as f32;
+            let phi = v * std::f32::consts::PI;
+            let sin_phi = phi.sin();
+            let cos_phi = phi.cos();
+
+            for j in 0..=slices {
+                let u = j as f32 / slices as f32;
+                let theta = u * std::f32::consts::TAU;
+                let local_n = Vec3::new(sin_phi * theta.cos(), cos_phi, sin_phi * theta.sin());
+                let world_n = (rot * local_n).normalize_or(Vec3::Y);
+                let world_p = pos + world_n * radius;
+                self.vertices.push(Vertex {
+                    position: world_p.to_array(),
+                    normal: world_n.to_array(),
+                    color,
+                });
+            }
+        }
+
+        let stride = slices + 1;
+        for i in 0..stacks {
+            for j in 0..slices {
+                let a = base + i * stride + j;
+                let b = base + (i + 1) * stride + j;
+                let c = base + (i + 1) * stride + (j + 1);
+                let d = base + i * stride + (j + 1);
+                self.indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+    }
+
+    pub fn append_plane_3d(
+        &mut self,
+        pos: Vec3,
+        half_extent: f32,
+        base_color: [f32; 4],
+    ) {
+        let vis_extent = half_extent.min(18.0);
+        let tiles = 12i32;
+        let tile_size = (vis_extent * 2.0) / tiles as f32;
+        let n = [0.0, 1.0, 0.0];
+        for ix in 0..tiles {
+            for iz in 0..tiles {
+                let x0 = pos.x - vis_extent + ix as f32 * tile_size;
+                let x1 = x0 + tile_size;
+                let z0 = pos.z - vis_extent + iz as f32 * tile_size;
+                let z1 = z0 + tile_size;
+                let shade = if (ix + iz) % 2 == 0 { 1.0 } else { 0.82 };
+                let color = [
+                    base_color[0] * shade,
+                    base_color[1] * shade,
+                    base_color[2] * shade,
+                    base_color[3],
+                ];
+                let y = pos.y;
+                self.push_quad(
+                    Vertex { position: [x0, y, z1], normal: n, color },
+                    Vertex { position: [x1, y, z1], normal: n, color },
+                    Vertex { position: [x1, y, z0], normal: n, color },
+                    Vertex { position: [x0, y, z0], normal: n, color },
+                );
+            }
+        }
+    }
+
+    pub fn append_rect_2d(
+        &mut self,
+        pos: Vec3,
+        rot: Quat,
+        half_w: f32,
+        half_h: f32,
+        color: [f32; 4],
+        z: f32,
+    ) {
+        let model = Mat4::from_rotation_translation(rot, Vec3::new(pos.x, pos.y, z));
+        let n = [0.0, 0.0, 1.0];
+        let corners = [
+            Vec3::new(-half_w, -half_h, 0.0),
+            Vec3::new(half_w, -half_h, 0.0),
+            Vec3::new(half_w, half_h, 0.0),
+            Vec3::new(-half_w, half_h, 0.0),
+        ];
+        let vs = corners.map(|c| Vertex {
+            position: model.transform_point3(c).to_array(),
+            normal: n,
+            color,
+        });
+        self.push_quad(vs[0], vs[1], vs[2], vs[3]);
+    }
+
+    pub fn append_circle_2d(
+        &mut self,
+        pos: Vec3,
+        rot: Quat,
+        radius: f32,
+        color: [f32; 4],
+        segments: u32,
+        z: f32,
+    ) {
+        let model = Mat4::from_rotation_translation(rot, Vec3::new(pos.x, pos.y, z));
+        let center = Vertex {
+            position: model.transform_point3(Vec3::ZERO).to_array(),
+            normal: [0.0, 0.0, 1.0],
+            color,
+        };
+        let n = [0.0, 0.0, 1.0];
+        for i in 0..segments {
+            let a0 = (i as f32 / segments as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / segments as f32) * std::f32::consts::TAU;
+            let p0 = model.transform_point3(Vec3::new(a0.cos() * radius, a0.sin() * radius, 0.0));
+            let p1 = model.transform_point3(Vec3::new(a1.cos() * radius, a1.sin() * radius, 0.0));
+            self.push_tri(
+                center,
+                Vertex { position: p0.to_array(), normal: n, color },
+                Vertex { position: p1.to_array(), normal: n, color },
+            );
+        }
+
+        // Small orientation marker strip so angular motion is readable in 2D captures.
+        let marker_color = [
+            (color[0] * 0.45).min(1.0),
+            (color[1] * 0.45).min(1.0),
+            (color[2] * 0.45).min(1.0),
+            color[3],
+        ];
+        let strip_h = (radius * 0.14).max(0.03);
+        let strip_corners = [
+            Vec3::new(0.0, -strip_h, 0.01),
+            Vec3::new(radius * 0.88, -strip_h, 0.01),
+            Vec3::new(radius * 0.88, strip_h, 0.01),
+            Vec3::new(0.0, strip_h, 0.01),
+        ];
+        let vs = strip_corners.map(|c| Vertex {
+            position: model.transform_point3(c).to_array(),
+            normal: n,
+            color: marker_color,
+        });
+        self.push_quad(vs[0], vs[1], vs[2], vs[3]);
+    }
+
+    pub fn append_plane_2d(&mut self, pos: Vec3, half_extent: f32, color: [f32; 4], z: f32) {
+        let thickness = 0.6;
+        self.append_rect_2d(
+            Vec3::new(pos.x, pos.y - thickness * 0.5, 0.0),
+            Quat::IDENTITY,
+            half_extent,
+            thickness * 0.5,
+            color,
+            z,
+        );
+        // Brighter top edge line.
+        let top_color = [
+            (color[0] + 0.18).min(1.0),
+            (color[1] + 0.18).min(1.0),
+            (color[2] + 0.18).min(1.0),
+            color[3],
+        ];
+        self.append_rect_2d(
+            Vec3::new(pos.x, pos.y - 0.03, 0.0),
+            Quat::IDENTITY,
+            half_extent,
+            0.03,
+            top_color,
+            z + 0.01,
+        );
+    }
+}
