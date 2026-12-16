@@ -1,8 +1,9 @@
-//! Plain-text TOML and JSON scene representation with schema validation.
+//! Plain-text TOML and JSON scene representation with prefabs, tilemaps, and schema validation.
 
+use crate::audio::AudioClipDesc;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use thiserror::Error;
@@ -21,6 +22,8 @@ pub enum SceneError {
     Json(#[from] serde_json::Error),
     #[error("unsupported scene extension: {0}")]
     UnsupportedFormat(String),
+    #[error("failed to load prefab {path}: {message}")]
+    Prefab { path: String, message: String },
     #[error("scene validation failed with {0} issue(s):\n{1}")]
     Validation(usize, ValidationReport),
 }
@@ -62,7 +65,13 @@ pub struct Scene {
     #[serde(default)]
     pub camera: Option<CameraDesc>,
     #[serde(default)]
+    pub lighting: Option<LightingDesc>,
+    #[serde(default)]
     pub scripts: Vec<ScriptDesc>,
+    #[serde(default)]
+    pub audio: Vec<AudioClipDesc>,
+    #[serde(default)]
+    pub tilemaps: Vec<TilemapDesc>,
     #[serde(default)]
     pub entities: Vec<EntityDesc>,
 }
@@ -104,7 +113,7 @@ fn default_test_ticks() -> u64 {
     120
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraDesc {
     #[serde(default = "default_cam_pos")]
@@ -117,6 +126,10 @@ pub struct CameraDesc {
     pub fov_deg: f32,
     #[serde(default = "default_ortho_height")]
     pub ortho_height: f32,
+    #[serde(default)]
+    pub follow: Option<String>,
+    #[serde(default)]
+    pub follow_offset: [f32; 3],
 }
 
 fn default_cam_pos() -> [f32; 3] {
@@ -143,6 +156,48 @@ impl Default for CameraDesc {
             up: default_cam_up(),
             fov_deg: default_fov_deg(),
             ortho_height: default_ortho_height(),
+            follow: None,
+            follow_offset: [0.0, 0.0, 0.0],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightingDesc {
+    #[serde(default = "default_light_dir")]
+    pub direction: [f32; 3],
+    #[serde(default = "default_light_color")]
+    pub color: [f32; 3],
+    #[serde(default = "default_light_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_shadows")]
+    pub shadows: bool,
+}
+
+fn default_light_dir() -> [f32; 3] {
+    [0.45, 0.85, 0.55]
+}
+
+fn default_light_color() -> [f32; 3] {
+    [1.0, 0.96, 0.90]
+}
+
+fn default_light_intensity() -> f32 {
+    1.25
+}
+
+fn default_shadows() -> bool {
+    true
+}
+
+impl Default for LightingDesc {
+    fn default() -> Self {
+        Self {
+            direction: default_light_dir(),
+            color: default_light_color(),
+            intensity: default_light_intensity(),
+            shadows: default_shadows(),
         }
     }
 }
@@ -153,10 +208,69 @@ pub struct ScriptDesc {
     pub path: String,
 }
 
+/// Reusable entity template stored in a plain-text `.toml` or `.json` prefab file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrefabFile {
+    pub entity: PrefabTemplate,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrefabTemplate {
+    #[serde(default)]
+    pub transform: Option<TransformDesc>,
+    #[serde(default)]
+    pub body: Option<BodyDesc>,
+    #[serde(default)]
+    pub collider: Option<ColliderDesc>,
+    #[serde(default)]
+    pub render: Option<RenderDesc>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// 2D grid tilemap with optional automatic solid Box2D collider merging.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TilemapDesc {
+    pub name: String,
+    #[serde(default)]
+    pub origin: [f32; 2],
+    #[serde(default = "default_tile_size")]
+    pub tile_size: f32,
+    pub width: u32,
+    pub height: u32,
+    /// Row-major tile IDs from top row (`row = 0`) to bottom row (`row = height - 1`). 0 means empty.
+    pub tiles: Vec<u32>,
+    #[serde(default)]
+    pub solid_tiles: Vec<u32>,
+    #[serde(default)]
+    pub palette: HashMap<String, [f32; 4]>,
+    #[serde(default)]
+    pub texture: Option<String>,
+    #[serde(default)]
+    pub atlas_cols: Option<u32>,
+    #[serde(default)]
+    pub atlas_rows: Option<u32>,
+    #[serde(default = "default_friction")]
+    pub friction: f32,
+    #[serde(default)]
+    pub restitution: f32,
+}
+
+fn default_tile_size() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityDesc {
     pub name: String,
+    #[serde(default)]
+    pub prefab: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub transform: TransformDesc,
     #[serde(default)]
@@ -167,7 +281,7 @@ pub struct EntityDesc {
     pub render: Option<RenderDesc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransformDesc {
     #[serde(default)]
@@ -241,6 +355,8 @@ pub struct BodyDesc {
     pub angular_damping: f32,
     #[serde(default = "default_gravity_scale")]
     pub gravity_scale: f32,
+    #[serde(default)]
+    pub fixed_rotation: bool,
 }
 
 fn default_mass() -> f32 {
@@ -294,6 +410,34 @@ pub enum RenderPrimitive {
     Sphere,
     Circle,
     Plane,
+    Sprite,
+    Mesh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpriteAtlasDesc {
+    pub cols: u32,
+    pub rows: u32,
+    pub index: u32,
+}
+
+impl SpriteAtlasDesc {
+    /// Compute normalized `[u0, v0, u1, v1]` UV rect for the selected atlas cell,
+    /// with a small sub-texel inset to prevent neighboring atlas tile bleed.
+    pub fn uv_rect(self) -> [f32; 4] {
+        let cols = self.cols.max(1);
+        let rows = self.rows.max(1);
+        let col = self.index % cols;
+        let row = (self.index / cols).min(rows - 1);
+        let eps_u = 0.004 / cols as f32;
+        let eps_v = 0.004 / rows as f32;
+        let u0 = col as f32 / cols as f32 + eps_u;
+        let v0 = row as f32 / rows as f32 + eps_v;
+        let u1 = (col + 1) as f32 / cols as f32 - eps_u;
+        let v1 = (row + 1) as f32 / rows as f32 - eps_v;
+        [u0, v0, u1, v1]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,13 +446,33 @@ pub struct RenderDesc {
     pub primitive: RenderPrimitive,
     #[serde(default = "default_color")]
     pub color: [f32; 4],
-    /// Optional explicit visual size override: [half_x, half_y, half_z] for box/plane or [radius, 0, 0] for sphere/circle.
+    /// Optional explicit visual size override: [half_x, half_y, half_z] for box/plane/sprite, [radius, ..] for sphere/circle, or [scale_x, scale_y, scale_z] for mesh.
     #[serde(default)]
     pub size: Option<[f32; 3]>,
+    #[serde(default)]
+    pub mesh: Option<String>,
+    #[serde(default)]
+    pub texture: Option<String>,
+    #[serde(default)]
+    pub atlas: Option<SpriteAtlasDesc>,
+    #[serde(default = "default_metallic")]
+    pub metallic: f32,
+    #[serde(default = "default_roughness")]
+    pub roughness: f32,
+    #[serde(default)]
+    pub cast_shadow: Option<bool>,
 }
 
 fn default_color() -> [f32; 4] {
     [0.85, 0.85, 0.88, 1.0]
+}
+
+fn default_metallic() -> f32 {
+    0.05
+}
+
+fn default_roughness() -> f32 {
+    0.55
 }
 
 impl Scene {
@@ -318,13 +482,19 @@ impl Scene {
             path: path.display().to_string(),
             source,
         })?;
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("toml") => Self::from_toml_str(&raw),
-            Some("json") => Self::from_json_str(&raw),
-            other => Err(SceneError::UnsupportedFormat(
-                other.unwrap_or("<none>").to_string(),
-            )),
-        }
+        let mut scene = match path.extension().and_then(|e| e.to_str()) {
+            Some("toml") => toml::from_str::<Self>(&raw)?,
+            Some("json") => serde_json::from_str::<Self>(&raw)?,
+            other => {
+                return Err(SceneError::UnsupportedFormat(
+                    other.unwrap_or("<none>").to_string(),
+                ));
+            }
+        };
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        scene.resolve_prefabs(base_dir)?;
+        scene.validate()?;
+        Ok(scene)
     }
 
     pub fn from_toml_str(raw: &str) -> Result<Self, SceneError> {
@@ -337,6 +507,64 @@ impl Scene {
         let scene: Self = serde_json::from_str(raw)?;
         scene.validate()?;
         Ok(scene)
+    }
+
+    /// Resolve any `prefab` references on entities relative to `base_dir`, merging prefab defaults with entity overrides.
+    pub fn resolve_prefabs(&mut self, base_dir: &Path) -> Result<(), SceneError> {
+        let mut cache: HashMap<String, PrefabTemplate> = HashMap::new();
+        for entity in &mut self.entities {
+            let Some(prefab_rel) = entity.prefab.clone() else {
+                continue;
+            };
+            let tmpl = if let Some(cached) = cache.get(&prefab_rel) {
+                cached.clone()
+            } else {
+                let full_path = base_dir.join(&prefab_rel);
+                let raw = std::fs::read_to_string(&full_path).map_err(|e| SceneError::Prefab {
+                    path: full_path.display().to_string(),
+                    message: e.to_string(),
+                })?;
+                let parsed: PrefabFile = match full_path.extension().and_then(|e| e.to_str()) {
+                    Some("toml") => toml::from_str(&raw).map_err(|e| SceneError::Prefab {
+                        path: full_path.display().to_string(),
+                        message: e.to_string(),
+                    })?,
+                    Some("json") => serde_json::from_str(&raw).map_err(|e| SceneError::Prefab {
+                        path: full_path.display().to_string(),
+                        message: e.to_string(),
+                    })?,
+                    other => {
+                        return Err(SceneError::Prefab {
+                            path: full_path.display().to_string(),
+                            message: format!("unsupported prefab extension: {}", other.unwrap_or("<none>")),
+                        });
+                    }
+                };
+                cache.insert(prefab_rel, parsed.entity.clone());
+                parsed.entity
+            };
+
+            if entity.body.is_none() {
+                entity.body = tmpl.body;
+            }
+            if entity.collider.is_none() {
+                entity.collider = tmpl.collider;
+            }
+            if entity.render.is_none() {
+                entity.render = tmpl.render;
+            }
+            if let Some(t) = tmpl.transform
+                && entity.transform == TransformDesc::default()
+            {
+                entity.transform = t;
+            }
+            for tag in tmpl.tags {
+                if !entity.tags.contains(&tag) {
+                    entity.tags.push(tag);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), SceneError> {
@@ -368,10 +596,14 @@ impl Scene {
         }
 
         if let Some(cam) = &self.camera {
-            if !all_finite(&cam.position) || !all_finite(&cam.target) || !all_finite(&cam.up) {
+            if !all_finite(&cam.position)
+                || !all_finite(&cam.target)
+                || !all_finite(&cam.up)
+                || !all_finite(&cam.follow_offset)
+            {
                 issues.push(ValidationIssue {
                     path: "camera".into(),
-                    message: "position, target, and up must be finite".into(),
+                    message: "position, target, up, and follow_offset must be finite".into(),
                 });
             }
             if !cam.fov_deg.is_finite() || cam.fov_deg <= 1.0 || cam.fov_deg >= 179.0 {
@@ -388,11 +620,61 @@ impl Scene {
             }
         }
 
+        if let Some(light) = &self.lighting {
+            let dir = Vec3::from_array(light.direction);
+            if !all_finite(&light.direction) || dir.length_squared() < 1e-6 {
+                issues.push(ValidationIssue {
+                    path: "lighting.direction".into(),
+                    message: "must be finite and non-zero".into(),
+                });
+            }
+            if !light.intensity.is_finite() || light.intensity < 0.0 {
+                issues.push(ValidationIssue {
+                    path: "lighting.intensity".into(),
+                    message: "must be finite and >= 0.0".into(),
+                });
+            }
+        }
+
         for (idx, script) in self.scripts.iter().enumerate() {
             if script.path.trim().is_empty() {
                 issues.push(ValidationIssue {
                     path: format!("scripts[{idx}].path"),
                     message: "must not be empty".into(),
+                });
+            }
+        }
+
+        for (idx, tm) in self.tilemaps.iter().enumerate() {
+            let prefix = format!("tilemaps[{idx}]");
+            if tm.width == 0 || tm.height == 0 {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.dimensions"),
+                    message: "width and height must be > 0".into(),
+                });
+            }
+            if tm.tiles.len() != (tm.width as usize) * (tm.height as usize) {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.tiles"),
+                    message: format!(
+                        "expected {} tiles ({}x{}), found {}",
+                        tm.width as usize * tm.height as usize,
+                        tm.width,
+                        tm.height,
+                        tm.tiles.len()
+                    ),
+                });
+            }
+            if !tm.tile_size.is_finite() || tm.tile_size <= 0.0 {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.tile_size"),
+                    message: "must be finite and > 0.0".into(),
+                });
+            }
+            if self.scene.mode != PhysicsMode::Mode2D && !tm.solid_tiles.is_empty() {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.solid_tiles"),
+                    message: "tilemap colliders are only valid in 2d mode".into(),
                 });
             }
         }
@@ -522,6 +804,27 @@ impl Scene {
                     }
                 }
             }
+
+            if let Some(render) = &entity.render {
+                if render.primitive == RenderPrimitive::Mesh && render.mesh.is_none() {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.render.mesh"),
+                        message: "mesh render primitive requires a mesh path".into(),
+                    });
+                }
+                if !render.metallic.is_finite() || !(0.0..=1.0).contains(&render.metallic) {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.render.metallic"),
+                        message: "must be in [0.0, 1.0]".into(),
+                    });
+                }
+                if !render.roughness.is_finite() || !(0.04..=1.0).contains(&render.roughness) {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.render.roughness"),
+                        message: "must be in [0.04, 1.0]".into(),
+                    });
+                }
+            }
         }
 
         if issues.is_empty() {
@@ -529,6 +832,103 @@ impl Scene {
         } else {
             Err(SceneError::Validation(issues.len(), ValidationReport(issues)))
         }
+    }
+}
+
+/// Merged horizontal collider box derived from a [`TilemapDesc`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileColliderSpan {
+    pub center: [f32; 2],
+    pub half_extents: [f32; 2],
+}
+
+/// Visual tile instance derived from a [`TilemapDesc`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileRenderCell {
+    pub center: [f32; 2],
+    pub half_size: f32,
+    pub tile_id: u32,
+    pub color: [f32; 4],
+    pub uv_rect: [f32; 4],
+}
+
+impl TilemapDesc {
+    /// Merge contiguous horizontal runs of solid tiles into static box spans to avoid internal seam catches.
+    pub fn build_collider_spans(&self) -> Vec<TileColliderSpan> {
+        let solid: HashSet<u32> = self.solid_tiles.iter().copied().collect();
+        if solid.is_empty() {
+            return Vec::new();
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let s = self.tile_size;
+        let mut spans = Vec::new();
+
+        for row in 0..h {
+            // Row 0 is top; world Y increases upward from origin[1].
+            let world_row = (h - 1 - row) as f32;
+            let cy = self.origin[1] + (world_row + 0.5) * s;
+            let mut col = 0;
+            while col < w {
+                let id = self.tiles[row * w + col];
+                if !solid.contains(&id) {
+                    col += 1;
+                    continue;
+                }
+                let start = col;
+                while col < w && solid.contains(&self.tiles[row * w + col]) {
+                    col += 1;
+                }
+                let run_len = (col - start) as f32;
+                let cx = self.origin[0] + (start as f32 + run_len * 0.5) * s;
+                spans.push(TileColliderSpan {
+                    center: [cx, cy],
+                    half_extents: [run_len * 0.5 * s, 0.5 * s],
+                });
+            }
+        }
+        spans
+    }
+
+    /// Expand all non-zero tiles into visual cells for rendering.
+    pub fn build_render_cells(&self) -> Vec<TileRenderCell> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let s = self.tile_size;
+        let mut cells = Vec::new();
+        for row in 0..h {
+            let world_row = (h - 1 - row) as f32;
+            let cy = self.origin[1] + (world_row + 0.5) * s;
+            for col in 0..w {
+                let id = self.tiles[row * w + col];
+                if id == 0 {
+                    continue;
+                }
+                let cx = self.origin[0] + (col as f32 + 0.5) * s;
+                let color = self
+                    .palette
+                    .get(&id.to_string())
+                    .copied()
+                    .unwrap_or([0.45, 0.52, 0.62, 1.0]);
+                let uv_rect = match (self.atlas_cols, self.atlas_rows) {
+                    (Some(cols), Some(rows)) if cols > 0 && rows > 0 => SpriteAtlasDesc {
+                        cols,
+                        rows,
+                        index: id.saturating_sub(1),
+                    }
+                    .uv_rect(),
+                    _ => [0.0, 0.0, 1.0, 1.0],
+                };
+                cells.push(TileRenderCell {
+                    center: [cx, cy],
+                    half_size: s * 0.5,
+                    tile_id: id,
+                    color,
+                    uv_rect,
+                });
+            }
+        }
+        cells
     }
 }
 
@@ -606,5 +1006,89 @@ name = "dup"
         assert!(msg.contains("scene.fixed_dt"));
         assert!(msg.contains("duplicate entity name"));
         assert!(msg.contains("sphere collider is only valid in 3d mode"));
+    }
+
+    #[test]
+    fn tilemap_merges_horizontal_solid_runs() {
+        let tm = TilemapDesc {
+            name: "level".into(),
+            origin: [0.0, 0.0],
+            tile_size: 1.0,
+            width: 5,
+            height: 2,
+            tiles: vec![
+                0, 1, 1, 0, 1, // top row (y = 1.5)
+                1, 1, 1, 1, 1, // bottom row (y = 0.5)
+            ],
+            solid_tiles: vec![1],
+            palette: HashMap::new(),
+            texture: None,
+            atlas_cols: None,
+            atlas_rows: None,
+            friction: 0.5,
+            restitution: 0.0,
+        };
+        let spans = tm.build_collider_spans();
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].center, [2.0, 1.5]);
+        assert_eq!(spans[0].half_extents, [1.0, 0.5]);
+        assert_eq!(spans[1].center, [4.5, 1.5]);
+        assert_eq!(spans[1].half_extents, [0.5, 0.5]);
+        assert_eq!(spans[2].center, [2.5, 0.5]);
+        assert_eq!(spans[2].half_extents, [2.5, 0.5]);
+        assert_eq!(tm.build_render_cells().len(), 8);
+    }
+
+    #[test]
+    fn resolves_prefabs_with_overrides() {
+        let dir = std::env::temp_dir().join("kardyn_prefab_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let prefab_path = dir.join("crate.toml");
+        std::fs::write(
+            &prefab_path,
+            r#"
+[entity]
+tags = ["crate", "destructible"]
+[entity.body]
+body_type = "dynamic"
+mass = 2.0
+[entity.collider]
+shape = "box"
+half_extents = [0.5, 0.5, 0.5]
+[entity.render]
+primitive = "box"
+color = [0.9, 0.5, 0.2, 1.0]
+"#,
+        )
+        .unwrap();
+
+        let scene_path = dir.join("scene.toml");
+        std::fs::write(
+            &scene_path,
+            r#"
+[scene]
+name = "prefab-demo"
+mode = "3d"
+
+[[entities]]
+name = "crate_1"
+prefab = "crate.toml"
+tags = ["special"]
+[entities.transform]
+position = [1.0, 2.0, 0.0]
+"#,
+        )
+        .unwrap();
+
+        let scene = Scene::from_file(&scene_path).expect("resolve prefab scene");
+        let e = &scene.entities[0];
+        assert!(e.body.is_some());
+        assert!(e.collider.is_some());
+        assert!(e.render.is_some());
+        assert_eq!(e.transform.position, [1.0, 2.0, 0.0]);
+        assert!(e.tags.contains(&"special".to_string()));
+        assert!(e.tags.contains(&"crate".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

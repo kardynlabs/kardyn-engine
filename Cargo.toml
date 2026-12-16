@@ -20,6 +20,7 @@ anyhow = "1.0.105"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.6.10", features = ["derive"] }
 glam = { version = "0.34.3", features = ["serde"] }
+gltf = "1.4.1"
 png = "0.18.1"
 pollster = "1.0.3"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -27,6 +28,7 @@ serde_json = "1.0.157"
 thiserror = "2.0.21"
 toml = "1.2.3"
 wgpu = "31.0.1"
+winit = "0.30.13"
 boxdd = "0.8.0"
 oxijolt = { version = "2.0.1", features = ["cross-platform-deterministic"] }
 rquickjs = { version = "0.15.0", features = ["array-buffer", "classes", "loader"] }
