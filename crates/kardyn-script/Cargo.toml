@@ -8,4 +8,11 @@ repository.workspace = true
 description = "Embedded QuickJS-ng runtime and TypeScript scripting host for Kardyn."
 
 [dependencies]
+glam.workspace = true
 kardyn-core = { path = "../kardyn-core" }
+rquickjs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+swc_common = "28.0.0"
+swc_ts_fast_strip.workspace = true
+thiserror.workspace = true
