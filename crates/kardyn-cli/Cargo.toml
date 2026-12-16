@@ -14,10 +14,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-glam.workspace = true
 kardyn-core = { path = "../kardyn-core" }
-kardyn-physics = { path = "../kardyn-physics" }
 kardyn-render = { path = "../kardyn-render" }
+kardyn-runtime = { path = "../kardyn-runtime" }
 kardyn-script = { path = "../kardyn-script" }
 serde.workspace = true
 serde_json.workspace = true

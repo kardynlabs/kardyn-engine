@@ -1,12 +1,17 @@
 //! Project scaffolding command (`kardyn init`).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use kardyn_core::PhysicsMode;
 use std::path::Path;
 
 const SDK_DTS: &str = include_str!("../../../sdk/kardyn.d.ts");
 
-pub fn scaffold_project(dir: &Path, mode: PhysicsMode, name: Option<&str>) -> Result<()> {
+pub fn scaffold_project(
+    dir: &Path,
+    mode: PhysicsMode,
+    name: Option<&str>,
+    force: bool,
+) -> Result<()> {
     let project_name = name
         .map(ToOwned::to_owned)
         .or_else(|| {
@@ -16,8 +21,24 @@ pub fn scaffold_project(dir: &Path, mode: PhysicsMode, name: Option<&str>) -> Re
         })
         .unwrap_or_else(|| "kardyn-game".to_string());
 
-    if dir.join("scene.toml").exists() {
-        bail!("{} already contains a scene.toml", dir.display());
+    let targets = [
+        dir.join("scene.toml"),
+        dir.join("script.ts"),
+        dir.join("tsconfig.json"),
+        dir.join("sdk/kardyn.d.ts"),
+    ];
+    if !force {
+        let existing: Vec<String> = targets
+            .iter()
+            .filter(|p| p.exists())
+            .map(|p| p.display().to_string())
+            .collect();
+        if !existing.is_empty() {
+            bail!(
+                "refusing to overwrite existing file(s) (pass --force to overwrite): {}",
+                existing.join(", ")
+            );
+        }
     }
 
     std::fs::create_dir_all(dir.join("sdk"))
@@ -113,7 +134,7 @@ export function onFixedUpdate(world: WorldApi, _dt: number): void {
   }
   const player = world.getEntity("player");
   world.assert(player !== null && player.position.y > -2.0, "player stayed above floor");
-  if (world.tick === 120) {
+  if (world.isTest && world.tick === 120) {
     world.assert(hits >= 1, `expected >= 1 floor hit, got ${hits}`);
   }
 }
@@ -200,7 +221,7 @@ export function onInit(world: WorldApi): void {
 export function onFixedUpdate(world: WorldApi, _dt: number): void {
   const crate = world.getEntity("crate");
   world.assert(crate !== null && crate.position.y >= -0.05, "crate stayed above floor");
-  if (world.tick === 120) {
+  if (world.isTest && world.tick === 120) {
     world.assert(contacts >= 1, "expected crate to contact floor");
   }
 }

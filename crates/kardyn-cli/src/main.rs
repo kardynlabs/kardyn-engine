@@ -2,14 +2,13 @@
 
 mod init;
 mod mcp;
-mod sim;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use kardyn_core::{mix_events_pcm, write_wav_mono_i16, InputLog, PhysicsMode};
-use kardyn_render::{run_windowed, HeadlessRenderer, WindowConfig};
-use sim::{InteractiveHost, Simulation};
-use std::path::PathBuf;
+use kardyn_core::{InputLog, PhysicsMode, mix_events_pcm, write_wav_mono_i16};
+use kardyn_render::{HeadlessRenderer, WindowConfig, run_windowed};
+use kardyn_runtime::{InteractiveHost, Simulation};
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "kardyn", version = kardyn_core::VERSION, about = "Headless-first 2D and 3D game engine CLI")]
@@ -28,7 +27,7 @@ enum InitMode {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a scene headlessly or in an interactive window (with hot reload and optional recording).
+    /// Run a scene headlessly or in an interactive window (with hot reload and optional recording/replay).
     Run {
         scene: PathBuf,
         #[arg(long)]
@@ -42,7 +41,7 @@ enum Command {
         /// Record live inputs to a JSON file (used with --window).
         #[arg(long)]
         record: Option<PathBuf>,
-        /// Optional path to render triggered audio events to a mono WAV file.
+        /// Optional path to render triggered audio events to a mono WAV file (headless only).
         #[arg(long)]
         audio_out: Option<PathBuf>,
         #[arg(long, default_value_t = 1024)]
@@ -50,7 +49,7 @@ enum Command {
         #[arg(long, default_value_t = 768)]
         height: u32,
     },
-    /// Execute a scene headlessly, run script assertions, and check determinism.
+    /// Execute a scene headlessly, run script assertions, and check per-tick bit-exact determinism.
     Test {
         /// Run without opening a window.
         #[arg(long)]
@@ -61,7 +60,7 @@ enum Command {
         /// Replay a recorded JSON input log during the test.
         #[arg(long)]
         replay: Option<PathBuf>,
-        /// Skip second-pass determinism comparison.
+        /// Skip second-pass per-tick determinism comparison.
         #[arg(long)]
         no_determinism_check: bool,
     },
@@ -103,18 +102,22 @@ enum Command {
         mode: InitMode,
         #[arg(long)]
         name: Option<String>,
+        /// Overwrite existing files in the target directory.
+        #[arg(long)]
+        force: bool,
     },
     /// Start a stdio JSON-RPC MCP server exposing inspect, step, capture, mutate, raycast, profile, and determinism_diff.
     Mcp,
 }
 
-fn load_sim_with_replay(scene: &PathBuf, replay: Option<&PathBuf>) -> Result<Simulation> {
-    let mut sim = Simulation::from_scene_file(scene)?;
-    if let Some(rp) = replay {
-        let log = InputLog::from_file(rp)?;
-        sim = sim.with_replay(log);
-    }
-    Ok(sim)
+fn load_replay(path: Option<&PathBuf>) -> Result<Option<InputLog>> {
+    path.map(InputLog::from_file)
+        .transpose()
+        .map_err(Into::into)
+}
+
+fn load_sim(scene: &Path, is_test: bool, replay: Option<InputLog>) -> Result<Simulation> {
+    Simulation::from_scene_file_with_options(scene, is_test, replay)
 }
 
 fn main() -> Result<()> {
@@ -132,7 +135,17 @@ fn main() -> Result<()> {
             height,
         } => {
             if window {
-                let mut sim = load_sim_with_replay(&scene, replay.as_ref())?;
+                if ticks.is_some() {
+                    bail!("--ticks cannot be combined with --window");
+                }
+                if audio_out.is_some() {
+                    bail!("--audio-out is only supported in headless mode (omit --window)");
+                }
+                if replay.is_some() && record.is_some() {
+                    bail!("--replay and --record cannot be combined in --window mode");
+                }
+                let replay_log = load_replay(replay.as_ref())?;
+                let mut sim = load_sim(&scene, false, replay_log.clone())?;
                 if record.is_some() {
                     sim.enable_recording();
                 }
@@ -144,12 +157,16 @@ fn main() -> Result<()> {
                     height,
                     asset_root: Some(asset_root),
                 };
-                let host = InteractiveHost::new(scene, sim, record);
+                let host = InteractiveHost::new(scene, sim, replay_log, record);
                 run_windowed(cfg, host)?;
                 return Ok(());
             }
 
-            let mut sim = load_sim_with_replay(&scene, replay.as_ref())?;
+            if record.is_some() {
+                bail!("--record requires --window");
+            }
+            let replay_log = load_replay(replay.as_ref())?;
+            let mut sim = load_sim(&scene, false, replay_log)?;
             let n = ticks.unwrap_or_else(|| sim.default_ticks());
             sim.step_ticks(n)?;
             let snap = sim.snapshot();
@@ -173,9 +190,14 @@ fn main() -> Result<()> {
                     snap.tick,
                     &sim.audio_clips(),
                     &snap.audio_events,
-                );
+                    Some(sim.base_dir()),
+                )?;
                 write_wav_mono_i16(&wav_path, 22050, &pcm)?;
-                println!("Wrote mixed audio ({} samples) to {}", pcm.len(), wav_path.display());
+                println!(
+                    "Wrote mixed audio ({} samples) to {}",
+                    pcm.len(),
+                    wav_path.display()
+                );
             }
         }
         Command::Test {
@@ -188,31 +210,50 @@ fn main() -> Result<()> {
             if !headless {
                 bail!("windowed test mode is not implemented; pass --headless");
             }
-            let mut sim_a = load_sim_with_replay(&scene, replay.as_ref())?;
-            let n = ticks.unwrap_or_else(|| sim_a.default_ticks());
-            sim_a.step_ticks(n)?;
-            let snap_a = sim_a.snapshot();
+            let replay_log = load_replay(replay.as_ref())?;
 
             if !no_determinism_check {
-                let mut sim_b = load_sim_with_replay(&scene, replay.as_ref())?;
-                sim_b.step_ticks(n)?;
-                let snap_b = sim_b.snapshot();
-                if snap_a != snap_b {
-                    bail!("determinism check failed: two identical runs diverged after {n} ticks");
+                let probe = load_sim(&scene, true, replay_log.clone())?;
+                let n = ticks.unwrap_or_else(|| probe.default_ticks());
+                drop(probe);
+                let (snap, total_collisions, report) =
+                    Simulation::verify_determinism(&scene, n, replay_log, true)?;
+                if !report.deterministic {
+                    let diff = report.first_diff.unwrap();
+                    bail!(
+                        "determinism check failed at tick {} on {}: {}",
+                        diff.tick,
+                        diff.field,
+                        diff.detail
+                    );
                 }
-            }
-
-            println!(
-                "PASS {} ({:?}, {} ticks, {} collisions, {} audio, deterministic={})",
-                snap_a.scene_name,
-                snap_a.mode,
-                snap_a.tick,
-                sim_a.total_collisions(),
-                snap_a.audio_events.len(),
-                !no_determinism_check
-            );
-            for line in &snap_a.logs {
-                println!("  [script] {line}");
+                println!(
+                    "PASS {} ({:?}, {} ticks, {} collisions, {} audio, deterministic=true)",
+                    snap.scene_name,
+                    snap.mode,
+                    snap.tick,
+                    total_collisions,
+                    snap.audio_events.len(),
+                );
+                for line in &snap.logs {
+                    println!("  [script] {line}");
+                }
+            } else {
+                let mut sim = load_sim(&scene, true, replay_log)?;
+                let n = ticks.unwrap_or_else(|| sim.default_ticks());
+                sim.step_ticks(n)?;
+                let snap = sim.snapshot();
+                println!(
+                    "PASS {} ({:?}, {} ticks, {} collisions, {} audio, deterministic=false)",
+                    snap.scene_name,
+                    snap.mode,
+                    snap.tick,
+                    sim.total_collisions(),
+                    snap.audio_events.len(),
+                );
+                for line in &snap.logs {
+                    println!("  [script] {line}");
+                }
             }
         }
         Command::Capture {
@@ -223,7 +264,8 @@ fn main() -> Result<()> {
             width,
             height,
         } => {
-            let mut sim = load_sim_with_replay(&scene, replay.as_ref())?;
+            let replay_log = load_replay(replay.as_ref())?;
+            let mut sim = load_sim(&scene, false, replay_log)?;
             let n = ticks.unwrap_or_else(|| sim.default_ticks());
             sim.step_ticks(n)?;
             let snap = sim.snapshot();
@@ -246,7 +288,8 @@ fn main() -> Result<()> {
             ticks,
             replay,
         } => {
-            let mut sim = load_sim_with_replay(&scene, replay.as_ref())?;
+            let replay_log = load_replay(replay.as_ref())?;
+            let mut sim = load_sim(&scene, false, replay_log)?;
             let n = ticks.unwrap_or(0);
             sim.step_ticks(n)?;
             let snap = sim.snapshot();
@@ -257,16 +300,22 @@ fn main() -> Result<()> {
             ticks,
             replay,
         } => {
-            let mut sim = load_sim_with_replay(&scene, replay.as_ref())?;
+            let replay_log = load_replay(replay.as_ref())?;
+            let mut sim = load_sim(&scene, false, replay_log)?;
             let stats = sim.profile_ticks(ticks)?;
             println!("{}", serde_json::to_string_pretty(&stats)?);
         }
-        Command::Init { dir, mode, name } => {
+        Command::Init {
+            dir,
+            mode,
+            name,
+            force,
+        } => {
             let pm = match mode {
                 InitMode::Mode2D => PhysicsMode::Mode2D,
                 InitMode::Mode3D => PhysicsMode::Mode3D,
             };
-            init::scaffold_project(&dir, pm, name.as_deref())?;
+            init::scaffold_project(&dir, pm, name.as_deref(), force)?;
             println!("Initialized Kardyn ({:?}) project in {}", pm, dir.display());
         }
         Command::Mcp => {

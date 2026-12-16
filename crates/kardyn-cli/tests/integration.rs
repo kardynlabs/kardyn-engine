@@ -145,7 +145,11 @@ fn cli_init_scaffolds_passing_2d_and_3d_projects() {
         assert!(dir.join("sdk/kardyn.d.ts").exists());
 
         let test_out = Command::new(kardyn_bin())
-            .args(["test", "--headless", dir.join("scene.toml").to_str().unwrap()])
+            .args([
+                "test",
+                "--headless",
+                dir.join("scene.toml").to_str().unwrap(),
+            ])
             .output()
             .expect("run kardyn test on scaffolded project");
         assert!(
@@ -211,7 +215,8 @@ fn cli_mcp_stdio_handles_all_seven_tools() {
     let diff_text = lines[8]["result"]["content"][0]["text"].as_str().unwrap();
     let diff_json: serde_json::Value = serde_json::from_str(diff_text).unwrap();
     assert_eq!(diff_json["deterministic"], true);
-    assert_eq!(diff_json["diff_count"], 0);
+    assert_eq!(diff_json["ticks_checked"], 120);
+    assert!(diff_json["first_diff"].is_null());
 
     // Verify raycast hit tilemap ground.
     let ray_text = lines[5]["result"]["content"][0]["text"].as_str().unwrap();
@@ -221,4 +226,238 @@ fn cli_mcp_stdio_handles_all_seven_tools() {
     let bytes = std::fs::read(&out_png).expect("read mcp captured png");
     assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
     let _ = std::fs::remove_file(&out_png);
+}
+
+#[test]
+fn cli_rejects_invalid_flag_combinations_and_mismatched_replay() {
+    let root = workspace_root();
+    let bad_invocations: &[&[&str]] = &[
+        &[
+            "run",
+            "examples/bounce-2d/scene.toml",
+            "--window",
+            "--ticks",
+            "10",
+        ],
+        &[
+            "run",
+            "examples/bounce-2d/scene.toml",
+            "--window",
+            "--audio-out",
+            "/tmp/kardyn_unused.wav",
+        ],
+        &[
+            "run",
+            "examples/platformer-2d/scene.toml",
+            "--window",
+            "--replay",
+            "examples/platformer-2d/replay.json",
+            "--record",
+            "/tmp/kardyn_unused.json",
+        ],
+        &[
+            "run",
+            "examples/bounce-2d/scene.toml",
+            "--record",
+            "/tmp/kardyn_unused.json",
+        ],
+        &[
+            "test",
+            "--headless",
+            "examples/bounce-2d/scene.toml",
+            "--replay",
+            "examples/platformer-2d/replay.json",
+        ],
+    ];
+
+    for args in bad_invocations {
+        let out = Command::new(kardyn_bin())
+            .current_dir(&root)
+            .args(*args)
+            .output()
+            .expect("run invalid cli invocation");
+        assert!(
+            !out.status.success(),
+            "expected failure for args {:?}, but succeeded:\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn cli_init_refuses_overwrite_without_force_and_allows_force() {
+    let dir = std::env::temp_dir().join("kardyn_it_init_overwrite");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let existing_script = dir.join("script.ts");
+    std::fs::write(&existing_script, "// custom user script\n").unwrap();
+
+    // Must fail before touching any other file.
+    let fail = Command::new(kardyn_bin())
+        .args(["init", dir.to_str().unwrap(), "--mode", "2d"])
+        .output()
+        .expect("run kardyn init without force");
+    assert!(!fail.status.success());
+    assert!(
+        !dir.join("scene.toml").exists(),
+        "scene.toml must not be written when script.ts already exists"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&existing_script).unwrap(),
+        "// custom user script\n"
+    );
+
+    // Must succeed with --force and overwrite cleanly.
+    let ok = Command::new(kardyn_bin())
+        .args(["init", dir.to_str().unwrap(), "--mode", "2d", "--force"])
+        .output()
+        .expect("run kardyn init with force");
+    assert!(
+        ok.status.success(),
+        "kardyn init --force failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(dir.join("scene.toml").exists());
+    assert!(
+        std::fs::read_to_string(&existing_script)
+            .unwrap()
+            .contains("onFixedUpdate")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_platformer_runs_without_replay_and_rejects_midair_jump() {
+    let root = workspace_root();
+
+    // Running platformer-2d without a replay for 210 ticks must not fail replay-only assertions.
+    let run = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args(["run", "examples/platformer-2d/scene.toml", "--ticks", "210"])
+        .output()
+        .expect("run platformer-2d without replay");
+    assert!(
+        run.status.success(),
+        "platformer-2d without replay failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Verify via MCP that pressing Space on tick 2 (while airborne) does NOT trigger a jump.
+    let mut child = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn kardyn mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let reqs = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"step","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":1}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"step","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":1,"keys_down":["Space"]}}}),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().expect("wait mcp");
+    assert!(output.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let snap: serde_json::Value =
+        serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let player = snap["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "player")
+        .unwrap();
+    let vy = player["linear_velocity"][1].as_f64().unwrap();
+    assert!(
+        vy < 0.0,
+        "airborne Space press at tick 2 must not jump, got vy={vy}"
+    );
+    assert!(
+        snap["audio_events"].as_array().unwrap().is_empty(),
+        "airborne Space press must not play jump sound"
+    );
+}
+
+#[test]
+fn cli_mcp_non_destructive_inspect_and_error_reporting() {
+    let root = workspace_root();
+    let mut child = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn kardyn mcp");
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let reqs = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"step","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":10}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mutate","arguments":{"scene":"examples/platformer-2d/scene.toml","op":"spawn_entity","spec":{"name":"kept_box","position":[0,3,0],"bodyType":"dynamic","shape":"box","halfExtents":[0.4,0.4,0.1]}}}}),
+            // Inspecting explicit ticks=0 must return an ephemeral tick-0 view without wiping the session.
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":0}}}),
+            // Subsequent inspect without reset must still show tick 10 and kept_box.
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inspect","arguments":{"scene":"examples/platformer-2d/scene.toml"}}}),
+            // Mutating velocity on a bodyless entity must report isError=true.
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mutate","arguments":{"scene":"examples/platformer-2d/scene.toml","op":"set_velocity","entity":"coin_1","value":[1,0,0]}}}),
+            // Despawning a missing entity must report isError=true.
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mutate","arguments":{"scene":"examples/platformer-2d/scene.toml","op":"despawn_entity","entity":"does_not_exist"}}}),
+            // Mixing replay with keys_down injection must report isError=true.
+            serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"step","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":5,"replay":"examples/platformer-2d/replay.json","keys_down":["KeyD"]}}}),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().expect("wait mcp");
+    assert!(output.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 7);
+
+    // Ephemeral tick-0 inspect succeeded and reported tick 0 without kept_box.
+    assert!(lines[2]["result"].get("isError").is_none());
+    let snap0: serde_json::Value =
+        serde_json::from_str(lines[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap0["tick"], 0);
+    assert!(
+        !snap0["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "kept_box")
+    );
+
+    // Active session remained at tick 10 with kept_box intact.
+    assert!(lines[3]["result"].get("isError").is_none());
+    let snap_active: serde_json::Value =
+        serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap_active["tick"], 10);
+    assert!(
+        snap_active["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "kept_box"),
+        "inspect(ticks=0) must not destroy active session state"
+    );
+
+    // Error cases must set isError = true.
+    assert_eq!(lines[4]["result"]["isError"], true);
+    assert_eq!(lines[5]["result"]["isError"], true);
+    assert_eq!(lines[6]["result"]["isError"], true);
 }

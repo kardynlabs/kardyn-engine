@@ -1,12 +1,12 @@
 //! Stdio JSON-RPC 2.0 MCP server exposing inspect, step, capture, mutate, raycast, profile, and determinism_diff.
 
-use crate::sim::Simulation;
 use anyhow::Result;
 use kardyn_core::InputLog;
 use kardyn_render::HeadlessRenderer;
+use kardyn_runtime::Simulation;
 use kardyn_script::SpawnEntitySpec;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead, Write};
 
@@ -105,7 +105,11 @@ pub fn run_mcp_stdio() -> Result<()> {
                 error: None,
             },
             "tools/call" => {
-                let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let name = req
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let args = req
                     .params
                     .get("arguments")
@@ -164,25 +168,27 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "inspect",
-            "description": "Inspect structured state of a Kardyn scene.",
+            "description": "Non-destructively inspect the active session state of a Kardyn scene (or create/step a fresh ephemeral view when reset=true or ticks is supplied without altering an existing session).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "scene": { "type": "string" },
-                    "ticks": { "type": "integer", "minimum": 0 }
+                    "ticks": { "type": "integer", "minimum": 0 },
+                    "reset": { "type": "boolean", "default": false }
                 },
                 "required": ["scene"]
             }
         },
         {
             "name": "step",
-            "description": "Advance a Kardyn scene simulation by N deterministic fixed ticks with optional input injection.",
+            "description": "Advance a Kardyn scene session by N deterministic fixed ticks with optional input injection.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "scene": { "type": "string" },
                     "ticks": { "type": "integer", "minimum": 1, "default": 1 },
                     "reset": { "type": "boolean", "default": false },
+                    "replay": { "type": "string" },
                     "keys_down": { "type": "array", "items": { "type": "string" } },
                     "axes": { "type": "object" }
                 },
@@ -191,13 +197,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "capture",
-            "description": "Render the active or stepped scene offscreen to a PNG file via wgpu.",
+            "description": "Render the active session (or an ephemeral stepped view when ticks is supplied) offscreen to a PNG file via wgpu.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "scene": { "type": "string" },
                     "out": { "type": "string" },
                     "ticks": { "type": "integer", "minimum": 0 },
+                    "reset": { "type": "boolean", "default": false },
                     "width": { "type": "integer", "default": 800 },
                     "height": { "type": "integer", "default": 600 }
                 },
@@ -206,7 +213,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "mutate",
-            "description": "Mutate an active scene session (set_position, set_velocity, apply_impulse, spawn_entity, despawn_entity, reload_scripts).",
+            "description": "Mutate an active scene session (set_position, set_velocity, apply_impulse, spawn_entity, despawn_entity, reload_scripts). Reports errors explicitly on missing or immovable entities.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -238,19 +245,20 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "profile",
-            "description": "Run N ticks and return per-subsystem timing breakdown (script ms, physics ms, ticks/sec).",
+            "description": "Run N ticks on an isolated session and return per-subsystem timing breakdown.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "scene": { "type": "string" },
-                    "ticks": { "type": "integer", "minimum": 1, "default": 120 }
+                    "ticks": { "type": "integer", "minimum": 1, "default": 120 },
+                    "replay": { "type": "string" }
                 },
                 "required": ["scene"]
             }
         },
         {
             "name": "determinism_diff",
-            "description": "Run two independent passes of a scene for N ticks and verify bit-identical determinism.",
+            "description": "Run two independent passes of a scene for N ticks, checking bit-exact parity at every tick and reporting the first divergence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -271,8 +279,12 @@ fn parse_vec3(val: Option<&Value>, field: &str) -> Result<[f32; 3]> {
     if arr.len() < 2 {
         anyhow::bail!("'{field}' must have at least 2 numbers");
     }
-    let x = arr[0].as_f64().unwrap_or(0.0) as f32;
-    let y = arr[1].as_f64().unwrap_or(0.0) as f32;
+    let x = arr[0]
+        .as_f64()
+        .ok_or_else(|| anyhow::anyhow!("'{field}[0]' must be a number"))? as f32;
+    let y = arr[1]
+        .as_f64()
+        .ok_or_else(|| anyhow::anyhow!("'{field}[1]' must be a number"))? as f32;
     let z = arr.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
     Ok([x, y, z])
 }
@@ -302,26 +314,53 @@ fn handle_tool_call(
     match name {
         "inspect" => {
             let ticks = args.get("ticks").and_then(|v| v.as_u64());
-            if !sessions.contains_key(scene_path) || ticks.is_some() {
+            let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            if reset {
                 let mut sim = Simulation::from_scene_file(scene_path)?;
                 if let Some(t) = ticks {
                     sim.step_ticks(t)?;
                 }
+                let snap = sim.snapshot();
                 sessions.insert(scene_path.to_string(), sim);
+                return Ok(serde_json::to_value(snap)?);
             }
-            let snap = sessions[scene_path].snapshot();
-            Ok(serde_json::to_value(snap)?)
+
+            // Never clobber an existing active session when inspecting with explicit `ticks`.
+            if let Some(t) = ticks {
+                if let Some(existing) = sessions.get(scene_path)
+                    && existing.snapshot().tick == t
+                {
+                    return Ok(serde_json::to_value(existing.snapshot())?);
+                }
+                let mut ephemeral = Simulation::from_scene_file(scene_path)?;
+                ephemeral.step_ticks(t)?;
+                return Ok(serde_json::to_value(ephemeral.snapshot())?);
+            }
+
+            let sim = ensure_session(sessions, scene_path)?;
+            Ok(serde_json::to_value(sim.snapshot())?)
         }
         "step" => {
             let ticks = args.get("ticks").and_then(|v| v.as_u64()).unwrap_or(1);
             let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
-            if reset || !sessions.contains_key(scene_path) {
-                let sim = Simulation::from_scene_file(scene_path)?;
+            let replay = args
+                .get("replay")
+                .and_then(|v| v.as_str())
+                .map(InputLog::from_file)
+                .transpose()?;
+            if reset || replay.is_some() || !sessions.contains_key(scene_path) {
+                let sim = Simulation::from_scene_file_with_options(scene_path, false, replay)?;
                 sessions.insert(scene_path.to_string(), sim);
             }
             let sim = sessions.get_mut(scene_path).unwrap();
             let has_input = args.get("keys_down").is_some() || args.get("axes").is_some();
             if has_input {
+                if sim.has_replay() {
+                    anyhow::bail!(
+                        "cannot mix keys_down/axes injection on a session with an attached replay log"
+                    );
+                }
                 let keys: BTreeSet<String> = args
                     .get("keys_down")
                     .and_then(|v| v.as_array())
@@ -356,18 +395,28 @@ fn handle_tool_call(
             let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
             let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(600) as u32;
             let ticks = args.get("ticks").and_then(|v| v.as_u64());
+            let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
 
-            if !sessions.contains_key(scene_path) || ticks.is_some() {
+            let (snap, cam, asset_root) = if reset {
                 let mut sim = Simulation::from_scene_file(scene_path)?;
                 if let Some(t) = ticks {
                     sim.step_ticks(t)?;
                 }
+                let res = (sim.snapshot(), sim.camera(), sim.base_dir().to_path_buf());
                 sessions.insert(scene_path.to_string(), sim);
-            }
-            let sim = &sessions[scene_path];
-            let snap = sim.snapshot();
-            let cam = sim.camera();
-            let asset_root = sim.base_dir().to_path_buf();
+                res
+            } else if let Some(t) = ticks {
+                let mut ephemeral = Simulation::from_scene_file(scene_path)?;
+                ephemeral.step_ticks(t)?;
+                (
+                    ephemeral.snapshot(),
+                    ephemeral.camera(),
+                    ephemeral.base_dir().to_path_buf(),
+                )
+            } else {
+                let sim = ensure_session(sessions, scene_path)?;
+                (sim.snapshot(), sim.camera(), sim.base_dir().to_path_buf())
+            };
 
             if renderer.is_none() {
                 *renderer = Some(HeadlessRenderer::new()?);
@@ -395,14 +444,14 @@ fn handle_tool_call(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing required string argument 'op'"))?;
             let sim = ensure_session(sessions, scene_path)?;
-            let applied = match op {
+            match op {
                 "set_position" => {
                     let ent = args
                         .get("entity")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| anyhow::anyhow!("missing 'entity'"))?;
                     let v = parse_vec3(args.get("value"), "value")?;
-                    sim.set_position(ent, v)
+                    sim.set_position(ent, v)?;
                 }
                 "set_velocity" => {
                     let ent = args
@@ -410,7 +459,7 @@ fn handle_tool_call(
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| anyhow::anyhow!("missing 'entity'"))?;
                     let v = parse_vec3(args.get("value"), "value")?;
-                    sim.set_velocity(ent, v)
+                    sim.set_velocity(ent, v)?;
                 }
                 "apply_impulse" => {
                     let ent = args
@@ -418,33 +467,39 @@ fn handle_tool_call(
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| anyhow::anyhow!("missing 'entity'"))?;
                     let v = parse_vec3(args.get("value"), "value")?;
-                    sim.apply_impulse(ent, v)
+                    sim.apply_impulse(ent, v)?;
                 }
                 "spawn_entity" => {
                     let spec_val = args
                         .get("spec")
                         .ok_or_else(|| anyhow::anyhow!("missing 'spec' object"))?;
                     let spec: SpawnEntitySpec = serde_json::from_value(spec_val.clone())?;
-                    sim.spawn_entity(spec)
+                    if !sim.spawn_entity(spec) {
+                        anyhow::bail!(
+                            "failed to spawn entity (duplicate/invalid name, shape, or parameters)"
+                        );
+                    }
                 }
                 "despawn_entity" => {
                     let ent = args
                         .get("entity")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| anyhow::anyhow!("missing 'entity'"))?;
-                    sim.despawn_entity(ent)
+                    if !sim.despawn_entity(ent) {
+                        anyhow::bail!("unknown entity '{ent}'");
+                    }
                 }
                 "reload_scripts" => {
                     sim.reload_scripts()?;
-                    true
                 }
                 other => anyhow::bail!("unknown mutate op: {other}"),
-            };
+            }
+            let snap = sim.snapshot();
             Ok(json!({
-                "ok": applied,
+                "ok": true,
                 "op": op,
-                "tick": sim.snapshot().tick,
-                "entities": sim.snapshot().entities.len()
+                "tick": snap.tick,
+                "entities": snap.entities.len()
             }))
         }
         "raycast" => {
@@ -460,7 +515,12 @@ fn handle_tool_call(
         }
         "profile" => {
             let ticks = args.get("ticks").and_then(|v| v.as_u64()).unwrap_or(120);
-            let mut sim = Simulation::from_scene_file(scene_path)?;
+            let replay = args
+                .get("replay")
+                .and_then(|v| v.as_str())
+                .map(InputLog::from_file)
+                .transpose()?;
+            let mut sim = Simulation::from_scene_file_with_options(scene_path, false, replay)?;
             let stats = sim.profile_ticks(ticks)?;
             Ok(serde_json::to_value(stats)?)
         }
@@ -470,55 +530,14 @@ fn handle_tool_call(
                 .and_then(|v| v.as_str())
                 .map(InputLog::from_file)
                 .transpose()?;
-            let mut sim_a = Simulation::from_scene_file(scene_path)?;
-            let mut sim_b = Simulation::from_scene_file(scene_path)?;
-            if let Some(log) = replay {
-                sim_a = sim_a.with_replay(log.clone());
-                sim_b = sim_b.with_replay(log);
-            }
+            let probe = Simulation::from_scene_file_with_options(scene_path, true, replay.clone())?;
             let ticks = args
                 .get("ticks")
                 .and_then(|v| v.as_u64())
-                .unwrap_or_else(|| sim_a.default_ticks());
-            sim_a.step_ticks(ticks)?;
-            sim_b.step_ticks(ticks)?;
-            let snap_a = sim_a.snapshot();
-            let snap_b = sim_b.snapshot();
-
-            let mut diffs = Vec::new();
-            if snap_a.entities.len() != snap_b.entities.len() {
-                diffs.push(json!({
-                    "field": "entity_count",
-                    "run_a": snap_a.entities.len(),
-                    "run_b": snap_b.entities.len()
-                }));
-            } else {
-                for (ea, eb) in snap_a.entities.iter().zip(snap_b.entities.iter()) {
-                    if ea != eb {
-                        diffs.push(json!({
-                            "entity": ea.name,
-                            "pos_a": ea.position,
-                            "pos_b": eb.position,
-                            "vel_a": ea.linear_velocity,
-                            "vel_b": eb.linear_velocity
-                        }));
-                    }
-                }
-            }
-            if snap_a.logs != snap_b.logs {
-                diffs.push(json!({ "field": "logs", "mismatch": true }));
-            }
-            if snap_a.audio_events != snap_b.audio_events {
-                diffs.push(json!({ "field": "audio_events", "mismatch": true }));
-            }
-
-            Ok(json!({
-                "deterministic": diffs.is_empty(),
-                "scene": snap_a.scene_name,
-                "ticks": ticks,
-                "diff_count": diffs.len(),
-                "diffs": diffs
-            }))
+                .unwrap_or_else(|| probe.default_ticks());
+            drop(probe);
+            let (_, _, report) = Simulation::verify_determinism(scene_path, ticks, replay, true)?;
+            Ok(serde_json::to_value(report)?)
         }
         other => anyhow::bail!("unknown tool: {other}"),
     }
