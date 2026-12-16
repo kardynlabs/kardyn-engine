@@ -32,7 +32,7 @@ pub struct BodyState {
 
 enum Backend {
     Mode2D(backend2d::Physics2D),
-    Mode3D(backend3d::Physics3D),
+    Mode3D(Box<backend3d::Physics3D>),
 }
 
 /// Unified physics world backed by Box2D (2D) or Jolt Physics (3D).
@@ -45,7 +45,7 @@ impl PhysicsWorld {
     pub fn new(mode: PhysicsMode, gravity: Vec3) -> Result<Self, PhysicsError> {
         let backend = match mode {
             PhysicsMode::Mode2D => Backend::Mode2D(backend2d::Physics2D::new(gravity)?),
-            PhysicsMode::Mode3D => Backend::Mode3D(backend3d::Physics3D::new(gravity)?),
+            PhysicsMode::Mode3D => Backend::Mode3D(Box::new(backend3d::Physics3D::new(gravity)?)),
         };
         Ok(Self { mode, backend })
     }
@@ -82,10 +82,31 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn remove_entity(&mut self, id: EntityId) -> Result<(), PhysicsError> {
+        match &mut self.backend {
+            Backend::Mode2D(w) => w.remove_entity(id),
+            Backend::Mode3D(w) => w.remove_entity(id),
+        }
+    }
+
+    pub fn body_count(&self) -> usize {
+        match &self.backend {
+            Backend::Mode2D(w) => w.body_count(),
+            Backend::Mode3D(w) => w.body_count(),
+        }
+    }
+
     pub fn set_position(&mut self, id: EntityId, position: Vec3) -> Result<(), PhysicsError> {
         match &mut self.backend {
             Backend::Mode2D(w) => w.set_position(id, position),
             Backend::Mode3D(w) => w.set_position(id, position),
+        }
+    }
+
+    pub fn set_rotation(&mut self, id: EntityId, rotation: Quat) -> Result<(), PhysicsError> {
+        match &mut self.backend {
+            Backend::Mode2D(w) => w.set_rotation(id, rotation),
+            Backend::Mode3D(w) => w.set_rotation(id, rotation),
         }
     }
 
@@ -145,6 +166,7 @@ mod tests {
                     linear_damping: 0.0,
                     angular_damping: 0.0,
                     gravity_scale: 1.0,
+                    fixed_rotation: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Plane {
@@ -173,6 +195,7 @@ mod tests {
                     linear_damping: 0.0,
                     angular_damping: 0.0,
                     gravity_scale: 1.0,
+                    fixed_rotation: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Circle { radius: 0.5 },
@@ -215,6 +238,7 @@ mod tests {
                     linear_damping: 0.0,
                     angular_damping: 0.0,
                     gravity_scale: 1.0,
+                    fixed_rotation: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Plane {
@@ -243,6 +267,7 @@ mod tests {
                     linear_damping: 0.05,
                     angular_damping: 0.05,
                     gravity_scale: 1.0,
+                    fixed_rotation: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Box {
@@ -270,6 +295,7 @@ mod tests {
                     linear_damping: 0.02,
                     angular_damping: 0.02,
                     gravity_scale: 1.0,
+                    fixed_rotation: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Sphere { radius: 0.4 },
@@ -322,5 +348,47 @@ mod tests {
         assert!(!events1.is_empty(), "expected 3D collision events");
         assert!(box1.position.y >= 0.45 && box1.position.y <= 0.65, "crate should rest on floor, got {}", box1.position.y);
         assert!(hit1.is_some(), "expected 3D downward raycast hit");
+    }
+
+    #[test]
+    fn runtime_spawn_and_despawn_work_in_both_2d_and_3d() {
+        for mode in [PhysicsMode::Mode2D, PhysicsMode::Mode3D] {
+            let mut alloc = EntityAllocator::new();
+            let id = alloc.spawn();
+            let mut world = PhysicsWorld::new(mode, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+            let shape = match mode {
+                PhysicsMode::Mode2D => ColliderShape::Circle { radius: 0.5 },
+                PhysicsMode::Mode3D => ColliderShape::Sphere { radius: 0.5 },
+            };
+            world
+                .add_entity(
+                    id,
+                    "temp".into(),
+                    &TransformDesc {
+                        position: [0.0, 2.0, 0.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Dynamic,
+                        mass: 1.0,
+                        friction: 0.3,
+                        restitution: 0.2,
+                        linear_velocity: [0.0; 3],
+                        angular_velocity: [0.0; 3],
+                        linear_damping: 0.0,
+                        angular_damping: 0.0,
+                        gravity_scale: 1.0,
+                        fixed_rotation: true,
+                    },
+                    &ColliderDesc { shape },
+                )
+                .unwrap();
+            assert_eq!(world.body_count(), 1);
+            world.step(1.0 / 60.0, 1).unwrap();
+            assert!(world.body_state(id).is_some());
+            world.remove_entity(id).unwrap();
+            assert_eq!(world.body_count(), 0);
+            assert!(world.body_state(id).is_none());
+        }
     }
 }

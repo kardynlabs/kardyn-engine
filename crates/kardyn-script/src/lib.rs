@@ -4,6 +4,7 @@ pub mod transpile;
 
 use kardyn_core::{CollisionEvent, RaycastHit};
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Runtime, Value};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
@@ -31,10 +32,60 @@ pub enum ScriptError {
 #[derive(Debug, Clone)]
 pub struct ScriptEntityView {
     pub name: String,
+    pub tags: Vec<String>,
     pub position: [f32; 3],
     pub rotation: [f32; 4],
     pub linear_velocity: [f32; 3],
     pub angular_velocity: [f32; 3],
+}
+
+/// Dynamic entity spawn request sent from TypeScript or MCP.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnEntitySpec {
+    pub name: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub position: [f32; 3],
+    #[serde(default)]
+    pub rotation_deg: [f32; 3],
+    #[serde(default)]
+    pub body_type: Option<String>,
+    #[serde(default = "default_one")]
+    pub mass: f32,
+    #[serde(default = "default_friction")]
+    pub friction: f32,
+    #[serde(default = "default_restitution")]
+    pub restitution: f32,
+    #[serde(default)]
+    pub fixed_rotation: bool,
+    #[serde(default)]
+    pub shape: Option<String>,
+    #[serde(default)]
+    pub half_extents: Option<[f32; 3]>,
+    #[serde(default)]
+    pub radius: Option<f32>,
+    #[serde(default = "default_color")]
+    pub color: [f32; 4],
+    #[serde(default)]
+    pub linear_velocity: [f32; 3],
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_friction() -> f32 {
+    0.5
+}
+
+fn default_restitution() -> f32 {
+    0.2
+}
+
+fn default_color() -> [f32; 4] {
+    [0.85, 0.85, 0.9, 1.0]
 }
 
 /// Host interface implemented by the simulation runtime and called by JS scripts.
@@ -44,9 +95,35 @@ pub trait ScriptHost {
     fn elapsed_secs(&self) -> f64;
     fn get_entity(&self, name: &str) -> Option<ScriptEntityView>;
     fn list_entities(&self) -> Vec<ScriptEntityView>;
+    fn find_by_tag(&self, tag: &str) -> Vec<ScriptEntityView> {
+        self.list_entities()
+            .into_iter()
+            .filter(|e| e.tags.iter().any(|t| t == tag))
+            .collect()
+    }
     fn set_position(&mut self, name: &str, pos: [f32; 3]);
     fn set_velocity(&mut self, name: &str, vel: [f32; 3]);
     fn apply_impulse(&mut self, name: &str, impulse: [f32; 3]);
+    fn spawn_entity(&mut self, _spec: SpawnEntitySpec) -> bool {
+        false
+    }
+    fn despawn_entity(&mut self, _name: &str) -> bool {
+        false
+    }
+    fn set_camera(&mut self, _pos: [f32; 3], _target: [f32; 3], _ortho_height: Option<f32>) {}
+    fn play_sound(&mut self, _clip: String, _volume: f32, _pitch: f32) {}
+    fn is_key_down(&self, _key: &str) -> bool {
+        false
+    }
+    fn was_key_pressed(&self, _key: &str) -> bool {
+        false
+    }
+    fn was_key_released(&self, _key: &str) -> bool {
+        false
+    }
+    fn input_axis(&self, _name: &str) -> f32 {
+        0.0
+    }
     fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_distance: f32) -> Option<RaycastHit>;
     fn next_rand(&mut self) -> f32;
     fn log(&mut self, message: String);
@@ -152,6 +229,20 @@ impl ScriptRuntime {
 
     /// Clear loaded scripts and reload a single script source in place (fast hot reload).
     pub fn reload_source(&mut self, filename: &str, source: &str) -> Result<(), ScriptError> {
+        self.clear_scripts()?;
+        self.load_source(filename, source)
+    }
+
+    /// Clear loaded scripts and reload a list of script files in place.
+    pub fn reload_files(&mut self, paths: &[impl AsRef<Path>]) -> Result<(), ScriptError> {
+        self.clear_scripts()?;
+        for p in paths {
+            self.load_file(p)?;
+        }
+        Ok(())
+    }
+
+    fn clear_scripts(&mut self) -> Result<(), ScriptError> {
         self.context.with(|ctx| -> Result<(), ScriptError> {
             let globals = ctx.globals();
             let empty = rquickjs::Array::new(ctx.clone()).map_err(js_err)?;
@@ -159,7 +250,7 @@ impl ScriptRuntime {
             Ok(())
         })?;
         self.script_count = 0;
-        self.load_source(filename, source)
+        Ok(())
     }
 
     pub fn call_init(&mut self) -> Result<(), ScriptError> {
@@ -218,6 +309,37 @@ impl ScriptRuntime {
 fn install_in_ctx<'js>(ctx: Ctx<'js>, host: Rc<RefCell<dyn ScriptHost>>) -> Result<(), ScriptError> {
     let globals = ctx.globals();
     let bridge = Object::new(ctx.clone()).map_err(js_err)?;
+    let input_obj = Object::new(ctx.clone()).map_err(js_err)?;
+
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |key: String| h.borrow().is_key_down(&key))
+            .map_err(js_err)?;
+        input_obj.set("isKeyDown", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |key: String| h.borrow().was_key_pressed(&key))
+            .map_err(js_err)?;
+        input_obj.set("wasKeyPressed", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |key: String| {
+            h.borrow().was_key_released(&key)
+        })
+        .map_err(js_err)?;
+        input_obj.set("wasKeyReleased", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String| {
+            h.borrow().input_axis(&name) as f64
+        })
+        .map_err(js_err)?;
+        input_obj.set("axis", f).map_err(js_err)?;
+    }
+    bridge.set("input", input_obj).map_err(js_err)?;
 
     {
         let h = host.clone();
@@ -231,8 +353,7 @@ fn install_in_ctx<'js>(ctx: Ctx<'js>, host: Rc<RefCell<dyn ScriptHost>>) -> Resu
     }
     {
         let h = host.clone();
-        let f =
-            Function::new(ctx.clone(), move || h.borrow().elapsed_secs()).map_err(js_err)?;
+        let f = Function::new(ctx.clone(), move || h.borrow().elapsed_secs()).map_err(js_err)?;
         bridge.set("_elapsedSecs", f).map_err(js_err)?;
     }
     {
@@ -265,6 +386,22 @@ fn install_in_ctx<'js>(ctx: Ctx<'js>, host: Rc<RefCell<dyn ScriptHost>>) -> Resu
         )
         .map_err(js_err)?;
         bridge.set("listEntities", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, tag: String| -> rquickjs::Result<rquickjs::Array<'js>> {
+                let list = h.borrow().find_by_tag(&tag);
+                let arr = rquickjs::Array::new(ctx.clone())?;
+                for (i, item) in list.iter().enumerate() {
+                    arr.set(i, entity_to_js(&ctx, item)?)?;
+                }
+                Ok(arr)
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("findByTag", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -303,6 +440,63 @@ fn install_in_ctx<'js>(ctx: Ctx<'js>, host: Rc<RefCell<dyn ScriptHost>>) -> Resu
         )
         .map_err(js_err)?;
         bridge.set("applyImpulse", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json_spec: String| -> bool {
+            let Ok(spec) = serde_json::from_str::<SpawnEntitySpec>(&json_spec) else {
+                return false;
+            };
+            h.borrow_mut().spawn_entity(spec)
+        })
+        .map_err(js_err)?;
+        bridge.set("_spawnEntityJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String| -> bool {
+            h.borrow_mut().despawn_entity(&name)
+        })
+        .map_err(js_err)?;
+        bridge.set("despawnEntity", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |px: f64,
+                  py: f64,
+                  pz: f64,
+                  tx: f64,
+                  ty: f64,
+                  tz: f64,
+                  ortho: rquickjs::function::Opt<f64>| {
+                h.borrow_mut().set_camera(
+                    [px as f32, py as f32, pz as f32],
+                    [tx as f32, ty as f32, tz as f32],
+                    ortho.0.map(|v| v as f32),
+                );
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_setCamera", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |clip: String,
+                  vol: rquickjs::function::Opt<f64>,
+                  pitch: rquickjs::function::Opt<f64>| {
+                h.borrow_mut().play_sound(
+                    clip,
+                    vol.0.unwrap_or(1.0) as f32,
+                    pitch.0.unwrap_or(1.0) as f32,
+                );
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("playSound", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -368,6 +562,16 @@ fn install_in_ctx<'js>(ctx: Ctx<'js>, host: Rc<RefCell<dyn ScriptHost>>) -> Resu
             dt: { get() { return globalThis.__kardyn_bridge._dt(); } },
             elapsedSecs: { get() { return globalThis.__kardyn_bridge._elapsedSecs(); } },
         });
+        globalThis.__kardyn_world.spawnEntity = function(spec) {
+            return globalThis.__kardyn_bridge._spawnEntityJson(JSON.stringify(spec));
+        };
+        globalThis.__kardyn_world.setCamera = function(pos, target, orthoHeight) {
+            if (orthoHeight === undefined) {
+                globalThis.__kardyn_bridge._setCamera(pos[0], pos[1], pos[2], target[0], target[1], target[2]);
+            } else {
+                globalThis.__kardyn_bridge._setCamera(pos[0], pos[1], pos[2], target[0], target[1], target[2], orthoHeight);
+            }
+        };
         globalThis.__kardyn_scripts = [];
         globalThis.console = {
             log(...args) {
@@ -385,6 +589,11 @@ fn install_in_ctx<'js>(ctx: Ctx<'js>, host: Rc<RefCell<dyn ScriptHost>>) -> Resu
 fn entity_to_js<'js>(ctx: &Ctx<'js>, e: &ScriptEntityView) -> rquickjs::Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     obj.set("name", e.name.as_str())?;
+    let tags = rquickjs::Array::new(ctx.clone())?;
+    for (i, t) in e.tags.iter().enumerate() {
+        tags.set(i, t.as_str())?;
+    }
+    obj.set("tags", tags)?;
     obj.set("position", vec3_to_js(ctx, e.position)?)?;
     obj.set("rotation", quat_to_js(ctx, e.rotation)?)?;
     obj.set("linearVelocity", vec3_to_js(ctx, e.linear_velocity)?)?;
@@ -458,6 +667,9 @@ mod tests {
         tick: u64,
         dt: f32,
         impulses: Vec<(String, [f32; 3])>,
+        spawned: Vec<SpawnEntitySpec>,
+        despawned: Vec<String>,
+        sounds: Vec<String>,
         logs: Vec<String>,
         assertion_failure: Option<String>,
     }
@@ -475,6 +687,7 @@ mod tests {
         fn get_entity(&self, name: &str) -> Option<ScriptEntityView> {
             (name == "ball").then(|| ScriptEntityView {
                 name: "ball".into(),
+                tags: vec!["player".into()],
                 position: [0.0, 2.5, 0.0],
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 linear_velocity: [0.0, -1.0, 0.0],
@@ -488,6 +701,23 @@ mod tests {
         fn set_velocity(&mut self, _name: &str, _vel: [f32; 3]) {}
         fn apply_impulse(&mut self, name: &str, impulse: [f32; 3]) {
             self.impulses.push((name.to_string(), impulse));
+        }
+        fn spawn_entity(&mut self, spec: SpawnEntitySpec) -> bool {
+            self.spawned.push(spec);
+            true
+        }
+        fn despawn_entity(&mut self, name: &str) -> bool {
+            self.despawned.push(name.to_string());
+            true
+        }
+        fn play_sound(&mut self, clip: String, _vol: f32, _pitch: f32) {
+            self.sounds.push(clip);
+        }
+        fn is_key_down(&self, key: &str) -> bool {
+            key == "KeyD"
+        }
+        fn input_axis(&self, name: &str) -> f32 {
+            if name == "horizontal" { 1.0 } else { 0.0 }
         }
         fn raycast(&self, _o: [f32; 3], _d: [f32; 3], _max: f32) -> Option<RaycastHit> {
             Some(RaycastHit {
@@ -515,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn executes_typescript_hooks_and_hot_reloads_fast() {
+    fn executes_typescript_hooks_input_spawn_and_hot_reload() {
         let host = Rc::new(RefCell::new(MockHost {
             tick: 1,
             dt: 1.0 / 60.0,
@@ -531,6 +761,10 @@ mod tests {
             export function onInit(world: WorldApi): void {
                 const ball = world.getEntity("ball");
                 world.assert(ball !== null && ball.position.y > 2.0, "ball must start above 2");
+                world.assert(world.findByTag("player").length === 1, "expected player tag");
+                world.assert(world.input.isKeyDown("KeyD"), "KeyD should be down");
+                world.assert(world.input.axis("horizontal") === 1.0, "horizontal axis should be 1");
+                world.playSound("start", 0.8, 1.0);
                 world.log("init:" + world.rand().toFixed(2));
             }
 
@@ -539,6 +773,8 @@ mod tests {
                 const hit = world.raycast(0, 2.5, 0, 0, -1, 0, 10);
                 world.assert(hit !== null && hit.entity === "floor", "raycast must hit floor");
                 world.applyImpulse("ball", 0, 1.5, 0);
+                world.spawnEntity({ name: "coin_1", position: [1, 2, 0], shape: "circle", radius: 0.3 });
+                world.despawnEntity("coin_1");
             }
 
             export function onCollision(world: WorldApi, ev: CollisionEvent): void {
@@ -562,6 +798,9 @@ mod tests {
         .unwrap();
 
         assert_eq!(host.borrow().impulses.len(), 1);
+        assert_eq!(host.borrow().spawned.len(), 1);
+        assert_eq!(host.borrow().despawned, vec!["coin_1"]);
+        assert_eq!(host.borrow().sounds, vec!["start"]);
         assert_eq!(host.borrow().logs, vec!["init:0.25", "hit:ball:floor:1"]);
 
         // Test fast reload and assertion failure reporting.

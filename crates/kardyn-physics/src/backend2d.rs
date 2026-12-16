@@ -55,16 +55,19 @@ impl Physics2D {
             .angular_velocity(body.angular_velocity[2])
             .linear_damping(body.linear_damping)
             .angular_damping(body.angular_damping)
-            .gravity_scale(body.gravity_scale);
+            .gravity_scale(body.gravity_scale)
+            .fixed_rotation(body.fixed_rotation);
 
         let b2_body = self
             .world
             .try_create_body(body_def)
             .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
 
-        let mut material = SurfaceMaterial::default();
-        material.friction = body.friction;
-        material.restitution = body.restitution;
+        let material = SurfaceMaterial {
+            friction: body.friction,
+            restitution: body.restitution,
+            ..Default::default()
+        };
 
         let area = match &collider.shape {
             ColliderShape::Circle { radius } => std::f32::consts::PI * radius * radius,
@@ -127,7 +130,7 @@ impl Physics2D {
                 tick,
                 hit.shape_a,
                 hit.shape_b,
-                [hit.point.x as f32, hit.point.y as f32, 0.0],
+                [hit.point.x, hit.point.y, 0.0],
                 [hit.normal.x, hit.normal.y, 0.0],
             ) {
                 out.push(ev);
@@ -188,11 +191,24 @@ impl Physics2D {
         let lin = body.linear_velocity();
         let ang = body.angular_velocity();
         Some(BodyState {
-            position: Vec3::new(pos.x as f32, pos.y as f32, 0.0),
+            position: Vec3::new(pos.x, pos.y, 0.0),
             rotation: Quat::from_rotation_z(angle),
             linear_velocity: Vec3::new(lin.x, lin.y, 0.0),
             angular_velocity: Vec3::new(0.0, 0.0, ang),
         })
+    }
+
+    pub fn remove_entity(&mut self, id: EntityId) -> Result<(), PhysicsError> {
+        let Some(body_id) = self.entity_to_body.remove(&id) else {
+            return Err(PhysicsError::UnknownEntity(id));
+        };
+        self.body_to_entity.remove(&body_id);
+        self.world.destroy_body(body_id);
+        Ok(())
+    }
+
+    pub fn body_count(&self) -> usize {
+        self.entity_to_body.len()
     }
 
     pub fn set_position(&mut self, id: EntityId, position: Vec3) -> Result<(), PhysicsError> {
@@ -206,6 +222,22 @@ impl Physics2D {
             .ok_or(PhysicsError::UnknownEntity(id))?;
         let rot = body.rotation();
         body.set_transform([position.x, position.y], rot);
+        body.set_awake(true);
+        Ok(())
+    }
+
+    pub fn set_rotation(&mut self, id: EntityId, rotation: Quat) -> Result<(), PhysicsError> {
+        let body_id = *self
+            .entity_to_body
+            .get(&id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        let mut body = self
+            .world
+            .body_mut(body_id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        let pos = body.position();
+        let (_, _, angle) = rotation.to_euler(glam::EulerRot::XYZ);
+        body.set_transform(pos, Rot::from_radians(angle));
         body.set_awake(true);
         Ok(())
     }
@@ -258,7 +290,7 @@ impl Physics2D {
         Some(RaycastHit {
             entity,
             name,
-            point: [hit.point.x as f32, hit.point.y as f32, 0.0],
+            point: [hit.point.x, hit.point.y, 0.0],
             normal: [hit.normal.x, hit.normal.y, 0.0],
             distance: hit.fraction * max_distance,
         })

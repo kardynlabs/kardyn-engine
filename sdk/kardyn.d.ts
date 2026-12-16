@@ -15,6 +15,7 @@ export interface Quat {
 
 export interface EntityState {
   name: string;
+  tags: string[];
   position: Vec3;
   rotation: Quat;
   linearVelocity: Vec3;
@@ -36,17 +37,54 @@ export interface RaycastHit {
   distance: number;
 }
 
+export interface InputApi {
+  isKeyDown(key: string): boolean;
+  wasKeyPressed(key: string): boolean;
+  wasKeyReleased(key: string): boolean;
+  axis(name: string): number;
+}
+
+export interface SpawnEntitySpec {
+  name: string;
+  tags?: string[];
+  position?: [number, number, number];
+  rotationDeg?: [number, number, number];
+  bodyType?: "static" | "dynamic" | "kinematic";
+  mass?: number;
+  friction?: number;
+  restitution?: number;
+  fixedRotation?: boolean;
+  shape?: "box" | "circle" | "sphere";
+  halfExtents?: [number, number, number];
+  radius?: number;
+  color?: [number, number, number, number];
+  linearVelocity?: [number, number, number];
+}
+
 export interface WorldApi {
   readonly tick: number;
   readonly dt: number;
   readonly elapsedSecs: number;
+  readonly input: InputApi;
 
   getEntity(name: string): EntityState | null;
   listEntities(): EntityState[];
+  findByTag(tag: string): EntityState[];
 
   setPosition(name: string, x: number, y: number, z?: number): void;
   setVelocity(name: string, x: number, y: number, z?: number): void;
   applyImpulse(name: string, x: number, y: number, z?: number): void;
+
+  spawnEntity(spec: SpawnEntitySpec): boolean;
+  despawnEntity(name: string): boolean;
+
+  setCamera(
+    position: [number, number, number],
+    target: [number, number, number],
+    orthoHeight?: number,
+  ): void;
+
+  playSound(clip: string, volume?: number, pitch?: number): void;
 
   raycast(
     ox: number,

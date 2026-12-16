@@ -7,8 +7,9 @@ use kardyn_core::{
     TransformDesc,
 };
 use oxijolt::{
-    Activation, BodyId, BodySettings, ContactEvent, EventSettings, PhysicsWorld as JoltWorld,
-    Quat as JQuat, QueryFilter, RVec3 as JRVec3, RayCast, Shape, Vec3 as JVec3, WorldSettings,
+    Activation, AllowedDofs, BodyId, BodySettings, ContactEvent, EventSettings,
+    PhysicsWorld as JoltWorld, Quat as JQuat, QueryFilter, RVec3 as JRVec3, RayCast, Shape,
+    Vec3 as JVec3, WorldSettings,
 };
 use std::collections::HashMap;
 
@@ -109,6 +110,11 @@ impl Physics3D {
             .friction(body.friction)
             .restitution(body.restitution)
             .user_data(id.to_u64());
+        if body.fixed_rotation {
+            settings = settings.allowed_dofs(
+                AllowedDofs::TRANSLATION_X | AllowedDofs::TRANSLATION_Y | AllowedDofs::TRANSLATION_Z,
+            );
+        }
 
         let jolt_body = self
             .world
@@ -169,6 +175,21 @@ impl Physics3D {
         })
     }
 
+    pub fn remove_entity(&mut self, id: EntityId) -> Result<(), PhysicsError> {
+        let Some(body_id) = self.entity_to_body.remove(&id) else {
+            return Err(PhysicsError::UnknownEntity(id));
+        };
+        self.body_to_entity.remove(&body_id);
+        self.world
+            .remove_body(body_id)
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn body_count(&self) -> usize {
+        self.entity_to_body.len()
+    }
+
     pub fn set_position(&mut self, id: EntityId, position: Vec3) -> Result<(), PhysicsError> {
         let body_id = *self
             .entity_to_body
@@ -179,6 +200,19 @@ impl Physics3D {
             .body_mut(body_id)
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
         body.set_position(to_jrvec3(position), Activation::Activate)
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))
+    }
+
+    pub fn set_rotation(&mut self, id: EntityId, rotation: Quat) -> Result<(), PhysicsError> {
+        let body_id = *self
+            .entity_to_body
+            .get(&id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        let mut body = self
+            .world
+            .body_mut(body_id)
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        body.set_rotation(to_jquat(rotation), Activation::Activate)
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))
     }
 
