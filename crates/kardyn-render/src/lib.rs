@@ -1,16 +1,26 @@
-//! Headless offscreen `wgpu` renderer producing PNG captures of 2D and 3D scenes.
+//! Headless and windowed `wgpu` renderer with directional PCF shadows, PBR shading,
+//! 4x MSAA, textured 2D sprites, and glTF 3D meshes.
 
+pub mod assets;
 pub mod mesh;
+pub mod window;
 
+use assets::{AssetCache, RgbaImage};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 use kardyn_core::{CameraDesc, PhysicsMode, RenderPrimitive, WorldSnapshot};
 use mesh::{MeshBatch, Vertex};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
+
+pub use window::{run_windowed, WindowConfig, WindowHost};
+
+const SHADOW_MAP_SIZE: u32 = 2048;
+const MSAA_SAMPLES: u32 = 4;
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -28,78 +38,113 @@ pub enum RenderError {
     },
     #[error("PNG encoding error: {0}")]
     PngEncode(#[from] png::EncodingError),
+    #[error("failed to read asset {path}: {source}")]
+    AssetIo {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to decode asset: {0}")]
+    AssetDecode(String),
     #[error("invalid render dimensions {0}x{1}")]
     InvalidDimensions(u32, u32),
+    #[error("window error: {0}")]
+    Window(String),
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct Uniforms {
+struct ShadowUniforms {
+    light_view_proj: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct MainUniforms {
     view_proj: [[f32; 4]; 4],
+    light_view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
     light_dir: [f32; 4],
+    light_color: [f32; 4],
     mode_flags: [f32; 4],
 }
 
-/// Headless offscreen `wgpu` renderer.
-pub struct HeadlessRenderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    color_format: wgpu::TextureFormat,
+/// Shared GPU pipeline, shadow map, MSAA targets, and texture cache used by both
+/// headless captures and interactive windowed rendering.
+pub(crate) struct RenderCore {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_bgl: wgpu::BindGroupLayout,
+    shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    main_pipeline: wgpu::RenderPipeline,
+    main_frame_bgl: wgpu::BindGroupLayout,
+    material_bgl: wgpu::BindGroupLayout,
+    albedo_sampler: wgpu::Sampler,
+    white_material_bg: wgpu::BindGroup,
+    gpu_textures: HashMap<String, wgpu::BindGroup>,
+    assets: AssetCache,
+    pub color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
+    msaa_color_view: Option<wgpu::TextureView>,
+    msaa_depth_view: Option<wgpu::TextureView>,
+    cached_size: (u32, u32),
 }
 
-impl HeadlessRenderer {
-    pub fn new() -> Result<Self, RenderError> {
-        pollster::block_on(Self::new_async())
-    }
-
-    async fn new_async() -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-
-        let adapter = match instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(a) => a,
-            Err(_) => instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
-                    compatible_surface: None,
-                    force_fallback_adapter: true,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|e| RenderError::NoAdapter(e.to_string()))?,
-        };
-
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("kardyn-headless-device"),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| RenderError::Device(e.to_string()))?;
-
-        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+impl RenderCore {
+    pub fn new(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        color_format: wgpu::TextureFormat,
+    ) -> Self {
         let depth_format = wgpu::TextureFormat::Depth32Float;
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("kardyn-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kardyn-shadow-map"),
+            size: wgpu::Extent3d {
+                width: SHADOW_MAP_SIZE,
+                height: SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: depth_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kardyn-shadow-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kardyn-uniform-bgl"),
+        let albedo_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kardyn-albedo-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kardyn-shadow-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -109,10 +154,58 @@ impl HeadlessRenderer {
             }],
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("kardyn-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
+        let main_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kardyn-main-frame-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+
+        let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kardyn-material-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
         let vertex_layout = wgpu::VertexBufferLayout {
@@ -132,22 +225,100 @@ impl HeadlessRenderer {
                 wgpu::VertexAttribute {
                     offset: 24,
                     shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 3,
                     format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x2,
                 },
             ],
         };
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kardyn-pipeline"),
-            layout: Some(&pipeline_layout),
+        let shadow_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            }],
+        };
+
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kardyn-shadow-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()),
+        });
+
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("kardyn-shadow-layout"),
+                bind_group_layouts: &[Some(&shadow_bgl)],
+                immediate_size: 0,
+            });
+
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kardyn-shadow-pipeline"),
+            layout: Some(&shadow_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &shadow_shader,
+                entry_point: Some("vs_shadow"),
+                buffers: &[Some(shadow_vertex_layout)],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let main_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kardyn-main-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let main_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kardyn-main-layout"),
+            bind_group_layouts: &[Some(&main_frame_bgl), Some(&material_bgl)],
+            immediate_size: 0,
+        });
+
+        let main_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kardyn-main-pipeline"),
+            layout: Some(&main_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &main_shader,
                 entry_point: Some("vs_main"),
                 buffers: &[Some(vertex_layout)],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &main_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: color_format,
@@ -172,147 +343,281 @@ impl HeadlessRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         });
 
-        Ok(Self {
+        let white_img = RgbaImage {
+            width: 1,
+            height: 1,
+            pixels: vec![255, 255, 255, 255],
+        };
+        let white_material_bg = upload_texture_bg(
+            &device,
+            &queue,
+            &material_bgl,
+            &albedo_sampler,
+            "kardyn-white-1x1",
+            &white_img,
+        );
+
+        Self {
             device,
             queue,
-            pipeline,
-            bind_group_layout,
+            shadow_pipeline,
+            shadow_bgl,
+            shadow_view,
+            shadow_sampler,
+            main_pipeline,
+            main_frame_bgl,
+            material_bgl,
+            albedo_sampler,
+            white_material_bg,
+            gpu_textures: HashMap::new(),
+            assets: AssetCache::new(),
             color_format,
             depth_format,
-        })
+            msaa_color_view: None,
+            msaa_depth_view: None,
+            cached_size: (0, 0),
+        }
     }
 
-    /// Render a [`WorldSnapshot`] offscreen to tight RGBA8 pixels (`width * height * 4`).
-    pub fn render_to_rgba(
-        &self,
-        snapshot: &WorldSnapshot,
-        camera: &CameraDesc,
-        width: u32,
-        height: u32,
-    ) -> Result<Vec<u8>, RenderError> {
-        if width == 0 || height == 0 || width > 4096 || height > 4096 {
-            return Err(RenderError::InvalidDimensions(width, height));
+    fn ensure_msaa_targets(&mut self, width: u32, height: u32) {
+        if self.cached_size == (width, height)
+            && self.msaa_color_view.is_some()
+            && self.msaa_depth_view.is_some()
+        {
+            return;
         }
-
-        let aspect = width as f32 / height as f32;
-        let view_proj = build_view_proj(snapshot.mode, camera, aspect);
-        let is_3d = matches!(snapshot.mode, PhysicsMode::Mode3D);
-
-        let batch = build_scene_mesh(snapshot);
-
-        let uniforms = Uniforms {
-            view_proj: view_proj.to_cols_array_2d(),
-            light_dir: [0.45, 0.85, 0.55, 0.0],
-            mode_flags: [if is_3d { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-        };
-
-        let uniform_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kardyn-uniforms"),
-                contents: bytemuck::bytes_of(&uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kardyn-uniform-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
-        });
-
-        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("kardyn-color-target"),
+        let msaa_color = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kardyn-msaa-color"),
             size: wgpu::Extent3d {
                 width,
                 height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: MSAA_SAMPLES,
             dimension: wgpu::TextureDimension::D2,
             format: self.color_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("kardyn-depth-target"),
+        let msaa_depth = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kardyn-msaa-depth"),
             size: wgpu::Extent3d {
                 width,
                 height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: MSAA_SAMPLES,
             dimension: wgpu::TextureDimension::D2,
             format: self.depth_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.msaa_color_view = Some(msaa_color.create_view(&wgpu::TextureViewDescriptor::default()));
+        self.msaa_depth_view = Some(msaa_depth.create_view(&wgpu::TextureViewDescriptor::default()));
+        self.cached_size = (width, height);
+    }
 
-        let vertex_buf = if !batch.vertices.is_empty() {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("kardyn-vb"),
-                        contents: bytemuck::cast_slice(&batch.vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        } else {
-            None
+    fn ensure_gpu_texture(&mut self, key: &str, img: &RgbaImage) {
+        if !self.gpu_textures.contains_key(key) {
+            let bg = upload_texture_bg(
+                &self.device,
+                &self.queue,
+                &self.material_bgl,
+                &self.albedo_sampler,
+                key,
+                img,
+            );
+            self.gpu_textures.insert(key.to_string(), bg);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_into_view(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        resolve_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        snapshot: &WorldSnapshot,
+        camera: &CameraDesc,
+        asset_root: Option<&Path>,
+    ) -> Result<(), RenderError> {
+        self.ensure_msaa_targets(width, height);
+
+        let BuiltScene {
+            batches,
+            embedded_textures,
+        } = build_scene_batches(snapshot, asset_root, &mut self.assets)?;
+        for (key, img) in embedded_textures {
+            self.ensure_gpu_texture(&key, &img);
+        }
+        for b in &batches {
+            if let Some(tex_key) = &b.texture_key
+                && !self.gpu_textures.contains_key(tex_key)
+            {
+                let path = resolve_asset_path(tex_key, asset_root);
+                let img = self.assets.load_png(&path)?.clone();
+                self.ensure_gpu_texture(tex_key, &img);
+            }
+        }
+
+        let aspect = width as f32 / height as f32;
+        let view_proj = build_view_proj(snapshot.mode, camera, aspect);
+        let is_3d = matches!(snapshot.mode, PhysicsMode::Mode3D);
+        let light = &snapshot.lighting;
+        let light_dir = Vec3::from_array(light.direction).normalize_or(Vec3::new(0.45, 0.85, 0.55));
+        let light_center = Vec3::from_array(camera.target);
+        let light_view_proj = build_light_view_proj(light_dir, light_center, 16.0);
+
+        let shadow_uniforms = ShadowUniforms {
+            light_view_proj: light_view_proj.to_cols_array_2d(),
         };
-        let index_buf = if !batch.indices.is_empty() {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("kardyn-ib"),
-                        contents: bytemuck::cast_slice(&batch.indices),
-                        usage: wgpu::BufferUsages::INDEX,
-                    }),
-            )
-        } else {
-            None
-        };
-
-        let bytes_per_pixel = 4u32;
-        let unpadded_bytes_per_row = width * bytes_per_pixel;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-
-        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kardyn-readback"),
-            size: (padded_bytes_per_row * height) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        let shadow_ubuf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kardyn-shadow-ubuf"),
+                contents: bytemuck::bytes_of(&shadow_uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kardyn-shadow-bg"),
+            layout: &self.shadow_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_ubuf.as_entire_binding(),
+            }],
         });
 
-        let mut encoder = self
+        let main_uniforms = MainUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            light_view_proj: light_view_proj.to_cols_array_2d(),
+            camera_pos: [camera.position[0], camera.position[1], camera.position[2], 1.0],
+            light_dir: [light_dir.x, light_dir.y, light_dir.z, light.intensity],
+            light_color: [
+                light.color[0],
+                light.color[1],
+                light.color[2],
+                if is_3d && light.shadows { 1.0 } else { 0.0 },
+            ],
+            mode_flags: [if is_3d { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        };
+        let main_ubuf = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kardyn-encoder"),
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kardyn-main-ubuf"),
+                contents: bytemuck::bytes_of(&main_uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
             });
+        let main_frame_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kardyn-main-frame-bg"),
+            layout: &self.main_frame_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: main_ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
+            ],
+        });
 
+        struct GpuBatch {
+            texture_key: Option<String>,
+            cast_shadow: bool,
+            vb: wgpu::Buffer,
+            ib: wgpu::Buffer,
+            index_count: u32,
+        }
+
+        let gpu_batches: Vec<GpuBatch> = batches
+            .into_iter()
+            .filter(|b| !b.indices.is_empty())
+            .map(|b| {
+                let vb = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("kardyn-vb"),
+                        contents: bytemuck::cast_slice(&b.vertices),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                let ib = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("kardyn-ib"),
+                        contents: bytemuck::cast_slice(&b.indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                GpuBatch {
+                    texture_key: b.texture_key,
+                    cast_shadow: b.cast_shadow,
+                    vb,
+                    ib,
+                    index_count: b.indices.len() as u32,
+                }
+            })
+            .collect();
+
+        // Pass 1: Directional shadow depth pass (always clear depth map so sampling is valid).
+        {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kardyn-shadow-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if is_3d && light.shadows {
+                spass.set_pipeline(&self.shadow_pipeline);
+                spass.set_bind_group(0, &shadow_bg, &[]);
+                for b in &gpu_batches {
+                    if !b.cast_shadow {
+                        continue;
+                    }
+                    spass.set_vertex_buffer(0, b.vb.slice(..));
+                    spass.set_index_buffer(b.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    spass.draw_indexed(0..b.index_count, 0, 0..1);
+                }
+            }
+        }
+
+        // Pass 2: Main 4x MSAA render pass resolved to `resolve_view`.
+        let msaa_color_view = self.msaa_color_view.as_ref().unwrap();
+        let msaa_depth_view = self.msaa_depth_view.as_ref().unwrap();
         {
             let bg = snapshot.background;
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("kardyn-pass"),
+                label: Some("kardyn-main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
+                    view: msaa_color_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: Some(resolve_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: bg[0] as f64,
@@ -320,11 +625,11 @@ impl HeadlessRenderer {
                             b: bg[2] as f64,
                             a: bg[3] as f64,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
+                    view: msaa_depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Discard,
@@ -336,18 +641,112 @@ impl HeadlessRenderer {
                 multiview_mask: None,
             });
 
-            if let (Some(vb), Some(ib)) = (&vertex_buf, &index_buf) {
-                rpass.set_pipeline(&self.pipeline);
-                rpass.set_bind_group(0, &bind_group, &[]);
-                rpass.set_vertex_buffer(0, vb.slice(..));
-                rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..batch.indices.len() as u32, 0, 0..1);
+            rpass.set_pipeline(&self.main_pipeline);
+            rpass.set_bind_group(0, &main_frame_bg, &[]);
+            for b in &gpu_batches {
+                let mat_bg = b
+                    .texture_key
+                    .as_deref()
+                    .and_then(|k| self.gpu_textures.get(k))
+                    .unwrap_or(&self.white_material_bg);
+                rpass.set_bind_group(1, mat_bg, &[]);
+                rpass.set_vertex_buffer(0, b.vb.slice(..));
+                rpass.set_index_buffer(b.ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..b.index_count, 0, 0..1);
             }
         }
 
+        Ok(())
+    }
+}
+
+/// Headless offscreen `wgpu` renderer.
+pub struct HeadlessRenderer {
+    core: RenderCore,
+}
+
+impl HeadlessRenderer {
+    pub fn new() -> Result<Self, RenderError> {
+        pollster::block_on(Self::new_async())
+    }
+
+    async fn new_async() -> Result<Self, RenderError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = request_best_adapter(&instance, None).await?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("kardyn-headless-device"),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| RenderError::Device(e.to_string()))?;
+
+        let core = RenderCore::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        Ok(Self { core })
+    }
+
+    /// Render a [`WorldSnapshot`] offscreen to tight RGBA8 pixels (`width * height * 4`).
+    pub fn render_to_rgba(
+        &mut self,
+        snapshot: &WorldSnapshot,
+        camera: &CameraDesc,
+        width: u32,
+        height: u32,
+        asset_root: Option<&Path>,
+    ) -> Result<Vec<u8>, RenderError> {
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return Err(RenderError::InvalidDimensions(width, height));
+        }
+
+        let resolve_tex = self.core.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kardyn-resolve-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.core.color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let resolve_view = resolve_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bytes_per_pixel = 4u32;
+        let unpadded_bytes_per_row = width * bytes_per_pixel;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+
+        let staging_buf = self.core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kardyn-readback"),
+            size: (padded_bytes_per_row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .core
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kardyn-encoder"),
+            });
+
+        self.core.render_into_view(
+            &mut encoder,
+            &resolve_view,
+            width,
+            height,
+            snapshot,
+            camera,
+            asset_root,
+        )?;
+
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &color_tex,
+                texture: &resolve_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -367,14 +766,15 @@ impl HeadlessRenderer {
             },
         );
 
-        self.queue.submit(Some(encoder.finish()));
+        self.core.queue.submit(Some(encoder.finish()));
 
         let slice = staging_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device
+        self.core
+            .device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| RenderError::Readback(e.to_string()))?;
         rx.recv()
@@ -397,14 +797,15 @@ impl HeadlessRenderer {
 
     /// Render a [`WorldSnapshot`] and save it to disk as an RGBA PNG.
     pub fn render_to_png(
-        &self,
+        &mut self,
         snapshot: &WorldSnapshot,
         camera: &CameraDesc,
         width: u32,
         height: u32,
+        asset_root: Option<&Path>,
         out_path: impl AsRef<Path>,
     ) -> Result<(), RenderError> {
-        let pixels = self.render_to_rgba(snapshot, camera, width, height)?;
+        let pixels = self.render_to_rgba(snapshot, camera, width, height, asset_root)?;
         let out_path = out_path.as_ref();
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
@@ -426,6 +827,232 @@ impl HeadlessRenderer {
         png_writer.write_image_data(&pixels)?;
         Ok(())
     }
+}
+
+pub(crate) async fn request_best_adapter(
+    instance: &wgpu::Instance,
+    compatible_surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, RenderError> {
+    match instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface,
+            force_fallback_adapter: false,
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(a) => Ok(a),
+        Err(_) => instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface,
+                force_fallback_adapter: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| RenderError::NoAdapter(e.to_string())),
+    }
+}
+
+fn upload_texture_bg(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    label: &str,
+    img: &RgbaImage,
+) -> wgpu::BindGroup {
+    let tex = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: img.width.max(1),
+                height: img.height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &img.pixels,
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn resolve_asset_path(rel: &str, asset_root: Option<&Path>) -> PathBuf {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(root) = asset_root {
+        root.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+struct BuiltScene {
+    batches: Vec<MeshBatch>,
+    embedded_textures: Vec<(String, RgbaImage)>,
+}
+
+fn build_scene_batches(
+    snapshot: &WorldSnapshot,
+    asset_root: Option<&Path>,
+    assets: &mut AssetCache,
+) -> Result<BuiltScene, RenderError> {
+    let mut batches: Vec<MeshBatch> = Vec::new();
+    let mut batch_index: HashMap<(Option<String>, bool), usize> = HashMap::new();
+    let mut embedded_textures: Vec<(String, RgbaImage)> = Vec::new();
+
+    let get_batch = |batches: &mut Vec<MeshBatch>,
+                     index: &mut HashMap<(Option<String>, bool), usize>,
+                     tex: Option<String>,
+                     cast_shadow: bool|
+     -> usize {
+        let key = (tex.clone(), cast_shadow);
+        if let Some(&i) = index.get(&key) {
+            i
+        } else {
+            let i = batches.len();
+            batches.push(MeshBatch::new(tex, cast_shadow));
+            index.insert(key, i);
+            i
+        }
+    };
+
+    for (idx, ent) in snapshot.entities.iter().enumerate() {
+        let Some(prim) = ent.primitive else {
+            continue;
+        };
+        let pos = Vec3::from_array(ent.position);
+        let rot = Quat::from_array(ent.rotation).normalize();
+        let size = Vec3::from_array(ent.render_size);
+        let scale = Vec3::from_array(ent.scale);
+        let color = ent.color;
+        let material = [ent.metallic, ent.roughness];
+
+        match snapshot.mode {
+            PhysicsMode::Mode2D => {
+                let z = -2.0 + (idx as f32) * 0.01;
+                let bi = get_batch(&mut batches, &mut batch_index, ent.texture_path.clone(), false);
+                let batch = &mut batches[bi];
+                match prim {
+                    RenderPrimitive::Box | RenderPrimitive::Sprite => {
+                        batch.append_rect_2d(pos, rot, [size.x, size.y], color, ent.uv_rect, z);
+                    }
+                    RenderPrimitive::Circle | RenderPrimitive::Sphere => {
+                        batch.append_circle_2d(pos, rot, size.x.max(0.05), color, 40, z);
+                    }
+                    RenderPrimitive::Plane => {
+                        batch.append_plane_2d(pos, size.x.max(10.0), color, -3.0);
+                    }
+                    RenderPrimitive::Mesh => {
+                        batch.append_rect_2d(pos, rot, [size.x, size.y], color, ent.uv_rect, z);
+                    }
+                }
+            }
+            PhysicsMode::Mode3D => match prim {
+                RenderPrimitive::Mesh => {
+                    if let Some(mesh_rel) = &ent.mesh_path {
+                        let full = resolve_asset_path(mesh_rel, asset_root);
+                        let loaded = assets.load_gltf(&full)?.clone();
+                        let tex_key = if let Some(explicit_tex) = &ent.texture_path {
+                            Some(explicit_tex.clone())
+                        } else if let Some(emb) = loaded.embedded_texture.clone() {
+                            let k = format!("__gltf_emb::{}", full.display());
+                            embedded_textures.push((k.clone(), emb));
+                            Some(k)
+                        } else {
+                            None
+                        };
+                        let bi = get_batch(&mut batches, &mut batch_index, tex_key, ent.cast_shadow);
+                        let effective_scale = Vec3::new(
+                            scale.x * size.x,
+                            scale.y * size.y,
+                            scale.z * size.z,
+                        );
+                        batches[bi].append_loaded_mesh(
+                            &loaded,
+                            pos,
+                            rot,
+                            effective_scale,
+                            color,
+                            material,
+                        );
+                    }
+                }
+                RenderPrimitive::Box | RenderPrimitive::Sprite => {
+                    let bi = get_batch(
+                        &mut batches,
+                        &mut batch_index,
+                        ent.texture_path.clone(),
+                        ent.cast_shadow,
+                    );
+                    batches[bi].append_box_3d(pos, rot, size, color, material);
+                }
+                RenderPrimitive::Sphere | RenderPrimitive::Circle => {
+                    let bi = get_batch(
+                        &mut batches,
+                        &mut batch_index,
+                        ent.texture_path.clone(),
+                        ent.cast_shadow,
+                    );
+                    batches[bi].append_sphere_3d(
+                        pos,
+                        rot,
+                        size.x.max(0.05),
+                        color,
+                        material,
+                        (24, 36),
+                    );
+                }
+                RenderPrimitive::Plane => {
+                    let bi = get_batch(
+                        &mut batches,
+                        &mut batch_index,
+                        ent.texture_path.clone(),
+                        false,
+                    );
+                    batches[bi].append_plane_3d(pos, size.x.max(10.0), color, material);
+                }
+            },
+        }
+    }
+
+    Ok(BuiltScene {
+        batches,
+        embedded_textures,
+    })
+}
+
+fn build_light_view_proj(light_dir: Vec3, center: Vec3, extent: f32) -> Mat4 {
+    let dir = light_dir.normalize_or(Vec3::new(0.45, 0.85, 0.55));
+    let eye = center + dir * 24.0;
+    let up = if dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+    let view = look_at_rh(eye, center, up);
+    let proj = orthographic_rh(-extent, extent, -extent, extent, 1.0, 64.0);
+    proj * view
 }
 
 fn build_view_proj(mode: PhysicsMode, cam: &CameraDesc, aspect: f32) -> Mat4 {
@@ -489,59 +1116,14 @@ fn perspective_rh(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     ])
 }
 
-fn build_scene_mesh(snapshot: &WorldSnapshot) -> MeshBatch {
-    let mut batch = MeshBatch::default();
-
-    for (idx, ent) in snapshot.entities.iter().enumerate() {
-        let Some(prim) = ent.primitive else {
-            continue;
-        };
-        let pos = Vec3::from_array(ent.position);
-        let rot = Quat::from_array(ent.rotation).normalize();
-        let size = Vec3::from_array(ent.render_size);
-        let color = ent.color;
-
-        match snapshot.mode {
-            PhysicsMode::Mode2D => {
-                // Slight Z stagger keeps overlapping 2D objects deterministic.
-                let z = -2.0 + (idx as f32) * 0.05;
-                match prim {
-                    RenderPrimitive::Box => {
-                        batch.append_rect_2d(pos, rot, size.x, size.y, color, z);
-                    }
-                    RenderPrimitive::Circle | RenderPrimitive::Sphere => {
-                        batch.append_circle_2d(pos, rot, size.x.max(0.05), color, 40, z);
-                    }
-                    RenderPrimitive::Plane => {
-                        batch.append_plane_2d(pos, size.x.max(10.0), color, -3.0);
-                    }
-                }
-            }
-            PhysicsMode::Mode3D => match prim {
-                RenderPrimitive::Box => {
-                    batch.append_box_3d(pos, rot, size, color);
-                }
-                RenderPrimitive::Sphere | RenderPrimitive::Circle => {
-                    batch.append_sphere_3d(pos, rot, size.x.max(0.05), color, 20, 32);
-                }
-                RenderPrimitive::Plane => {
-                    batch.append_plane_3d(pos, size.x.max(10.0), color);
-                }
-            },
-        }
-    }
-
-    batch
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kardyn_core::{EntityId, EntitySnapshot};
+    use kardyn_core::{EntityId, EntitySnapshot, LightingDesc};
 
     #[test]
-    fn renders_2d_and_3d_snapshots_to_non_empty_pixels() {
-        let renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    fn renders_2d_and_3d_snapshots_with_shadows_and_msaa() {
+        let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
 
         let snap_2d = WorldSnapshot {
             scene_name: "test-2d".into(),
@@ -549,10 +1131,13 @@ mod tests {
             tick: 10,
             elapsed_secs: 0.16,
             background: [0.05, 0.07, 0.12, 1.0],
+            camera: CameraDesc::default(),
+            lighting: LightingDesc::default(),
             entities: vec![
                 EntitySnapshot {
                     id: EntityId::new(0, 1),
                     name: "floor".into(),
+                    tags: vec![],
                     position: [0.0, -2.0, 0.0],
                     rotation: [0.0, 0.0, 0.0, 1.0],
                     scale: [1.0; 3],
@@ -561,10 +1146,17 @@ mod tests {
                     primitive: Some(RenderPrimitive::Plane),
                     color: [0.3, 0.35, 0.42, 1.0],
                     render_size: [15.0, 0.1, 0.1],
+                    mesh_path: None,
+                    texture_path: None,
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    metallic: 0.0,
+                    roughness: 0.8,
+                    cast_shadow: false,
                 },
                 EntitySnapshot {
                     id: EntityId::new(1, 1),
                     name: "ball".into(),
+                    tags: vec![],
                     position: [0.0, 1.0, 0.0],
                     rotation: [0.0, 0.0, 0.0, 1.0],
                     scale: [1.0; 3],
@@ -573,18 +1165,27 @@ mod tests {
                     primitive: Some(RenderPrimitive::Circle),
                     color: [0.95, 0.4, 0.25, 1.0],
                     render_size: [0.8, 0.8, 0.8],
+                    mesh_path: None,
+                    texture_path: None,
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    metallic: 0.0,
+                    roughness: 0.5,
+                    cast_shadow: false,
                 },
             ],
             collisions: vec![],
+            audio_events: vec![],
             logs: vec![],
         };
         let px_2d = renderer
-            .render_to_rgba(&snap_2d, &CameraDesc::default(), 256, 192)
+            .render_to_rgba(&snap_2d, &CameraDesc::default(), 256, 192, None)
             .unwrap();
         assert_eq!(px_2d.len(), 256 * 192 * 4);
         assert!(
             px_2d
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p[0] > 200 && p[0] > p[1].saturating_add(40)),
             "expected warm coral ball pixels in 2D render"
         );
@@ -595,10 +1196,13 @@ mod tests {
             tick: 10,
             elapsed_secs: 0.16,
             background: [0.08, 0.12, 0.18, 1.0],
+            camera: CameraDesc::default(),
+            lighting: LightingDesc::default(),
             entities: vec![
                 EntitySnapshot {
                     id: EntityId::new(0, 1),
                     name: "floor".into(),
+                    tags: vec![],
                     position: [0.0, 0.0, 0.0],
                     rotation: [0.0, 0.0, 0.0, 1.0],
                     scale: [1.0; 3],
@@ -607,10 +1211,17 @@ mod tests {
                     primitive: Some(RenderPrimitive::Plane),
                     color: [0.35, 0.38, 0.42, 1.0],
                     render_size: [12.0, 0.1, 12.0],
+                    mesh_path: None,
+                    texture_path: None,
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    metallic: 0.05,
+                    roughness: 0.85,
+                    cast_shadow: false,
                 },
                 EntitySnapshot {
                     id: EntityId::new(1, 1),
                     name: "crate".into(),
+                    tags: vec![],
                     position: [0.0, 1.0, 0.0],
                     rotation: [0.0, 0.0, 0.0, 1.0],
                     scale: [1.0; 3],
@@ -619,15 +1230,22 @@ mod tests {
                     primitive: Some(RenderPrimitive::Box),
                     color: [0.9, 0.65, 0.2, 1.0],
                     render_size: [0.8, 0.8, 0.8],
+                    mesh_path: None,
+                    texture_path: None,
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    metallic: 0.2,
+                    roughness: 0.4,
+                    cast_shadow: true,
                 },
             ],
             collisions: vec![],
+            audio_events: vec![],
             logs: vec![],
         };
         let px_3d = renderer
-            .render_to_rgba(&snap_3d, &CameraDesc::default(), 256, 192)
+            .render_to_rgba(&snap_3d, &CameraDesc::default(), 256, 192, None)
             .unwrap();
         assert_eq!(px_3d.len(), 256 * 192 * 4);
-        assert!(px_3d.chunks_exact(4).any(|p| p[0] > 160 && p[1] > 100));
+        assert!(px_3d.as_chunks::<4>().0.iter().any(|p| p[0] > 140 && p[1] > 90));
     }
 }

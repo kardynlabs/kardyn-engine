@@ -1,5 +1,6 @@
-//! Procedural geometry builders for 2D and 3D primitives.
+//! Procedural geometry builders for 2D and 3D primitives and mesh batching.
 
+use crate::assets::LoadedMesh;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 
@@ -8,16 +9,29 @@ use glam::{Mat4, Quat, Vec3};
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
+    pub uv: [f32; 2],
     pub color: [f32; 4],
+    pub material: [f32; 2], // [metallic, roughness]
 }
 
 #[derive(Debug, Default)]
 pub struct MeshBatch {
+    pub texture_key: Option<String>,
+    pub cast_shadow: bool,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
 }
 
 impl MeshBatch {
+    pub fn new(texture_key: Option<String>, cast_shadow: bool) -> Self {
+        Self {
+            texture_key,
+            cast_shadow,
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
     pub fn push_tri(&mut self, a: Vertex, b: Vertex, c: Vertex) {
         let base = self.vertices.len() as u32;
         self.vertices.push(a);
@@ -33,20 +47,56 @@ impl MeshBatch {
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
+    pub fn append_loaded_mesh(
+        &mut self,
+        mesh: &LoadedMesh,
+        pos: Vec3,
+        rot: Quat,
+        scale: Vec3,
+        tint: [f32; 4],
+        material_override: [f32; 2],
+    ) {
+        let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+        let base = self.vertices.len() as u32;
+        for v in &mesh.vertices {
+            let p = model.transform_point3(Vec3::from_array(v.position));
+            let n = (rot * Vec3::from_array(v.normal)).normalize_or(Vec3::Y);
+            self.vertices.push(Vertex {
+                position: p.to_array(),
+                normal: n.to_array(),
+                uv: v.uv,
+                color: [
+                    v.color[0] * tint[0],
+                    v.color[1] * tint[1],
+                    v.color[2] * tint[2],
+                    v.color[3] * tint[3],
+                ],
+                material: [
+                    material_override[0].max(v.material[0]),
+                    material_override[1].min(v.material[1]).clamp(0.04, 1.0),
+                ],
+            });
+        }
+        for &idx in &mesh.indices {
+            self.indices.push(base + idx);
+        }
+    }
+
     pub fn append_box_3d(
         &mut self,
         pos: Vec3,
         rot: Quat,
         half_extents: Vec3,
         color: [f32; 4],
+        material: [f32; 2],
     ) {
         let model = Mat4::from_rotation_translation(rot, pos);
         let hx = half_extents.x;
         let hy = half_extents.y;
         let hz = half_extents.z;
 
+        let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
         let faces: [([Vec3; 4], Vec3); 6] = [
-            // +Z
             (
                 [
                     Vec3::new(-hx, -hy, hz),
@@ -56,7 +106,6 @@ impl MeshBatch {
                 ],
                 Vec3::Z,
             ),
-            // -Z
             (
                 [
                     Vec3::new(hx, -hy, -hz),
@@ -66,7 +115,6 @@ impl MeshBatch {
                 ],
                 Vec3::NEG_Z,
             ),
-            // +X
             (
                 [
                     Vec3::new(hx, -hy, hz),
@@ -76,7 +124,6 @@ impl MeshBatch {
                 ],
                 Vec3::X,
             ),
-            // -X
             (
                 [
                     Vec3::new(-hx, -hy, -hz),
@@ -86,7 +133,6 @@ impl MeshBatch {
                 ],
                 Vec3::NEG_X,
             ),
-            // +Y
             (
                 [
                     Vec3::new(-hx, hy, hz),
@@ -96,7 +142,6 @@ impl MeshBatch {
                 ],
                 Vec3::Y,
             ),
-            // -Y
             (
                 [
                     Vec3::new(-hx, -hy, -hz),
@@ -110,12 +155,14 @@ impl MeshBatch {
 
         for (corners, local_n) in faces {
             let n = (rot * local_n).normalize_or(Vec3::Y).to_array();
-            let vs = corners.map(|c| {
-                let p = model.transform_point3(c);
+            let vs: [Vertex; 4] = std::array::from_fn(|i| {
+                let p = model.transform_point3(corners[i]);
                 Vertex {
                     position: p.to_array(),
                     normal: n,
+                    uv: uvs[i],
                     color,
+                    material,
                 }
             });
             self.push_quad(vs[0], vs[1], vs[2], vs[3]);
@@ -128,9 +175,10 @@ impl MeshBatch {
         rot: Quat,
         radius: f32,
         color: [f32; 4],
-        stacks: u32,
-        slices: u32,
+        material: [f32; 2],
+        segments: (u32, u32),
     ) {
+        let (stacks, slices) = segments;
         let base = self.vertices.len() as u32;
         for i in 0..=stacks {
             let v = i as f32 / stacks as f32;
@@ -147,7 +195,9 @@ impl MeshBatch {
                 self.vertices.push(Vertex {
                     position: world_p.to_array(),
                     normal: world_n.to_array(),
+                    uv: [u, v],
                     color,
+                    material,
                 });
             }
         }
@@ -169,9 +219,10 @@ impl MeshBatch {
         pos: Vec3,
         half_extent: f32,
         base_color: [f32; 4],
+        material: [f32; 2],
     ) {
         let vis_extent = half_extent.min(18.0);
-        let tiles = 12i32;
+        let tiles = 16i32;
         let tile_size = (vis_extent * 2.0) / tiles as f32;
         let n = [0.0, 1.0, 0.0];
         for ix in 0..tiles {
@@ -180,7 +231,7 @@ impl MeshBatch {
                 let x1 = x0 + tile_size;
                 let z0 = pos.z - vis_extent + iz as f32 * tile_size;
                 let z1 = z0 + tile_size;
-                let shade = if (ix + iz) % 2 == 0 { 1.0 } else { 0.82 };
+                let shade = if (ix + iz) % 2 == 0 { 1.0 } else { 0.84 };
                 let color = [
                     base_color[0] * shade,
                     base_color[1] * shade,
@@ -189,10 +240,10 @@ impl MeshBatch {
                 ];
                 let y = pos.y;
                 self.push_quad(
-                    Vertex { position: [x0, y, z1], normal: n, color },
-                    Vertex { position: [x1, y, z1], normal: n, color },
-                    Vertex { position: [x1, y, z0], normal: n, color },
-                    Vertex { position: [x0, y, z0], normal: n, color },
+                    Vertex { position: [x0, y, z1], normal: n, uv: [0.0, 1.0], color, material },
+                    Vertex { position: [x1, y, z1], normal: n, uv: [1.0, 1.0], color, material },
+                    Vertex { position: [x1, y, z0], normal: n, uv: [1.0, 0.0], color, material },
+                    Vertex { position: [x0, y, z0], normal: n, uv: [0.0, 0.0], color, material },
                 );
             }
         }
@@ -202,23 +253,30 @@ impl MeshBatch {
         &mut self,
         pos: Vec3,
         rot: Quat,
-        half_w: f32,
-        half_h: f32,
+        half_extents: [f32; 2],
         color: [f32; 4],
+        uv_rect: [f32; 4],
         z: f32,
     ) {
+        let [half_w, half_h] = half_extents;
         let model = Mat4::from_rotation_translation(rot, Vec3::new(pos.x, pos.y, z));
         let n = [0.0, 0.0, 1.0];
+        let material = [0.0, 1.0];
         let corners = [
             Vec3::new(-half_w, -half_h, 0.0),
             Vec3::new(half_w, -half_h, 0.0),
             Vec3::new(half_w, half_h, 0.0),
             Vec3::new(-half_w, half_h, 0.0),
         ];
-        let vs = corners.map(|c| Vertex {
-            position: model.transform_point3(c).to_array(),
+        // Note: PNG V=0 is top edge, V=1 is bottom edge.
+        let [u0, v0, u1, v1] = uv_rect;
+        let uvs = [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
+        let vs: [Vertex; 4] = std::array::from_fn(|i| Vertex {
+            position: model.transform_point3(corners[i]).to_array(),
             normal: n,
+            uv: uvs[i],
             color,
+            material,
         });
         self.push_quad(vs[0], vs[1], vs[2], vs[3]);
     }
@@ -233,12 +291,15 @@ impl MeshBatch {
         z: f32,
     ) {
         let model = Mat4::from_rotation_translation(rot, Vec3::new(pos.x, pos.y, z));
+        let n = [0.0, 0.0, 1.0];
+        let material = [0.0, 1.0];
         let center = Vertex {
             position: model.transform_point3(Vec3::ZERO).to_array(),
-            normal: [0.0, 0.0, 1.0],
+            normal: n,
+            uv: [0.5, 0.5],
             color,
+            material,
         };
-        let n = [0.0, 0.0, 1.0];
         for i in 0..segments {
             let a0 = (i as f32 / segments as f32) * std::f32::consts::TAU;
             let a1 = ((i + 1) as f32 / segments as f32) * std::f32::consts::TAU;
@@ -246,8 +307,20 @@ impl MeshBatch {
             let p1 = model.transform_point3(Vec3::new(a1.cos() * radius, a1.sin() * radius, 0.0));
             self.push_tri(
                 center,
-                Vertex { position: p0.to_array(), normal: n, color },
-                Vertex { position: p1.to_array(), normal: n, color },
+                Vertex {
+                    position: p0.to_array(),
+                    normal: n,
+                    uv: [0.5 + 0.5 * a0.cos(), 0.5 - 0.5 * a0.sin()],
+                    color,
+                    material,
+                },
+                Vertex {
+                    position: p1.to_array(),
+                    normal: n,
+                    uv: [0.5 + 0.5 * a1.cos(), 0.5 - 0.5 * a1.sin()],
+                    color,
+                    material,
+                },
             );
         }
 
@@ -268,7 +341,9 @@ impl MeshBatch {
         let vs = strip_corners.map(|c| Vertex {
             position: model.transform_point3(c).to_array(),
             normal: n,
+            uv: [0.5, 0.5],
             color: marker_color,
+            material,
         });
         self.push_quad(vs[0], vs[1], vs[2], vs[3]);
     }
@@ -278,12 +353,11 @@ impl MeshBatch {
         self.append_rect_2d(
             Vec3::new(pos.x, pos.y - thickness * 0.5, 0.0),
             Quat::IDENTITY,
-            half_extent,
-            thickness * 0.5,
+            [half_extent, thickness * 0.5],
             color,
+            [0.0, 0.0, 1.0, 1.0],
             z,
         );
-        // Brighter top edge line.
         let top_color = [
             (color[0] + 0.18).min(1.0),
             (color[1] + 0.18).min(1.0),
@@ -293,9 +367,9 @@ impl MeshBatch {
         self.append_rect_2d(
             Vec3::new(pos.x, pos.y - 0.03, 0.0),
             Quat::IDENTITY,
-            half_extent,
-            0.03,
+            [half_extent, 0.03],
             top_color,
+            [0.0, 0.0, 1.0, 1.0],
             z + 0.01,
         );
     }
