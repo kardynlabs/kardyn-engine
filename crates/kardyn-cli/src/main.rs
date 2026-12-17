@@ -2,6 +2,8 @@
 
 mod init;
 mod mcp;
+mod package;
+mod video;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -44,6 +46,9 @@ enum Command {
         /// Optional path to render triggered audio events to a mono WAV file (headless only).
         #[arg(long)]
         audio_out: Option<PathBuf>,
+        /// Disable real-time audio device playback in --window mode.
+        #[arg(long)]
+        mute: bool,
         #[arg(long, default_value_t = 1024)]
         width: u32,
         #[arg(long, default_value_t = 768)]
@@ -79,6 +84,38 @@ enum Command {
         #[arg(long, default_value_t = 600)]
         height: u32,
     },
+    /// Render a deterministic scene animation to video (.mp4, .webm, .mov, .mkv, .gif) or PNG sequence (.png).
+    Video {
+        scene: PathBuf,
+        /// Output file path (.mp4, .webm, .mov, .mkv, .gif, or .png for frame sequence).
+        #[arg(long)]
+        out: PathBuf,
+        /// Number of simulation ticks to render (mutually exclusive with --duration).
+        #[arg(long)]
+        ticks: Option<u64>,
+        /// Duration in simulated seconds to render (mutually exclusive with --ticks).
+        #[arg(long)]
+        duration: Option<f64>,
+        /// Simulation tick to begin capturing video frames.
+        #[arg(long, default_value_t = 0)]
+        start_tick: u64,
+        /// Output video frame rate (defaults to the scene's fixed tick rate).
+        #[arg(long)]
+        fps: Option<u32>,
+        #[arg(long, default_value_t = 800)]
+        width: u32,
+        #[arg(long, default_value_t = 600)]
+        height: u32,
+        /// Optional JSON input log to replay while rendering video.
+        #[arg(long)]
+        replay: Option<PathBuf>,
+        /// Omit muxed audio even when the scene emits audio events.
+        #[arg(long)]
+        no_audio: bool,
+        /// Quality factor for H.264 / VP9 encoding (0=lossless, 18=high quality, 51=lowest).
+        #[arg(long, default_value_t = 18)]
+        crf: u8,
+    },
     /// Step a scene and print structured JSON state.
     Inspect {
         scene: PathBuf,
@@ -103,6 +140,22 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
         /// Overwrite existing files in the target directory.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Bundle a scene and all its transitive scripts, prefabs, meshes, textures, and audio into a standalone directory.
+    Package {
+        scene: PathBuf,
+        /// Output directory for the standalone game bundle.
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional replay file to include in the bundle (and verify if --verify is set).
+        #[arg(long)]
+        replay: Option<PathBuf>,
+        /// Run full deterministic verification before writing the bundle.
+        #[arg(long)]
+        verify: bool,
+        /// Overwrite a non-empty output directory.
         #[arg(long)]
         force: bool,
     },
@@ -131,6 +184,7 @@ fn main() -> Result<()> {
             replay,
             record,
             audio_out,
+            mute,
             width,
             height,
         } => {
@@ -157,13 +211,16 @@ fn main() -> Result<()> {
                     height,
                     asset_root: Some(asset_root),
                 };
-                let host = InteractiveHost::new(scene, sim, replay_log, record);
+                let host = InteractiveHost::new_with_audio(scene, sim, replay_log, record, mute);
                 run_windowed(cfg, host)?;
                 return Ok(());
             }
 
             if record.is_some() {
                 bail!("--record requires --window");
+            }
+            if mute {
+                bail!("--mute requires --window");
             }
             let replay_log = load_replay(replay.as_ref())?;
             let mut sim = Simulation::from_scene_file_with_config(
@@ -292,6 +349,34 @@ fn main() -> Result<()> {
                 out.display()
             );
         }
+        Command::Video {
+            scene,
+            out,
+            ticks,
+            duration,
+            start_tick,
+            fps,
+            width,
+            height,
+            replay,
+            no_audio,
+            crf,
+        } => {
+            let replay_log = load_replay(replay.as_ref())?;
+            video::export_video(video::VideoExportOptions {
+                scene,
+                out,
+                ticks,
+                duration_secs: duration,
+                start_tick,
+                fps,
+                width,
+                height,
+                replay: replay_log,
+                include_audio: !no_audio,
+                crf,
+            })?;
+        }
         Command::Inspect {
             scene,
             ticks,
@@ -326,6 +411,21 @@ fn main() -> Result<()> {
             };
             init::scaffold_project(&dir, pm, name.as_deref(), force)?;
             println!("Initialized Kardyn ({:?}) project in {}", pm, dir.display());
+        }
+        Command::Package {
+            scene,
+            out,
+            replay,
+            verify,
+            force,
+        } => {
+            package::package_scene(package::PackageOptions {
+                scene,
+                out_dir: out,
+                replay,
+                verify,
+                force,
+            })?;
         }
         Command::Mcp => {
             mcp::run_mcp_stdio()?;

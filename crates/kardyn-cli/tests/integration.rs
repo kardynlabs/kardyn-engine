@@ -22,6 +22,7 @@ fn cli_headless_test_all_examples_pass() {
         ("examples/bounce-2d/scene.toml", None),
         ("examples/stack-3d/scene.toml", None),
         ("examples/gltf-3d/scene.toml", None),
+        ("examples/animated-3d/scene.toml", None),
         (
             "examples/platformer-2d/scene.toml",
             Some("examples/platformer-2d/replay.json"),
@@ -944,5 +945,257 @@ export function onFixedUpdate(world: any): void {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_video_exports_png_sequence_and_mp4_with_audio() {
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join("kardyn_it_video_export");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. PNG frame sequence requires no external encoder and produces moving frames.
+    let seq_target = dir.join("clip.png");
+    let seq = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "video",
+            "examples/animated-3d/scene.toml",
+            "--ticks",
+            "12",
+            "--fps",
+            "30",
+            "--width",
+            "160",
+            "--height",
+            "120",
+            "--out",
+            seq_target.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run kardyn video png sequence");
+    assert!(
+        seq.status.success(),
+        "video png sequence stderr: {}",
+        String::from_utf8_lossy(&seq.stderr)
+    );
+    let f0 = std::fs::read(dir.join("clip_00000.png")).expect("frame 0");
+    let f5 = std::fs::read(dir.join("clip_00005.png")).expect("frame 5");
+    assert_eq!(&f0[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&f5[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_ne!(f0, f5, "animated-3d frames must change over time");
+
+    // 2. Reject invalid flag combinations and odd YUV420 dimensions.
+    let bad_odd = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "video",
+            "examples/animated-3d/scene.toml",
+            "--ticks",
+            "6",
+            "--width",
+            "161",
+            "--height",
+            "120",
+            "--out",
+            dir.join("odd.mp4").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run kardyn video odd width");
+    assert!(!bad_odd.status.success());
+
+    let bad_both = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "video",
+            "examples/animated-3d/scene.toml",
+            "--ticks",
+            "10",
+            "--duration",
+            "1.0",
+            "--out",
+            dir.join("both.png").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run kardyn video ticks+duration");
+    assert!(!bad_both.status.success());
+
+    // 3. When ffmpeg is installed on PATH, verify real MP4 export with muxed audio.
+    let has_ffmpeg = Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_ffmpeg {
+        let mp4_path = dir.join("showcase.mp4");
+        let mp4 = Command::new(kardyn_bin())
+            .current_dir(&root)
+            .args([
+                "video",
+                "examples/animated-3d/scene.toml",
+                "--ticks",
+                "30",
+                "--fps",
+                "30",
+                "--width",
+                "160",
+                "--height",
+                "120",
+                "--out",
+                mp4_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run kardyn video mp4");
+        assert!(
+            mp4.status.success(),
+            "video mp4 stderr: {}",
+            String::from_utf8_lossy(&mp4.stderr)
+        );
+        let bytes = std::fs::read(&mp4_path).expect("read mp4");
+        assert!(bytes.len() > 2048, "expected non-trivial mp4 output");
+        assert_eq!(&bytes[4..8], b"ftyp", "expected ISO BMFF ftyp header");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_package_bundles_standalone_project_and_enforces_safety() {
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join("kardyn_it_package_test");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 1. Package animated-3d with --verify and verify every transitive glTF/PBR/WAV dependency is bundled.
+    let anim_bundle = dir.join("animated_bundle");
+    let pkg1 = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "package",
+            "examples/animated-3d/scene.toml",
+            "--verify",
+            "--out",
+            anim_bundle.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run kardyn package animated-3d");
+    assert!(
+        pkg1.status.success(),
+        "package animated-3d stderr: {}",
+        String::from_utf8_lossy(&pkg1.stderr)
+    );
+    for rel in [
+        "scene.toml",
+        "script.ts",
+        "kardyn-bundle.json",
+        "assets/cad_pedestal.glb",
+        "assets/robot_arm.gltf",
+        "assets/robot_arm.bin",
+        "assets/panel_albedo.png",
+        "assets/panel_normal.png",
+        "assets/panel_mr.png",
+        "assets/chime.wav",
+    ] {
+        assert!(
+            anim_bundle.join(rel).is_file(),
+            "expected packaged file {rel} in bundle"
+        );
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(anim_bundle.join("kardyn-bundle.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["format"], "kardyn-bundle-v1");
+    assert_eq!(manifest["verified"], true);
+    assert_eq!(manifest["scene_name"], "animated-3d");
+
+    // Packaged bundle must pass `kardyn test --headless` completely standalone from its isolated directory.
+    let standalone_anim = Command::new(kardyn_bin())
+        .current_dir(&anim_bundle)
+        .args(["test", "--headless", "scene.toml"])
+        .output()
+        .expect("test packaged animated-3d");
+    assert!(
+        standalone_anim.status.success(),
+        "standalone animated-3d failed: {}",
+        String::from_utf8_lossy(&standalone_anim.stderr)
+    );
+
+    // 2. Package platformer-2d with replay + prefabs + tilemap spritesheet + imported TS modules.
+    let plat_bundle = dir.join("platformer_bundle");
+    let pkg2 = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "package",
+            "examples/platformer-2d/scene.toml",
+            "--replay",
+            "examples/platformer-2d/replay.json",
+            "--verify",
+            "--out",
+            plat_bundle.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run kardyn package platformer-2d");
+    assert!(
+        pkg2.status.success(),
+        "package platformer-2d stderr: {}",
+        String::from_utf8_lossy(&pkg2.stderr)
+    );
+    let standalone_plat = Command::new(kardyn_bin())
+        .current_dir(&plat_bundle)
+        .args([
+            "test",
+            "--headless",
+            "scene.toml",
+            "--replay",
+            "replay.json",
+        ])
+        .output()
+        .expect("test packaged platformer-2d");
+    assert!(
+        standalone_plat.status.success(),
+        "standalone platformer-2d failed: {}",
+        String::from_utf8_lossy(&standalone_plat.stderr)
+    );
+
+    // 3. Refuses overwrite without --force, allows overwrite with --force, and rejects ancestor --out.
+    let no_force = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "package",
+            "examples/animated-3d/scene.toml",
+            "--out",
+            anim_bundle.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run package without force");
+    assert!(!no_force.status.success());
+
+    let with_force = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "package",
+            "examples/animated-3d/scene.toml",
+            "--force",
+            "--out",
+            anim_bundle.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run package with force");
+    assert!(with_force.status.success());
+
+    let ancestor_out = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "package",
+            "examples/animated-3d/scene.toml",
+            "--force",
+            "--out",
+            "examples",
+        ])
+        .output()
+        .expect("run package into ancestor dir");
+    assert!(!ancestor_out.status.success());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
