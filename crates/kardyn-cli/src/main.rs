@@ -172,7 +172,7 @@ fn main() -> Result<()> {
                     is_test: false,
                     replay: replay_log,
                     record_full_audio: audio_out.is_some(),
-                    script_sources: None,
+                    script_snapshot: None,
                 },
             )?;
             let n = ticks.unwrap_or_else(|| sim.default_ticks());

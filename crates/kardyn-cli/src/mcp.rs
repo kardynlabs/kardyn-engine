@@ -4,7 +4,7 @@ use anyhow::Result;
 use kardyn_core::{InputLog, Scene};
 use kardyn_render::HeadlessRenderer;
 use kardyn_runtime::{Simulation, SimulationConfig};
-use kardyn_script::SpawnEntitySpec;
+use kardyn_script::{ScriptSnapshot, SpawnEntitySpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -320,14 +320,14 @@ enum SessionOp {
     },
     SpawnEntity(SpawnEntitySpec),
     DespawnEntity(String),
-    ReloadScripts(BTreeMap<PathBuf, String>),
+    ReloadScripts(ScriptSnapshot),
 }
 
 struct McpSession {
     initial_scene: Scene,
     base_dir: PathBuf,
     replay: Option<InputLog>,
-    initial_sources: BTreeMap<PathBuf, String>,
+    initial_scripts: ScriptSnapshot,
     sim: Simulation,
     ops: Vec<SessionOp>,
 }
@@ -337,12 +337,12 @@ impl McpSession {
         let sim = Simulation::from_scene_file_with_options(scene_path, false, replay.clone())?;
         let initial_scene = sim.scene_clone();
         let base_dir = sim.base_dir().to_path_buf();
-        let initial_sources = sim.loaded_script_sources();
+        let initial_scripts = sim.script_snapshot();
         Ok(Self {
             initial_scene,
             base_dir,
             replay,
-            initial_sources,
+            initial_scripts,
             sim,
             ops: Vec::new(),
         })
@@ -379,8 +379,8 @@ impl McpSession {
                     anyhow::bail!("unknown entity '{entity}'");
                 }
             }
-            SessionOp::ReloadScripts(sources) => {
-                sim.reload_script_sources(sources.clone())?;
+            SessionOp::ReloadScripts(snapshot) => {
+                sim.reload_script_snapshot(snapshot.clone())?;
             }
         }
         Ok(())
@@ -394,7 +394,7 @@ impl McpSession {
                 is_test: false,
                 replay: self.replay.clone(),
                 record_full_audio: false,
-                script_sources: Some(self.initial_sources.clone()),
+                script_snapshot: Some(self.initial_scripts.clone()),
             },
         )?;
         for op in &self.ops {
@@ -424,11 +424,11 @@ impl McpSession {
         Ok(())
     }
 
-    /// Transactionally reload scripts from disk, capturing their exact source snapshot on commit.
+    /// Transactionally reload scripts from disk, capturing their exact snapshot on commit.
     fn reload_scripts_from_disk(&mut self) -> Result<()> {
         self.sim.reload_scripts()?;
-        let snapshot_sources = self.sim.loaded_script_sources();
-        self.ops.push(SessionOp::ReloadScripts(snapshot_sources));
+        let snapshot = self.sim.script_snapshot();
+        self.ops.push(SessionOp::ReloadScripts(snapshot));
         Ok(())
     }
 }

@@ -11,7 +11,7 @@ use kardyn_core::{
 };
 use kardyn_physics::PhysicsWorld;
 use kardyn_render::WindowHost;
-use kardyn_script::{ScriptEntityView, ScriptHost, ScriptRuntime, SpawnEntitySpec};
+use kardyn_script::{ScriptEntityView, ScriptHost, ScriptRuntime, ScriptSnapshot, SpawnEntitySpec};
 use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -606,8 +606,8 @@ pub struct SimulationConfig {
     pub replay: Option<InputLog>,
     /// Record the complete unbounded audio event stream starting before `onInit`.
     pub record_full_audio: bool,
-    /// Optional in-memory script/module sources used instead of reading script files from disk.
-    pub script_sources: Option<BTreeMap<PathBuf, String>>,
+    /// Optional in-memory script snapshot used instead of reading script files from disk.
+    pub script_snapshot: Option<ScriptSnapshot>,
 }
 
 /// Complete deterministic simulation session with replay validation, recording, and hot reload.
@@ -639,7 +639,7 @@ impl Simulation {
                 is_test,
                 replay,
                 record_full_audio: false,
-                script_sources: None,
+                script_snapshot: None,
             },
         )
     }
@@ -679,7 +679,7 @@ impl Simulation {
                 is_test,
                 replay,
                 record_full_audio: false,
-                script_sources: None,
+                script_snapshot: None,
             },
         )
     }
@@ -693,7 +693,7 @@ impl Simulation {
             is_test,
             replay,
             record_full_audio,
-            script_sources,
+            script_snapshot,
         } = config;
         if let Some(log) = &replay {
             validate_replay_metadata(&scene, log)?;
@@ -825,9 +825,9 @@ impl Simulation {
         core.borrow_mut().update_camera_follow();
 
         let mut scripts = ScriptRuntime::new(core.clone())?;
-        if let Some(sources) = script_sources {
-            if !script_paths.is_empty() {
-                scripts.load_virtual_files(&script_paths, sources)?;
+        if let Some(snapshot) = script_snapshot {
+            if !snapshot.entry_paths.is_empty() {
+                scripts.load_snapshot(snapshot)?;
             }
         } else {
             for sp in &script_paths {
@@ -930,16 +930,15 @@ impl Simulation {
         self.core.borrow().scene.clone()
     }
 
-    /// Return the exact in-memory script/import sources loaded in the active script generation.
-    pub fn loaded_script_sources(&self) -> BTreeMap<PathBuf, String> {
-        self.scripts.loaded_sources()
+    /// Return a disk-independent snapshot of the active script generation (entry paths, sources, imports).
+    pub fn script_snapshot(&self) -> ScriptSnapshot {
+        self.scripts.loaded_snapshot()
     }
 
-    /// Reload scripts strictly from an in-memory source snapshot without touching disk.
-    pub fn reload_script_sources(&mut self, sources: BTreeMap<PathBuf, String>) -> Result<()> {
-        if !self.script_paths.is_empty() {
-            self.scripts
-                .load_virtual_files(&self.script_paths, sources)?;
+    /// Reload scripts strictly from an in-memory [`ScriptSnapshot`] without touching disk.
+    pub fn reload_script_snapshot(&mut self, snapshot: ScriptSnapshot) -> Result<()> {
+        if !snapshot.entry_paths.is_empty() {
+            self.scripts.load_snapshot(snapshot)?;
         }
         Ok(())
     }

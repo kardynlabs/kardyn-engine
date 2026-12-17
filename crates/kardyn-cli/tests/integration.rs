@@ -819,3 +819,130 @@ export function onFixedUpdate(world: any): void {
     assert!(status.success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_mcp_rollback_preserves_symlinked_entry_and_imported_scripts() {
+    use std::io::BufRead;
+    use std::os::unix::fs::symlink;
+
+    let dir = std::env::temp_dir().join("kardyn_it_mcp_rollback_symlink");
+    let _ = std::fs::remove_dir_all(&dir);
+    let targets = dir.join("targets");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&targets).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let real_const = targets.join("real_const.ts");
+    let real_script = targets.join("real_script.ts");
+    std::fs::write(&real_const, "export const STEP = 1.0;\n").unwrap();
+    std::fs::write(
+        &real_script,
+        r#"
+import { STEP } from "./const_link";
+export function onFixedUpdate(world: any): void {
+  const m = world.getEntity("mover");
+  if (m !== null) world.setPosition("mover", m.position.x + STEP, 0, 0);
+}
+"#,
+    )
+    .unwrap();
+    // Place symlinked helper next to target AND symlinked entry script inside proj.
+    symlink(&real_const, targets.join("const_link.ts")).unwrap();
+    let script_link = proj.join("script.ts");
+    symlink(&real_script, &script_link).unwrap();
+
+    std::fs::write(
+        proj.join("scene.toml"),
+        r#"
+[scene]
+name = "symlink-rollback"
+mode = "2d"
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "mover"
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(kardyn_bin())
+        .current_dir(&proj)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn kardyn mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+
+    let mut rpc = |req: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // 1. Step 2 ticks under v1 -> tick = 2, x = 2.0.
+    let r1 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"step","arguments":{"scene":"scene.toml","ticks":2}}}),
+    );
+    assert!(r1["result"].get("isError").is_none());
+
+    // 2. Edit target script to v2 (+10/tick, assert tick < 4) and reload via intact symlink.
+    std::fs::write(&real_const, "export const STEP = 10.0;\n").unwrap();
+    std::fs::write(
+        &real_script,
+        r#"
+import { STEP } from "./const_link";
+export function onFixedUpdate(world: any): void {
+  const m = world.getEntity("mover");
+  if (m !== null) world.setPosition("mover", m.position.x + STEP, 0, 0);
+  world.assert(world.tick < 4, "fail at tick 4");
+}
+"#,
+    )
+    .unwrap();
+    let r2 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mutate","arguments":{"scene":"scene.toml","op":"reload_scripts"}}}),
+    );
+    assert!(r2["result"].get("isError").is_none());
+
+    // 3. Failing 4-tick step with intact symlink must roll back to tick = 2, x = 2.0.
+    let r3 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"step","arguments":{"scene":"scene.toml","ticks":4}}}),
+    );
+    assert_eq!(r3["result"]["isError"], true);
+    let r4 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inspect","arguments":{"scene":"scene.toml"}}}),
+    );
+    let snap4: serde_json::Value =
+        serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap4["tick"], 2);
+    assert!((snap4["entities"][0]["position"][0].as_f64().unwrap() - 2.0).abs() < 1e-4);
+
+    // 4. Even after unlinking symlink and target, another failing step STILL rolls back cleanly.
+    std::fs::remove_file(&script_link).unwrap();
+    std::fs::remove_file(&real_script).unwrap();
+    let r5 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"step","arguments":{"scene":"scene.toml","ticks":4}}}),
+    );
+    assert_eq!(r5["result"]["isError"], true);
+    let r6 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inspect","arguments":{"scene":"scene.toml"}}}),
+    );
+    let snap6: serde_json::Value =
+        serde_json::from_str(r6["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap6["tick"], 2);
+    assert!((snap6["entities"][0]["position"][0].as_f64().unwrap() - 2.0).abs() < 1e-4);
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
