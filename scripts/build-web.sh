@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "Building kardyn-wasm for wasm32-unknown-unknown (release)..."
-cargo build --target wasm32-unknown-unknown --release -p kardyn-wasm
+cargo build --locked --target wasm32-unknown-unknown --release -p kardyn-wasm
 
 WASM_SRC="$ROOT_DIR/target/wasm32-unknown-unknown/release/kardyn_wasm.wasm"
 WASM_DST="$ROOT_DIR/web/kardyn_wasm.wasm"

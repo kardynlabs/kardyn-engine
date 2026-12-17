@@ -3,7 +3,8 @@
 //! [`LiveAudioMixer`] is platform-independent (including `wasm32-unknown-unknown`) and renders
 //! PCM sample blocks from pre-loaded WAV assets or declared synthesized clips.
 //! [`LiveAudioSink`] streams blocks on a dedicated thread to PipeWire/PulseAudio or ALSA on Linux,
-//! degrading cleanly to a silent no-op sink on headless/CI hosts without an audio server.
+//! CoreAudio on macOS, or WASAPI on Windows, degrading cleanly to a silent no-op sink on
+//! headless/CI hosts without an audio output device.
 
 use kardyn_core::{AudioClipDesc, AudioError, AudioEvent, decode_wav_file, stereo_pan_gains};
 use std::collections::HashMap;
@@ -29,6 +30,8 @@ pub enum LiveAudioError {
 pub enum AudioBackendKind {
     PulseSimple,
     Alsa,
+    CoreAudio,
+    Wasapi,
     Null,
 }
 
@@ -293,9 +296,14 @@ pub struct LiveAudioSink {
 
 impl LiveAudioSink {
     /// Start a live audio sink for the given clips.
-    /// If `muted` is true or no OS audio daemon is available, starts cleanly in silent `Null` mode.
+    /// If `muted` is true or no OS audio device is available, starts cleanly in silent `Null` mode.
     pub fn start(clips: &[AudioClipDesc], asset_root: Option<&Path>, muted: bool) -> Self {
-        let mut mixer = LiveAudioMixer::new(DEFAULT_LIVE_SAMPLE_RATE);
+        let sample_rate = if muted {
+            DEFAULT_LIVE_SAMPLE_RATE
+        } else {
+            preferred_platform_sample_rate()
+        };
+        let mut mixer = LiveAudioMixer::new(sample_rate);
         if let Err(err) = mixer.load_clips(clips, asset_root) {
             eprintln!("[audio] warning loading clips: {err}");
         }
@@ -352,9 +360,65 @@ impl LiveAudioSink {
 
 impl Drop for LiveAudioSink {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
         if let Some(handle) = self.worker.take() {
+            handle.thread().unpark();
             let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn preferred_platform_sample_rate() -> u32 {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|dev| dev.default_output_config().ok())
+        .map(|cfg| cfg.sample_rate().max(8_000))
+        .unwrap_or(DEFAULT_LIVE_SAMPLE_RATE)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn preferred_platform_sample_rate() -> u32 {
+    DEFAULT_LIVE_SAMPLE_RATE
+}
+
+/// Mix stereo `f32` frames from `mixer` into an arbitrary interleaved channel buffer (`1`, `2`, or Nch).
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn write_interleaved_from_mixer<T: Copy>(
+    mixer: &Arc<Mutex<LiveAudioMixer>>,
+    stereo_scratch: &mut Vec<f32>,
+    out: &mut [T],
+    channels: usize,
+    zero: T,
+    convert: impl Fn(f32) -> T,
+) {
+    if channels == 0 || out.is_empty() {
+        return;
+    }
+    let frames = out.len() / channels;
+    let needed = frames * 2;
+    if stereo_scratch.len() != needed {
+        stereo_scratch.resize(needed, 0.0);
+    }
+    if let Ok(mut m) = mixer.lock() {
+        m.render_stereo_f32(stereo_scratch);
+    } else {
+        stereo_scratch.fill(0.0);
+    }
+    if channels == 1 {
+        for (f, dst) in out.iter_mut().take(frames).enumerate() {
+            let sum = (stereo_scratch[f * 2] + stereo_scratch[f * 2 + 1]) * 0.707_106_77;
+            let mono = if sum.abs() > 0.95 { sum.tanh() } else { sum };
+            *dst = convert(mono.clamp(-1.0, 1.0));
+        }
+    } else {
+        for (f, frame) in out.chunks_exact_mut(channels).enumerate() {
+            frame[0] = convert(stereo_scratch[f * 2].clamp(-1.0, 1.0));
+            frame[1] = convert(stereo_scratch[f * 2 + 1].clamp(-1.0, 1.0));
+            for extra in &mut frame[2..] {
+                *extra = zero;
+            }
         }
     }
 }
@@ -417,7 +481,104 @@ fn spawn_platform_backend(
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn spawn_platform_backend(
+    mixer: Arc<Mutex<LiveAudioMixer>>,
+    stop_flag: Arc<AtomicBool>,
+) -> (AudioBackendKind, Option<JoinHandle<()>>) {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+    use std::sync::mpsc;
+
+    fn build_typed_stream<T>(
+        device: &cpal::Device,
+        config: cpal::StreamConfig,
+        mixer: Arc<Mutex<LiveAudioMixer>>,
+    ) -> Result<cpal::Stream, cpal::Error>
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let channels = config.channels as usize;
+        let mut scratch = Vec::<f32>::new();
+        let err_fn = |err: cpal::Error| {
+            eprintln!("[audio] stream error: {err}");
+        };
+        device.build_output_stream(
+            config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                write_interleaved_from_mixer(
+                    &mixer,
+                    &mut scratch,
+                    data,
+                    channels,
+                    T::EQUILIBRIUM,
+                    T::from_sample,
+                );
+            },
+            err_fn,
+            None,
+        )
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name("kardyn-audio".to_string())
+        .spawn(move || {
+            let host = cpal::default_host();
+            let Some(device) = host.default_output_device() else {
+                let _ = tx.send(AudioBackendKind::Null);
+                return;
+            };
+            let Ok(supported) = device.default_output_config() else {
+                let _ = tx.send(AudioBackendKind::Null);
+                return;
+            };
+            let format = supported.sample_format();
+            let config = supported.config();
+            let stream_result = match format {
+                SampleFormat::F32 => build_typed_stream::<f32>(&device, config, mixer),
+                SampleFormat::I16 => build_typed_stream::<i16>(&device, config, mixer),
+                SampleFormat::U16 => build_typed_stream::<u16>(&device, config, mixer),
+                SampleFormat::I32 => build_typed_stream::<i32>(&device, config, mixer),
+                SampleFormat::F64 => build_typed_stream::<f64>(&device, config, mixer),
+                _ => {
+                    let _ = tx.send(AudioBackendKind::Null);
+                    return;
+                }
+            };
+            let Ok(stream) = stream_result else {
+                let _ = tx.send(AudioBackendKind::Null);
+                return;
+            };
+            if stream.play().is_err() {
+                let _ = tx.send(AudioBackendKind::Null);
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            let kind = AudioBackendKind::CoreAudio;
+            #[cfg(target_os = "windows")]
+            let kind = AudioBackendKind::Wasapi;
+            let _ = tx.send(kind);
+
+            while !stop_flag.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            drop(stream);
+        });
+
+    match handle {
+        Ok(join) => match rx.recv() {
+            Ok(AudioBackendKind::Null) | Err(_) => {
+                let _ = join.join();
+                (AudioBackendKind::Null, None)
+            }
+            Ok(kind) => (kind, Some(join)),
+        },
+        Err(_) => (AudioBackendKind::Null, None),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn spawn_platform_backend(
     _mixer: Arc<Mutex<LiveAudioMixer>>,
     _stop_flag: Arc<AtomicBool>,
@@ -781,5 +942,47 @@ mod tests {
         drop(live_sink);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interleaved_channel_adapter_handles_mono_stereo_and_surround() {
+        let clips = vec![AudioClipDesc {
+            name: "beep".into(),
+            path: None,
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.7,
+        }];
+        let mut mixer = LiveAudioMixer::new(48_000);
+        mixer.load_clips(&clips, None).unwrap();
+        let mut right_only = AudioEvent::one_shot(0, "beep".into(), 1.0, 1.0);
+        right_only.pan = 1.0;
+        mixer.trigger(&right_only);
+
+        let mixer = Arc::new(Mutex::new(mixer));
+        let mut scratch = Vec::new();
+
+        // 4-channel surround: ch0 (L) silent, ch1 (R) active, ch2/ch3 zero-filled.
+        let mut quad = [99.0f32; 4 * 512];
+        write_interleaved_from_mixer(&mixer, &mut scratch, &mut quad, 4, 0.0, |s| s);
+        let (quad_frames, _) = quad.as_chunks::<4>();
+        let ch0_peak = quad_frames
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0f32, f32::max);
+        let ch1_peak = quad_frames
+            .iter()
+            .map(|f| f[1].abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            ch0_peak < 1e-4 && ch1_peak > 0.1,
+            "expected hard-right quad: ch0={ch0_peak} ch1={ch1_peak}"
+        );
+        assert!(quad_frames.iter().all(|f| f[2] == 0.0 && f[3] == 0.0));
+
+        // Mono downmix preserves right-panned energy.
+        let mut mono = [0.0f32; 512];
+        write_interleaved_from_mixer(&mixer, &mut scratch, &mut mono, 1, 0.0, |s| s);
+        assert!(mono.iter().any(|&s| s.abs() > 0.05));
     }
 }

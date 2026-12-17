@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and archive a self-contained Kardyn CLI release tarball + SHA-256 checksum.
+# Build and archive a self-contained Kardyn CLI release archive (.tar.gz on Unix, .zip on Windows) + SHA-256 checksum.
 # Usage: ./scripts/package-release.sh [out_dir] [target_triple]
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="${1:-${ROOT_DIR}/dist}"
+OUT_DIR_RAW="${1:-${ROOT_DIR}/dist}"
+mkdir -p "${OUT_DIR_RAW}"
+OUT_DIR="$(cd "${OUT_DIR_RAW}" && pwd)"
 TARGET="${2:-}"
 
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${ROOT_DIR}/Cargo.toml" | head -n 1)"
@@ -25,8 +27,10 @@ else
 fi
 
 BIN_NAME="kardyn"
+IS_WINDOWS=0
 if [[ "${TRIPLE}" == *"windows"* ]]; then
   BIN_NAME="kardyn.exe"
+  IS_WINDOWS=1
 fi
 
 # Embed only the public ingestion token when configured by the distributor.
@@ -53,6 +57,7 @@ mkdir -p "${PKG_DIR}/sdk" "${OUT_DIR}"
 cp "${BIN_PATH}" "${PKG_DIR}/${BIN_NAME}"
 if [[ -n "${KARDYN_SIGNING_KEY_FILE:-}" ]]; then
   "${ROOT_DIR}/scripts/sign-engine.sh" "${PKG_DIR}/${BIN_NAME}" "$KARDYN_SIGNING_KEY_FILE"
+  cp "${PKG_DIR}/${BIN_NAME}.sig" "${OUT_DIR}/${ARCHIVE_BASE}.sig"
 fi
 cp "${ROOT_DIR}/LICENSE" "${PKG_DIR}/"
 cp "${ROOT_DIR}"/{README,CLA,COMMERCIAL-USE,CONTRIBUTING}.md "${PKG_DIR}/"
@@ -61,8 +66,25 @@ cp "${ROOT_DIR}"/docs/{architecture,fingerprints-and-telemetry}.md "${PKG_DIR}/d
 cp "${ROOT_DIR}/sdk/kardyn.d.ts" "${PKG_DIR}/sdk/"
 cp -R "${ROOT_DIR}/examples" "${PKG_DIR}/examples"
 
-ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_BASE}.tar.gz"
-tar -C "${STAGE_DIR}" -czf "${ARCHIVE_PATH}" "${ARCHIVE_BASE}"
+if [[ "${IS_WINDOWS}" -eq 1 ]]; then
+  ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_BASE}.zip"
+  rm -f "${ARCHIVE_PATH}"
+  if command -v 7z >/dev/null 2>&1; then
+    (cd "${STAGE_DIR}" && 7z a -tzip -bso0 -bsp0 "$(command -v cygpath >/dev/null 2>&1 && cygpath -w "${ARCHIVE_PATH}" || printf '%s' "${ARCHIVE_PATH}")" "${ARCHIVE_BASE}")
+  elif command -v zip >/dev/null 2>&1; then
+    (cd "${STAGE_DIR}" && zip -qr "${ARCHIVE_PATH}" "${ARCHIVE_BASE}")
+  elif command -v powershell.exe >/dev/null 2>&1; then
+    WIN_SRC="$(command -v cygpath >/dev/null 2>&1 && cygpath -w "${PKG_DIR}" || printf '%s' "${PKG_DIR}")"
+    WIN_DST="$(command -v cygpath >/dev/null 2>&1 && cygpath -w "${ARCHIVE_PATH}" || printf '%s' "${ARCHIVE_PATH}")"
+    powershell.exe -NoProfile -Command "Compress-Archive -Path '${WIN_SRC}' -DestinationPath '${WIN_DST}' -Force"
+  else
+    echo "error: no zip archiver (7z, zip, powershell.exe) found on PATH" >&2
+    exit 1
+  fi
+else
+  ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_BASE}.tar.gz"
+  tar -C "${STAGE_DIR}" -czf "${ARCHIVE_PATH}" "${ARCHIVE_BASE}"
+fi
 
 CHECKSUM_PATH="${ARCHIVE_PATH}.sha256"
 if command -v sha256sum >/dev/null 2>&1; then

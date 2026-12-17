@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach assets to (defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-native:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            smoke_test: true
+            cmake_osx_arch: ""
+          - os: macos-14
+            target: aarch64-apple-darwin
+            smoke_test: true
+            cmake_osx_arch: ""
+          - os: macos-14
+            target: x86_64-apple-darwin
+            smoke_test: false
+            cmake_osx_arch: "x86_64"
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            smoke_test: true
+            cmake_osx_arch: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Prepare optional release signing key
+        id: signing
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.KARDYN_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${SIGNING_KEY}" ]]; then
+            key_path="${RUNNER_TEMP}/kardyn-release-signing.key"
+            umask 077
+            printf '%s\n' "${SIGNING_KEY}" > "${key_path}"
+            echo "key_file=${key_path}" >> "${GITHUB_OUTPUT}"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::KARDYN_RELEASE_SIGNING_KEY secret is not configured; building unsigned archive."
+          fi
+
+      - name: Build and package release archive
+        shell: bash
+        env:
+          KARDYN_SIGNING_KEY_FILE: ${{ steps.signing.outputs.key_file }}
+          CMAKE_OSX_ARCHITECTURES: ${{ matrix.cmake_osx_arch }}
+        run: |
+          set -euo pipefail
+          bash ./scripts/package-release.sh dist "${{ matrix.target }}"
+
+      - name: Remove temporary signing key
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/kardyn-release-signing.key"
+
+      - name: Smoke test packaged binary
+        if: matrix.smoke_test
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          if [[ "${{ matrix.target }}" == *"windows"* ]]; then
+            win_tmp="$(cygpath -w "$tmp")"
+            7z x -o"$win_tmp" -bso0 -bsp0 dist/*.zip
+            bin="$(find "$tmp" -maxdepth 2 -name 'kardyn.exe' | head -n 1)"
+          else
+            tar -xzf dist/*.tar.gz -C "$tmp"
+            bin="$(find "$tmp" -maxdepth 2 -name 'kardyn' | head -n 1)"
+          fi
+          "$bin" --version
+          "$bin" test --headless examples/sanctuary-3d/scene.toml
+
+      - name: Upload native release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-wasm:
+    name: Build wasm32 bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-wasm32
+
+      - name: Build and package wasm32 archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build-web.sh
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          ARCHIVE_BASE="kardyn-v${VERSION}-wasm32"
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${STAGE_DIR}"' EXIT
+          mkdir -p "${STAGE_DIR}/${ARCHIVE_BASE}" dist
+          cp -R web "${STAGE_DIR}/${ARCHIVE_BASE}/web"
+          cp LICENSE README.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
+          tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
+          (cd dist && sha256sum "${ARCHIVE_BASE}.tar.gz" > "${ARCHIVE_BASE}.tar.gz.sha256")
+          cat "dist/${ARCHIVE_BASE}.tar.gz.sha256"
+
+      - name: Upload wasm32 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-wasm32
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release assets
+    runs-on: ubuntu-latest
+    needs: [build-native, build-wasm]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Include release public key
+        run: cp keys/kardyn-release.pub release-assets/kardyn-release.pub
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            TAG="v${VERSION}"
+          fi
+          echo "Publishing assets to release ${TAG}:"
+          ls -lh release-assets/
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* --title "Kardyn ${TAG}" --generate-notes
+          fi
