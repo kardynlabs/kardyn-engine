@@ -25,6 +25,7 @@ fn cli_headless_test_all_examples_pass() {
         ("examples/animated-3d/scene.toml", None),
         ("examples/foundry-3d/scene.toml", None),
         ("examples/citadel-3d/scene.toml", None),
+        ("examples/sentinel-3d/scene.toml", None),
         (
             "examples/platformer-2d/scene.toml",
             Some("examples/platformer-2d/replay.json"),
@@ -1507,6 +1508,113 @@ fn cli_citadel_3d_transitions_packages_both_levels_and_exports_stereo_audio() {
         String::from_utf8_lossy(&standalone.stderr)
     );
     assert!(String::from_utf8_lossy(&standalone.stdout).contains("citadel-sanctum"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_sentinel_3d_spotlights_debug_gizmos_shake_save_slots_and_package() {
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join("kardyn_it_sentinel_m6");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Inspect mid-EMP burst (tick 108): verify spotlights, debug gizmos, dynamic scale/color/post-process.
+    let inspect_mid = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "inspect",
+            "examples/sentinel-3d/scene.toml",
+            "--ticks",
+            "108",
+        ])
+        .output()
+        .expect("inspect sentinel-3d tick 108");
+    assert!(
+        inspect_mid.status.success(),
+        "inspect sentinel-3d tick 108 failed: {}",
+        String::from_utf8_lossy(&inspect_mid.stderr)
+    );
+    let snap: serde_json::Value =
+        serde_json::from_slice(&inspect_mid.stdout).expect("parse sentinel-3d inspect json");
+    assert_eq!(snap["scene_name"], "sentinel-3d");
+    assert!(
+        snap["point_lights"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l.get("direction").is_some_and(|d| d.is_array())
+                && l.get("cone_deg").is_some_and(|c| c.is_number()))
+            .count()
+            >= 2,
+        "expected two active cone spotlights"
+    );
+    assert!(
+        snap["debug_lines"].as_array().unwrap().len() >= 20,
+        "expected world-space debug gizmo lines (cones + box + EMP sphere)"
+    );
+    assert!(
+        snap["post_process"]["bloom_intensity"].as_f64().unwrap() > 0.85,
+        "expected runtime EMP bloom boost"
+    );
+    let emp_ring = snap["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "emp_ring")
+        .expect("emp_ring entity");
+    assert!(
+        emp_ring["scale"][0].as_f64().unwrap() > 0.5,
+        "expected emp_ring scale expansion via setScale"
+    );
+    assert_eq!(snap["state"]["checkpoint"], "\"emp_triggered\"");
+
+    // 2. Inspect after save-slot verification (tick 200).
+    let inspect_late = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "inspect",
+            "examples/sentinel-3d/scene.toml",
+            "--ticks",
+            "200",
+        ])
+        .output()
+        .expect("inspect sentinel-3d tick 200");
+    assert!(inspect_late.status.success());
+    let snap_late: serde_json::Value =
+        serde_json::from_slice(&inspect_late.stdout).expect("parse sentinel-3d late json");
+    assert_eq!(snap_late["state"]["slot_verified"], "true");
+
+    // 3. Package sentinel-3d standalone and verify deterministic execution.
+    let bundle_dir = dir.join("sentinel_bundle");
+    let pkg = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "package",
+            "examples/sentinel-3d/scene.toml",
+            "--verify",
+            "--out",
+            bundle_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("package sentinel-3d");
+    assert!(
+        pkg.status.success(),
+        "package sentinel-3d failed: {}",
+        String::from_utf8_lossy(&pkg.stderr)
+    );
+    for rel in [
+        "scene.toml",
+        "script.ts",
+        "assets/sentinel_turret.glb",
+        "assets/chime.wav",
+        "kardyn-bundle.json",
+    ] {
+        assert!(
+            bundle_dir.join(rel).is_file(),
+            "expected packaged sentinel-3d file {rel}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
