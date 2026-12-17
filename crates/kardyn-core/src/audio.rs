@@ -1,9 +1,9 @@
-//! Headless-safe deterministic audio clip definitions, WAV decoding, event log, and offline mixer.
+//! Headless-safe deterministic audio clip definitions, WAV/OGG decoding, bus volumes, event log, and offline mixer.
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::Path;
 use thiserror::Error;
 
@@ -17,6 +17,84 @@ pub enum AudioError {
     },
     #[error("unsupported or invalid WAV file {path}: {message}")]
     InvalidWav { path: String, message: String },
+    #[error("unsupported or invalid OGG Vorbis file {path}: {message}")]
+    InvalidOgg { path: String, message: String },
+}
+
+/// Logical mixer bus for runtime volume scaling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioBus {
+    Master,
+    Sfx,
+    Music,
+}
+
+impl AudioBus {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "master" => Some(Self::Master),
+            "sfx" | "effects" => Some(Self::Sfx),
+            "music" | "bgm" => Some(Self::Music),
+            _ => None,
+        }
+    }
+}
+
+/// Per-bus linear volume multipliers (`[0.0, 2.0]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AudioBusVolumes {
+    #[serde(default = "default_bus_volume")]
+    pub master: f32,
+    #[serde(default = "default_bus_volume")]
+    pub sfx: f32,
+    #[serde(default = "default_bus_volume")]
+    pub music: f32,
+}
+
+fn default_bus_volume() -> f32 {
+    1.0
+}
+
+impl Default for AudioBusVolumes {
+    fn default() -> Self {
+        Self {
+            master: 1.0,
+            sfx: 1.0,
+            music: 1.0,
+        }
+    }
+}
+
+impl AudioBusVolumes {
+    pub fn get(&self, bus: AudioBus) -> f32 {
+        match bus {
+            AudioBus::Master => self.master,
+            AudioBus::Sfx => self.sfx,
+            AudioBus::Music => self.music,
+        }
+    }
+
+    pub fn set(&mut self, bus: AudioBus, volume: f32) -> bool {
+        if !volume.is_finite() {
+            return false;
+        }
+        let clamped = volume.clamp(0.0, 2.0);
+        match bus {
+            AudioBus::Master => self.master = clamped,
+            AudioBus::Sfx => self.sfx = clamped,
+            AudioBus::Music => self.music = clamped,
+        }
+        true
+    }
+
+    pub fn effective_gain(&self, is_music: bool) -> f32 {
+        if is_music {
+            self.master * self.music
+        } else {
+            self.master * self.sfx
+        }
+    }
 }
 
 /// Audio clip declaration in a scene file (synthesized tone or PCM WAV asset).
@@ -65,6 +143,9 @@ pub struct AudioEvent {
     /// True when this event targets the dedicated music channel (`clip == ""` stops active music).
     #[serde(default)]
     pub is_music: bool,
+    /// Optional deterministic bus-volume update (`(bus, linear_volume)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_change: Option<(AudioBus, f32)>,
 }
 
 impl AudioEvent {
@@ -79,6 +160,27 @@ impl AudioEvent {
             position: None,
             looping: false,
             is_music: false,
+            bus_change: None,
+        }
+    }
+
+    /// Construct a deterministic bus-volume control event.
+    pub fn bus_volume(tick: u64, bus: AudioBus, volume: f32) -> Self {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        Self {
+            tick,
+            clip: String::new(),
+            volume: clamped,
+            pitch: 1.0,
+            pan: 0.0,
+            position: None,
+            looping: false,
+            is_music: false,
+            bus_change: Some((bus, clamped)),
         }
     }
 }
@@ -128,6 +230,58 @@ pub fn stereo_pan_gains(pan: f32) -> (f32, f32) {
 pub struct DecodedAudio {
     pub sample_rate: u32,
     pub samples: Vec<f32>,
+}
+
+/// Decode an audio file (PCM RIFF `.wav` or OGG Vorbis `.ogg`) into mono `f32` samples.
+pub fn decode_audio_file(path: impl AsRef<Path>) -> Result<DecodedAudio, AudioError> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path).map_err(|source| AudioError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    decode_audio_bytes(&bytes, &path.display().to_string())
+}
+
+/// Decode WAV or OGG Vorbis bytes into mono `f32` samples.
+pub fn decode_audio_bytes(bytes: &[u8], label: &str) -> Result<DecodedAudio, AudioError> {
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return decode_ogg_bytes(bytes, label);
+    }
+    decode_wav_bytes(bytes, label)
+}
+
+/// Decode an OGG Vorbis stream into mono `f32` samples.
+pub fn decode_ogg_bytes(bytes: &[u8], label: &str) -> Result<DecodedAudio, AudioError> {
+    let err = |msg: String| AudioError::InvalidOgg {
+        path: label.to_string(),
+        message: msg,
+    };
+    let mut reader = lewton::inside_ogg::OggStreamReader::new(Cursor::new(bytes))
+        .map_err(|e| err(e.to_string()))?;
+    let sample_rate = reader.ident_hdr.audio_sample_rate;
+    let channels = reader.ident_hdr.audio_channels as usize;
+    if sample_rate == 0 || channels == 0 {
+        return Err(err("invalid sample rate or channel count".to_string()));
+    }
+    let mut mono = Vec::new();
+    while let Some(packet) = reader
+        .read_dec_packet_itl()
+        .map_err(|e| err(e.to_string()))?
+    {
+        if channels == 1 {
+            mono.extend(packet.into_iter().map(|s| s as f32 / i16::MAX as f32));
+        } else {
+            let inv = 1.0 / (channels as f32 * i16::MAX as f32);
+            for frame in packet.chunks_exact(channels) {
+                let sum: f32 = frame.iter().map(|&s| s as f32).sum();
+                mono.push(sum * inv);
+            }
+        }
+    }
+    Ok(DecodedAudio {
+        sample_rate,
+        samples: mono,
+    })
 }
 
 /// Decode an uncompressed PCM RIFF WAV file (8-bit unsigned or 16-bit signed, mono or stereo) into mono `f32` samples.
@@ -260,7 +414,7 @@ pub fn mix_events_pcm(
                 Some(root) if !Path::new(rel).is_absolute() => root.join(rel),
                 _ => Path::new(rel).to_path_buf(),
             };
-            let audio = decode_wav_file(&full)?;
+            let audio = decode_audio_file(&full)?;
             decoded_assets.insert(clip.name.as_str(), audio);
         }
     }
@@ -352,7 +506,7 @@ pub fn mix_events_stereo_pcm(
                 Some(root) if !Path::new(rel).is_absolute() => root.join(rel),
                 _ => Path::new(rel).to_path_buf(),
             };
-            let audio = decode_wav_file(&full)?;
+            let audio = decode_audio_file(&full)?;
             decoded_assets.insert(clip.name.as_str(), audio);
         }
     }
@@ -380,8 +534,33 @@ pub fn mix_events_stereo_pcm(
     let mut mix_l = vec![0.0f32; total_frames];
     let mut mix_r = vec![0.0f32; total_frames];
 
+    // Track bus volume timeline so master/sfx/music changes apply deterministically.
+    let mut bus_timeline: Vec<(usize, AudioBus, f32)> = events
+        .iter()
+        .filter_map(|e| {
+            let (bus, vol) = e.bus_change?;
+            let frame = ((e.tick as f64 * fixed_dt as f64) * sample_rate as f64) as usize;
+            Some((frame, bus, vol))
+        })
+        .collect();
+    bus_timeline.sort_by_key(|(frame, _, _)| *frame);
+
+    let bus_volumes_at = |frame_idx: usize| -> AudioBusVolumes {
+        let mut vols = AudioBusVolumes::default();
+        for &(f, bus, v) in &bus_timeline {
+            if f > frame_idx {
+                break;
+            }
+            vols.set(bus, v);
+        }
+        vols
+    };
+
     // Collect music channel timeline so each track plays until replaced/stopped or sim end.
-    let music_events: Vec<&AudioEvent> = events.iter().filter(|e| e.is_music).collect();
+    let music_events: Vec<&AudioEvent> = events
+        .iter()
+        .filter(|e| e.is_music && e.bus_change.is_none())
+        .collect();
 
     let mix_one = |mix_l: &mut [f32],
                    mix_r: &mut [f32],
@@ -391,12 +570,24 @@ pub fn mix_events_stereo_pcm(
                    end_idx: usize,
                    looping: bool| {
         let pitch = ev.pitch.clamp(0.25, 4.0) as f64;
-        let amp = (clip.gain * ev.volume.clamp(0.0, 2.0)).clamp(0.0, 1.0);
+        let base_amp = (clip.gain * ev.volume.clamp(0.0, 2.0)).clamp(0.0, 2.0);
         let (gl, gr) = stereo_pan_gains(ev.pan);
         let max_idx = end_idx.min(mix_l.len());
-        if start_idx >= max_idx || amp <= 0.0 {
+        if start_idx >= max_idx || base_amp <= 0.0 {
             return;
         }
+        let mut current_bus = bus_volumes_at(start_idx);
+        let mut next_bus_cursor = bus_timeline.partition_point(|&(f, _, _)| f <= start_idx);
+        let mut advance_bus = |frame_idx: usize| -> f32 {
+            while next_bus_cursor < bus_timeline.len()
+                && bus_timeline[next_bus_cursor].0 <= frame_idx
+            {
+                let (_, b, v) = bus_timeline[next_bus_cursor];
+                current_bus.set(b, v);
+                next_bus_cursor += 1;
+            }
+            current_bus.effective_gain(ev.is_music)
+        };
         if let Some(wav) = decoded_assets.get(clip.name.as_str()) {
             if wav.samples.is_empty() {
                 return;
@@ -411,6 +602,8 @@ pub fn mix_events_stereo_pcm(
             };
             for i in 0..render_len {
                 let idx = start_idx + i;
+                let bus_gain = advance_bus(idx);
+                let amp = (base_amp * bus_gain).clamp(0.0, 1.0);
                 let mut src_pos = i as f64 * ratio;
                 if looping {
                     src_pos %= src_len;
@@ -438,6 +631,8 @@ pub fn mix_events_stereo_pcm(
             };
             for i in 0..render_len {
                 let idx = start_idx + i;
+                let bus_gain = advance_bus(idx);
+                let amp = (base_amp * bus_gain).clamp(0.0, 1.0);
                 let phase_i = if looping { i % one_len.max(1) } else { i };
                 let t = phase_i as f64 / sample_rate as f64;
                 let env = if looping {
@@ -452,7 +647,10 @@ pub fn mix_events_stereo_pcm(
         }
     };
 
-    for ev in events.iter().filter(|e| !e.is_music) {
+    for ev in events
+        .iter()
+        .filter(|e| !e.is_music && e.bus_change.is_none())
+    {
         let Some(clip) = clip_map.get(ev.clip.as_str()) else {
             continue;
         };
@@ -682,6 +880,39 @@ mod tests {
         assert!(
             left_peak < 10,
             "left channel should be silent on pan=1.0, got {left_peak}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_ogg_and_applies_audio_bus_volumes() {
+        // Malformed OGG header must return typed InvalidOgg error without panicking.
+        let bad_ogg = b"OggS\x00\x02not-a-valid-vorbis-stream";
+        assert!(matches!(
+            decode_audio_bytes(bad_ogg, "bad.ogg"),
+            Err(AudioError::InvalidOgg { .. })
+        ));
+
+        let clips = vec![AudioClipDesc {
+            name: "tone".into(),
+            path: None,
+            frequency_hz: 440.0,
+            duration_secs: 0.25,
+            gain: 0.8,
+        }];
+        let full_events = vec![AudioEvent::one_shot(0, "tone".into(), 1.0, 1.0)];
+        let muted_events = vec![
+            AudioEvent::bus_volume(0, AudioBus::Sfx, 0.25),
+            AudioEvent::one_shot(0, "tone".into(), 1.0, 1.0),
+        ];
+        let full =
+            mix_events_stereo_pcm(22_050, 1.0 / 60.0, 15, &clips, &full_events, None).unwrap();
+        let quiet =
+            mix_events_stereo_pcm(22_050, 1.0 / 60.0, 15, &clips, &muted_events, None).unwrap();
+        let full_peak = full.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+        let quiet_peak = quiet.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            full_peak > 10_000 && quiet_peak > 1_000 && quiet_peak * 3 < full_peak,
+            "expected sfx bus 0.25 to attenuate peak: full={full_peak} quiet={quiet_peak}"
         );
     }
 }

@@ -1,13 +1,158 @@
-//! Embedded 8x8 pixel bitmap font (ASCII 32..=126) and screen-space HUD / sky quad builders.
+//! Anti-aliased TrueType font atlas (`fontdue`) and screen-space HUD geometry builders.
 
 use bytemuck::{Pod, Zeroable};
-use kardyn_core::HudItem;
+use fontdue::{Font, FontSettings};
+use kardyn_core::{HudItem, TextAlign};
+use std::collections::HashMap;
+
+const EMBEDDED_FONT_BYTES: &[u8] = include_bytes!("../assets/LiberationSans-Regular.ttf");
+const ATLAS_SIZE: u32 = 512;
+const ATLAS_RASTER_PX: f32 = 40.0;
+const SOLID_UV: [f32; 2] = [1.5 / ATLAS_SIZE as f32, 1.5 / ATLAS_SIZE as f32];
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct HudVertex {
     pub pos_ndc: [f32; 2],
     pub color: [f32; 4],
+    pub uv: [f32; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AtlasGlyph {
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    width: f32,
+    height: f32,
+    xmin: f32,
+    ymin: f32,
+    advance_width: f32,
+}
+
+/// Pre-rasterized `R8Unorm` TrueType glyph atlas for crisp anti-aliased HUD text and solid UI shapes.
+pub struct FontAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    ascent: f32,
+    line_height: f32,
+    glyphs: HashMap<char, AtlasGlyph>,
+}
+
+impl FontAtlas {
+    /// Build the default embedded Liberation Sans TrueType atlas (ASCII 32..=126).
+    pub fn embedded_default() -> Self {
+        Self::from_ttf_bytes(EMBEDDED_FONT_BYTES).expect("embedded LiberationSans TTF is valid")
+    }
+
+    /// Rasterize ASCII printable characters from TTF/OTF font bytes into a single `R8Unorm` atlas.
+    pub fn from_ttf_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let font = Font::from_bytes(bytes, FontSettings::default())
+            .map_err(|e| format!("failed to parse TTF/OTF font: {e}"))?;
+        let line_metrics = font.horizontal_line_metrics(ATLAS_RASTER_PX);
+        let ascent = line_metrics
+            .map(|m| m.ascent)
+            .unwrap_or(ATLAS_RASTER_PX * 0.8);
+        let line_height = line_metrics
+            .map(|m| m.new_line_size)
+            .unwrap_or(ATLAS_RASTER_PX * 1.2);
+
+        let size = ATLAS_SIZE as usize;
+        let mut pixels = vec![0u8; size * size];
+        // Reserve top-left 4x4 texel block as solid white (255) for untextured HUD rects, panels, and bars.
+        for y in 0..4 {
+            for x in 0..4 {
+                pixels[y * size + x] = 255;
+            }
+        }
+
+        let pad = 2usize;
+        let mut pen_x = 6usize;
+        let mut pen_y = 2usize;
+        let mut row_h = 4usize;
+        let mut glyphs = HashMap::with_capacity(96);
+
+        for code in 32u8..=126u8 {
+            let ch = code as char;
+            let (metrics, bitmap) = font.rasterize(ch, ATLAS_RASTER_PX);
+            let gw = metrics.width;
+            let gh = metrics.height;
+
+            if gw == 0 || gh == 0 {
+                glyphs.insert(
+                    ch,
+                    AtlasGlyph {
+                        u0: 0.0,
+                        v0: 0.0,
+                        u1: 0.0,
+                        v1: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                        xmin: metrics.xmin as f32,
+                        ymin: metrics.ymin as f32,
+                        advance_width: metrics.advance_width,
+                    },
+                );
+                continue;
+            }
+
+            if pen_x + gw + pad >= size {
+                pen_x = pad;
+                pen_y += row_h + pad;
+                row_h = 0;
+            }
+            if pen_y + gh + pad >= size {
+                break;
+            }
+
+            for row in 0..gh {
+                let dst = (pen_y + row) * size + pen_x;
+                let src = row * gw;
+                pixels[dst..dst + gw].copy_from_slice(&bitmap[src..src + gw]);
+            }
+
+            let inv = 1.0 / ATLAS_SIZE as f32;
+            glyphs.insert(
+                ch,
+                AtlasGlyph {
+                    u0: pen_x as f32 * inv,
+                    v0: pen_y as f32 * inv,
+                    u1: (pen_x + gw) as f32 * inv,
+                    v1: (pen_y + gh) as f32 * inv,
+                    width: gw as f32,
+                    height: gh as f32,
+                    xmin: metrics.xmin as f32,
+                    ymin: metrics.ymin as f32,
+                    advance_width: metrics.advance_width,
+                },
+            );
+
+            pen_x += gw + pad;
+            row_h = row_h.max(gh);
+        }
+
+        Ok(Self {
+            width: ATLAS_SIZE,
+            height: ATLAS_SIZE,
+            pixels,
+            ascent,
+            line_height,
+            glyphs,
+        })
+    }
+
+    /// Measure a single line's advance width in pixels at the given scale factor relative to `ATLAS_RASTER_PX`.
+    fn measure_line_px(&self, line: &str, glyph_scale: f32) -> f32 {
+        let mut width = 0.0f32;
+        for ch in line.chars() {
+            if let Some(g) = self.glyphs.get(&ch).or_else(|| self.glyphs.get(&'?')) {
+                width += g.advance_width * glyph_scale;
+            }
+        }
+        width
+    }
 }
 
 /// Build a fullscreen NDC quad interpolating smoothly from `horizon` (bottom) to `top` (zenith).
@@ -18,42 +163,49 @@ pub fn build_sky_quad(top: [f32; 3], horizon: [f32; 3]) -> ([HudVertex; 4], [u32
         HudVertex {
             pos_ndc: [-1.0, -1.0],
             color: hor_c,
+            uv: SOLID_UV,
         },
         HudVertex {
             pos_ndc: [1.0, -1.0],
             color: hor_c,
+            uv: SOLID_UV,
         },
         HudVertex {
             pos_ndc: [1.0, 1.0],
             color: top_c,
+            uv: SOLID_UV,
         },
         HudVertex {
             pos_ndc: [-1.0, 1.0],
             color: top_c,
+            uv: SOLID_UV,
         },
     ];
     (verts, [0, 1, 2, 0, 2, 3])
 }
 
 /// Convert [`HudItem`] overlay commands (normalized `[0..1, 0..1]` top-left coordinates)
-/// into screen-space NDC triangle geometry snapped to viewport pixel units.
+/// into screen-space NDC triangle geometry backed by [`FontAtlas`].
 pub fn build_hud_geometry(
     items: &[HudItem],
     width: u32,
     height: u32,
+    atlas: &FontAtlas,
 ) -> (Vec<HudVertex>, Vec<u32>) {
     let mut verts = Vec::new();
     let mut indices = Vec::new();
     let w_f = width.max(1) as f32;
     let h_f = height.max(1) as f32;
 
-    let push_px_rect = |verts: &mut Vec<HudVertex>,
-                        indices: &mut Vec<u32>,
-                        px: f32,
-                        py: f32,
-                        pw: f32,
-                        ph: f32,
-                        color: [f32; 4]| {
+    let push_quad = |verts: &mut Vec<HudVertex>,
+                     indices: &mut Vec<u32>,
+                     px: f32,
+                     py: f32,
+                     pw: f32,
+                     ph: f32,
+                     color: [f32; 4],
+                     uv0: [f32; 2],
+                     uv1: [f32; 2]| {
         if pw <= 0.0 || ph <= 0.0 || color[3] <= 0.0 {
             return;
         }
@@ -66,27 +218,41 @@ pub fn build_hud_geometry(
             HudVertex {
                 pos_ndc: [x0, y1],
                 color,
+                uv: [uv0[0], uv1[1]],
             },
             HudVertex {
                 pos_ndc: [x1, y1],
                 color,
+                uv: [uv1[0], uv1[1]],
             },
             HudVertex {
                 pos_ndc: [x1, y0],
                 color,
+                uv: [uv1[0], uv0[1]],
             },
             HudVertex {
                 pos_ndc: [x0, y0],
                 color,
+                uv: [uv0[0], uv0[1]],
             },
         ]);
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     };
 
+    let push_solid_rect = |verts: &mut Vec<HudVertex>,
+                           indices: &mut Vec<u32>,
+                           px: f32,
+                           py: f32,
+                           pw: f32,
+                           ph: f32,
+                           color: [f32; 4]| {
+        push_quad(verts, indices, px, py, pw, ph, color, SOLID_UV, SOLID_UV);
+    };
+
     for item in items {
         match item {
             HudItem::Rect { x, y, w, h, color } => {
-                push_px_rect(
+                push_solid_rect(
                     &mut verts,
                     &mut indices,
                     x * w_f,
@@ -95,6 +261,53 @@ pub fn build_hud_geometry(
                     h * h_f,
                     *color,
                 );
+            }
+            HudItem::Panel {
+                x,
+                y,
+                w,
+                h,
+                fill_color,
+                border_color,
+                border_px,
+            } => {
+                let px = (x * w_f).round();
+                let py = (y * h_f).round();
+                let pw = (w * w_f).round();
+                let ph = (h * h_f).round();
+                push_solid_rect(&mut verts, &mut indices, px, py, pw, ph, *fill_color);
+                let b = border_px.clamp(0.0, 24.0).round();
+                if b > 0.0 && border_color[3] > 0.0 {
+                    // Top, bottom, left, right border strips.
+                    push_solid_rect(&mut verts, &mut indices, px, py, pw, b, *border_color);
+                    push_solid_rect(
+                        &mut verts,
+                        &mut indices,
+                        px,
+                        py + ph - b,
+                        pw,
+                        b,
+                        *border_color,
+                    );
+                    push_solid_rect(
+                        &mut verts,
+                        &mut indices,
+                        px,
+                        py + b,
+                        b,
+                        (ph - 2.0 * b).max(0.0),
+                        *border_color,
+                    );
+                    push_solid_rect(
+                        &mut verts,
+                        &mut indices,
+                        px + pw - b,
+                        py + b,
+                        b,
+                        (ph - 2.0 * b).max(0.0),
+                        *border_color,
+                    );
+                }
             }
             HudItem::Bar {
                 x,
@@ -109,12 +322,12 @@ pub fn build_hud_geometry(
                 let py = y * h_f;
                 let pw = w * w_f;
                 let ph = h * h_f;
-                push_px_rect(&mut verts, &mut indices, px, py, pw, ph, *bg_color);
+                push_solid_rect(&mut verts, &mut indices, px, py, pw, ph, *bg_color);
                 let fill_w = pw * value.clamp(0.0, 1.0);
                 let pad = (ph * 0.14).clamp(1.0, 3.0);
                 let inner_w = (fill_w - pad * 2.0).max(0.0);
                 let inner_h = (ph - pad * 2.0).max(1.0);
-                push_px_rect(
+                push_solid_rect(
                     &mut verts,
                     &mut indices,
                     px + pad,
@@ -130,38 +343,48 @@ pub fn build_hud_geometry(
                 text,
                 scale,
                 color,
+                align,
             } => {
-                let pixel = scale.clamp(0.5, 12.0) * (h_f / 300.0).max(1.0);
-                let mut cursor_x = (x * w_f).round();
-                let mut cursor_y = (y * h_f).round();
-                let start_x = cursor_x;
+                let target_px = scale.clamp(0.5, 12.0) * (h_f / 300.0).max(1.0) * 10.5;
+                let glyph_scale = target_px / ATLAS_RASTER_PX;
+                let base_x = (x * w_f).round();
+                let mut line_top = (y * h_f).round();
+                let step_y = (atlas.line_height * glyph_scale).max(target_px * 1.15);
 
-                for ch in text.chars() {
-                    if ch == '\n' {
-                        cursor_x = start_x;
-                        cursor_y += pixel * 10.0;
-                        continue;
-                    }
-                    let glyph = glyph_8x8(ch);
-                    for (row, &bits) in glyph.iter().enumerate() {
-                        if bits == 0 {
+                for line in text.split('\n') {
+                    let line_w = atlas.measure_line_px(line, glyph_scale);
+                    let mut cursor_x = match align {
+                        TextAlign::Left => base_x,
+                        TextAlign::Center => (base_x - line_w * 0.5).round(),
+                        TextAlign::Right => (base_x - line_w).round(),
+                    };
+                    let baseline_y = line_top + atlas.ascent * glyph_scale;
+
+                    for ch in line.chars() {
+                        let Some(g) = atlas.glyphs.get(&ch).or_else(|| atlas.glyphs.get(&'?'))
+                        else {
                             continue;
+                        };
+                        if g.width > 0.0 && g.height > 0.0 {
+                            let gx = cursor_x + g.xmin * glyph_scale;
+                            let gy = baseline_y - (g.height + g.ymin) * glyph_scale;
+                            let gw = g.width * glyph_scale;
+                            let gh = g.height * glyph_scale;
+                            push_quad(
+                                &mut verts,
+                                &mut indices,
+                                gx,
+                                gy,
+                                gw,
+                                gh,
+                                *color,
+                                [g.u0, g.v0],
+                                [g.u1, g.v1],
+                            );
                         }
-                        for col in 0..8 {
-                            if (bits & (0x80 >> col)) != 0 {
-                                push_px_rect(
-                                    &mut verts,
-                                    &mut indices,
-                                    cursor_x + col as f32 * pixel,
-                                    cursor_y + row as f32 * pixel,
-                                    pixel,
-                                    pixel,
-                                    *color,
-                                );
-                            }
-                        }
+                        cursor_x += g.advance_width * glyph_scale;
                     }
-                    cursor_x += pixel * 8.0;
+                    line_top += step_y;
                 }
             }
         }
@@ -170,70 +393,63 @@ pub fn build_hud_geometry(
     (verts, indices)
 }
 
-/// Compact crisp 8x8 monochrome bitmap glyphs for uppercase/lowercase ASCII, digits, and punctuation.
-fn glyph_8x8(ch: char) -> [u8; 8] {
-    match ch.to_ascii_uppercase() {
-        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '!' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00],
-        '"' => [0x66, 0x66, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '#' => [0x6C, 0x6C, 0xFE, 0x6C, 0xFE, 0x6C, 0x6C, 0x00],
-        '%' => [0xC6, 0xCC, 0x18, 0x30, 0x66, 0xC6, 0x00, 0x00],
-        '&' => [0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00],
-        '\'' => [0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '(' => [0x18, 0x30, 0x60, 0x60, 0x60, 0x30, 0x18, 0x00],
-        ')' => [0x60, 0x30, 0x18, 0x18, 0x18, 0x30, 0x60, 0x00],
-        '*' => [0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00],
-        '+' => [0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30],
-        '-' => [0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00],
-        '/' => [0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0x00, 0x00],
-        '0' => [0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C, 0x00],
-        '1' => [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00],
-        '2' => [0x3C, 0x66, 0x06, 0x1C, 0x30, 0x60, 0x7E, 0x00],
-        '3' => [0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00],
-        '4' => [0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C, 0x00],
-        '5' => [0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C, 0x00],
-        '6' => [0x3C, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x3C, 0x00],
-        '7' => [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x00],
-        '8' => [0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00],
-        '9' => [0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00],
-        ':' => [0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00, 0x00],
-        ';' => [0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x30, 0x00],
-        '<' => [0x0C, 0x18, 0x30, 0x60, 0x30, 0x18, 0x0C, 0x00],
-        '=' => [0x00, 0x00, 0x7E, 0x00, 0x7E, 0x00, 0x00, 0x00],
-        '>' => [0x60, 0x30, 0x18, 0x0C, 0x18, 0x30, 0x60, 0x00],
-        '?' => [0x3C, 0x66, 0x06, 0x1C, 0x18, 0x00, 0x18, 0x00],
-        '[' => [0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00],
-        ']' => [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7E, 0x00],
-        '|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
-        'A' => [0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00],
-        'B' => [0x7C, 0x66, 0x66, 0x7C, 0x66, 0x66, 0x7C, 0x00],
-        'C' => [0x3C, 0x66, 0x60, 0x60, 0x60, 0x66, 0x3C, 0x00],
-        'D' => [0x78, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0x78, 0x00],
-        'E' => [0x7E, 0x60, 0x60, 0x78, 0x60, 0x60, 0x7E, 0x00],
-        'F' => [0x7E, 0x60, 0x60, 0x78, 0x60, 0x60, 0x60, 0x00],
-        'G' => [0x3C, 0x66, 0x60, 0x6E, 0x66, 0x66, 0x3E, 0x00],
-        'H' => [0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00],
-        'I' => [0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00],
-        'J' => [0x1E, 0x0C, 0x0C, 0x0C, 0x6C, 0x6C, 0x38, 0x00],
-        'K' => [0x66, 0x6C, 0x78, 0x70, 0x78, 0x6C, 0x66, 0x00],
-        'L' => [0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E, 0x00],
-        'M' => [0xC6, 0xEE, 0xFE, 0xD6, 0xC6, 0xC6, 0xC6, 0x00],
-        'N' => [0x66, 0x76, 0x7E, 0x7E, 0x6E, 0x66, 0x66, 0x00],
-        'O' => [0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
-        'P' => [0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60, 0x60, 0x00],
-        'Q' => [0x3C, 0x66, 0x66, 0x66, 0x6A, 0x6C, 0x36, 0x00],
-        'R' => [0x7C, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0x66, 0x00],
-        'S' => [0x3C, 0x66, 0x60, 0x3C, 0x06, 0x66, 0x3C, 0x00],
-        'T' => [0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
-        'U' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
-        'V' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x18, 0x00],
-        'W' => [0xC6, 0xC6, 0xC6, 0xD6, 0xFE, 0xEE, 0xC6, 0x00],
-        'X' => [0x66, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x66, 0x00],
-        'Y' => [0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x18, 0x00],
-        'Z' => [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x7E, 0x00],
-        _ => [0x7E, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7E, 0x00],
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_ttf_atlas_packs_ascii_and_aligns_text_and_panels() {
+        let atlas = FontAtlas::embedded_default();
+        assert_eq!(atlas.pixels.len(), (ATLAS_SIZE * ATLAS_SIZE) as usize);
+        assert_eq!(atlas.pixels[0], 255);
+        assert!(atlas.glyphs.contains_key(&'A'));
+        assert!(atlas.glyphs.contains_key(&'g'));
+        assert!(atlas.glyphs.contains_key(&'0'));
+
+        let left_items = vec![HudItem::Text {
+            x: 0.5,
+            y: 0.1,
+            text: "Hello Kardyn".into(),
+            scale: 1.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+            align: TextAlign::Left,
+        }];
+        let center_items = vec![HudItem::Text {
+            x: 0.5,
+            y: 0.1,
+            text: "Hello Kardyn".into(),
+            scale: 1.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+            align: TextAlign::Center,
+        }];
+        let (lv, li) = build_hud_geometry(&left_items, 800, 600, &atlas);
+        let (cv, ci) = build_hud_geometry(&center_items, 800, 600, &atlas);
+        assert!(!li.is_empty() && li.len() == ci.len());
+        let left_min_x = lv
+            .iter()
+            .map(|v| v.pos_ndc[0])
+            .fold(f32::INFINITY, f32::min);
+        let center_min_x = cv
+            .iter()
+            .map(|v| v.pos_ndc[0])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            center_min_x < left_min_x,
+            "centered text should shift left of x=0.5: center={center_min_x} left={left_min_x}"
+        );
+
+        let panel = vec![HudItem::Panel {
+            x: 0.05,
+            y: 0.05,
+            w: 0.3,
+            h: 0.2,
+            fill_color: [0.05, 0.08, 0.12, 0.85],
+            border_color: [0.3, 0.7, 1.0, 1.0],
+            border_px: 2.0,
+        }];
+        let (pv, pi) = build_hud_geometry(&panel, 800, 600, &atlas);
+        // 1 fill quad + 4 border quads = 5 quads = 20 verts, 30 indices.
+        assert_eq!(pv.len(), 20);
+        assert_eq!(pi.len(), 30);
     }
 }

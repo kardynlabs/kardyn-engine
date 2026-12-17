@@ -13,7 +13,7 @@ Kardyn is a deterministic, headless-first 2D and 3D game engine (Rust core, Box2
    ```sh
    kardyn init my-game --mode 3d   # or --mode 2d
    ```
-   Generates `scene.toml`, `script.ts`, `tsconfig.json`, and `sdk/kardyn.d.ts`.
+   Generates `scene.toml`, `script.ts`, `tsconfig.json`, `sdk/kardyn.d.ts`, `AGENTS.md`, `.mcp.json`, and `.agents/skills/` (ready for coding agents out of the box). For an existing project, run `kardyn skills install` to install or refresh the bundled skills and `.mcp.json`.
 
 2. **Iterate in a tight headless loop (no window needed):**
    ```sh
@@ -33,11 +33,17 @@ Kardyn is a deterministic, headless-first 2D and 3D game engine (Rust core, Box2
    kardyn profile my-game/scene.toml --ticks 240
    ```
 
-3. **Run interactively with hot reload and input recording:**
+3. **Run interactively with hot reload, debug overlays, and input recording:**
    ```sh
    kardyn run my-game/scene.toml --window --record replay.json
    kardyn test --headless my-game/scene.toml --replay replay.json
    ```
+   Interactive `--window` debug hotkeys:
+   - `F1`: toggle free-fly debug camera (`WASD`/`QE` move, `Shift` sprint, right-drag look, scroll speed/zoom)
+   - `F2`: toggle live physics collider, sensor, and joint wireframe overlay
+   - `F3`: toggle live FPS, frame-time, entity count, and audio backend stats HUD
+   - `F5` / `F6`: pause/resume simulation and single-step one fixed tick while paused
+   - `R`: reset scene from tick 0; `Esc`: quit and save recording
 
 4. **Type-check scripts strictly against `sdk/kardyn.d.ts`:**
    ```sh
@@ -59,7 +65,7 @@ Scenes are plain-text TOML (or JSON) validated at load time:
 - `[post_process]`: `tonemap`, `exposure`, `bloom_intensity`, `bloom_threshold`, `fog_color`, `fog_start`, `fog_end`, `ssao_intensity`, `ssao_radius`.
 - `[[lights]]`: dynamic point lights and cone spotlights (`name`, `position`, `color`, `intensity`, `range`, optional `direction`, `cone_deg`, `shadow_caster`). Up to 8 active lights; primary `shadow_caster` spotlight gets a dedicated perspective shadow map alongside the 2-cascade sun CSM.
 - `[[scripts]]`: `{ path = "script.ts" }`. Relative TypeScript imports (for example `import { SPEED } from "./constants.ts"`) are transpiled in-process and tracked for hot reload.
-- `[[audio]]`: declared clips (`name`, optional `path = "sound.wav"`, or synthesized `frequency_hz`, `duration_secs`, `gain`).
+- `[[audio]]`: declared clips (`name`, optional `path = "sound.wav"` or `"music.ogg"` for PCM WAV / OGG Vorbis, or synthesized `frequency_hz`, `duration_secs`, `gain`). Adjust mix levels at runtime with `world.setAudioBusVolume("master" | "sfx" | "music", volume)`.
 - `[[tilemaps]]` (2D): grid tilemaps with automatic merged Box2D colliders and sprite atlas support.
 - `[[joints]]`: physics constraints (`name`, `kind` = `"distance"` / `"revolute"` / `"fixed"`, `entity_a`, `entity_b`, anchors, axis, limits).
 - `[[entities]]`:

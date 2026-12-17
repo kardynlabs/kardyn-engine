@@ -5,6 +5,98 @@ use kardyn_core::PhysicsMode;
 use std::path::Path;
 
 const SDK_DTS: &str = include_str!("../../../sdk/kardyn.d.ts");
+const SKILL_GAME_DEV: &str = include_str!("../../../skills/kardyn-game-dev/SKILL.md");
+const SKILL_MCP_TESTING: &str = include_str!("../../../skills/kardyn-mcp-testing/SKILL.md");
+
+const MCP_JSON: &str = r#"{
+  "mcpServers": {
+    "kardyn": {
+      "command": "kardyn",
+      "args": ["mcp"]
+    }
+  }
+}
+"#;
+
+fn project_agents_md(project_name: &str) -> String {
+    format!(
+        r#"# {project_name} (Kardyn Project)
+
+This game uses the Kardyn engine (`scene.toml` + TypeScript scripts against `sdk/kardyn.d.ts`).
+
+## Bundled Agent Skills
+
+Read these local skills before making gameplay, scene, or testing changes:
+- `.agents/skills/kardyn-game-dev/SKILL.md` (scene schema, physics, lighting, TypeScript SDK, packaging)
+- `.agents/skills/kardyn-mcp-testing/SKILL.md` (closed-loop testing and visual debugging via `kardyn mcp`)
+
+## Fast Verification Loop
+
+```sh
+# Deterministic headless simulation and assertions
+kardyn test --headless scene.toml
+
+# Capture an offscreen PNG frame for visual review
+kardyn capture scene.toml --ticks 60 --out preview.png
+
+# Inspect structured JSON state
+kardyn inspect scene.toml --ticks 60
+
+# Interactive desktop window with hot reload and debug keys (F1-F6)
+kardyn run scene.toml --window
+```
+
+## MCP Server
+
+`.mcp.json` configures the local `kardyn mcp` stdio server (`inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, `determinism_diff`).
+"#
+    )
+}
+
+/// Install or refresh the bundled Kardyn agent skills, `.mcp.json`, and `AGENTS.md` in `dir`.
+pub fn install_agent_skills(dir: &Path, project_name: Option<&str>, force: bool) -> Result<()> {
+    let resolved_name = project_name
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "kardyn-game".to_string());
+
+    let skill_game_dev = dir.join(".agents/skills/kardyn-game-dev/SKILL.md");
+    let skill_mcp = dir.join(".agents/skills/kardyn-mcp-testing/SKILL.md");
+    let mcp_json = dir.join(".mcp.json");
+    let agents_md = dir.join("AGENTS.md");
+
+    if !force {
+        let existing: Vec<String> = [&skill_game_dev, &skill_mcp, &mcp_json, &agents_md]
+            .into_iter()
+            .filter(|p| p.exists())
+            .map(|p| p.display().to_string())
+            .collect();
+        if !existing.is_empty() {
+            bail!(
+                "refusing to overwrite existing agent file(s) (pass --force to overwrite): {}",
+                existing.join(", ")
+            );
+        }
+    }
+
+    for path in [&skill_game_dev, &skill_mcp] {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+    }
+
+    std::fs::write(&skill_game_dev, SKILL_GAME_DEV)?;
+    std::fs::write(&skill_mcp, SKILL_MCP_TESTING)?;
+    std::fs::write(&mcp_json, MCP_JSON)?;
+    std::fs::write(&agents_md, project_agents_md(&resolved_name))?;
+    Ok(())
+}
 
 pub fn scaffold_project(
     dir: &Path,
@@ -26,6 +118,10 @@ pub fn scaffold_project(
         dir.join("script.ts"),
         dir.join("tsconfig.json"),
         dir.join("sdk/kardyn.d.ts"),
+        dir.join("AGENTS.md"),
+        dir.join(".mcp.json"),
+        dir.join(".agents/skills/kardyn-game-dev/SKILL.md"),
+        dir.join(".agents/skills/kardyn-mcp-testing/SKILL.md"),
     ];
     if !force {
         let existing: Vec<String> = targets
@@ -239,5 +335,6 @@ export function onCollision(world: WorldApi, event: CollisionEvent): void {
 
     std::fs::write(dir.join("scene.toml"), scene_toml)?;
     std::fs::write(dir.join("script.ts"), script_ts)?;
+    install_agent_skills(dir, Some(&project_name), force)?;
     Ok(())
 }

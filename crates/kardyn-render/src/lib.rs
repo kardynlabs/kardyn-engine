@@ -8,7 +8,7 @@ pub mod mesh;
 pub mod window;
 
 use bytemuck::{Pod, Zeroable};
-use font::{HudVertex, build_hud_geometry};
+use font::{FontAtlas, HudVertex, build_hud_geometry};
 use glam::{Mat4, Quat, Vec3};
 use kardyn_core::{AlphaMode, CameraDesc, PhysicsMode, RenderPrimitive, WorldSnapshot};
 use mesh::{MaterialKey, MeshBatch, SkinnedVertex, Vertex};
@@ -280,6 +280,8 @@ pub(crate) struct RenderCore {
     debug_hdr_pipeline: wgpu::RenderPipeline,
     hud_pipeline: wgpu::RenderPipeline,
     hud_final_pipeline: wgpu::RenderPipeline,
+    hud_atlas_bg: wgpu::BindGroup,
+    font_atlas: FontAtlas,
     ssao_bgl: wgpu::BindGroupLayout,
     ssao_pipeline: wgpu::RenderPipeline,
     ssao_ubuf: wgpu::Buffer,
@@ -1239,13 +1241,93 @@ impl RenderCore {
         let debug_hdr_pipeline = make_debug_pipeline("kardyn-debug-hdr-pipeline", hdr_format);
         let debug_buf = DynamicBatchBuffer::new(&device, 4096, 64);
 
+        let font_atlas = FontAtlas::embedded_default();
+        let hud_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kardyn-hud-font-atlas"),
+            size: wgpu::Extent3d {
+                width: font_atlas.width,
+                height: font_atlas.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &hud_atlas_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &font_atlas.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(font_atlas.width),
+                rows_per_image: Some(font_atlas.height),
+            },
+            wgpu::Extent3d {
+                width: font_atlas.width,
+                height: font_atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let hud_atlas_view = hud_atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let hud_atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kardyn-hud-atlas-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let hud_atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kardyn-hud-atlas-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let hud_atlas_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kardyn-hud-atlas-bg"),
+            layout: &hud_atlas_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&hud_atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&hud_atlas_sampler),
+                },
+            ],
+        });
+
         let hud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kardyn-hud-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("hud.wgsl").into()),
         });
         let hud_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("kardyn-hud-layout"),
-            bind_group_layouts: &[],
+            bind_group_layouts: &[Some(&hud_atlas_bgl)],
             immediate_size: 0,
         });
         let hud_vertex_layout = wgpu::VertexBufferLayout {
@@ -1261,6 +1343,11 @@ impl RenderCore {
                     offset: 8,
                     shader_location: 1,
                     format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 24,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x2,
                 },
             ],
         };
@@ -1661,6 +1748,8 @@ impl RenderCore {
             debug_hdr_pipeline,
             hud_pipeline,
             hud_final_pipeline,
+            hud_atlas_bg,
+            font_atlas,
             ssao_bgl,
             ssao_pipeline,
             ssao_ubuf,
@@ -2400,7 +2489,7 @@ impl RenderCore {
         };
 
         let hud_index_count = if !snapshot.hud.is_empty() {
-            let (hv, hi) = build_hud_geometry(&snapshot.hud, width, height);
+            let (hv, hi) = build_hud_geometry(&snapshot.hud, width, height, &self.font_atlas);
             if !hi.is_empty() {
                 self.hud_buf.upload(
                     &self.device,
@@ -2976,6 +3065,7 @@ impl RenderCore {
 
                 if hud_index_count > 0 {
                     cpass.set_pipeline(&self.hud_final_pipeline);
+                    cpass.set_bind_group(0, &self.hud_atlas_bg, &[]);
                     cpass.set_vertex_buffer(0, self.hud_buf.vb.slice(..));
                     cpass.set_index_buffer(self.hud_buf.ib.slice(..), wgpu::IndexFormat::Uint32);
                     cpass.draw_indexed(0..hud_index_count, 0, 0..1);
@@ -3137,6 +3227,7 @@ impl RenderCore {
 
             if hud_index_count > 0 {
                 rpass.set_pipeline(&self.hud_pipeline);
+                rpass.set_bind_group(0, &self.hud_atlas_bg, &[]);
                 rpass.set_vertex_buffer(0, self.hud_buf.vb.slice(..));
                 rpass.set_index_buffer(self.hud_buf.ib.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..hud_index_count, 0, 0..1);
@@ -4979,6 +5070,7 @@ mod tests {
             text: "SCORE 100".into(),
             scale: 1.5,
             color: [0.1, 1.0, 0.2, 1.0],
+            align: kardyn_core::TextAlign::Left,
         });
         let px_lit = renderer
             .render_to_rgba(&lit_snap, &cam, 160, 120, None)
@@ -5053,6 +5145,7 @@ mod tests {
                 text: "HDR".into(),
                 scale: 1.5,
                 color: [0.2, 1.0, 0.3, 1.0],
+                align: kardyn_core::TextAlign::Left,
             }],
             collisions: vec![],
             audio_events: vec![],

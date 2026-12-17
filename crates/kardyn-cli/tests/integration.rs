@@ -1955,3 +1955,63 @@ fn telemetry_first_use_and_opt_out_are_local() {
     let state = std::fs::read(config.join("telemetry.json")).unwrap();
     assert!(serde_json::from_slice::<serde_json::Value>(&state).unwrap()["installation"].is_null());
 }
+
+#[test]
+fn cli_init_and_skills_install_provision_agent_skills_and_mcp_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let game_dir = dir.path().join("agent-game");
+
+    let out = test_cli()
+        .args(["init", game_dir.to_str().unwrap(), "--mode", "3d"])
+        .output()
+        .expect("run kardyn init");
+    assert!(
+        out.status.success(),
+        "kardyn init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(game_dir.join("AGENTS.md").is_file());
+    assert!(game_dir.join(".mcp.json").is_file());
+    assert!(
+        game_dir
+            .join(".agents/skills/kardyn-game-dev/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        game_dir
+            .join(".agents/skills/kardyn-mcp-testing/SKILL.md")
+            .is_file()
+    );
+    let mcp_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(game_dir.join(".mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(mcp_json["mcpServers"]["kardyn"]["command"], "kardyn");
+
+    // Existing project directory: `kardyn skills install` populates skills without touching game files,
+    // refuses overwrite without --force, and refreshes with --force.
+    let existing = dir.path().join("existing-game");
+    std::fs::create_dir_all(&existing).unwrap();
+    let ok = test_cli()
+        .args(["skills", "install", existing.to_str().unwrap()])
+        .output()
+        .expect("run kardyn skills install");
+    assert!(ok.status.success());
+    assert!(
+        existing
+            .join(".agents/skills/kardyn-game-dev/SKILL.md")
+            .is_file()
+    );
+    assert!(existing.join(".mcp.json").is_file());
+
+    let fail_overwrite = test_cli()
+        .args(["skills", "install", existing.to_str().unwrap()])
+        .output()
+        .expect("run kardyn skills install second time");
+    assert!(!fail_overwrite.status.success());
+
+    let force_ok = test_cli()
+        .args(["skills", "install", existing.to_str().unwrap(), "--force"])
+        .output()
+        .expect("run kardyn skills install --force");
+    assert!(force_ok.status.success());
+}

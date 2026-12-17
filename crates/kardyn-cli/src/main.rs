@@ -30,6 +30,19 @@ enum InitMode {
 }
 
 #[derive(Subcommand)]
+enum SkillsAction {
+    /// Install bundled Kardyn agent skills (.agents/skills/), .mcp.json, and AGENTS.md into a project directory.
+    Install {
+        /// Target project directory (defaults to current directory).
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Overwrite existing skill or config files.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Check a packaged game's files and compare its packaging executable.
     Verify(fingerprint::Verify),
@@ -174,6 +187,11 @@ enum Command {
         /// Overwrite a non-empty output directory.
         #[arg(long)]
         force: bool,
+    },
+    /// Install or update bundled Kardyn agent skills and MCP config in a project.
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
     },
     /// Start a stdio JSON-RPC MCP server exposing inspect, step, capture, mutate, raycast, profile, and determinism_diff.
     Mcp,
@@ -456,6 +474,15 @@ fn execute(command: Command) -> Result<()> {
                 force,
             })?;
         }
+        Command::Skills { action } => match action {
+            SkillsAction::Install { dir, force } => {
+                init::install_agent_skills(&dir, None, force)?;
+                println!(
+                    "Installed Kardyn agent skills and .mcp.json in {}",
+                    dir.display()
+                );
+            }
+        },
         Command::Mcp => {
             mcp::run_mcp_stdio()?;
         }
