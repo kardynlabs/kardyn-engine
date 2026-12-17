@@ -118,6 +118,22 @@ Scenes, prefabs, and input replay logs live in plain-text TOML or JSON files des
 - Extended `kardyn-wasm` ABI (`kardyn_parse_scene_toml_json`, `kardyn_mix_stereo_tone_f32`) with the zero-dependency browser web runner (`web/index.html`, `web/kardyn.js`, `scripts/build-web.sh`).
 - End-to-end showcase example `examples/sentinel-3d` combining twin CAD `sentinel_turret.glb` units, sweeping cone spotlights, metallic sky-IBL reflections, debug gizmos, EMP shockwave bloom/shake, spatial stereo chimes, and save slot checkpoint verification.
 
+### Milestone 7: 3D Physics Depth, Scene Graph Hierarchy, Bone Sockets, and GPU Instancing (Complete)
+
+- Static 3D glTF triangle-mesh (`shape = "trimesh"`) level colliders in Jolt Physics, upright capsule colliders and procedural 2D/3D capsule rendering (`shape = "capsule"`, `primitive = "capsule"`), 32-bit collision category/mask filtering (`layer`, `mask`), and Continuous Collision Detection (`ccd = true` via Jolt `LinearCast` and Box2D `is_bullet`).
+- Deterministic parent-child transform hierarchy (`parent`, `world.setParent`) with topological world transform propagation, cycle validation, kinematic child physics sync, and animated glTF skeletal bone sockets (`parent_bone`).
+- Retained static GPU mesh vertex/index cache with hardware instanced rendering across both shadow and main/HDR passes.
+- Showcase example `examples/bastion-3d` combining a watertight CAD `trimesh` courtyard and ramp, upright capsule hero with parented visor and pack, animated `ElbowJoint` bone-socket energy blade, CCD bolt vs. layer-2 ghost drone barrier test, and 6 GPU-instanced CAD turrets.
+
+### Milestone 8: 3D Visual Fidelity (Complete)
+
+- 3-layer 2048x2048 shadow map array (`texture_depth_2d_array`) combining 2-cascade directional Cascaded Shadow Maps (near + far cascades with smooth edge/distance blending) and a dedicated perspective shadow map for the primary shadow-casting spotlight (`shadow_caster = true`).
+- Real 3D equirectangular skybox dome (`lighting.skybox`, `sky.wgsl`) with a 5-mip prefiltered linear-space roughness mip chain driving diffuse irradiance and glossy metallic specular IBL (`lighting.ibl_intensity`).
+- Material alpha pipelines supporting `alpha_mode = "mask"` (`alpha_cutoff` fragment discard), back-to-front camera-sorted `alpha_mode = "blend"` translucency (`depth_write = false`), and `double_sided` normal orientation, automatically extracted from glTF materials and overridable per entity.
+- Hardware GPU skeletal skinning (`skinned_vs.wgsl`, `skinned_shadow.wgsl`) caching bind-pose skinned mesh buffers and deforming joints via per-frame storage buffers across shadow and main/HDR passes.
+- Screen-Space Ambient Occlusion (`ssao.wgsl` reading MSAA scene depth with separable blur, `ssao_intensity`, `ssao_radius`) composited in the HDR post-process pass.
+- Showcase example `examples/sanctuary-3d` featuring a CAD colonnade sanctuary hall, equirectangular twilight skybox, chrome IBL mirror sphere, alpha-masked bronze diamond lattices, sorted translucent stained-glass panes, GPU-skinned guardian under a shadow-casting spotlight, 2-cascade CSM, and SSAO.
+
 ## Project identity and telemetry
 
 The CLI owns [project IDs, bundle verification and development telemetry](fingerprints-and-telemetry.md). Simulation, rendering and gameplay scripting do not depend on the analytics client.

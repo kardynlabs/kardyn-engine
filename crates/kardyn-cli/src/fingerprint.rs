@@ -8,6 +8,8 @@ use std::{
 use uuid::Uuid;
 
 pub const SOURCE: &str = env!("KARDYN_SOURCE_HASH");
+pub const OFFICIAL_RELEASE_PUBLIC_KEY: &[u8; 32] =
+    include_bytes!("../../../keys/kardyn-release.pub");
 const ID_FILE: &str = "kardyn.project";
 
 pub fn project(dir: &Path) -> Result<Option<Uuid>> {
@@ -54,9 +56,9 @@ pub struct Verify {
     #[arg(long)]
     pub engine: Option<PathBuf>,
     /// Detached Ed25519 signature over the lowercase binary SHA-256 hex.
-    #[arg(long, requires = "public_key")]
+    #[arg(long)]
     pub signature: Option<PathBuf>,
-    /// Trusted raw 32-byte Ed25519 public key, obtained independently.
+    /// Optional raw 32-byte Ed25519 public key override (defaults to official Kardyn release key).
     #[arg(long, requires = "signature")]
     pub public_key: Option<PathBuf>,
 }
@@ -69,13 +71,21 @@ impl Verify {
             None => std::env::current_exe()?,
         };
         let actual = hash_file(&path)?;
-        let signed = if let (Some(key), Some(sig)) = (&self.public_key, &self.signature) {
-            signature::UnparsedPublicKey::new(&signature::ED25519, fs::read(key)?)
+        let (signed, sig_label) = if let Some(sig) = &self.signature {
+            let (key_bytes, label) = if let Some(key) = &self.public_key {
+                (fs::read(key)?, "valid for supplied key")
+            } else {
+                (
+                    OFFICIAL_RELEASE_PUBLIC_KEY.to_vec(),
+                    "valid for official release key",
+                )
+            };
+            signature::UnparsedPublicKey::new(&signature::ED25519, key_bytes)
                 .verify(actual.as_bytes(), &fs::read(sig)?)
                 .map_err(|_| anyhow::anyhow!("invalid engine signature"))?;
-            true
+            (true, label)
         } else {
-            false
+            (false, "unchecked")
         };
         let same = expected == actual;
         ensure!(
@@ -84,8 +94,7 @@ impl Verify {
         );
         println!(
             "{}",
-            serde_json::json!({"content_matches":true,"source_matches_local_build":source==SOURCE,"packager_matches":same,
-            "signature":if signed {"valid for supplied key"}else{"unchecked"}})
+            serde_json::json!({"content_matches":true,"source_matches_local_build":source==SOURCE,"packager_matches":same,"signature":sig_label})
         );
         ensure!(
             same || (self.engine.is_none() && !signed),
