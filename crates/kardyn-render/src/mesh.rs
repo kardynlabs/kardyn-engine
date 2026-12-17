@@ -261,11 +261,14 @@ impl MeshBatch {
         &mut self,
         pos: Vec3,
         rot: Quat,
-        radius: f32,
+        radii: Vec3,
         color: [f32; 4],
         material: [f32; 2],
         segments: (u32, u32),
     ) {
+        let rx = radii.x.abs().max(0.01);
+        let ry = radii.y.abs().max(0.01);
+        let rz = radii.z.abs().max(0.01);
         let (stacks, slices) = segments;
         let base = self.vertices.len() as u32;
         for i in 0..=stacks {
@@ -277,11 +280,15 @@ impl MeshBatch {
             for j in 0..=slices {
                 let u = j as f32 / slices as f32;
                 let theta = u * std::f32::consts::TAU;
-                let local_n = Vec3::new(sin_phi * theta.cos(), cos_phi, sin_phi * theta.sin());
-                let local_t = Vec3::new(-theta.sin(), 0.0, theta.cos());
+                let unit = Vec3::new(sin_phi * theta.cos(), cos_phi, sin_phi * theta.sin());
+                let local_p = Vec3::new(unit.x * rx, unit.y * ry, unit.z * rz);
+                let local_n =
+                    Vec3::new(unit.x / rx, unit.y / ry, unit.z / rz).normalize_or(Vec3::Y);
+                let local_t =
+                    Vec3::new(-theta.sin() * rx, 0.0, theta.cos() * rz).normalize_or(Vec3::X);
                 let world_n = (rot * local_n).normalize_or(Vec3::Y);
                 let world_t = (rot * local_t).normalize_or(Vec3::X);
-                let world_p = pos + world_n * radius;
+                let world_p = pos + rot * local_p;
                 self.vertices.push(Vertex {
                     position: world_p.to_array(),
                     normal: world_n.to_array(),

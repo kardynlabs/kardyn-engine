@@ -118,7 +118,7 @@ pub struct AnimationControlSpec {
     pub blend_duration: Option<f32>,
 }
 
-/// Runtime point-light create/update command sent from TypeScript.
+/// Runtime point-light / spotlight create/update command sent from TypeScript.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PointLightUpdateSpec {
@@ -130,6 +130,30 @@ pub struct PointLightUpdateSpec {
     pub intensity: Option<f32>,
     #[serde(default)]
     pub range: Option<f32>,
+    #[serde(default)]
+    pub direction: Option<Option<[f32; 3]>>,
+    #[serde(default)]
+    pub cone_deg: Option<Option<f32>>,
+}
+
+/// Runtime post-processing update command sent from TypeScript.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostProcessUpdateSpec {
+    #[serde(default)]
+    pub tonemap: Option<bool>,
+    #[serde(default)]
+    pub exposure: Option<f32>,
+    #[serde(default)]
+    pub bloom_intensity: Option<f32>,
+    #[serde(default)]
+    pub bloom_threshold: Option<f32>,
+    #[serde(default)]
+    pub fog_color: Option<Option<[f32; 3]>>,
+    #[serde(default)]
+    pub fog_start: Option<f32>,
+    #[serde(default)]
+    pub fog_end: Option<f32>,
 }
 
 /// Deterministic particle burst command sent from TypeScript.
@@ -241,6 +265,18 @@ pub trait ScriptHost {
             .collect()
     }
     fn set_position(&mut self, name: &str, pos: [f32; 3]) -> bool;
+    fn set_rotation_deg(&mut self, _name: &str, _rot_deg: [f32; 3]) -> bool {
+        false
+    }
+    fn set_scale(&mut self, _name: &str, _scale: [f32; 3]) -> bool {
+        false
+    }
+    fn set_color(&mut self, _name: &str, _color: [f32; 4]) -> bool {
+        false
+    }
+    fn set_emissive(&mut self, _name: &str, _emissive: [f32; 3]) -> bool {
+        false
+    }
     fn set_velocity(&mut self, name: &str, vel: [f32; 3]) -> bool;
     fn apply_impulse(&mut self, name: &str, impulse: [f32; 3]) -> bool;
     fn spawn_entity(&mut self, _spec: SpawnEntitySpec) -> bool {
@@ -250,6 +286,18 @@ pub trait ScriptHost {
         false
     }
     fn set_camera(&mut self, _pos: [f32; 3], _target: [f32; 3], _ortho_height: Option<f32>) {}
+    fn shake_camera(&mut self, _intensity: f32, _duration: f32) {}
+    fn set_post_process(&mut self, _spec: PostProcessUpdateSpec) {}
+    fn save_slot(&mut self, _slot: &str) -> bool {
+        false
+    }
+    fn load_slot(&mut self, _slot: &str) -> bool {
+        false
+    }
+    fn debug_clear(&mut self) {}
+    fn debug_line(&mut self, _start: [f32; 3], _end: [f32; 3], _color: [f32; 4]) {}
+    fn debug_box(&mut self, _center: [f32; 3], _half_extents: [f32; 3], _color: [f32; 4]) {}
+    fn debug_sphere(&mut self, _center: [f32; 3], _radius: f32, _color: [f32; 4]) {}
     fn move_character(
         &mut self,
         _name: &str,
@@ -605,6 +653,26 @@ impl ScriptHost for SwitchableHost {
             .as_ref()
             .is_some_and(|h| h.borrow_mut().set_position(name, pos))
     }
+    fn set_rotation_deg(&mut self, name: &str, rot_deg: [f32; 3]) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_rotation_deg(name, rot_deg))
+    }
+    fn set_scale(&mut self, name: &str, scale: [f32; 3]) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_scale(name, scale))
+    }
+    fn set_color(&mut self, name: &str, color: [f32; 4]) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_color(name, color))
+    }
+    fn set_emissive(&mut self, name: &str, emissive: [f32; 3]) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_emissive(name, emissive))
+    }
     fn set_velocity(&mut self, name: &str, vel: [f32; 3]) -> bool {
         self.live
             .as_ref()
@@ -628,6 +696,46 @@ impl ScriptHost for SwitchableHost {
     fn set_camera(&mut self, pos: [f32; 3], target: [f32; 3], ortho_height: Option<f32>) {
         if let Some(h) = &self.live {
             h.borrow_mut().set_camera(pos, target, ortho_height);
+        }
+    }
+    fn shake_camera(&mut self, intensity: f32, duration: f32) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().shake_camera(intensity, duration);
+        }
+    }
+    fn set_post_process(&mut self, spec: PostProcessUpdateSpec) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().set_post_process(spec);
+        }
+    }
+    fn save_slot(&mut self, slot: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().save_slot(slot))
+    }
+    fn load_slot(&mut self, slot: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().load_slot(slot))
+    }
+    fn debug_clear(&mut self) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().debug_clear();
+        }
+    }
+    fn debug_line(&mut self, start: [f32; 3], end: [f32; 3], color: [f32; 4]) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().debug_line(start, end, color);
+        }
+    }
+    fn debug_box(&mut self, center: [f32; 3], half_extents: [f32; 3], color: [f32; 4]) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().debug_box(center, half_extents, color);
+        }
+    }
+    fn debug_sphere(&mut self, center: [f32; 3], radius: f32, color: [f32; 4]) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().debug_sphere(center, radius, color);
         }
     }
     fn move_character(
@@ -1479,6 +1587,56 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
+            move |name: String, rx: f64, ry: f64, rz: f64| -> bool {
+                h.borrow_mut()
+                    .set_rotation_deg(&name, [rx as f32, ry as f32, rz as f32])
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("setRotation", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |name: String, sx: f64, sy: f64, sz: f64| -> bool {
+                h.borrow_mut()
+                    .set_scale(&name, [sx as f32, sy as f32, sz as f32])
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("setScale", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |name: String, r: f64, g: f64, b: f64, a: rquickjs::function::Opt<f64>| -> bool {
+                h.borrow_mut().set_color(
+                    &name,
+                    [r as f32, g as f32, b as f32, a.0.unwrap_or(1.0) as f32],
+                )
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("setColor", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |name: String, r: f64, g: f64, b: f64| -> bool {
+                h.borrow_mut()
+                    .set_emissive(&name, [r as f32, g as f32, b as f32])
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("setEmissive", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
             move |name: String, x: f64, y: f64, z: rquickjs::function::Opt<f64>| -> bool {
                 h.borrow_mut()
                     .set_velocity(&name, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
@@ -1539,6 +1697,99 @@ fn install_in_ctx<'js>(
         .map_err(js_err)?;
         bridge.set("_setCamera", f).map_err(js_err)?;
     }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |intensity: f64, duration: f64| {
+            h.borrow_mut()
+                .shake_camera(intensity as f32, duration as f32);
+        })
+        .map_err(js_err)?;
+        bridge.set("shakeCamera", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| {
+            if let Ok(spec) = serde_json::from_str::<PostProcessUpdateSpec>(&json) {
+                h.borrow_mut().set_post_process(spec);
+            }
+        })
+        .map_err(js_err)?;
+        bridge.set("_setPostProcessJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |slot: String| -> bool {
+            h.borrow_mut().save_slot(&slot)
+        })
+        .map_err(js_err)?;
+        bridge.set("saveSlot", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |slot: String| -> bool {
+            h.borrow_mut().load_slot(&slot)
+        })
+        .map_err(js_err)?;
+        bridge.set("loadSlot", f).map_err(js_err)?;
+    }
+    let debug_obj = Object::new(ctx.clone()).map_err(js_err)?;
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move || {
+            h.borrow_mut().debug_clear();
+        })
+        .map_err(js_err)?;
+        debug_obj.set("clear", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| {
+            #[derive(Deserialize)]
+            struct LineArgs {
+                from: [f32; 3],
+                to: [f32; 3],
+                color: [f32; 4],
+            }
+            if let Ok(a) = serde_json::from_str::<LineArgs>(&json) {
+                h.borrow_mut().debug_line(a.from, a.to, a.color);
+            }
+        })
+        .map_err(js_err)?;
+        debug_obj.set("_lineJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| {
+            #[derive(Deserialize)]
+            struct BoxArgs {
+                center: [f32; 3],
+                half_extents: [f32; 3],
+                color: [f32; 4],
+            }
+            if let Ok(a) = serde_json::from_str::<BoxArgs>(&json) {
+                h.borrow_mut().debug_box(a.center, a.half_extents, a.color);
+            }
+        })
+        .map_err(js_err)?;
+        debug_obj.set("_boxJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| {
+            #[derive(Deserialize)]
+            struct SphereArgs {
+                center: [f32; 3],
+                radius: f32,
+                color: [f32; 4],
+            }
+            if let Ok(a) = serde_json::from_str::<SphereArgs>(&json) {
+                h.borrow_mut().debug_sphere(a.center, a.radius, a.color);
+            }
+        })
+        .map_err(js_err)?;
+        debug_obj.set("_sphereJson", f).map_err(js_err)?;
+    }
+    bridge.set("debug", debug_obj).map_err(js_err)?;
     {
         let h = host.clone();
         let f = Function::new(
@@ -1834,6 +2085,30 @@ fn install_in_ctx<'js>(
         };
         globalThis.__kardyn_world.spawnParticles = function(spec) {
             return globalThis.__kardyn_bridge._spawnParticlesJson(JSON.stringify(spec || {}));
+        };
+        globalThis.__kardyn_world.setPostProcess = function(spec) {
+            globalThis.__kardyn_bridge._setPostProcessJson(JSON.stringify(spec || {}));
+        };
+        globalThis.__kardyn_bridge.debug.line = function(from, to, color) {
+            globalThis.__kardyn_bridge.debug._lineJson(JSON.stringify({
+                from: from || [0, 0, 0],
+                to: to || [0, 0, 0],
+                color: color || [0.15, 1.0, 0.45, 1.0],
+            }));
+        };
+        globalThis.__kardyn_bridge.debug.box = function(center, halfExtents, color) {
+            globalThis.__kardyn_bridge.debug._boxJson(JSON.stringify({
+                center: center || [0, 0, 0],
+                half_extents: halfExtents || [0.5, 0.5, 0.5],
+                color: color || [0.15, 1.0, 0.45, 1.0],
+            }));
+        };
+        globalThis.__kardyn_bridge.debug.sphere = function(center, radius, color) {
+            globalThis.__kardyn_bridge.debug._sphereJson(JSON.stringify({
+                center: center || [0, 0, 0],
+                radius: radius === undefined ? 0.5 : radius,
+                color: color || [0.15, 1.0, 0.45, 1.0],
+            }));
         };
         globalThis.__kardyn_world.playSoundAt = function(clip, pos, volume, pitch, maxDistance) {
             const p = pos || [0, 0, 0];

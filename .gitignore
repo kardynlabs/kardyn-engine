@@ -10,6 +10,7 @@ dist/
 /captures/
 /out/
 *.capture.png
+/web/kardyn_wasm.wasm
 
 # OS and editor files
 .DS_Store

@@ -1,17 +1,20 @@
 struct PointLight {
     pos_range: vec4<f32>,       // xyz: world pos, w: max range
     color_intensity: vec4<f32>, // rgb: color, w: intensity
+    spot_dir_cos: vec4<f32>,    // xyz: unit spotlight dir, w: cos(outer_cone) or -2.0 for point light
 };
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
-    light_dir: vec4<f32>,    // xyz: unit vector toward light, w: intensity
-    light_color: vec4<f32>,  // rgb: color, w: shadows_enabled (1.0 / 0.0)
-    mode_flags: vec4<f32>,   // x: 1.0 = 3D PBR, 0.0 = 2D unlit; y: active point light count
-    fog_color: vec4<f32>,    // rgb: linear fog color, w: fog_enabled (1.0 / 0.0)
-    fog_params: vec4<f32>,   // x: fog_start, y: fog_end, z: hdr_mode (1.0 skips inline tonemap)
+    light_dir: vec4<f32>,       // xyz: unit vector toward light, w: intensity
+    light_color: vec4<f32>,     // rgb: color, w: shadows_enabled (1.0 / 0.0)
+    mode_flags: vec4<f32>,      // x: 1.0 = 3D PBR, 0.0 = 2D unlit; y: active point light count
+    fog_color: vec4<f32>,       // rgb: linear fog color, w: fog_enabled (1.0 / 0.0)
+    fog_params: vec4<f32>,      // x: fog_start, y: fog_end, z: hdr_mode (1.0 skips inline tonemap)
+    sky_top_col: vec4<f32>,     // rgb: linear zenith sky tint, w: enabled (1.0/0.0)
+    sky_horizon_col: vec4<f32>, // rgb: linear horizon sky tint, w: unused
     point_lights: array<PointLight, 8>,
 };
 
@@ -209,7 +212,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let radiance = uniforms.light_color.rgb * uniforms.light_dir.w;
     var direct = cook_torrance_brdf(n, v, l, albedo, metallic, roughness, f0, ndotv) * radiance * shadow;
 
-    // Accumulate up to 8 dynamic point lights with smooth range falloff.
+    // Accumulate up to 8 dynamic point lights or cone spotlights with smooth range falloff.
     let point_count = min(u32(uniforms.mode_flags.y + 0.5), 8u);
     for (var i: u32 = 0u; i < point_count; i = i + 1u) {
         let pl = uniforms.point_lights[i];
@@ -219,18 +222,33 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         if (dist < range && dist > 0.0001) {
             let pl_dir = to_light / dist;
             let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
-            let atten = (falloff * falloff) / (1.0 + dist * dist * 0.22);
-            let pl_rad = pl.color_intensity.rgb * pl.color_intensity.w * atten;
-            direct += cook_torrance_brdf(n, v, pl_dir, albedo, metallic, roughness, f0, ndotv) * pl_rad;
+            var atten = (falloff * falloff) / (1.0 + dist * dist * 0.22);
+            if (pl.spot_dir_cos.w > -1.5) {
+                let spot_cos = dot(-pl_dir, normalize(pl.spot_dir_cos.xyz));
+                let outer_cos = pl.spot_dir_cos.w;
+                let inner_cos = mix(outer_cos, 1.0, 0.28);
+                atten *= smoothstep(outer_cos, inner_cos, spot_cos);
+            }
+            if (atten > 0.0001) {
+                let pl_rad = pl.color_intensity.rgb * pl.color_intensity.w * atten;
+                direct += cook_torrance_brdf(n, v, pl_dir, albedo, metallic, roughness, f0, ndotv) * pl_rad;
+            }
         }
     }
 
-    // Sky/ground hemisphere ambient + cool secondary fill light, modulated by baked ORM occlusion (R).
+    // Sky-tinted hemisphere ambient + specular IBL reflection, modulated by baked ORM occlusion (R).
     let ao = clamp(mr_sample.r, 0.0, 1.0);
     let hemi = n.y * 0.5 + 0.5;
-    let hemi_color = mix(vec3<f32>(0.15, 0.17, 0.22), vec3<f32>(0.42, 0.48, 0.58), hemi);
+    let default_ground = vec3<f32>(0.15, 0.17, 0.22);
+    let default_zenith = vec3<f32>(0.42, 0.48, 0.58);
+    let sky_ground = mix(default_ground, max(uniforms.sky_horizon_col.rgb * 0.65, vec3<f32>(0.08, 0.09, 0.12)), uniforms.sky_top_col.w);
+    let sky_zenith = mix(default_zenith, max(uniforms.sky_top_col.rgb * 1.15 + uniforms.sky_horizon_col.rgb * 0.35, vec3<f32>(0.16, 0.18, 0.24)), uniforms.sky_top_col.w);
+    let hemi_color = mix(sky_ground, sky_zenith, hemi);
     let ambient = hemi_color * albedo * (1.0 - metallic * 0.45) * ao;
-    let env_spec = fresnel_schlick(ndotv, f0) * hemi_color * (1.0 - roughness) * 0.55 * ao;
+    let refl = reflect(-v, n);
+    let refl_t = clamp(refl.y * 0.5 + 0.5, 0.0, 1.0);
+    let env_tint = mix(sky_ground * 1.1, sky_zenith * 1.35, refl_t);
+    let env_spec = fresnel_schlick(ndotv, f0) * env_tint * (1.0 - roughness) * 0.65 * ao;
 
     let fill_l = normalize(vec3<f32>(-0.65, 0.35, -0.55));
     let fill_ndotl = max(dot(n, fill_l), 0.0);

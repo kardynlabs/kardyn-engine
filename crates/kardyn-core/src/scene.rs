@@ -247,7 +247,7 @@ impl Default for PostProcessDesc {
     }
 }
 
-/// Dynamic point light source for multi-light 3D PBR shading.
+/// Dynamic point light or spotlight source for multi-light 3D PBR shading.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointLightDesc {
@@ -260,6 +260,12 @@ pub struct PointLightDesc {
     pub intensity: f32,
     #[serde(default = "default_point_light_range")]
     pub range: f32,
+    /// Optional spotlight aim direction in world space. When set, the light acts as a cone spotlight.
+    #[serde(default)]
+    pub direction: Option<[f32; 3]>,
+    /// Spotlight outer half-cone angle in degrees (defaults to `35.0` when `direction` is set).
+    #[serde(default)]
+    pub cone_deg: Option<f32>,
 }
 
 fn default_point_light_color() -> [f32; 3] {
@@ -958,6 +964,22 @@ impl Scene {
                 issues.push(ValidationIssue {
                     path: format!("{prefix}.range"),
                     message: "must be finite and > 0.0".into(),
+                });
+            }
+            if let Some(dir) = pl.direction
+                && (!all_finite(&dir) || Vec3::from_array(dir).length_squared() < 1e-6)
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.direction"),
+                    message: "must be finite and non-zero".into(),
+                });
+            }
+            if let Some(cone) = pl.cone_deg
+                && (!cone.is_finite() || cone <= 0.5 || cone >= 179.0)
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.cone_deg"),
+                    message: "must be in (0.5, 179.0)".into(),
                 });
             }
         }
@@ -2036,5 +2058,37 @@ fog_end = 10.0
         assert!(err.contains("post_process.bloom_intensity"));
         assert!(err.contains("post_process.fog_end"));
         assert!(err.contains("scene.scenes[0]"));
+    }
+
+    #[test]
+    fn validates_spotlight_direction_and_cone() {
+        let valid = r#"
+[scene]
+name = "spot-ok"
+mode = "3d"
+[[lights]]
+name = "spot_a"
+position = [0.0, 3.0, 0.0]
+direction = [0.0, -1.0, 0.2]
+cone_deg = 24.0
+intensity = 5.0
+range = 12.0
+"#;
+        let scene = Scene::from_toml_str(valid).expect("valid spotlight scene");
+        assert_eq!(scene.lights[0].cone_deg, Some(24.0));
+        assert_eq!(scene.lights[0].direction, Some([0.0, -1.0, 0.2]));
+
+        let invalid = r#"
+[scene]
+name = "spot-bad"
+mode = "3d"
+[[lights]]
+name = "spot_zero"
+direction = [0.0, 0.0, 0.0]
+cone_deg = 180.0
+"#;
+        let err = Scene::from_toml_str(invalid).unwrap_err().to_string();
+        assert!(err.contains("lights[0].direction"));
+        assert!(err.contains("lights[0].cone_deg"));
     }
 }

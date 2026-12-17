@@ -25,8 +25,8 @@ pub use scene::{
     SpriteAtlasDesc, TileColliderSpan, TileRenderCell, TilemapDesc, TransformDesc, ValidationIssue,
 };
 pub use snapshot::{
-    AnimationState, CollisionEvent, EntitySnapshot, HudItem, ParticleSnapshot, RaycastHit,
-    SnapshotDiff, TileVisualQuad, WorldSnapshot,
+    AnimationState, CollisionEvent, DebugLine, EntitySnapshot, HudItem, ParticleSnapshot,
+    RaycastHit, SnapshotDiff, TileVisualQuad, WorldSnapshot,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

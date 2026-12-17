@@ -109,6 +109,22 @@ impl ParticleSnapshot {
     }
 }
 
+/// World-space line segment for immediate-mode debug gizmos (colliders, raycasts, vision cones).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DebugLine {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub color: [f32; 4],
+}
+
+impl DebugLine {
+    pub fn bit_eq(&self, other: &Self) -> bool {
+        f32_slice_bit_eq(&self.start, &other.start)
+            && f32_slice_bit_eq(&self.end, &other.end)
+            && f32_slice_bit_eq(&self.color, &other.color)
+    }
+}
+
 /// Screen-space HUD element rendered on top of 2D and 3D scenes in normalized `[0..1, 0..1]` coords.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -297,6 +313,8 @@ pub struct WorldSnapshot {
     #[serde(default)]
     pub particles: Vec<ParticleSnapshot>,
     #[serde(default)]
+    pub debug_lines: Vec<DebugLine>,
+    #[serde(default)]
     pub hud: Vec<HudItem>,
     pub collisions: Vec<CollisionEvent>,
     #[serde(default)]
@@ -408,6 +426,8 @@ fn point_light_bit_eq(a: &PointLightDesc, b: &PointLightDesc) -> bool {
         && f32_slice_bit_eq(&a.color, &b.color)
         && a.intensity.to_bits() == b.intensity.to_bits()
         && a.range.to_bits() == b.range.to_bits()
+        && opt_f32_3_bit_eq(a.direction, b.direction)
+        && a.cone_deg.map(f32::to_bits) == b.cone_deg.map(f32::to_bits)
 }
 
 impl WorldSnapshot {
@@ -533,6 +553,23 @@ impl WorldSnapshot {
                     "run_a_count={} run_b_count={}",
                     self.particles.len(),
                     other.particles.len()
+                ),
+            });
+        }
+        if self.debug_lines.len() != other.debug_lines.len()
+            || !self
+                .debug_lines
+                .iter()
+                .zip(other.debug_lines.iter())
+                .all(|(a, b)| a.bit_eq(b))
+        {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "debug_lines".into(),
+                detail: format!(
+                    "run_a_count={} run_b_count={}",
+                    self.debug_lines.len(),
+                    other.debug_lines.len()
                 ),
             });
         }
@@ -666,6 +703,7 @@ mod tests {
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
             }],
             particles: Vec::new(),
+            debug_lines: Vec::new(),
             hud: Vec::new(),
             collisions: Vec::new(),
             audio_events: Vec::new(),

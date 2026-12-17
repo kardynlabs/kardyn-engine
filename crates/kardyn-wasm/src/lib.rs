@@ -4,6 +4,27 @@
 use kardyn_audio::LiveAudioMixer;
 use kardyn_core::{AudioClipDesc, AudioEvent, DeterministicRng, Scene, VERSION};
 use std::alloc::{Layout, alloc, dealloc};
+use std::cell::RefCell;
+
+thread_local! {
+    static LAST_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static LAST_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static LAST_PCM: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+fn set_output_bytes(bytes: Vec<u8>) -> i32 {
+    let len = bytes.len() as i32;
+    LAST_OUTPUT.with(|slot| *slot.borrow_mut() = bytes);
+    LAST_ERROR.with(|slot| slot.borrow_mut().clear());
+    len
+}
+
+fn set_error_message(msg: impl Into<String>) -> i32 {
+    let bytes = msg.into().into_bytes();
+    LAST_OUTPUT.with(|slot| slot.borrow_mut().clear());
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = bytes);
+    -1
+}
 
 /// Allocate `len` bytes in linear memory for passing UTF-8 scene text from a host.
 #[unsafe(no_mangle)]
@@ -156,6 +177,111 @@ pub extern "C" fn kardyn_mix_tone_rms(freq_hz: f32, duration_secs: f32, sample_r
     (sum_sq / buf.len() as f64).sqrt() as f32
 }
 
+/// Pointer to the most recent UTF-8 output buffer written by [`kardyn_parse_scene_toml_json`].
+#[unsafe(no_mangle)]
+pub extern "C" fn kardyn_result_ptr() -> *const u8 {
+    LAST_OUTPUT.with(|slot| slot.borrow().as_ptr())
+}
+
+/// Byte length of the most recent UTF-8 output buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn kardyn_result_len() -> usize {
+    LAST_OUTPUT.with(|slot| slot.borrow().len())
+}
+
+/// Pointer to the most recent UTF-8 error message.
+#[unsafe(no_mangle)]
+pub extern "C" fn kardyn_error_ptr() -> *const u8 {
+    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+/// Byte length of the most recent UTF-8 error message.
+#[unsafe(no_mangle)]
+pub extern "C" fn kardyn_error_len() -> usize {
+    LAST_ERROR.with(|slot| slot.borrow().len())
+}
+
+/// Pointer to the most recent interleaved stereo `f32` PCM buffer (`[L0, R0, ...]`).
+#[unsafe(no_mangle)]
+pub extern "C" fn kardyn_pcm_ptr() -> *const f32 {
+    LAST_PCM.with(|slot| slot.borrow().as_ptr())
+}
+
+/// Total `f32` sample count (`frames * 2`) in the most recent stereo PCM buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn kardyn_pcm_len() -> usize {
+    LAST_PCM.with(|slot| slot.borrow().len())
+}
+
+/// Parse and validate a TOML scene and serialize the normalized [`Scene`] to UTF-8 JSON
+/// stored in the thread-local result buffer (`kardyn_result_ptr` / `kardyn_result_len`).
+/// Returns the byte length (`>= 0`) on success, or `-1` on error (details in `kardyn_error_*`).
+///
+/// # Safety
+/// `ptr` must be valid for reads of `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kardyn_parse_scene_toml_json(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return set_error_message("scene buffer is empty");
+    }
+    // SAFETY: caller guarantees `ptr..ptr+len` is valid readable memory.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => return set_error_message(format!("invalid UTF-8: {err}")),
+    };
+    let scene = match Scene::from_toml_str(text) {
+        Ok(scene) => scene,
+        Err(err) => return set_error_message(err.to_string()),
+    };
+    match serde_json::to_vec(&scene) {
+        Ok(json) => set_output_bytes(json),
+        Err(err) => set_error_message(format!("failed to serialize scene JSON: {err}")),
+    }
+}
+
+/// Synthesize a stereo-panned tone through [`LiveAudioMixer`] into the 4-byte-aligned
+/// thread-local PCM buffer (`kardyn_pcm_ptr` / `kardyn_pcm_len`).
+/// Returns the stereo frame count (`>= 0`) on success, or `-1` on invalid arguments.
+#[unsafe(no_mangle)]
+pub extern "C" fn kardyn_mix_stereo_tone_f32(
+    freq_hz: f32,
+    pan: f32,
+    duration_secs: f32,
+    sample_rate: u32,
+) -> i32 {
+    if !freq_hz.is_finite()
+        || freq_hz <= 0.0
+        || !pan.is_finite()
+        || !duration_secs.is_finite()
+        || duration_secs <= 0.0
+        || sample_rate == 0
+    {
+        LAST_PCM.with(|slot| slot.borrow_mut().clear());
+        return -1;
+    }
+    let clips = vec![AudioClipDesc {
+        name: "tone".into(),
+        path: None,
+        frequency_hz: freq_hz,
+        duration_secs,
+        gain: 0.65,
+    }];
+    let mut mixer = LiveAudioMixer::new(sample_rate);
+    if mixer.load_clips(&clips, None).is_err() {
+        LAST_PCM.with(|slot| slot.borrow_mut().clear());
+        return -1;
+    }
+    let mut ev = AudioEvent::one_shot(0, "tone".into(), 1.0, 1.0);
+    ev.pan = pan.clamp(-1.0, 1.0);
+    mixer.trigger(&ev);
+    let frames = ((duration_secs * sample_rate as f32).round() as usize).clamp(64, 96_000);
+    let mut buf = vec![0.0f32; frames * 2];
+    mixer.render_stereo_f32(&mut buf);
+    LAST_PCM.with(|slot| *slot.borrow_mut() = buf);
+    frames as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,12 +304,24 @@ position = [0.0, 1.0, 0.0]
         unsafe {
             std::ptr::copy_nonoverlapping(valid_toml.as_ptr(), ptr, valid_toml.len());
             assert_eq!(kardyn_validate_scene_toml(ptr, valid_toml.len()), 1);
+            let json_len = kardyn_parse_scene_toml_json(ptr, valid_toml.len());
+            assert!(json_len > 0);
+            let json_bytes = std::slice::from_raw_parts(kardyn_result_ptr(), kardyn_result_len());
+            let parsed: serde_json::Value = serde_json::from_slice(json_bytes).unwrap();
+            assert_eq!(parsed["scene"]["name"], "wasm-test");
+            assert_eq!(parsed["entities"][0]["name"], "hero");
+            assert_eq!(kardyn_error_len(), 0);
             kardyn_free(ptr, valid_toml.len());
         }
 
         let bad = b"not valid toml = = =";
         unsafe {
             assert_eq!(kardyn_validate_scene_toml(bad.as_ptr(), bad.len()), -1);
+            assert_eq!(kardyn_parse_scene_toml_json(bad.as_ptr(), bad.len()), -1);
+            assert!(kardyn_error_len() > 0);
+            let err_bytes = std::slice::from_raw_parts(kardyn_error_ptr(), kardyn_error_len());
+            let err_str = std::str::from_utf8(err_bytes).unwrap();
+            assert!(!err_str.is_empty());
         }
 
         // Exact RNG sequence check matching Node.js wasm32 execution.
@@ -199,5 +337,26 @@ position = [0.0, 1.0, 0.0]
 
         let rms = kardyn_mix_tone_rms(440.0, 0.1, 22050);
         assert!(rms > 0.05 && rms < 0.9, "unexpected tone RMS: {rms}");
+
+        let frames = kardyn_mix_stereo_tone_f32(520.0, 1.0, 0.1, 22_050);
+        assert!(frames > 1000);
+        assert_eq!(kardyn_pcm_len(), (frames as usize) * 2);
+        let pcm = unsafe { std::slice::from_raw_parts(kardyn_pcm_ptr(), kardyn_pcm_len()) };
+        let peak_l = pcm
+            .iter()
+            .step_by(2)
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        let peak_r = pcm
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        assert!(peak_r > 0.2, "expected right channel energy, got {peak_r}");
+        assert!(
+            peak_l < 0.01,
+            "expected hard-right pan silence on left, got {peak_l}"
+        );
     }
 }

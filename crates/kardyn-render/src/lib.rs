@@ -69,6 +69,14 @@ const MAX_POINT_LIGHTS: usize = 8;
 struct GpuPointLight {
     pos_range: [f32; 4],
     color_intensity: [f32; 4],
+    spot_dir_cos: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct DebugVertex {
+    position: [f32; 3],
+    color: [f32; 4],
 }
 
 #[repr(C)]
@@ -82,7 +90,48 @@ struct MainUniforms {
     mode_flags: [f32; 4],
     fog_color: [f32; 4],
     fog_params: [f32; 4],
+    sky_top_col: [f32; 4],
+    sky_horizon_col: [f32; 4],
     point_lights: [GpuPointLight; MAX_POINT_LIGHTS],
+}
+
+/// Six normalized view-frustum planes extracted via Gribb-Hartmann from a view-projection matrix.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Frustum {
+    planes: [glam::Vec4; 6],
+}
+
+impl Frustum {
+    pub fn from_view_proj(vp: Mat4) -> Self {
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        let raw = [
+            r3 + r0, // left
+            r3 - r0, // right
+            r3 + r1, // bottom
+            r3 - r1, // top
+            r2,      // near (WebGPU z in [0, 1])
+            r3 - r2, // far
+        ];
+        let mut planes = [glam::Vec4::ZERO; 6];
+        for (dst, p) in planes.iter_mut().zip(raw) {
+            let len = Vec3::new(p.x, p.y, p.z).length();
+            *dst = if len > 1e-6 { p / len } else { p };
+        }
+        Self { planes }
+    }
+
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        for p in &self.planes {
+            let dist = p.x * center.x + p.y * center.y + p.z * center.z + p.w;
+            if dist < -radius {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[repr(C)]
@@ -165,6 +214,8 @@ pub(crate) struct RenderCore {
     shadow_bg: wgpu::BindGroup,
     main_pipeline: wgpu::RenderPipeline,
     main_hdr_pipeline: wgpu::RenderPipeline,
+    debug_pipeline: wgpu::RenderPipeline,
+    debug_hdr_pipeline: wgpu::RenderPipeline,
     hud_pipeline: wgpu::RenderPipeline,
     sky_hdr_pipeline: wgpu::RenderPipeline,
     hud_final_pipeline: wgpu::RenderPipeline,
@@ -189,6 +240,7 @@ pub(crate) struct RenderCore {
     gpu_textures: HashMap<(String, bool), (u64, wgpu::TextureView)>,
     material_bgs: HashMap<MaterialKey, (u64, wgpu::BindGroup)>,
     batch_pool: Vec<DynamicBatchBuffer>,
+    debug_buf: DynamicBatchBuffer,
     sky_buf: DynamicBatchBuffer,
     hud_buf: DynamicBatchBuffer,
     assets: AssetCache,
@@ -524,6 +576,81 @@ impl RenderCore {
         let main_pipeline = make_main_pipeline("kardyn-main-pipeline", color_format);
         let main_hdr_pipeline = make_main_pipeline("kardyn-main-hdr-pipeline", hdr_format);
 
+        let debug_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kardyn-debug-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("debug.wgsl").into()),
+        });
+        let debug_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("kardyn-debug-layout"),
+                bind_group_layouts: &[Some(&main_frame_bgl)],
+                immediate_size: 0,
+            });
+        let debug_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<DebugVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let make_debug_pipeline = |label: &str, target_fmt: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&debug_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &debug_shader,
+                    entry_point: Some("vs_debug"),
+                    buffers: &[Some(debug_vertex_layout.clone())],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &debug_shader,
+                    entry_point: Some("fs_debug"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_fmt,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::LineList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: MSAA_SAMPLES,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let debug_pipeline = make_debug_pipeline("kardyn-debug-pipeline", color_format);
+        let debug_hdr_pipeline = make_debug_pipeline("kardyn-debug-hdr-pipeline", hdr_format);
+        let debug_buf = DynamicBatchBuffer::new(&device, 4096, 64);
+
         let hud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kardyn-hud-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("hud.wgsl").into()),
@@ -811,6 +938,8 @@ impl RenderCore {
             shadow_bg,
             main_pipeline,
             main_hdr_pipeline,
+            debug_pipeline,
+            debug_hdr_pipeline,
             hud_pipeline,
             sky_hdr_pipeline,
             hud_final_pipeline,
@@ -835,6 +964,7 @@ impl RenderCore {
             gpu_textures: HashMap::new(),
             material_bgs: HashMap::new(),
             batch_pool: Vec::new(),
+            debug_buf,
             sky_buf,
             hud_buf,
             assets: AssetCache::new(),
@@ -1100,20 +1230,33 @@ impl RenderCore {
         self.ensure_msaa_targets(width, height);
 
         let aspect = width as f32 / height as f32;
-        let BuiltScene {
-            batches,
-            pending_textures,
-        } = build_scene_batches(snapshot, camera, aspect, asset_root, &mut self.assets)?;
-        for (key, is_srgb, stamp, img) in pending_textures {
-            self.ensure_gpu_texture(&key, is_srgb, stamp, &img);
-        }
-
         let view_proj = build_view_proj(snapshot.mode, camera, aspect);
         let is_3d = matches!(snapshot.mode, PhysicsMode::Mode3D);
         let light = &snapshot.lighting;
         let light_dir = Vec3::from_array(light.direction).normalize_or(Vec3::new(0.45, 0.85, 0.55));
         let light_center = Vec3::from_array(camera.target);
         let light_view_proj = build_light_view_proj(light_dir, light_center, 16.0);
+
+        let frustum_pair = is_3d.then(|| {
+            (
+                Frustum::from_view_proj(view_proj),
+                Frustum::from_view_proj(light_view_proj),
+            )
+        });
+        let BuiltScene {
+            batches,
+            pending_textures,
+        } = build_scene_batches(
+            snapshot,
+            camera,
+            aspect,
+            frustum_pair,
+            asset_root,
+            &mut self.assets,
+        )?;
+        for (key, is_srgb, stamp, img) in pending_textures {
+            self.ensure_gpu_texture(&key, is_srgb, stamp, &img);
+        }
 
         let shadow_uniforms = ShadowUniforms {
             light_view_proj: light_view_proj.to_cols_array_2d(),
@@ -1126,6 +1269,18 @@ impl RenderCore {
         for (dst, pl) in gpu_lights.iter_mut().zip(snapshot.point_lights.iter()) {
             dst.pos_range = [pl.position[0], pl.position[1], pl.position[2], pl.range];
             dst.color_intensity = [pl.color[0], pl.color[1], pl.color[2], pl.intensity];
+            dst.spot_dir_cos = if let Some(dir) = pl.direction {
+                let d = Vec3::from_array(dir).normalize_or(Vec3::NEG_Y);
+                let cos_cone = pl
+                    .cone_deg
+                    .unwrap_or(35.0)
+                    .clamp(1.0, 178.0)
+                    .to_radians()
+                    .cos();
+                [d.x, d.y, d.z, cos_cone]
+            } else {
+                [0.0, -1.0, 0.0, -2.0]
+            };
         }
 
         let pp = &snapshot.post_process;
@@ -1135,6 +1290,22 @@ impl RenderCore {
             .fog_color
             .map(|c| [c[0].powf(2.2), c[1].powf(2.2), c[2].powf(2.2), 1.0])
             .unwrap_or([0.0; 4]);
+        let has_sky_ibl = is_3d && (light.sky_top.is_some() || light.sky_horizon.is_some());
+        let bg_s = snapshot.background;
+        let top_s = light.sky_top.unwrap_or([bg_s[0], bg_s[1], bg_s[2]]);
+        let hor_s = light.sky_horizon.unwrap_or([bg_s[0], bg_s[1], bg_s[2]]);
+        let sky_top_col = [
+            top_s[0].powf(2.2),
+            top_s[1].powf(2.2),
+            top_s[2].powf(2.2),
+            if has_sky_ibl { 1.0 } else { 0.0 },
+        ];
+        let sky_horizon_col = [
+            hor_s[0].powf(2.2),
+            hor_s[1].powf(2.2),
+            hor_s[2].powf(2.2),
+            0.0,
+        ];
 
         let main_uniforms = MainUniforms {
             view_proj: view_proj.to_cols_array_2d(),
@@ -1165,10 +1336,35 @@ impl RenderCore {
                 if use_post { 1.0 } else { 0.0 },
                 0.0,
             ],
+            sky_top_col,
+            sky_horizon_col,
             point_lights: gpu_lights,
         };
         self.queue
             .write_buffer(&self.main_ubuf, 0, bytemuck::bytes_of(&main_uniforms));
+
+        let debug_vertex_count = if !snapshot.debug_lines.is_empty() {
+            let mut dverts = Vec::with_capacity(snapshot.debug_lines.len() * 2);
+            for line in &snapshot.debug_lines {
+                dverts.push(DebugVertex {
+                    position: line.start,
+                    color: line.color,
+                });
+                dverts.push(DebugVertex {
+                    position: line.end,
+                    color: line.color,
+                });
+            }
+            self.debug_buf.upload(
+                &self.device,
+                &self.queue,
+                bytemuck::cast_slice(&dverts),
+                &[],
+            );
+            dverts.len() as u32
+        } else {
+            0
+        };
 
         // Prepare optional 3D procedural sky gradient and 2D screen-space HUD buffers.
         let has_sky = is_3d && (light.sky_top.is_some() || light.sky_horizon.is_some());
@@ -1358,6 +1554,13 @@ impl RenderCore {
                     rpass.set_index_buffer(bufs.ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..slot.index_count, 0, 0..1);
                 }
+
+                if debug_vertex_count > 0 {
+                    rpass.set_pipeline(&self.debug_hdr_pipeline);
+                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_vertex_buffer(0, self.debug_buf.vb.slice(..));
+                    rpass.draw(0..debug_vertex_count, 0..1);
+                }
             }
 
             // 2b. Bright-pass extract into half-res bloom_a.
@@ -1513,6 +1716,13 @@ impl RenderCore {
                 rpass.set_vertex_buffer(0, bufs.vb.slice(..));
                 rpass.set_index_buffer(bufs.ib.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..slot.index_count, 0, 0..1);
+            }
+
+            if debug_vertex_count > 0 {
+                rpass.set_pipeline(&self.debug_pipeline);
+                rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                rpass.set_vertex_buffer(0, self.debug_buf.vb.slice(..));
+                rpass.draw(0..debug_vertex_count, 0..1);
             }
 
             if hud_index_count > 0 {
@@ -1857,6 +2067,7 @@ fn build_scene_batches(
     snapshot: &WorldSnapshot,
     camera: &CameraDesc,
     aspect: f32,
+    frustum_3d: Option<(Frustum, Frustum)>,
     asset_root: Option<&Path>,
     assets: &mut AssetCache,
 ) -> Result<BuiltScene, RenderError> {
@@ -1950,10 +2161,24 @@ fn build_scene_batches(
                 let batch = &mut batches[bi];
                 match prim {
                     RenderPrimitive::Box | RenderPrimitive::Sprite | RenderPrimitive::Mesh => {
-                        batch.append_rect_2d(pos, rot, [size.x, size.y], color, ent.uv_rect, z);
+                        batch.append_rect_2d(
+                            pos,
+                            rot,
+                            [(size.x * scale.x).abs(), (size.y * scale.y).abs()],
+                            color,
+                            ent.uv_rect,
+                            z,
+                        );
                     }
                     RenderPrimitive::Circle | RenderPrimitive::Sphere => {
-                        batch.append_circle_2d(pos, rot, size.x.max(0.05), color, 40, z);
+                        batch.append_circle_2d(
+                            pos,
+                            rot,
+                            (size.x * scale.x).abs().max(0.05),
+                            color,
+                            40,
+                            z,
+                        );
                     }
                     RenderPrimitive::Plane => {
                         batch.append_plane_2d(pos, size.x.max(10.0), color, -0.50);
@@ -1961,6 +2186,28 @@ fn build_scene_batches(
                 }
             }
             PhysicsMode::Mode3D => {
+                // Conservative 3D frustum culling (keeps planes and anything inside camera or shadow frustum).
+                if prim != RenderPrimitive::Plane
+                    && let Some((cam_frustum, shadow_frustum)) = frustum_3d
+                {
+                    let max_extent = Vec3::new(
+                        (size.x * scale.x).abs(),
+                        (size.y * scale.y).abs(),
+                        (size.z * scale.z).abs(),
+                    )
+                    .length();
+                    let radius = if prim == RenderPrimitive::Mesh {
+                        (max_extent * 6.0).max(6.0)
+                    } else {
+                        max_extent.max(0.5)
+                    };
+                    let in_cam = cam_frustum.intersects_sphere(pos, radius);
+                    let in_shadow =
+                        ent.cast_shadow && shadow_frustum.intersects_sphere(pos, radius);
+                    if !in_cam && !in_shadow {
+                        continue;
+                    }
+                }
                 let explicit_albedo = match &ent.texture_path {
                     Some(rel) => Some(resolve_png_key(rel, true, assets, &mut pending_textures)?),
                     None => None,
@@ -2055,7 +2302,12 @@ fn build_scene_batches(
                         );
                         let bi =
                             get_batch(&mut batches, &mut batch_index, mat_key, ent.cast_shadow);
-                        batches[bi].append_box_3d(pos, rot, size, color, material);
+                        let eff_size = Vec3::new(
+                            (size.x * scale.x).abs(),
+                            (size.y * scale.y).abs(),
+                            (size.z * scale.z).abs(),
+                        );
+                        batches[bi].append_box_3d(pos, rot, eff_size, color, material);
                     }
                     RenderPrimitive::Sphere | RenderPrimitive::Circle => {
                         let eff_ns = if explicit_normal.is_some() {
@@ -2072,10 +2324,15 @@ fn build_scene_batches(
                         );
                         let bi =
                             get_batch(&mut batches, &mut batch_index, mat_key, ent.cast_shadow);
+                        let eff_radii = Vec3::new(
+                            (size.x * scale.x).abs().max(0.01),
+                            (size.y * scale.y).abs().max(0.01),
+                            (size.z * scale.z).abs().max(0.01),
+                        );
                         batches[bi].append_sphere_3d(
                             pos,
                             rot,
-                            size.x.max(0.05),
+                            eff_radii,
                             color,
                             material,
                             (24, 36),
@@ -2335,6 +2592,7 @@ mod tests {
             entities: vec![floor_2d, ball_2d],
             tile_visuals: vec![],
             particles: vec![],
+            debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
             audio_events: vec![],
@@ -2389,6 +2647,7 @@ mod tests {
             entities: vec![floor_3d, crate_3d],
             tile_visuals: vec![],
             particles: vec![],
+            debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
             audio_events: vec![],
@@ -2451,6 +2710,7 @@ mod tests {
             entities: vec![ent],
             tile_visuals: vec![],
             particles: vec![],
+            debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
             audio_events: vec![],
@@ -2671,6 +2931,7 @@ mod tests {
             entities,
             tile_visuals,
             particles: vec![],
+            debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
             audio_events: vec![],
@@ -2730,6 +2991,7 @@ mod tests {
             entities: vec![floor.clone()],
             tile_visuals: vec![],
             particles: vec![],
+            debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
             audio_events: vec![],
@@ -2747,6 +3009,8 @@ mod tests {
             color: [1.0, 0.45, 0.1],
             intensity: 14.0,
             range: 8.0,
+            direction: None,
+            cone_deg: None,
         });
         lit_snap.particles.push(ParticleSnapshot {
             position: [0.0, 1.4, 0.5],
@@ -2826,6 +3090,7 @@ mod tests {
             entities: vec![orb],
             tile_visuals: vec![],
             particles: vec![],
+            debug_lines: vec![],
             hud: vec![HudItem::Text {
                 x: 0.05,
                 y: 0.05,
@@ -2902,6 +3167,103 @@ mod tests {
             "distance fog should shift orb center toward cyan/blue: no_fog={} fog={}",
             px_no_fog[center_idx + 2],
             px_fog[center_idx + 2]
+        );
+    }
+
+    #[test]
+    fn spotlights_frustum_culling_and_debug_lines_render_correctly() {
+        use kardyn_core::DebugLine;
+
+        // 1. Frustum culling rejects spheres behind camera or far off-axis while keeping in-view spheres.
+        let cam = CameraDesc {
+            position: [0.0, 2.0, 8.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 50.0,
+            ..Default::default()
+        };
+        let vp = build_view_proj(PhysicsMode::Mode3D, &cam, 16.0 / 9.0);
+        let frustum = Frustum::from_view_proj(vp);
+        assert!(frustum.intersects_sphere(Vec3::ZERO, 0.5));
+        assert!(!frustum.intersects_sphere(Vec3::new(0.0, 0.0, 20.0), 0.5));
+        assert!(!frustum.intersects_sphere(Vec3::new(50.0, 0.0, 0.0), 0.5));
+
+        // 2. Spotlight aimed straight down illuminates floor center while leaving off-cone area darker,
+        // and world-space bright green debug gizmo lines render visibly.
+        let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+        let floor = make_entity(
+            EntityId::new(0, 1),
+            "floor",
+            [0.0, 0.0, 0.0],
+            RenderPrimitive::Plane,
+            [0.5, 0.5, 0.5, 1.0],
+            [12.0, 0.1, 12.0],
+        );
+        let mut snap = WorldSnapshot {
+            scene_name: "spot-debug".into(),
+            mode: PhysicsMode::Mode3D,
+            tick: 1,
+            elapsed_secs: 0.016,
+            background: [0.0, 0.0, 0.0, 1.0],
+            camera: cam.clone(),
+            lighting: LightingDesc {
+                intensity: 0.02,
+                shadows: false,
+                ..Default::default()
+            },
+            post_process: Default::default(),
+            point_lights: vec![PointLightDesc {
+                name: "spot".into(),
+                position: [0.0, 3.0, 0.0],
+                color: [1.0, 0.25, 0.1],
+                intensity: 20.0,
+                range: 10.0,
+                direction: Some([0.0, -1.0, 0.0]),
+                cone_deg: Some(20.0),
+            }],
+            entities: vec![floor],
+            tile_visuals: vec![],
+            particles: vec![],
+            debug_lines: vec![DebugLine {
+                start: [-2.0, 1.0, 0.0],
+                end: [2.0, 1.0, 0.0],
+                color: [0.1, 1.0, 0.2, 1.0],
+            }],
+            hud: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            logs: vec![],
+        };
+        let px_hit = renderer
+            .render_to_rgba(&snap, &cam, 160, 120, None)
+            .unwrap();
+        let green_line: usize = px_hit
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[1] > 180 && p[0] < 90)
+            .count();
+        assert!(
+            green_line > 20,
+            "world-space debug line should render > 20 bright green pixels, got {green_line}"
+        );
+
+        // Aiming the spotlight straight UP away from the floor must extinguish floor illumination.
+        snap.point_lights[0].direction = Some([0.0, 1.0, 0.0]);
+        let px_away = renderer
+            .render_to_rgba(&snap, &cam, 160, 120, None)
+            .unwrap();
+        let lit_delta: usize = px_hit
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(px_away.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a[0] > b[0].saturating_add(35))
+            .count();
+        assert!(
+            lit_delta > 150,
+            "spotlight aimed at floor should strongly brighten > 150 pixels vs aimed away, got {lit_delta}"
         );
     }
 }

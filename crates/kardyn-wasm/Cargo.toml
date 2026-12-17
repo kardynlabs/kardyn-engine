@@ -13,3 +13,4 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 kardyn-core = { path = "../kardyn-core" }
 kardyn-audio = { path = "../kardyn-audio" }
+serde_json.workspace = true

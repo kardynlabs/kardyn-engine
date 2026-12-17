@@ -1393,6 +1393,7 @@ dependencies = [
  "kardyn-render",
  "kardyn-script",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -1416,6 +1417,7 @@ version = "0.1.0"
 dependencies = [
  "kardyn-audio",
  "kardyn-core",
+ "serde_json",
 ]
 
 [[package]]

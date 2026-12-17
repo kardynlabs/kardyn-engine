@@ -71,6 +71,35 @@ export interface StateApi {
   clear(): void;
 }
 
+export interface DebugApi {
+  clear(): void;
+  line(
+    from: [number, number, number],
+    to: [number, number, number],
+    color?: [number, number, number, number],
+  ): void;
+  box(
+    center: [number, number, number],
+    halfExtents: [number, number, number],
+    color?: [number, number, number, number],
+  ): void;
+  sphere(
+    center: [number, number, number],
+    radius: number,
+    color?: [number, number, number, number],
+  ): void;
+}
+
+export interface PostProcessSpec {
+  tonemap?: boolean;
+  exposure?: number;
+  bloomIntensity?: number;
+  bloomThreshold?: number;
+  fogColor?: [number, number, number] | null;
+  fogStart?: number;
+  fogEnd?: number;
+}
+
 export type MouseButton = "left" | "right" | "middle" | "MouseLeft" | "MouseRight" | "MouseMiddle";
 
 export interface InputApi {
@@ -138,6 +167,8 @@ export interface PointLightSpec {
   color?: [number, number, number];
   intensity?: number;
   range?: number;
+  direction?: [number, number, number] | null;
+  coneDeg?: number | null;
 }
 
 export interface ParticleBurstSpec {
@@ -160,12 +191,17 @@ export interface WorldApi {
   readonly input: InputApi;
   readonly ui: HudApi;
   readonly state: StateApi;
+  readonly debug: DebugApi;
 
   getEntity(name: string): EntityState | null;
   listEntities(): EntityState[];
   findByTag(tag: string): EntityState[];
 
   setPosition(name: string, x: number, y: number, z?: number): boolean;
+  setRotation(name: string, rxDeg: number, ryDeg: number, rzDeg: number): boolean;
+  setScale(name: string, sx: number, sy: number, sz: number): boolean;
+  setColor(name: string, r: number, g: number, b: number, a?: number): boolean;
+  setEmissive(name: string, r: number, g: number, b: number): boolean;
   setVelocity(name: string, x: number, y: number, z?: number): boolean;
   applyImpulse(name: string, x: number, y: number, z?: number): boolean;
   moveCharacter(
@@ -184,6 +220,8 @@ export interface WorldApi {
     target: [number, number, number],
     orthoHeight?: number,
   ): void;
+  shakeCamera(intensity: number, duration: number): void;
+  setPostProcess(spec: PostProcessSpec): void;
   cameraRay(normX: number, normY: number, aspect?: number): Ray;
 
   playSound(clip: string, volume?: number, pitch?: number): void;
@@ -197,6 +235,8 @@ export interface WorldApi {
   playMusic(clip: string, volume?: number, looping?: boolean, pitch?: number): void;
   stopMusic(): void;
   loadScene(relativePath: string): boolean;
+  saveSlot(slot: string): boolean;
+  loadSlot(slot: string): boolean;
   setAnimation(name: string, spec: AnimationControlSpec): boolean;
   setLight(name: string, spec: PointLightSpec): boolean;
   spawnParticles(spec: ParticleBurstSpec): boolean;

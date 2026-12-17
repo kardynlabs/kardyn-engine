@@ -6,17 +6,17 @@ use glam::{Quat, Vec3};
 use kardyn_audio::LiveAudioSink;
 use kardyn_core::{
     AnimationState, AudioClipDesc, AudioEvent, BodyDesc, BodyType, CameraDesc, ColliderDesc,
-    ColliderShape, CollisionEvent, DeterministicRng, EntityAllocator, EntityDesc, EntityId,
-    EntitySnapshot, HudItem, InputLog, InputState, ParticleSnapshot, PhysicsMode, PointLightDesc,
-    RaycastHit, RenderPrimitive, Scene, SimClock, SnapshotDiff, TileVisualQuad, TransformDesc,
-    WorldSnapshot, compute_spatial_pan_and_gain,
+    ColliderShape, CollisionEvent, DebugLine, DeterministicRng, EntityAllocator, EntityDesc,
+    EntityId, EntitySnapshot, HudItem, InputLog, InputState, ParticleSnapshot, PhysicsMode,
+    PointLightDesc, PostProcessDesc, RaycastHit, RenderPrimitive, Scene, SimClock, SnapshotDiff,
+    TileVisualQuad, TransformDesc, WorldSnapshot, compute_spatial_pan_and_gain,
 };
 use kardyn_physics::{CharacterMoveOptions, PhysicsWorld};
 use kardyn_render::WindowHost;
 use kardyn_script::{
     AnimationControlSpec, CharacterMoveOptionsSpec, ParticleBurstSpec, PointLightUpdateSpec,
-    ScriptCharacterMoveResult, ScriptEntityView, ScriptHost, ScriptRuntime, ScriptSnapshot,
-    SpawnEntitySpec,
+    PostProcessUpdateSpec, ScriptCharacterMoveResult, ScriptEntityView, ScriptHost, ScriptRuntime,
+    ScriptSnapshot, SpawnEntitySpec,
 };
 use serde::Serialize;
 use std::cell::RefCell;
@@ -29,6 +29,7 @@ use thiserror::Error;
 const MAX_LOG_HISTORY: usize = 2048;
 const MAX_AUDIO_EVENT_HISTORY: usize = 4096;
 const MAX_PARTICLES: usize = 1024;
+const MAX_DEBUG_LINES: usize = 4096;
 const MAX_HUD_ITEMS: usize = 256;
 const MAX_POINT_LIGHTS: usize = 8;
 
@@ -84,8 +85,14 @@ struct SimCore {
     scene: Scene,
     base_dir: PathBuf,
     camera: CameraDesc,
+    shake_intensity: f32,
+    shake_remaining: f32,
+    shake_duration: f32,
+    shake_offset: [f32; 3],
+    post_process: PostProcessDesc,
     point_lights: Vec<PointLightDesc>,
     particles: Vec<LiveParticle>,
+    debug_lines: Vec<DebugLine>,
     hud: Vec<HudItem>,
     default_follow_offset_3d: [f32; 3],
     clock: SimClock,
@@ -106,6 +113,7 @@ struct SimCore {
     record_full_audio: bool,
     recorded_audio_events: Vec<AudioEvent>,
     persistent_state: BTreeMap<String, String>,
+    save_slots: BTreeMap<String, BTreeMap<String, String>>,
     pending_scene_transition: Option<String>,
     logs: Vec<String>,
     assertion_failure: Option<String>,
@@ -488,6 +496,16 @@ impl SimCore {
         {
             return false;
         }
+        if let Some(Some(d)) = spec.direction
+            && (!d.iter().all(|v| v.is_finite()) || Vec3::from_array(d).length_squared() < 1e-6)
+        {
+            return false;
+        }
+        if let Some(Some(c)) = spec.cone_deg
+            && (!c.is_finite() || c <= 0.5 || c >= 179.0)
+        {
+            return false;
+        }
 
         if let Some(existing) = self.point_lights.iter_mut().find(|l| l.name == name) {
             if let Some(p) = spec.position {
@@ -502,6 +520,12 @@ impl SimCore {
             if let Some(r) = spec.range {
                 existing.range = r;
             }
+            if let Some(d) = spec.direction {
+                existing.direction = d;
+            }
+            if let Some(cd) = spec.cone_deg {
+                existing.cone_deg = cd;
+            }
             return true;
         }
         if self.point_lights.len() >= MAX_POINT_LIGHTS {
@@ -513,6 +537,8 @@ impl SimCore {
             color: spec.color.unwrap_or([1.0, 0.92, 0.80]),
             intensity: spec.intensity.unwrap_or(4.0),
             range: spec.range.unwrap_or(10.0),
+            direction: spec.direction.flatten(),
+            cone_deg: spec.cone_deg.flatten(),
         });
         true
     }
@@ -681,19 +707,28 @@ impl SimCore {
             })
             .collect();
 
+        let mut eff_camera = self.camera.clone();
+        if self.shake_offset != [0.0; 3] {
+            for i in 0..3 {
+                eff_camera.position[i] += self.shake_offset[i];
+                eff_camera.target[i] += self.shake_offset[i] * 0.5;
+            }
+        }
+
         WorldSnapshot {
             scene_name: self.scene.scene.name.clone(),
             mode: self.scene.scene.mode,
             tick: self.clock.tick(),
             elapsed_secs: self.clock.elapsed_secs(),
             background: self.scene.scene.background,
-            camera: self.camera.clone(),
+            camera: eff_camera,
             lighting: self.scene.lighting.clone().unwrap_or_default(),
-            post_process: self.scene.post_process.clone().unwrap_or_default(),
+            post_process: self.post_process.clone(),
             point_lights: self.point_lights.clone(),
             entities,
             tile_visuals: self.tile_visuals.clone(),
             particles,
+            debug_lines: self.debug_lines.clone(),
             hud: self.hud.clone(),
             collisions: self.last_collisions.clone(),
             audio_events: self.audio_events.clone(),
@@ -748,6 +783,60 @@ impl ScriptHost for SimCore {
         self.set_position_checked(name, pos).is_ok()
     }
 
+    fn set_rotation_deg(&mut self, name: &str, rot_deg: [f32; 3]) -> bool {
+        if !rot_deg.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let Some(&idx) = self.name_to_idx.get(name) else {
+            return false;
+        };
+        let q = Quat::from_euler(
+            glam::EulerRot::XYZ,
+            rot_deg[0].to_radians(),
+            rot_deg[1].to_radians(),
+            rot_deg[2].to_radians(),
+        );
+        let rec = &mut self.entities[idx];
+        rec.static_rot = q;
+        if rec.body_type.is_some() {
+            let _ = self.physics.set_rotation(rec.id, q);
+        }
+        true
+    }
+
+    fn set_scale(&mut self, name: &str, scale: [f32; 3]) -> bool {
+        if !scale.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return false;
+        }
+        let Some(&idx) = self.name_to_idx.get(name) else {
+            return false;
+        };
+        self.entities[idx].scale = Vec3::from_array(scale);
+        true
+    }
+
+    fn set_color(&mut self, name: &str, color: [f32; 4]) -> bool {
+        if !color.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let Some(&idx) = self.name_to_idx.get(name) else {
+            return false;
+        };
+        self.entities[idx].color = color;
+        true
+    }
+
+    fn set_emissive(&mut self, name: &str, emissive: [f32; 3]) -> bool {
+        if !emissive.iter().all(|v| v.is_finite() && *v >= 0.0) {
+            return false;
+        }
+        let Some(&idx) = self.name_to_idx.get(name) else {
+            return false;
+        };
+        self.entities[idx].emissive = emissive;
+        true
+    }
+
     fn set_velocity(&mut self, name: &str, vel: [f32; 3]) -> bool {
         self.set_velocity_checked(name, vel).is_ok()
     }
@@ -780,6 +869,173 @@ impl ScriptHost for SimCore {
             && h > 0.0
         {
             self.camera.ortho_height = h;
+        }
+    }
+
+    fn shake_camera(&mut self, intensity: f32, duration: f32) {
+        if intensity.is_finite() && intensity > 0.0 && duration.is_finite() && duration > 0.0 {
+            self.shake_intensity = self.shake_intensity.max(intensity.min(5.0));
+            self.shake_duration = duration.min(10.0);
+            self.shake_remaining = self.shake_remaining.max(self.shake_duration);
+        }
+    }
+
+    fn set_post_process(&mut self, spec: PostProcessUpdateSpec) {
+        if let Some(t) = spec.tonemap {
+            self.post_process.tonemap = t;
+        }
+        if let Some(e) = spec.exposure
+            && e.is_finite()
+            && e > 0.0
+        {
+            self.post_process.exposure = e;
+        }
+        if let Some(bi) = spec.bloom_intensity
+            && bi.is_finite()
+            && bi >= 0.0
+        {
+            self.post_process.bloom_intensity = bi;
+        }
+        if let Some(bt) = spec.bloom_threshold
+            && bt.is_finite()
+            && bt >= 0.0
+        {
+            self.post_process.bloom_threshold = bt;
+        }
+        if let Some(fc) = spec.fog_color {
+            match fc {
+                Some(rgb) if rgb.iter().all(|v| v.is_finite() && *v >= 0.0) => {
+                    self.post_process.fog_color = Some(rgb);
+                }
+                None => self.post_process.fog_color = None,
+                _ => {}
+            }
+        }
+        if let Some(fs) = spec.fog_start
+            && fs.is_finite()
+            && fs >= 0.0
+        {
+            self.post_process.fog_start = fs;
+        }
+        if let Some(fe) = spec.fog_end
+            && fe.is_finite()
+            && fe > self.post_process.fog_start
+        {
+            self.post_process.fog_end = fe;
+        }
+    }
+
+    fn save_slot(&mut self, slot: &str) -> bool {
+        let Some(clean) = sanitize_slot_name(slot) else {
+            return false;
+        };
+        self.save_slots
+            .insert(clean.clone(), self.persistent_state.clone());
+        if !self.is_test {
+            let dir = self.base_dir.join(".kardyn-saves");
+            if std::fs::create_dir_all(&dir).is_ok()
+                && let Ok(json) = serde_json::to_string_pretty(&self.persistent_state)
+            {
+                let _ = std::fs::write(dir.join(format!("{clean}.json")), json);
+            }
+        }
+        true
+    }
+
+    fn load_slot(&mut self, slot: &str) -> bool {
+        let Some(clean) = sanitize_slot_name(slot) else {
+            return false;
+        };
+        if let Some(saved) = self.save_slots.get(&clean).cloned() {
+            self.persistent_state = saved;
+            return true;
+        }
+        if !self.is_test {
+            let path = self
+                .base_dir
+                .join(".kardyn-saves")
+                .join(format!("{clean}.json"));
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+            {
+                self.save_slots.insert(clean, parsed.clone());
+                self.persistent_state = parsed;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn debug_clear(&mut self) {
+        self.debug_lines.clear();
+    }
+
+    fn debug_line(&mut self, start: [f32; 3], end: [f32; 3], color: [f32; 4]) {
+        if self.debug_lines.len() < MAX_DEBUG_LINES
+            && start.iter().all(|v| v.is_finite())
+            && end.iter().all(|v| v.is_finite())
+            && color.iter().all(|v| v.is_finite())
+        {
+            self.debug_lines.push(DebugLine { start, end, color });
+        }
+    }
+
+    fn debug_box(&mut self, center: [f32; 3], half_extents: [f32; 3], color: [f32; 4]) {
+        if !center.iter().all(|v| v.is_finite())
+            || !half_extents.iter().all(|v| v.is_finite())
+            || !color.iter().all(|v| v.is_finite())
+        {
+            return;
+        }
+        let [cx, cy, cz] = center;
+        let [hx, hy, hz] = half_extents;
+        let c = [
+            [cx - hx, cy - hy, cz - hz],
+            [cx + hx, cy - hy, cz - hz],
+            [cx + hx, cy + hy, cz - hz],
+            [cx - hx, cy + hy, cz - hz],
+            [cx - hx, cy - hy, cz + hz],
+            [cx + hx, cy - hy, cz + hz],
+            [cx + hx, cy + hy, cz + hz],
+            [cx - hx, cy + hy, cz + hz],
+        ];
+        let edges = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        for (a, b) in edges {
+            self.debug_line(c[a], c[b], color);
+        }
+    }
+
+    fn debug_sphere(&mut self, center: [f32; 3], radius: f32, color: [f32; 4]) {
+        if !center.iter().all(|v| v.is_finite())
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !color.iter().all(|v| v.is_finite())
+        {
+            return;
+        }
+        let [cx, cy, cz] = center;
+        let segs = 16;
+        for i in 0..segs {
+            let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+            let (s0, c0) = (a0.sin() * radius, a0.cos() * radius);
+            let (s1, c1) = (a1.sin() * radius, a1.cos() * radius);
+            self.debug_line([cx + c0, cy, cz + s0], [cx + c1, cy, cz + s1], color);
+            self.debug_line([cx + c0, cy + s0, cz], [cx + c1, cy + s1, cz], color);
+            self.debug_line([cx, cy + c0, cz + s0], [cx, cy + c1, cz + s1], color);
         }
     }
 
@@ -1347,12 +1603,19 @@ impl Simulation {
             [0.0, 4.0, 10.0]
         };
 
+        let post_process = scene.post_process.clone().unwrap_or_default();
         let core = Rc::new(RefCell::new(SimCore {
             scene,
             base_dir: base_dir.to_path_buf(),
             camera,
+            shake_intensity: 0.0,
+            shake_remaining: 0.0,
+            shake_duration: 0.0,
+            shake_offset: [0.0; 3],
+            post_process,
             point_lights,
             particles: Vec::new(),
+            debug_lines: Vec::new(),
             hud: Vec::new(),
             default_follow_offset_3d,
             clock,
@@ -1373,6 +1636,7 @@ impl Simulation {
             record_full_audio,
             recorded_audio_events: Vec::new(),
             persistent_state: BTreeMap::new(),
+            save_slots: BTreeMap::new(),
             pending_scene_transition: None,
             logs: Vec::new(),
             assertion_failure: None,
@@ -1693,6 +1957,7 @@ impl Simulation {
                 .advance_full(keys_down.clone(), axes.clone(), mouse_pos, scroll_delta);
             core.pending_live_audio.clear();
             core.hud.clear();
+            core.debug_lines.clear();
             (tick, core.clock.fixed_dt())
         };
 
@@ -1736,6 +2001,25 @@ impl Simulation {
                 p.age += dt;
             }
             core.particles.retain(|p| p.age < p.lifetime);
+            if core.shake_remaining > 0.0 && core.shake_duration > 0.0 {
+                let ratio = (core.shake_remaining / core.shake_duration).clamp(0.0, 1.0);
+                let amp = core.shake_intensity * ratio * ratio;
+                let ox = (core.rng.next_f32() * 2.0 - 1.0) * amp;
+                let oy = (core.rng.next_f32() * 2.0 - 1.0) * amp;
+                let oz = if core.scene.scene.mode == PhysicsMode::Mode3D {
+                    (core.rng.next_f32() * 2.0 - 1.0) * amp * 0.5
+                } else {
+                    0.0
+                };
+                core.shake_offset = [ox, oy, oz];
+                core.shake_remaining = (core.shake_remaining - dt).max(0.0);
+                if core.shake_remaining <= 0.0 {
+                    core.shake_intensity = 0.0;
+                    core.shake_offset = [0.0; 3];
+                }
+            } else {
+                core.shake_offset = [0.0; 3];
+            }
             core.update_camera_follow();
             events
         };
@@ -1780,6 +2064,7 @@ impl Simulation {
             prev_audio_events,
             prev_logs,
             prev_state,
+            prev_saves,
         ) = {
             let core = self.core.borrow();
             (
@@ -1792,6 +2077,7 @@ impl Simulation {
                 core.audio_events.clone(),
                 core.logs.clone(),
                 core.persistent_state.clone(),
+                core.save_slots.clone(),
             )
         };
 
@@ -1807,6 +2093,7 @@ impl Simulation {
             prev_audio_events,
             prev_logs,
             prev_state,
+            prev_saves,
         )?;
         next_sim.scene_path = Some(canonical);
         next_sim.replay = self.replay.take();
@@ -1845,6 +2132,7 @@ impl Simulation {
         prev_audio_events: Vec<AudioEvent>,
         prev_logs: Vec<String>,
         persistent_state: BTreeMap<String, String>,
+        save_slots: BTreeMap<String, BTreeMap<String, String>>,
     ) -> Result<Self> {
         let clock = SimClock::new_at_tick(scene_owned.scene.fixed_dt, start_tick);
         let rng = DeterministicRng::from_seed(scene_owned.scene.seed.wrapping_add(start_tick));
@@ -1981,12 +2269,19 @@ impl Simulation {
             [0.0, 4.0, 10.0]
         };
 
+        let post_process = scene_owned.post_process.clone().unwrap_or_default();
         let core = Rc::new(RefCell::new(SimCore {
             scene: scene_owned,
             base_dir: base_dir.to_path_buf(),
             camera,
+            shake_intensity: 0.0,
+            shake_remaining: 0.0,
+            shake_duration: 0.0,
+            shake_offset: [0.0; 3],
+            post_process,
             point_lights,
             particles: Vec::new(),
+            debug_lines: Vec::new(),
             hud: Vec::new(),
             default_follow_offset_3d,
             clock,
@@ -2007,6 +2302,7 @@ impl Simulation {
             record_full_audio,
             recorded_audio_events: prev_recorded_audio,
             persistent_state,
+            save_slots,
             pending_scene_transition: None,
             logs: prev_logs,
             assertion_failure: None,
@@ -2291,6 +2587,21 @@ impl WindowHost for InteractiveHost {
             );
         }
         Ok(())
+    }
+}
+
+fn sanitize_slot_name(slot: &str) -> Option<String> {
+    let trimmed = slot.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
     }
 }
 
