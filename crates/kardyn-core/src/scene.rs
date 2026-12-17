@@ -129,7 +129,7 @@ pub struct CameraDesc {
     #[serde(default)]
     pub follow: Option<String>,
     #[serde(default)]
-    pub follow_offset: [f32; 3],
+    pub follow_offset: Option<[f32; 3]>,
 }
 
 fn default_cam_pos() -> [f32; 3] {
@@ -157,7 +157,7 @@ impl Default for CameraDesc {
             fov_deg: default_fov_deg(),
             ortho_height: default_ortho_height(),
             follow: None,
-            follow_offset: [0.0, 0.0, 0.0],
+            follow_offset: None,
         }
     }
 }
@@ -565,30 +565,57 @@ impl Scene {
         }
 
         if let Some(cam) = &self.camera {
+            let offset_finite = cam.follow_offset.is_none_or(|off| all_finite(&off));
             if !all_finite(&cam.position)
                 || !all_finite(&cam.target)
                 || !all_finite(&cam.up)
-                || !all_finite(&cam.follow_offset)
+                || !offset_finite
             {
                 issues.push(ValidationIssue {
                     path: "camera".into(),
                     message: "position, target, up, and follow_offset must be finite".into(),
                 });
             }
-            if Vec3::from_array(cam.up).length_squared() < 1e-6 {
+            let up = Vec3::from_array(cam.up);
+            if up.length_squared() < 1e-6 {
                 issues.push(ValidationIssue {
                     path: "camera.up".into(),
                     message: "up vector must be non-zero".into(),
                 });
             }
-            if self.scene.mode == PhysicsMode::Mode3D
-                && (Vec3::from_array(cam.position) - Vec3::from_array(cam.target)).length_squared()
-                    < 1e-6
-            {
-                issues.push(ValidationIssue {
-                    path: "camera.position".into(),
-                    message: "position and target must not coincide in 3d mode".into(),
-                });
+            if self.scene.mode == PhysicsMode::Mode3D {
+                let offset = Vec3::from_array(cam.position) - Vec3::from_array(cam.target);
+                if offset.length_squared() < 1e-6 {
+                    issues.push(ValidationIssue {
+                        path: "camera.position".into(),
+                        message: "position and target must not coincide in 3d mode".into(),
+                    });
+                } else if up.length_squared() >= 1e-6
+                    && offset.normalize().cross(up.normalize()).length_squared() < 1e-6
+                {
+                    issues.push(ValidationIssue {
+                        path: "camera.up".into(),
+                        message: "camera up vector must not be parallel to view direction".into(),
+                    });
+                }
+
+                if cam.follow.is_some() {
+                    let eff_off = cam.follow_offset.map(Vec3::from_array).unwrap_or(offset);
+                    if eff_off.length_squared() < 1e-6 {
+                        issues.push(ValidationIssue {
+                            path: "camera.follow_offset".into(),
+                            message: "3d camera follow_offset must be non-zero".into(),
+                        });
+                    } else if up.length_squared() >= 1e-6
+                        && eff_off.normalize().cross(up.normalize()).length_squared() < 1e-6
+                    {
+                        issues.push(ValidationIssue {
+                            path: "camera.follow_offset".into(),
+                            message: "3d camera follow_offset must not be parallel to camera.up"
+                                .into(),
+                        });
+                    }
+                }
             }
             if !cam.fov_deg.is_finite() || cam.fov_deg <= 1.0 || cam.fov_deg >= 179.0 {
                 issues.push(ValidationIssue {
@@ -626,11 +653,17 @@ impl Scene {
             }
         }
 
+        let mut seen_audio_names = HashSet::new();
         for (idx, clip) in self.audio.iter().enumerate() {
             if clip.name.trim().is_empty() {
                 issues.push(ValidationIssue {
                     path: format!("audio[{idx}].name"),
                     message: "must not be empty".into(),
+                });
+            } else if !seen_audio_names.insert(clip.name.as_str()) {
+                issues.push(ValidationIssue {
+                    path: format!("audio[{idx}].name"),
+                    message: format!("duplicate audio clip name '{}'", clip.name),
                 });
             }
             if !clip.frequency_hz.is_finite() || clip.frequency_hz <= 0.0 {
@@ -711,6 +744,23 @@ impl Scene {
                     path: format!("{prefix}.tile_size"),
                     message: "must be finite and > 0.0".into(),
                 });
+            }
+            if tm.atlas_cols == Some(0)
+                || tm.atlas_rows == Some(0)
+                || tm.atlas_cols.is_some() != tm.atlas_rows.is_some()
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.atlas"),
+                    message: "atlas_cols and atlas_rows must both be set and > 0".into(),
+                });
+            }
+            for (k, color) in &tm.palette {
+                if !all_finite(color) {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.palette.{k}"),
+                        message: "palette RGBA color must be finite".into(),
+                    });
+                }
             }
             if self.scene.mode != PhysicsMode::Mode2D && !tm.solid_tiles.is_empty() {
                 issues.push(ValidationIssue {
@@ -889,6 +939,30 @@ impl Scene {
                         path: format!("{prefix}.render.mesh"),
                         message: "mesh render primitive requires a mesh path".into(),
                     });
+                }
+                if !all_finite(&render.color) {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.render.color"),
+                        message: "RGBA color components must be finite".into(),
+                    });
+                }
+                if let Some(size) = render.size
+                    && (!all_finite(&size) || size.iter().any(|&s| s <= 0.0))
+                {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.render.size"),
+                        message: "size components must be finite and > 0.0".into(),
+                    });
+                }
+                if let Some(atlas) = render.atlas {
+                    let cells = atlas.cols.saturating_mul(atlas.rows);
+                    if atlas.cols == 0 || atlas.rows == 0 || atlas.index >= cells {
+                        issues.push(ValidationIssue {
+                            path: format!("{prefix}.render.atlas"),
+                            message: "atlas cols/rows must be > 0 and index must be < cols * rows"
+                                .into(),
+                        });
+                    }
                 }
                 if !render.metallic.is_finite() || !(0.0..=1.0).contains(&render.metallic) {
                     issues.push(ValidationIssue {
@@ -1287,5 +1361,53 @@ color = [0.2, 0.8, 0.3, 1.0]
         assert!(e.tags.contains(&"crate".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_degenerate_camera_duplicate_audio_and_invalid_atlas() {
+        let bad_cam_up = r#"
+[scene]
+name = "bad-cam"
+mode = "3d"
+[camera]
+position = [0.0, 5.0, 0.0]
+target = [0.0, 0.0, 0.0]
+up = [0.0, 1.0, 0.0]
+"#;
+        assert!(Scene::from_toml_str(bad_cam_up).is_err());
+
+        let bad_follow_zero = r#"
+[scene]
+name = "bad-follow"
+mode = "3d"
+[camera]
+position = [0.0, 4.0, 8.0]
+target = [0.0, 0.0, 0.0]
+follow = "hero"
+follow_offset = [0.0, 0.0, 0.0]
+"#;
+        assert!(Scene::from_toml_str(bad_follow_zero).is_err());
+
+        let dup_audio_and_bad_atlas = r#"
+[scene]
+name = "bad-audio-atlas"
+mode = "2d"
+[[audio]]
+name = "ping"
+[[audio]]
+name = "ping"
+[[entities]]
+name = "hero"
+[entities.render]
+primitive = "sprite"
+[entities.render.atlas]
+cols = 2
+rows = 2
+index = 4
+"#;
+        let err = Scene::from_toml_str(dup_audio_and_bad_atlas).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("duplicate audio clip name"));
+        assert!(msg.contains("render.atlas"));
     }
 }

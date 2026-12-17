@@ -146,9 +146,58 @@ impl CollisionEvent {
     }
 }
 
+impl TileVisualQuad {
+    pub fn bit_eq(&self, other: &Self) -> bool {
+        f32_slice_bit_eq(&self.position, &other.position)
+            && self.half_size.to_bits() == other.half_size.to_bits()
+            && f32_slice_bit_eq(&self.color, &other.color)
+            && self.texture_path == other.texture_path
+            && f32_slice_bit_eq(&self.uv_rect, &other.uv_rect)
+    }
+}
+
+fn opt_f32_3_bit_eq(a: Option<[f32; 3]>, b: Option<[f32; 3]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => f32_slice_bit_eq(&x, &y),
+        _ => false,
+    }
+}
+
+fn camera_bit_eq(a: &CameraDesc, b: &CameraDesc) -> bool {
+    f32_slice_bit_eq(&a.position, &b.position)
+        && f32_slice_bit_eq(&a.target, &b.target)
+        && f32_slice_bit_eq(&a.up, &b.up)
+        && a.fov_deg.to_bits() == b.fov_deg.to_bits()
+        && a.ortho_height.to_bits() == b.ortho_height.to_bits()
+        && a.follow == b.follow
+        && opt_f32_3_bit_eq(a.follow_offset, b.follow_offset)
+}
+
+fn lighting_bit_eq(a: &LightingDesc, b: &LightingDesc) -> bool {
+    f32_slice_bit_eq(&a.direction, &b.direction)
+        && f32_slice_bit_eq(&a.color, &b.color)
+        && a.intensity.to_bits() == b.intensity.to_bits()
+        && a.shadows == b.shadows
+}
+
 impl WorldSnapshot {
-    /// Bit-exact comparison across all simulation state fields (including `-0.0` vs `+0.0`).
+    /// Bit-exact comparison across all snapshot fields (including `-0.0` vs `+0.0`).
     pub fn first_bit_diff(&self, other: &Self) -> Option<SnapshotDiff> {
+        if self.scene_name != other.scene_name {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "scene_name".into(),
+                detail: format!("run_a={} run_b={}", self.scene_name, other.scene_name),
+            });
+        }
+        if self.mode != other.mode {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "mode".into(),
+                detail: format!("run_a={:?} run_b={:?}", self.mode, other.mode),
+            });
+        }
         if self.tick != other.tick {
             return Some(SnapshotDiff {
                 tick: self.tick,
@@ -163,14 +212,25 @@ impl WorldSnapshot {
                 detail: format!("run_a={} run_b={}", self.elapsed_secs, other.elapsed_secs),
             });
         }
-        if !f32_slice_bit_eq(&self.camera.position, &other.camera.position)
-            || !f32_slice_bit_eq(&self.camera.target, &other.camera.target)
-            || self.camera.ortho_height.to_bits() != other.camera.ortho_height.to_bits()
-        {
+        if !f32_slice_bit_eq(&self.background, &other.background) {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "background".into(),
+                detail: format!("run_a={:?} run_b={:?}", self.background, other.background),
+            });
+        }
+        if !camera_bit_eq(&self.camera, &other.camera) {
             return Some(SnapshotDiff {
                 tick: self.tick,
                 field: "camera".into(),
                 detail: format!("run_a={:?} run_b={:?}", self.camera, other.camera),
+            });
+        }
+        if !lighting_bit_eq(&self.lighting, &other.lighting) {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "lighting".into(),
+                detail: format!("run_a={:?} run_b={:?}", self.lighting, other.lighting),
             });
         }
         if self.entities.len() != other.entities.len() {
@@ -195,6 +255,23 @@ impl WorldSnapshot {
                     ),
                 });
             }
+        }
+        if self.tile_visuals.len() != other.tile_visuals.len()
+            || !self
+                .tile_visuals
+                .iter()
+                .zip(other.tile_visuals.iter())
+                .all(|(a, b)| a.bit_eq(b))
+        {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "tile_visuals".into(),
+                detail: format!(
+                    "run_a_count={} run_b_count={}",
+                    self.tile_visuals.len(),
+                    other.tile_visuals.len()
+                ),
+            });
         }
         if self.collisions.len() != other.collisions.len()
             || !self
@@ -251,5 +328,63 @@ impl WorldSnapshot {
 
     pub fn bit_eq(&self, other: &Self) -> bool {
         self.first_bit_diff(other).is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_snapshot() -> WorldSnapshot {
+        WorldSnapshot {
+            scene_name: "demo".into(),
+            mode: PhysicsMode::Mode3D,
+            tick: 5,
+            elapsed_secs: 5.0 / 60.0,
+            background: [0.1, 0.2, 0.3, 1.0],
+            camera: CameraDesc::default(),
+            lighting: LightingDesc::default(),
+            entities: Vec::new(),
+            tile_visuals: vec![TileVisualQuad {
+                position: [1.0, 2.0],
+                half_size: 0.5,
+                color: [1.0; 4],
+                texture_path: None,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+            }],
+            collisions: Vec::new(),
+            audio_events: Vec::new(),
+            logs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn first_bit_diff_checks_metadata_lighting_camera_and_tile_visuals() {
+        let a = base_snapshot();
+        assert!(a.bit_eq(&a));
+
+        let mut b = a.clone();
+        b.scene_name = "other".into();
+        assert_eq!(a.first_bit_diff(&b).unwrap().field, "scene_name");
+
+        let mut c = a.clone();
+        c.mode = PhysicsMode::Mode2D;
+        assert_eq!(a.first_bit_diff(&c).unwrap().field, "mode");
+
+        let mut d = a.clone();
+        d.background[0] = 0.2;
+        assert_eq!(a.first_bit_diff(&d).unwrap().field, "background");
+
+        let mut e = a.clone();
+        e.lighting.intensity = 2.0;
+        assert_eq!(a.first_bit_diff(&e).unwrap().field, "lighting");
+
+        let mut f = a.clone();
+        f.camera.fov_deg = 60.0;
+        assert_eq!(a.first_bit_diff(&f).unwrap().field, "camera");
+
+        let mut g = a.clone();
+        g.tile_visuals[0].position[0] = 2.0;
+        assert_eq!(a.first_bit_diff(&g).unwrap().field, "tile_visuals");
     }
 }

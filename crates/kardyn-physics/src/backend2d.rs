@@ -2,8 +2,8 @@
 
 use crate::{BodyState, PhysicsError};
 use boxdd::{
-    BodyDef, BodyId, BodyType as B2BodyType, Circle, Polygon, QueryFilter, Rot, Segment, ShapeDef,
-    SurfaceMaterial, World, WorldDef,
+    BodyDef, BodyId, BodyType as B2BodyType, Circle, ContactId, Polygon, QueryFilter, Rot, Segment,
+    ShapeDef, ShapeId, SurfaceMaterial, World, WorldDef,
 };
 use glam::{Quat, Vec3};
 use kardyn_core::{
@@ -11,11 +11,15 @@ use kardyn_core::{
     TransformDesc,
 };
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+type ManifoldSample = ([f32; 2], [f32; 2]);
 
 pub struct Physics2D {
     world: World,
     entity_to_body: HashMap<EntityId, BodyId>,
     body_to_entity: HashMap<BodyId, (EntityId, String)>,
+    pre_solve_manifolds: Arc<Mutex<HashMap<(ShapeId, ShapeId), ManifoldSample>>>,
 }
 
 impl Physics2D {
@@ -24,11 +28,25 @@ impl Physics2D {
             .gravity([gravity.x, gravity.y])
             .worker_count(1)
             .hit_event_threshold(0.1);
-        let world = World::try_new(def).map_err(|e| PhysicsError::Box2D(e.to_string()))?;
+        let mut world = World::try_new(def).map_err(|e| PhysicsError::Box2D(e.to_string()))?;
+        let pre_solve_manifolds: Arc<Mutex<HashMap<(ShapeId, ShapeId), ManifoldSample>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let manifolds_cb = pre_solve_manifolds.clone();
+        world.set_pre_solve_callback(move |shape_a, shape_b, manifold| {
+            if let Some(pt) = manifold.points().first()
+                && let Ok(mut map) = manifolds_cb.lock()
+            {
+                map.entry((shape_a, shape_b)).or_insert((
+                    [pt.anchor_a.x, pt.anchor_a.y],
+                    [manifold.normal.x, manifold.normal.y],
+                ));
+            }
+        });
         Ok(Self {
             world,
             entity_to_body: HashMap::new(),
             body_to_entity: HashMap::new(),
+            pre_solve_manifolds,
         })
     }
 
@@ -89,7 +107,8 @@ impl Physics2D {
             .material(material)
             .density(density)
             .enable_contact_events(true)
-            .enable_hit_events(true);
+            .enable_hit_events(true)
+            .enable_pre_solve_events(true);
 
         match &collider.shape {
             ColliderShape::Circle { radius } => {
@@ -124,6 +143,9 @@ impl Physics2D {
     }
 
     pub fn step(&mut self, dt: f32, tick: u64) -> Vec<CollisionEvent> {
+        if let Ok(mut map) = self.pre_solve_manifolds.lock() {
+            map.clear();
+        }
         self.world.step(dt, 4);
         let raw_events = self.world.contact_events();
         let mut out = Vec::new();
@@ -140,9 +162,13 @@ impl Physics2D {
             }
         }
 
-        // Also capture begin-touch pairs that did not exceed hit threshold, using real manifold geometry.
+        // Also capture begin-touch pairs that did not exceed hit threshold, strictly using real Box2D manifolds.
         for begin in &raw_events.begin {
-            let (point, normal) = self.contact_geometry_for_shapes(begin.shape_a, begin.shape_b);
+            let Some((point, normal)) =
+                self.contact_geometry_for_begin(begin.contact_id, begin.shape_a, begin.shape_b)
+            else {
+                continue;
+            };
             if let Some(ev) = self.map_shape_pair(tick, begin.shape_a, begin.shape_b, point, normal)
             {
                 let already = out.iter().any(|e| {
@@ -158,46 +184,58 @@ impl Physics2D {
         out
     }
 
-    fn contact_geometry_for_shapes(
+    fn contact_geometry_for_begin(
         &self,
-        shape_a: boxdd::ShapeId,
-        shape_b: boxdd::ShapeId,
-    ) -> ([f32; 3], [f32; 3]) {
-        if let Some(sa) = self.world.shape(shape_a) {
-            for cd in sa.contact_data() {
-                let forward = cd.shape_a == shape_a && cd.shape_b == shape_b;
-                let reverse = cd.shape_a == shape_b && cd.shape_b == shape_a;
-                if forward || reverse {
-                    let sign = if forward { 1.0 } else { -1.0 };
-                    let n = cd.manifold.normal;
-                    let normal = [n.x * sign, n.y * sign, 0.0];
-                    if let Some(pt) = cd.manifold.points().first()
-                        && let Some(body_a) = self
-                            .world
-                            .shape(cd.shape_a)
-                            .and_then(|s| self.world.body(s.body_id()))
-                    {
-                        let p = body_a.position();
-                        let wp = [p.x + pt.anchor_a.x, p.y + pt.anchor_a.y, 0.0];
-                        return (wp, normal);
-                    }
-                    return ([0.0, 0.0, 0.0], normal);
-                }
+        contact_id: ContactId,
+        shape_a: ShapeId,
+        shape_b: ShapeId,
+    ) -> Option<([f32; 3], [f32; 3])> {
+        if let Some(cd) = self.world.contact_data(contact_id)
+            && let Some(pt) = cd.manifold.points().first()
+            && let Some(body_a) = self
+                .world
+                .shape(cd.shape_a)
+                .and_then(|s| self.world.body(s.body_id()))
+        {
+            let sign = if cd.shape_a == shape_a { 1.0 } else { -1.0 };
+            let com = body_a.world_center_of_mass();
+            let wp = [com.x + pt.anchor_a.x, com.y + pt.anchor_a.y, 0.0];
+            let normal = [
+                cd.manifold.normal.x * sign,
+                cd.manifold.normal.y * sign,
+                0.0,
+            ];
+            return Some((wp, normal));
+        }
+
+        if let Ok(map) = self.pre_solve_manifolds.lock() {
+            if let Some(&(anchor_a, n)) = map.get(&(shape_a, shape_b))
+                && let Some(body_a) = self
+                    .world
+                    .shape(shape_a)
+                    .and_then(|s| self.world.body(s.body_id()))
+            {
+                let com = body_a.world_center_of_mass();
+                return Some((
+                    [com.x + anchor_a[0], com.y + anchor_a[1], 0.0],
+                    [n[0], n[1], 0.0],
+                ));
+            }
+            if let Some(&(anchor_a, n)) = map.get(&(shape_b, shape_a))
+                && let Some(body_b) = self
+                    .world
+                    .shape(shape_b)
+                    .and_then(|s| self.world.body(s.body_id()))
+            {
+                let com = body_b.world_center_of_mass();
+                return Some((
+                    [com.x + anchor_a[0], com.y + anchor_a[1], 0.0],
+                    [-n[0], -n[1], 0.0],
+                ));
             }
         }
-        // Fallback: direction between body centers if contact already separated within the step.
-        if let (Some(sa), Some(sb)) = (self.world.shape(shape_a), self.world.shape(shape_b))
-            && let (Some(ba), Some(bb)) =
-                (self.world.body(sa.body_id()), self.world.body(sb.body_id()))
-        {
-            let pa = glam::Vec2::new(ba.position().x, ba.position().y);
-            let pb = glam::Vec2::new(bb.position().x, bb.position().y);
-            let delta = pb - pa;
-            let mid = (pa + pb) * 0.5;
-            let n = delta.normalize_or(glam::Vec2::Y);
-            return ([mid.x, mid.y, 0.0], [n.x, n.y, 0.0]);
-        }
-        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+
+        None
     }
 
     fn map_shape_pair(

@@ -79,6 +79,11 @@ pub fn decode_wav_bytes(bytes: &[u8], label: &str) -> Result<DecodedAudio, Audio
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(err("missing RIFF/WAVE header"));
     }
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let riff_end = 8usize.saturating_add(riff_size);
+    if riff_end > bytes.len() {
+        return Err(err("truncated RIFF payload"));
+    }
 
     let mut pos = 12usize;
     let mut audio_format = 0u16;
@@ -87,11 +92,16 @@ pub fn decode_wav_bytes(bytes: &[u8], label: &str) -> Result<DecodedAudio, Audio
     let mut bits_per_sample = 0u16;
     let mut data_slice: Option<&[u8]> = None;
 
-    while pos + 8 <= bytes.len() {
+    while pos + 8 <= riff_end {
         let tag = &bytes[pos..pos + 4];
         let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let payload_start = pos + 8;
-        let payload_end = payload_start.saturating_add(size).min(bytes.len());
+        let payload_end = payload_start
+            .checked_add(size)
+            .ok_or_else(|| err("chunk size overflow"))?;
+        if payload_end > riff_end {
+            return Err(err("truncated WAV chunk payload"));
+        }
         let payload = &bytes[payload_start..payload_end];
 
         if tag == b"fmt " {
@@ -107,7 +117,8 @@ pub fn decode_wav_bytes(bytes: &[u8], label: &str) -> Result<DecodedAudio, Audio
         }
 
         // RIFF chunks are word-aligned.
-        pos = payload_start.saturating_add(size + (size % 2));
+        let padded = size.checked_add(size % 2).unwrap_or(size);
+        pos = payload_start.saturating_add(padded);
     }
 
     if audio_format != 1 {
@@ -124,6 +135,9 @@ pub fn decode_wav_bytes(bytes: &[u8], label: &str) -> Result<DecodedAudio, Audio
     match bits_per_sample {
         16 => {
             let frame_bytes = (channels as usize) * 2;
+            if data.len() % frame_bytes != 0 {
+                return Err(err("data chunk length is not aligned to 16-bit PCM frames"));
+            }
             for frame in data.chunks_exact(frame_bytes) {
                 let mut sum = 0.0f32;
                 for ch in 0..channels as usize {
@@ -135,6 +149,9 @@ pub fn decode_wav_bytes(bytes: &[u8], label: &str) -> Result<DecodedAudio, Audio
         }
         8 => {
             let frame_bytes = channels as usize;
+            if data.len() % frame_bytes != 0 {
+                return Err(err("data chunk length is not aligned to 8-bit PCM frames"));
+            }
             for frame in data.chunks_exact(frame_bytes) {
                 let mut sum = 0.0f32;
                 for &b in frame {
@@ -336,6 +353,27 @@ mod tests {
         }];
         let mixed = mix_events_pcm(22050, 1.0 / 60.0, 10, &clips, &events, Some(&dir)).unwrap();
         assert!(mixed.iter().any(|&s| s.abs() > 8000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_truncated_or_misaligned_wav_payloads() {
+        let dir = std::env::temp_dir().join("kardyn_wav_trunc_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let wav_path = dir.join("ok.wav");
+        write_wav_mono_i16(&wav_path, 22050, &[1000, -1000, 500, -500]).unwrap();
+        let valid = std::fs::read(&wav_path).unwrap();
+
+        // Truncate last 2 bytes without updating headers -> must fail.
+        assert!(decode_wav_bytes(&valid[..valid.len() - 2], "truncated").is_err());
+
+        // Construct valid header sizes with odd data byte count (3 bytes for 16-bit mono) -> must fail.
+        let mut odd = valid[..44 + 3].to_vec();
+        let new_riff_size = (odd.len() - 8) as u32;
+        odd[4..8].copy_from_slice(&new_riff_size.to_le_bytes());
+        odd[40..44].copy_from_slice(&3u32.to_le_bytes());
+        assert!(decode_wav_bytes(&odd, "misaligned").is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

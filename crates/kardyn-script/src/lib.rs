@@ -159,17 +159,12 @@ impl Resolver for TsResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
-        let (base_path_str, version_suffix) = split_version_suffix(base);
-        let (req_path_str, _) = split_version_suffix(name);
+        let base_dir = Path::new(base).parent().unwrap_or_else(|| Path::new("."));
 
-        let base_dir = Path::new(base_path_str)
-            .parent()
-            .unwrap_or_else(|| Path::new("."));
-
-        let candidate_base = if req_path_str.starts_with('.') {
-            base_dir.join(req_path_str)
-        } else if Path::new(req_path_str).is_absolute() {
-            PathBuf::from(req_path_str)
+        let candidate_base = if name.starts_with('.') {
+            base_dir.join(name)
+        } else if Path::new(name).is_absolute() {
+            PathBuf::from(name)
         } else {
             return Err(rquickjs::Error::new_resolving_message(
                 base,
@@ -187,10 +182,7 @@ impl Resolver for TsResolver {
         })?;
 
         let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-        Ok(match version_suffix {
-            Some(v) => format!("{}?v={v}", canonical.display()),
-            None => canonical.display().to_string(),
-        })
+        Ok(canonical.display().to_string())
     }
 }
 
@@ -205,15 +197,14 @@ impl Loader for TsLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
-        let (path_str, _) = split_version_suffix(name);
-        let path = PathBuf::from(path_str);
+        let path = PathBuf::from(name);
         let src = std::fs::read_to_string(&path).map_err(|e| {
             rquickjs::Error::new_loading_message(name, format!("failed to read module: {e}"))
         })?;
-        let js_source = if path_str.ends_with(".js") || path_str.ends_with(".mjs") {
+        let js_source = if name.ends_with(".js") || name.ends_with(".mjs") {
             src
         } else {
-            transpile_typescript(path_str, &src).map_err(|e| {
+            transpile_typescript(name, &src).map_err(|e| {
                 rquickjs::Error::new_loading_message(name, format!("transpile error: {e}"))
             })?
         };
@@ -221,14 +212,6 @@ impl Loader for TsLoader {
             deps.insert(path);
         }
         Module::declare(ctx.clone(), name, js_source)
-    }
-}
-
-fn split_version_suffix(name: &str) -> (&str, Option<&str>) {
-    if let Some((path, ver)) = name.rsplit_once("?v=") {
-        (path, Some(ver))
-    } else {
-        (name, None)
     }
 }
 
@@ -253,21 +236,22 @@ fn resolve_ts_or_js_path(base: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Embedded QuickJS-ng host managing loaded TypeScript gameplay scripts.
-pub struct ScriptRuntime {
+/// Self-contained QuickJS-ng VM instance.
+///
+/// Building a fresh VM for every reload guarantees true transactional isolation:
+/// a candidate script that mutates globals or throws during module evaluation
+/// can never poison the active context, module cache, or dependency set, and
+/// all entry scripts in a generation share one consistent module graph.
+struct JsVm {
     _runtime: Runtime,
     context: Context,
-    host: Rc<RefCell<dyn ScriptHost>>,
-    version: u64,
-    script_count: usize,
     tracked_deps: Arc<Mutex<BTreeSet<PathBuf>>>,
     epoch: Instant,
     deadline_ms: Arc<AtomicU64>,
-    hook_timeout_ms: u64,
 }
 
-impl ScriptRuntime {
-    pub fn new(host: Rc<RefCell<dyn ScriptHost>>) -> Result<Self, ScriptError> {
+impl JsVm {
+    fn new(host: Rc<RefCell<dyn ScriptHost>>) -> Result<Self, ScriptError> {
         let runtime = Runtime::new().map_err(|e| ScriptError::Runtime(e.to_string()))?;
         runtime.set_memory_limit(DEFAULT_MEMORY_LIMIT_BYTES);
         runtime.set_max_stack_size(DEFAULT_STACK_LIMIT_BYTES);
@@ -293,52 +277,78 @@ impl ScriptRuntime {
         })));
 
         let context = Context::full(&runtime).map_err(|e| ScriptError::Runtime(e.to_string()))?;
+        context.with(|ctx| install_in_ctx(ctx, host))?;
 
-        let this = Self {
+        Ok(Self {
             _runtime: runtime,
             context,
-            host,
-            version: 0,
-            script_count: 0,
             tracked_deps,
             epoch,
             deadline_ms,
-            hook_timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
-        };
-        this.install_bindings()?;
-        Ok(this)
+        })
     }
 
-    pub fn set_hook_timeout_ms(&mut self, timeout_ms: u64) {
-        self.hook_timeout_ms = timeout_ms.max(10);
-    }
-
-    /// Return all filesystem paths loaded so far (entry scripts + relative imports).
-    pub fn loaded_dependencies(&self) -> Vec<PathBuf> {
-        self.tracked_deps
-            .lock()
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    fn arm_timeout(&self) {
+    fn arm_timeout(&self, timeout_ms: u64) {
         let now_ms = self.epoch.elapsed().as_millis() as u64;
-        self.deadline_ms.store(
-            now_ms.saturating_add(self.hook_timeout_ms),
-            Ordering::Relaxed,
-        );
+        self.deadline_ms
+            .store(now_ms.saturating_add(timeout_ms), Ordering::Relaxed);
     }
 
     fn clear_timeout(&self) {
         self.deadline_ms.store(0, Ordering::Relaxed);
     }
 
-    fn install_bindings(&self) -> Result<(), ScriptError> {
-        let host = self.host.clone();
-        self.context.with(|ctx| install_in_ctx(ctx, host))
+    fn append_module(
+        &self,
+        mod_name: &str,
+        js_source: &str,
+        timeout_ms: u64,
+    ) -> Result<(), ScriptError> {
+        self.arm_timeout(timeout_ms);
+        let res = self.context.with(|ctx| -> Result<(), ScriptError> {
+            let entry = eval_module_hooks(&ctx, mod_name, js_source)?;
+            let globals = ctx.globals();
+            let scripts: rquickjs::Array = globals.get("__kardyn_scripts").map_err(js_err)?;
+            let len = scripts.len();
+            scripts.set(len, entry).map_err(js_err)?;
+            Ok(())
+        });
+        self.clear_timeout();
+        res
+    }
+}
+
+/// Embedded QuickJS-ng host managing loaded TypeScript gameplay scripts.
+pub struct ScriptRuntime {
+    vm: JsVm,
+    host: Rc<RefCell<dyn ScriptHost>>,
+    hook_timeout_ms: u64,
+}
+
+impl ScriptRuntime {
+    pub fn new(host: Rc<RefCell<dyn ScriptHost>>) -> Result<Self, ScriptError> {
+        let vm = JsVm::new(host.clone())?;
+        Ok(Self {
+            vm,
+            host,
+            hook_timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
+        })
     }
 
-    /// Load a TypeScript or JavaScript file from disk and append its hooks.
+    pub fn set_hook_timeout_ms(&mut self, timeout_ms: u64) {
+        self.hook_timeout_ms = timeout_ms.max(10);
+    }
+
+    /// Return all filesystem paths loaded in the active script generation (entry scripts + relative imports).
+    pub fn loaded_dependencies(&self) -> Vec<PathBuf> {
+        self.vm
+            .tracked_deps
+            .lock()
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Load a TypeScript or JavaScript file from disk and append its hooks to the current generation.
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<(), ScriptError> {
         let path = path.as_ref();
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -348,7 +358,7 @@ impl ScriptRuntime {
         })?;
         let name = canonical.display().to_string();
         self.load_source(&name, &src)?;
-        if let Ok(mut deps) = self.tracked_deps.lock() {
+        if let Ok(mut deps) = self.vm.tracked_deps.lock() {
             deps.insert(canonical);
         }
         Ok(())
@@ -361,60 +371,29 @@ impl ScriptRuntime {
         } else {
             transpile_typescript(filename, source)?
         };
-        let next_ver = self.version + 1;
-        let mod_name = format!("{filename}?v={next_ver}_{}", self.script_count);
-
-        self.arm_timeout();
-        let res = self.context.with(|ctx| -> Result<(), ScriptError> {
-            let entry = eval_module_hooks(&ctx, &mod_name, &js_source)?;
-            let globals = ctx.globals();
-            let scripts: rquickjs::Array = globals.get("__kardyn_scripts").map_err(js_err)?;
-            let len = scripts.len();
-            scripts.set(len, entry).map_err(js_err)?;
-            Ok(())
-        });
-        self.clear_timeout();
-        res?;
-
-        self.version = next_ver;
-        self.script_count += 1;
-        Ok(())
+        self.vm
+            .append_module(filename, &js_source, self.hook_timeout_ms)
     }
 
-    /// Transactionally transpile and reload a single script source in place.
-    /// If compilation or evaluation fails, previously active hooks remain intact.
+    /// Transactionally transpile and reload a single script source in an isolated VM.
+    /// If compilation or evaluation fails, previously active hooks and globals remain completely untouched.
     pub fn reload_source(&mut self, filename: &str, source: &str) -> Result<(), ScriptError> {
         let js_source = if filename.ends_with(".js") || filename.ends_with(".mjs") {
             source.to_string()
         } else {
             transpile_typescript(filename, source)?
         };
-        let next_ver = self.version + 1;
-        let mod_name = format!("{filename}?v={next_ver}");
-
-        self.arm_timeout();
-        let res = self.context.with(|ctx| -> Result<(), ScriptError> {
-            let entry = eval_module_hooks(&ctx, &mod_name, &js_source)?;
-            let replacement = rquickjs::Array::new(ctx.clone()).map_err(js_err)?;
-            replacement.set(0, entry).map_err(js_err)?;
-            ctx.globals()
-                .set("__kardyn_scripts", replacement)
-                .map_err(js_err)?;
-            Ok(())
-        });
-        self.clear_timeout();
-        res?;
-
-        self.version = next_ver;
-        self.script_count = 1;
+        let candidate = JsVm::new(self.host.clone())?;
+        candidate.append_module(filename, &js_source, self.hook_timeout_ms)?;
+        self.vm = candidate;
         Ok(())
     }
 
-    /// Transactionally reload a list of script files in place.
-    /// Existing hooks stay active if any file fails to read, transpile, resolve imports, or evaluate.
+    /// Transactionally reload a list of script files in an isolated VM.
+    /// Existing hooks, globals, and dependency tracking stay untouched if any file fails
+    /// to read, transpile, resolve imports, or evaluate.
     pub fn reload_files(&mut self, paths: &[impl AsRef<Path>]) -> Result<(), ScriptError> {
         let mut prepared = Vec::with_capacity(paths.len());
-        let next_ver = self.version + 1;
         for path in paths {
             let p = path.as_ref();
             let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -428,47 +407,17 @@ impl ScriptRuntime {
             } else {
                 transpile_typescript(&fname, &src)?
             };
-            let mod_name = format!("{fname}?v={next_ver}");
-            prepared.push((canonical, mod_name, js_source));
+            prepared.push((canonical, fname, js_source));
         }
 
-        let prev_deps = self
-            .tracked_deps
-            .lock()
-            .map(|d| d.clone())
-            .unwrap_or_default();
-        if let Ok(mut d) = self.tracked_deps.lock() {
-            d.clear();
-        }
-
-        self.arm_timeout();
-        let res = self.context.with(|ctx| -> Result<(), ScriptError> {
-            let replacement = rquickjs::Array::new(ctx.clone()).map_err(js_err)?;
-            for (idx, (_, mod_name, js_source)) in prepared.iter().enumerate() {
-                let entry = eval_module_hooks(&ctx, mod_name, js_source)?;
-                replacement.set(idx, entry).map_err(js_err)?;
-            }
-            ctx.globals()
-                .set("__kardyn_scripts", replacement)
-                .map_err(js_err)?;
-            Ok(())
-        });
-        self.clear_timeout();
-
-        if let Err(err) = res {
-            if let Ok(mut d) = self.tracked_deps.lock() {
-                *d = prev_deps;
-            }
-            return Err(err);
-        }
-
-        if let Ok(mut d) = self.tracked_deps.lock() {
-            for (canonical, _, _) in prepared {
-                d.insert(canonical);
+        let candidate = JsVm::new(self.host.clone())?;
+        for (canonical, fname, js_source) in prepared {
+            candidate.append_module(&fname, &js_source, self.hook_timeout_ms)?;
+            if let Ok(mut deps) = candidate.tracked_deps.lock() {
+                deps.insert(canonical);
             }
         }
-        self.version = next_ver;
-        self.script_count = paths.len();
+        self.vm = candidate;
         Ok(())
     }
 
@@ -490,8 +439,8 @@ impl ScriptRuntime {
         dt: Option<f32>,
         collision: Option<&CollisionEvent>,
     ) -> Result<(), ScriptError> {
-        self.arm_timeout();
-        let res = self.context.with(|ctx| -> Result<(), ScriptError> {
+        self.vm.arm_timeout(self.hook_timeout_ms);
+        let res = self.vm.context.with(|ctx| -> Result<(), ScriptError> {
             let globals = ctx.globals();
             let world: Value = globals.get("__kardyn_world").map_err(js_err)?;
             let scripts: rquickjs::Array = globals.get("__kardyn_scripts").map_err(js_err)?;
@@ -518,7 +467,7 @@ impl ScriptRuntime {
             }
             Ok(())
         });
-        self.clear_timeout();
+        self.vm.clear_timeout();
         res?;
 
         if let Some(msg) = self.host.borrow_mut().take_assertion_failure() {
@@ -864,9 +813,25 @@ fn install_in_ctx<'js>(
         Math.random = function() {
             return globalThis.__kardyn_bridge.rand();
         };
-        Date.now = function() {
+        const _NativeDate = globalThis.Date;
+        function _simNowMs() {
             return Math.floor(globalThis.__kardyn_bridge._elapsedSecs() * 1000);
-        };
+        }
+        function DeterministicDate(...args) {
+            if (new.target) {
+                if (args.length === 0) {
+                    return Reflect.construct(_NativeDate, [_simNowMs()], new.target);
+                }
+                return Reflect.construct(_NativeDate, args, new.target);
+            }
+            return new _NativeDate(_simNowMs()).toString();
+        }
+        Object.setPrototypeOf(DeterministicDate, _NativeDate);
+        DeterministicDate.prototype = _NativeDate.prototype;
+        DeterministicDate.now = _simNowMs;
+        DeterministicDate.parse = _NativeDate.parse;
+        DeterministicDate.UTC = _NativeDate.UTC;
+        globalThis.Date = DeterministicDate;
         globalThis.performance = {
             now() {
                 return globalThis.__kardyn_bridge._elapsedSecs() * 1000;
@@ -1070,11 +1035,124 @@ mod tests {
                 world.assert(hit === null, "missed raycast must be strictly null");
                 world.assert(Math.random() === 0.25, "Math.random must route to deterministic RNG");
                 world.assert(Date.now() === 1000, "Date.now must route to simulation clock");
+                world.assert(new Date().getTime() === 1000, "new Date().getTime() must route to simulation clock");
+                world.assert(new Date(4242).getTime() === 4242, "new Date(ms) must preserve explicit timestamps");
             }
             "#,
         )
         .unwrap();
         rt.call_init().unwrap();
+    }
+
+    #[test]
+    fn evaluation_failure_is_isolated_and_subsequent_retry_succeeds() {
+        let dir = std::env::temp_dir().join("kardyn_ts_eval_isolation_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dep = dir.join("dep.ts");
+        let entry = dir.join("entry.ts");
+        std::fs::write(&dep, "export const VAL = 1;\n").unwrap();
+        std::fs::write(
+            &entry,
+            r#"
+            import { VAL } from "./dep";
+            export function onFixedUpdate(world: any): void {
+                const leaked = (globalThis as any).__leaked_flag ?? "clean";
+                world.log(`val=${VAL} flag=${leaked}`);
+            }
+            "#,
+        )
+        .unwrap();
+
+        let host = Rc::new(RefCell::new(MockHost {
+            tick: 1,
+            dt: 1.0 / 60.0,
+            ..Default::default()
+        }));
+        let mut rt = ScriptRuntime::new(host.clone()).unwrap();
+        rt.load_file(&entry).unwrap();
+        rt.call_fixed_update(1.0 / 60.0).unwrap();
+        assert_eq!(host.borrow().logs, vec!["val=1 flag=clean"]);
+
+        // Candidate mutates globalThis and throws during module evaluation.
+        std::fs::write(
+            &dep,
+            r#"
+            (globalThis as any).__leaked_flag = "poisoned";
+            throw new Error("boom during module eval");
+            export const VAL = 2;
+            "#,
+        )
+        .unwrap();
+        assert!(rt.reload_files(&[&entry]).is_err());
+
+        // Active context must remain completely untouched (no leaked global, old hook intact).
+        rt.call_fixed_update(1.0 / 60.0).unwrap();
+        assert_eq!(
+            host.borrow().logs,
+            vec!["val=1 flag=clean", "val=1 flag=clean"]
+        );
+
+        // Fixing the dependency must cleanly reload on the very next attempt.
+        std::fs::write(&dep, "export const VAL = 3;\n").unwrap();
+        rt.reload_files(&[&entry]).unwrap();
+        rt.call_fixed_update(1.0 / 60.0).unwrap();
+        assert_eq!(
+            host.borrow().logs,
+            vec!["val=1 flag=clean", "val=1 flag=clean", "val=3 flag=clean"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_module_identity_is_consistent_across_initial_load_and_reload() {
+        let dir = std::env::temp_dir().join("kardyn_ts_shared_identity_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let shared = dir.join("shared.ts");
+        let entry_a = dir.join("a.ts");
+        let entry_b = dir.join("b.ts");
+        std::fs::write(
+            &shared,
+            "let count = 0; export function bump(): number { count += 1; return count; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry_a,
+            r#"
+            import { bump } from "./shared";
+            export function onFixedUpdate(world: any): void { world.log("a=" + bump()); }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            &entry_b,
+            r#"
+            import { bump } from "./shared";
+            export function onFixedUpdate(world: any): void { world.log("b=" + bump()); }
+            "#,
+        )
+        .unwrap();
+
+        let host = Rc::new(RefCell::new(MockHost {
+            tick: 1,
+            dt: 1.0 / 60.0,
+            ..Default::default()
+        }));
+        let mut rt = ScriptRuntime::new(host.clone()).unwrap();
+        rt.load_file(&entry_a).unwrap();
+        rt.load_file(&entry_b).unwrap();
+        rt.call_fixed_update(1.0 / 60.0).unwrap();
+        assert_eq!(host.borrow().logs, vec!["a=1", "b=2"]);
+
+        rt.reload_files(&[&entry_a, &entry_b]).unwrap();
+        rt.call_fixed_update(1.0 / 60.0).unwrap();
+        assert_eq!(host.borrow().logs, vec!["a=1", "b=2", "a=1", "b=2"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
