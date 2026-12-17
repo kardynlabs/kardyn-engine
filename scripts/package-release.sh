@@ -64,6 +64,7 @@ cp "${ROOT_DIR}"/{README,CLA,COMMERCIAL-USE,CONTRIBUTING}.md "${PKG_DIR}/"
 mkdir -p "${PKG_DIR}/docs"
 cp "${ROOT_DIR}"/docs/{architecture,fingerprints-and-telemetry}.md "${PKG_DIR}/docs/"
 cp "${ROOT_DIR}/sdk/kardyn.d.ts" "${PKG_DIR}/sdk/"
+cp -R "${ROOT_DIR}/skills" "${PKG_DIR}/skills"
 cp -R "${ROOT_DIR}/examples" "${PKG_DIR}/examples"
 
 if [[ "${IS_WINDOWS}" -eq 1 ]]; then

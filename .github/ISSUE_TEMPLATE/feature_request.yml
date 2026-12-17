@@ -1,0 +1,33 @@
+name: Feature request
+description: Propose a new engine capability, scripting API, example, or tooling improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to build, and what is missing or difficult today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Sketch the scene.toml fields, TypeScript SDK API, CLI flags, or MCP tools you have in mind.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Core / Scene Schema (kardyn-core)
+        - Physics 2D/3D (kardyn-physics)
+        - Rendering / Shaders / UI (kardyn-render)
+        - TypeScript Scripting / SDK (kardyn-script)
+        - Audio (kardyn-audio)
+        - CLI / Packaging / MCP (kardyn-cli)
+        - WebAssembly / Export (kardyn-wasm)
+        - Documentation / Skills / Examples
+    validations:
+      required: true
