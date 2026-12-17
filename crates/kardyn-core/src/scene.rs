@@ -67,6 +67,8 @@ pub struct Scene {
     #[serde(default)]
     pub lighting: Option<LightingDesc>,
     #[serde(default)]
+    pub lights: Vec<PointLightDesc>,
+    #[serde(default)]
     pub scripts: Vec<ScriptDesc>,
     #[serde(default)]
     pub audio: Vec<AudioClipDesc>,
@@ -74,6 +76,8 @@ pub struct Scene {
     pub tilemaps: Vec<TilemapDesc>,
     #[serde(default)]
     pub entities: Vec<EntityDesc>,
+    #[serde(default)]
+    pub joints: Vec<JointDesc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +177,82 @@ pub struct LightingDesc {
     pub intensity: f32,
     #[serde(default = "default_shadows")]
     pub shadows: bool,
+    /// Optional 3D sky zenith RGB color for procedural sky gradient.
+    #[serde(default)]
+    pub sky_top: Option<[f32; 3]>,
+    /// Optional 3D sky horizon RGB color for procedural sky gradient.
+    #[serde(default)]
+    pub sky_horizon: Option<[f32; 3]>,
+}
+
+/// Dynamic point light source for multi-light 3D PBR shading.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointLightDesc {
+    pub name: String,
+    #[serde(default)]
+    pub position: [f32; 3],
+    #[serde(default = "default_point_light_color")]
+    pub color: [f32; 3],
+    #[serde(default = "default_point_light_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_point_light_range")]
+    pub range: f32,
+}
+
+fn default_point_light_color() -> [f32; 3] {
+    [1.0, 0.92, 0.80]
+}
+
+fn default_point_light_intensity() -> f32 {
+    4.0
+}
+
+fn default_point_light_range() -> f32 {
+    10.0
+}
+
+/// Supported physics constraint kinds shared across Box2D (2D) and Jolt (3D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JointKind {
+    Distance,
+    Revolute,
+    Fixed,
+}
+
+/// Physics joint connecting two rigid-body entities.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointDesc {
+    pub name: String,
+    pub kind: JointKind,
+    pub entity_a: String,
+    pub entity_b: String,
+    #[serde(default)]
+    pub anchor_a: [f32; 3],
+    #[serde(default)]
+    pub anchor_b: Option<[f32; 3]>,
+    #[serde(default = "default_joint_axis")]
+    pub axis: [f32; 3],
+    #[serde(default)]
+    pub length: Option<f32>,
+    #[serde(default)]
+    pub min_length: Option<f32>,
+    #[serde(default)]
+    pub max_length: Option<f32>,
+    #[serde(default)]
+    pub limits_deg: Option<[f32; 2]>,
+    #[serde(default)]
+    pub motor_speed: Option<f32>,
+    #[serde(default)]
+    pub max_motor_torque: Option<f32>,
+    #[serde(default)]
+    pub collide_connected: bool,
+}
+
+fn default_joint_axis() -> [f32; 3] {
+    [0.0, 0.0, 1.0]
 }
 
 fn default_light_dir() -> [f32; 3] {
@@ -198,6 +278,8 @@ impl Default for LightingDesc {
             color: default_light_color(),
             intensity: default_light_intensity(),
             shadows: default_shadows(),
+            sky_top: None,
+            sky_horizon: None,
         }
     }
 }
@@ -433,6 +515,11 @@ pub enum ColliderShape {
         #[serde(default = "default_plane_half_extent")]
         half_extent: f32,
     },
+    /// 3D convex hull (or compound of `UCX_*` convex hulls) built from a `.gltf`/`.glb` asset.
+    #[serde(rename = "convex_hull")]
+    ConvexHull {
+        mesh: String,
+    },
 }
 
 fn default_plane_normal() -> [f32; 3] {
@@ -447,6 +534,9 @@ fn default_plane_half_extent() -> f32 {
 pub struct ColliderDesc {
     #[serde(flatten)]
     pub shape: ColliderShape,
+    /// When true, detects overlap events (`onCollision` with `isSensor = true`) without physical impulse response.
+    #[serde(default)]
+    pub is_sensor: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,6 +791,62 @@ impl Scene {
                 issues.push(ValidationIssue {
                     path: "lighting.intensity".into(),
                     message: "must be finite and >= 0.0".into(),
+                });
+            }
+            if let Some(top) = light.sky_top
+                && (!all_finite(&top) || top.iter().any(|&c| c < 0.0))
+            {
+                issues.push(ValidationIssue {
+                    path: "lighting.sky_top".into(),
+                    message: "RGB components must be finite and >= 0.0".into(),
+                });
+            }
+            if let Some(hor) = light.sky_horizon
+                && (!all_finite(&hor) || hor.iter().any(|&c| c < 0.0))
+            {
+                issues.push(ValidationIssue {
+                    path: "lighting.sky_horizon".into(),
+                    message: "RGB components must be finite and >= 0.0".into(),
+                });
+            }
+        }
+
+        let mut seen_light_names = HashSet::new();
+        for (idx, pl) in self.lights.iter().enumerate() {
+            let prefix = format!("lights[{idx}]");
+            if pl.name.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.name"),
+                    message: "must not be empty".into(),
+                });
+            } else if !seen_light_names.insert(pl.name.as_str()) {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.name"),
+                    message: format!("duplicate point light name '{}'", pl.name),
+                });
+            }
+            if !all_finite(&pl.position) {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.position"),
+                    message: "must be finite".into(),
+                });
+            }
+            if !all_finite(&pl.color) || pl.color.iter().any(|&c| c < 0.0) {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.color"),
+                    message: "RGB components must be finite and >= 0.0".into(),
+                });
+            }
+            if !pl.intensity.is_finite() || pl.intensity < 0.0 {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.intensity"),
+                    message: "must be finite and >= 0.0".into(),
+                });
+            }
+            if !pl.range.is_finite() || pl.range <= 0.0 {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.range"),
+                    message: "must be finite and > 0.0".into(),
                 });
             }
         }
@@ -996,6 +1142,27 @@ impl Scene {
                                 message: "plane colliders must use a static body".into(),
                             });
                         }
+                        if collider.is_sensor && self.scene.mode == PhysicsMode::Mode3D {
+                            issues.push(ValidationIssue {
+                                path: format!("{prefix}.collider.is_sensor"),
+                                message: "3d plane collider cannot be a sensor (use box, sphere, or convex_hull)".into(),
+                            });
+                        }
+                    }
+                    ColliderShape::ConvexHull { mesh } => {
+                        if self.scene.mode == PhysicsMode::Mode2D {
+                            issues.push(ValidationIssue {
+                                path: format!("{prefix}.collider.shape"),
+                                message: "convex_hull collider is only valid in 3d mode".into(),
+                            });
+                        }
+                        if mesh.trim().is_empty() {
+                            issues.push(ValidationIssue {
+                                path: format!("{prefix}.collider.mesh"),
+                                message: "convex_hull collider requires a non-empty mesh path"
+                                    .into(),
+                            });
+                        }
                     }
                 }
             }
@@ -1070,6 +1237,118 @@ impl Scene {
                         message: "must be finite and >= 0.0".into(),
                     });
                 }
+            }
+        }
+
+        let entity_has_body: HashMap<&str, bool> = self
+            .entities
+            .iter()
+            .map(|e| (e.name.as_str(), e.body.is_some() && e.collider.is_some()))
+            .collect();
+        let mut seen_joint_names = HashSet::new();
+        for (idx, joint) in self.joints.iter().enumerate() {
+            let prefix = format!("joints[{idx}]");
+            if joint.name.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.name"),
+                    message: "must not be empty".into(),
+                });
+            } else if !seen_joint_names.insert(joint.name.as_str()) {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.name"),
+                    message: format!("duplicate joint name '{}'", joint.name),
+                });
+            }
+            if joint.entity_a == joint.entity_b {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.entity_b"),
+                    message: "joint cannot connect an entity to itself".into(),
+                });
+            }
+            for (field, target) in [
+                ("entity_a", joint.entity_a.as_str()),
+                ("entity_b", joint.entity_b.as_str()),
+            ] {
+                match entity_has_body.get(target) {
+                    Some(true) => {}
+                    Some(false) => issues.push(ValidationIssue {
+                        path: format!("{prefix}.{field}"),
+                        message: format!("entity '{target}' has no physics body/collider"),
+                    }),
+                    None => issues.push(ValidationIssue {
+                        path: format!("{prefix}.{field}"),
+                        message: format!("references unknown entity '{target}'"),
+                    }),
+                }
+            }
+            if !all_finite(&joint.anchor_a) || joint.anchor_b.is_some_and(|b| !all_finite(&b)) {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.anchor_a"),
+                    message: "joint anchors must be finite".into(),
+                });
+            }
+            let axis = Vec3::from_array(joint.axis);
+            if !all_finite(&joint.axis) || axis.length_squared() < 1e-6 {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.axis"),
+                    message: "must be finite and non-zero".into(),
+                });
+            }
+            if let Some(len) = joint.length
+                && (!len.is_finite() || len < 0.0)
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.length"),
+                    message: "must be finite and >= 0.0".into(),
+                });
+            }
+            if let Some(min_l) = joint.min_length
+                && (!min_l.is_finite() || min_l < 0.0)
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.min_length"),
+                    message: "must be finite and >= 0.0".into(),
+                });
+            }
+            if let Some(max_l) = joint.max_length
+                && (!max_l.is_finite() || max_l < 0.0)
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.max_length"),
+                    message: "must be finite and >= 0.0".into(),
+                });
+            }
+            if let (Some(min_l), Some(max_l)) = (joint.min_length, joint.max_length)
+                && min_l > max_l
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.max_length"),
+                    message: "max_length must be >= min_length".into(),
+                });
+            }
+            if let Some([lo, hi]) = joint.limits_deg
+                && (!lo.is_finite() || !hi.is_finite() || lo > hi)
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.limits_deg"),
+                    message: "must be finite with min <= max".into(),
+                });
+            }
+            if let Some(speed) = joint.motor_speed
+                && !speed.is_finite()
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.motor_speed"),
+                    message: "must be finite".into(),
+                });
+            }
+            if let Some(torque) = joint.max_motor_torque
+                && (!torque.is_finite() || torque < 0.0)
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.max_motor_torque"),
+                    message: "must be finite and >= 0.0".into(),
+                });
             }
         }
 
@@ -1519,5 +1798,93 @@ tiles = [1, 2]
 "#;
         let tm_err = Scene::from_toml_str(bad_tilemap_atlas).unwrap_err();
         assert!(tm_err.to_string().contains("atlas capacity"));
+    }
+
+    #[test]
+    fn validates_milestone4_lights_joints_sensors_and_convex_hull() {
+        let valid = r#"
+[scene]
+name = "m4-valid"
+mode = "3d"
+[lighting]
+sky_top = [0.02, 0.04, 0.14]
+sky_horizon = [0.42, 0.18, 0.12]
+[[lights]]
+name = "lamp"
+position = [0.0, 2.0, 0.0]
+color = [1.0, 0.5, 0.1]
+intensity = 6.0
+range = 10.0
+[[entities]]
+name = "anchor"
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "convex_hull"
+mesh = "assets/anvil.glb"
+[[entities]]
+name = "bob"
+[entities.transform]
+position = [1.0, 2.0, 0.0]
+[entities.body]
+body_type = "dynamic"
+[entities.collider]
+shape = "sphere"
+radius = 0.25
+is_sensor = true
+[[joints]]
+name = "hinge"
+kind = "revolute"
+entity_a = "anchor"
+entity_b = "bob"
+anchor_a = [0.0, 2.0, 0.0]
+axis = [0.0, 0.0, 1.0]
+limits_deg = [-45.0, 45.0]
+"#;
+        let scene = Scene::from_toml_str(valid).expect("valid milestone 4 scene");
+        assert_eq!(scene.lights.len(), 1);
+        assert_eq!(scene.joints.len(), 1);
+        assert!(scene.entities[1].collider.as_ref().unwrap().is_sensor);
+
+        // Convex hull collider is rejected in 2D mode.
+        let hull_2d = r#"
+[scene]
+name = "bad-hull-2d"
+mode = "2d"
+[[entities]]
+name = "anvil"
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "convex_hull"
+mesh = "assets/anvil.glb"
+"#;
+        assert!(Scene::from_toml_str(hull_2d).is_err());
+
+        // Self-joint and non-positive light range are rejected.
+        let bad_joint_and_light = r#"
+[scene]
+name = "bad-m4"
+mode = "3d"
+[[lights]]
+name = "bad_lamp"
+range = 0.0
+[[entities]]
+name = "a"
+[entities.body]
+body_type = "dynamic"
+[entities.collider]
+shape = "sphere"
+radius = 0.5
+[[joints]]
+name = "self_joint"
+kind = "fixed"
+entity_a = "a"
+entity_b = "a"
+"#;
+        let err = Scene::from_toml_str(bad_joint_and_light).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("range"));
+        assert!(msg.contains("cannot connect an entity to itself"));
     }
 }

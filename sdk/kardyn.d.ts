@@ -1,5 +1,10 @@
 // Type definitions for the Kardyn scripting runtime.
 
+export interface Vec2 {
+  x: number;
+  y: number;
+}
+
 export interface Vec3 {
   x: number;
   y: number;
@@ -11,6 +16,11 @@ export interface Quat {
   y: number;
   z: number;
   w: number;
+}
+
+export interface Ray {
+  origin: Vec3;
+  direction: Vec3;
 }
 
 export interface EntityState {
@@ -28,6 +38,7 @@ export interface CollisionEvent {
   entityB: string;
   point: Vec3;
   normal: Vec3;
+  isSensor: boolean;
 }
 
 export interface RaycastHit {
@@ -37,11 +48,40 @@ export interface RaycastHit {
   distance: number;
 }
 
+export type MouseButton = "left" | "right" | "middle" | "MouseLeft" | "MouseRight" | "MouseMiddle";
+
 export interface InputApi {
   isKeyDown(key: string): boolean;
   wasKeyPressed(key: string): boolean;
   wasKeyReleased(key: string): boolean;
   axis(name: string): number;
+  isMouseDown(button: MouseButton): boolean;
+  wasMousePressed(button: MouseButton): boolean;
+  wasMouseReleased(button: MouseButton): boolean;
+  mousePosition(): Vec2;
+  mouseDelta(): Vec2;
+  scrollDelta(): Vec2;
+}
+
+export interface HudApi {
+  clear(): void;
+  rect(x: number, y: number, w: number, h: number, color?: [number, number, number, number]): void;
+  bar(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    value: number,
+    bgColor?: [number, number, number, number],
+    fillColor?: [number, number, number, number],
+  ): void;
+  text(
+    x: number,
+    y: number,
+    text: string,
+    scale?: number,
+    color?: [number, number, number, number],
+  ): void;
 }
 
 export interface SpawnEntitySpec {
@@ -67,6 +107,25 @@ export interface AnimationControlSpec {
   looping?: boolean;
   speed?: number;
   resetTime?: boolean;
+  blendDuration?: number;
+}
+
+export interface PointLightSpec {
+  position?: [number, number, number];
+  color?: [number, number, number];
+  intensity?: number;
+  range?: number;
+}
+
+export interface ParticleBurstSpec {
+  position?: [number, number, number];
+  velocity?: [number, number, number];
+  spread?: number;
+  count?: number;
+  color?: [number, number, number, number];
+  size?: number;
+  lifetime?: number;
+  gravityScale?: number;
 }
 
 export interface WorldApi {
@@ -76,6 +135,7 @@ export interface WorldApi {
   readonly hasReplay: boolean;
   readonly isTest: boolean;
   readonly input: InputApi;
+  readonly ui: HudApi;
 
   getEntity(name: string): EntityState | null;
   listEntities(): EntityState[];
@@ -93,9 +153,12 @@ export interface WorldApi {
     target: [number, number, number],
     orthoHeight?: number,
   ): void;
+  cameraRay(normX: number, normY: number, aspect?: number): Ray;
 
   playSound(clip: string, volume?: number, pitch?: number): void;
   setAnimation(name: string, spec: AnimationControlSpec): boolean;
+  setLight(name: string, spec: PointLightSpec): boolean;
+  spawnParticles(spec: ParticleBurstSpec): boolean;
 
   raycast(
     ox: number,
@@ -116,10 +179,4 @@ export interface KardynScript {
   onInit?(world: WorldApi): void;
   onFixedUpdate?(world: WorldApi, dt: number): void;
   onCollision?(world: WorldApi, event: CollisionEvent): void;
-}
-
-declare global {
-  function onInit(world: WorldApi): void;
-  function onFixedUpdate(world: WorldApi, dt: number): void;
-  function onCollision(world: WorldApi, event: CollisionEvent): void;
 }

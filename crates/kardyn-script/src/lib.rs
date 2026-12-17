@@ -114,6 +114,63 @@ pub struct AnimationControlSpec {
     pub speed: Option<f32>,
     #[serde(default)]
     pub reset_time: bool,
+    #[serde(default)]
+    pub blend_duration: Option<f32>,
+}
+
+/// Runtime point-light create/update command sent from TypeScript.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointLightUpdateSpec {
+    #[serde(default)]
+    pub position: Option<[f32; 3]>,
+    #[serde(default)]
+    pub color: Option<[f32; 3]>,
+    #[serde(default)]
+    pub intensity: Option<f32>,
+    #[serde(default)]
+    pub range: Option<f32>,
+}
+
+/// Deterministic particle burst command sent from TypeScript.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParticleBurstSpec {
+    #[serde(default)]
+    pub position: [f32; 3],
+    #[serde(default)]
+    pub velocity: [f32; 3],
+    #[serde(default = "default_particle_spread")]
+    pub spread: f32,
+    #[serde(default = "default_particle_count")]
+    pub count: u32,
+    #[serde(default = "default_particle_color")]
+    pub color: [f32; 4],
+    #[serde(default = "default_particle_size")]
+    pub size: f32,
+    #[serde(default = "default_particle_lifetime")]
+    pub lifetime: f32,
+    #[serde(default = "default_particle_gravity_scale")]
+    pub gravity_scale: f32,
+}
+
+fn default_particle_spread() -> f32 {
+    1.5
+}
+fn default_particle_count() -> u32 {
+    12
+}
+fn default_particle_color() -> [f32; 4] {
+    [1.0, 0.72, 0.25, 1.0]
+}
+fn default_particle_size() -> f32 {
+    0.16
+}
+fn default_particle_lifetime() -> f32 {
+    0.6
+}
+fn default_particle_gravity_scale() -> f32 {
+    0.4
 }
 
 /// Host interface implemented by the simulation runtime and called by JS scripts.
@@ -149,6 +206,27 @@ pub trait ScriptHost {
     fn set_animation(&mut self, _name: &str, _spec: AnimationControlSpec) -> bool {
         false
     }
+    fn set_light(&mut self, _name: &str, _spec: PointLightUpdateSpec) -> bool {
+        false
+    }
+    fn spawn_particles(&mut self, _spec: ParticleBurstSpec) -> bool {
+        false
+    }
+    fn hud_clear(&mut self) {}
+    fn hud_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _color: [f32; 4]) {}
+    #[allow(clippy::too_many_arguments)]
+    fn hud_bar(
+        &mut self,
+        _x: f32,
+        _y: f32,
+        _w: f32,
+        _h: f32,
+        _value: f32,
+        _bg: [f32; 4],
+        _fill: [f32; 4],
+    ) {
+    }
+    fn hud_text(&mut self, _x: f32, _y: f32, _text: String, _scale: f32, _color: [f32; 4]) {}
     fn is_key_down(&self, _key: &str) -> bool {
         false
     }
@@ -158,8 +236,29 @@ pub trait ScriptHost {
     fn was_key_released(&self, _key: &str) -> bool {
         false
     }
+    fn is_mouse_down(&self, _button: &str) -> bool {
+        false
+    }
+    fn was_mouse_pressed(&self, _button: &str) -> bool {
+        false
+    }
+    fn was_mouse_released(&self, _button: &str) -> bool {
+        false
+    }
+    fn mouse_position(&self) -> [f32; 2] {
+        [0.5, 0.5]
+    }
+    fn mouse_delta(&self) -> [f32; 2] {
+        [0.0, 0.0]
+    }
+    fn scroll_delta(&self) -> [f32; 2] {
+        [0.0, 0.0]
+    }
     fn input_axis(&self, _name: &str) -> f32 {
         0.0
+    }
+    fn camera_ray(&self, _norm_x: f32, _norm_y: f32, _aspect: f32) -> ([f32; 3], [f32; 3]) {
+        ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0])
     }
     fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_distance: f32) -> Option<RaycastHit>;
     fn next_rand(&mut self) -> f32;
@@ -460,6 +559,45 @@ impl ScriptHost for SwitchableHost {
             .as_ref()
             .is_some_and(|h| h.borrow_mut().set_animation(name, spec))
     }
+    fn set_light(&mut self, name: &str, spec: PointLightUpdateSpec) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_light(name, spec))
+    }
+    fn spawn_particles(&mut self, spec: ParticleBurstSpec) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().spawn_particles(spec))
+    }
+    fn hud_clear(&mut self) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().hud_clear();
+        }
+    }
+    fn hud_rect(&mut self, x: f32, y: f32, w: f32, h_sz: f32, color: [f32; 4]) {
+        if let Some(host) = &self.live {
+            host.borrow_mut().hud_rect(x, y, w, h_sz, color);
+        }
+    }
+    fn hud_bar(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h_sz: f32,
+        value: f32,
+        bg: [f32; 4],
+        fill: [f32; 4],
+    ) {
+        if let Some(host) = &self.live {
+            host.borrow_mut().hud_bar(x, y, w, h_sz, value, bg, fill);
+        }
+    }
+    fn hud_text(&mut self, x: f32, y: f32, text: String, scale: f32, color: [f32; 4]) {
+        if let Some(host) = &self.live {
+            host.borrow_mut().hud_text(x, y, text, scale, color);
+        }
+    }
     fn is_key_down(&self, key: &str) -> bool {
         self.live
             .as_ref()
@@ -475,10 +613,47 @@ impl ScriptHost for SwitchableHost {
             .as_ref()
             .is_some_and(|h| h.borrow().was_key_released(key))
     }
+    fn is_mouse_down(&self, button: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow().is_mouse_down(button))
+    }
+    fn was_mouse_pressed(&self, button: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow().was_mouse_pressed(button))
+    }
+    fn was_mouse_released(&self, button: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow().was_mouse_released(button))
+    }
+    fn mouse_position(&self) -> [f32; 2] {
+        self.live
+            .as_ref()
+            .map_or([0.5, 0.5], |h| h.borrow().mouse_position())
+    }
+    fn mouse_delta(&self) -> [f32; 2] {
+        self.live
+            .as_ref()
+            .map_or([0.0, 0.0], |h| h.borrow().mouse_delta())
+    }
+    fn scroll_delta(&self) -> [f32; 2] {
+        self.live
+            .as_ref()
+            .map_or([0.0, 0.0], |h| h.borrow().scroll_delta())
+    }
     fn input_axis(&self, name: &str) -> f32 {
         self.live
             .as_ref()
             .map_or(0.0, |h| h.borrow().input_axis(name))
+    }
+    fn camera_ray(&self, norm_x: f32, norm_y: f32, aspect: f32) -> ([f32; 3], [f32; 3]) {
+        self.live
+            .as_ref()
+            .map_or(([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]), |h| {
+                h.borrow().camera_ray(norm_x, norm_y, aspect)
+            })
     }
     fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_distance: f32) -> Option<RaycastHit> {
         self.live
@@ -943,7 +1118,135 @@ fn install_in_ctx<'js>(
         .map_err(js_err)?;
         input_obj.set("axis", f).map_err(js_err)?;
     }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |btn: String| {
+            h.borrow().is_mouse_down(&btn)
+        })
+        .map_err(js_err)?;
+        input_obj.set("isMouseDown", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |btn: String| {
+            h.borrow().was_mouse_pressed(&btn)
+        })
+        .map_err(js_err)?;
+        input_obj.set("wasMousePressed", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |btn: String| {
+            h.borrow().was_mouse_released(&btn)
+        })
+        .map_err(js_err)?;
+        input_obj.set("wasMouseReleased", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>| -> rquickjs::Result<Object<'js>> {
+                let p = h.borrow().mouse_position();
+                vec2_to_js(&ctx, p)
+            },
+        )
+        .map_err(js_err)?;
+        input_obj.set("mousePosition", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>| -> rquickjs::Result<Object<'js>> {
+                let p = h.borrow().mouse_delta();
+                vec2_to_js(&ctx, p)
+            },
+        )
+        .map_err(js_err)?;
+        input_obj.set("mouseDelta", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>| -> rquickjs::Result<Object<'js>> {
+                let p = h.borrow().scroll_delta();
+                vec2_to_js(&ctx, p)
+            },
+        )
+        .map_err(js_err)?;
+        input_obj.set("scrollDelta", f).map_err(js_err)?;
+    }
     bridge.set("input", input_obj).map_err(js_err)?;
+
+    let ui_obj = Object::new(ctx.clone()).map_err(js_err)?;
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move || {
+            h.borrow_mut().hud_clear();
+        })
+        .map_err(js_err)?;
+        ui_obj.set("clear", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| {
+            #[derive(Deserialize)]
+            struct RectArgs {
+                x: f32,
+                y: f32,
+                w: f32,
+                h: f32,
+                color: [f32; 4],
+            }
+            if let Ok(a) = serde_json::from_str::<RectArgs>(&json) {
+                h.borrow_mut().hud_rect(a.x, a.y, a.w, a.h, a.color);
+            }
+        })
+        .map_err(js_err)?;
+        ui_obj.set("_rectJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| {
+            #[derive(Deserialize)]
+            struct BarArgs {
+                x: f32,
+                y: f32,
+                w: f32,
+                h: f32,
+                value: f32,
+                bg: [f32; 4],
+                fill: [f32; 4],
+            }
+            if let Ok(a) = serde_json::from_str::<BarArgs>(&json) {
+                h.borrow_mut()
+                    .hud_bar(a.x, a.y, a.w, a.h, a.value, a.bg, a.fill);
+            }
+        })
+        .map_err(js_err)?;
+        ui_obj.set("_barJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| {
+            #[derive(Deserialize)]
+            struct TextArgs {
+                x: f32,
+                y: f32,
+                text: String,
+                scale: f32,
+                color: [f32; 4],
+            }
+            if let Ok(a) = serde_json::from_str::<TextArgs>(&json) {
+                h.borrow_mut().hud_text(a.x, a.y, a.text, a.scale, a.color);
+            }
+        })
+        .map_err(js_err)?;
+        ui_obj.set("_textJson", f).map_err(js_err)?;
+    }
+    bridge.set("ui", ui_obj).map_err(js_err)?;
 
     {
         let h = host.clone();
@@ -1150,6 +1453,51 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String, json: String| -> bool {
+            let Ok(spec) = serde_json::from_str::<PointLightUpdateSpec>(&json) else {
+                return false;
+            };
+            h.borrow_mut().set_light(&name, spec)
+        })
+        .map_err(js_err)?;
+        bridge.set("_setLightJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| -> bool {
+            let Ok(spec) = serde_json::from_str::<ParticleBurstSpec>(&json) else {
+                return false;
+            };
+            h.borrow_mut().spawn_particles(spec)
+        })
+        .map_err(js_err)?;
+        bridge.set("_spawnParticlesJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  nx: f64,
+                  ny: f64,
+                  aspect: rquickjs::function::Opt<f64>|
+                  -> rquickjs::Result<Object<'js>> {
+                let (origin, dir) = h.borrow().camera_ray(
+                    nx as f32,
+                    ny as f32,
+                    aspect.0.unwrap_or(4.0 / 3.0) as f32,
+                );
+                let obj = Object::new(ctx.clone())?;
+                obj.set("origin", vec3_to_js(&ctx, origin)?)?;
+                obj.set("direction", vec3_to_js(&ctx, dir)?)?;
+                Ok(obj)
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("cameraRay", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
         let f = Function::new(ctx.clone(), move || h.borrow_mut().next_rand() as f64)
             .map_err(js_err)?;
         bridge.set("rand", f).map_err(js_err)?;
@@ -1194,6 +1542,30 @@ fn install_in_ctx<'js>(
         };
         globalThis.__kardyn_world.setAnimation = function(name, spec) {
             return globalThis.__kardyn_bridge._setAnimationJson(name, JSON.stringify(spec || {}));
+        };
+        globalThis.__kardyn_world.setLight = function(name, spec) {
+            return globalThis.__kardyn_bridge._setLightJson(name, JSON.stringify(spec || {}));
+        };
+        globalThis.__kardyn_world.spawnParticles = function(spec) {
+            return globalThis.__kardyn_bridge._spawnParticlesJson(JSON.stringify(spec || {}));
+        };
+        globalThis.__kardyn_bridge.ui.rect = function(x, y, w, h, color) {
+            globalThis.__kardyn_bridge.ui._rectJson(JSON.stringify({ x, y, w, h, color: color || [0.1, 0.12, 0.16, 0.8] }));
+        };
+        globalThis.__kardyn_bridge.ui.bar = function(x, y, w, h, value, bg, fill) {
+            globalThis.__kardyn_bridge.ui._barJson(JSON.stringify({
+                x, y, w, h, value,
+                bg: bg || [0.12, 0.14, 0.18, 0.85],
+                fill: fill || [0.22, 0.85, 0.55, 1.0],
+            }));
+        };
+        globalThis.__kardyn_bridge.ui.text = function(x, y, text, scale, color) {
+            globalThis.__kardyn_bridge.ui._textJson(JSON.stringify({
+                x, y,
+                text: String(text),
+                scale: scale === undefined ? 1.2 : scale,
+                color: color || [0.95, 0.97, 1.0, 1.0],
+            }));
         };
         globalThis.__kardyn_world.setCamera = function(pos, target, orthoHeight) {
             if (orthoHeight === undefined) {
@@ -1267,6 +1639,13 @@ fn vec3_to_js<'js>(ctx: &Ctx<'js>, v: [f32; 3]) -> rquickjs::Result<Object<'js>>
     Ok(obj)
 }
 
+fn vec2_to_js<'js>(ctx: &Ctx<'js>, v: [f32; 2]) -> rquickjs::Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set("x", v[0] as f64)?;
+    obj.set("y", v[1] as f64)?;
+    Ok(obj)
+}
+
 fn quat_to_js<'js>(ctx: &Ctx<'js>, q: [f32; 4]) -> rquickjs::Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     obj.set("x", q[0] as f64)?;
@@ -1283,6 +1662,7 @@ fn collision_to_js<'js>(ctx: &Ctx<'js>, ev: &CollisionEvent) -> rquickjs::Result
     obj.set("entityB", ev.name_b.as_str())?;
     obj.set("point", vec3_to_js(ctx, ev.point)?)?;
     obj.set("normal", vec3_to_js(ctx, ev.normal)?)?;
+    obj.set("isSensor", ev.is_sensor)?;
     Ok(obj)
 }
 

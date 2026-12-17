@@ -498,4 +498,31 @@ impl MeshBatch {
             z + 0.005,
         );
     }
+
+    /// Emit a camera-facing self-lit 3D glowing particle billboard (`material.y == 0.0`).
+    pub fn append_billboard_3d(
+        &mut self,
+        pos: Vec3,
+        cam_right: Vec3,
+        cam_up: Vec3,
+        half_size: f32,
+        color: [f32; 4],
+    ) {
+        let r = cam_right * half_size;
+        let u = cam_up * half_size;
+        let n = cam_right.cross(cam_up).normalize_or(Vec3::Z).to_array();
+        let tangent = [cam_right.x, cam_right.y, cam_right.z, 1.0];
+        let material = [0.0, 0.0];
+        let corners = [pos - r - u, pos + r - u, pos + r + u, pos - r + u];
+        let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let vs: [Vertex; 4] = std::array::from_fn(|i| Vertex {
+            position: corners[i].to_array(),
+            normal: n,
+            uv: uvs[i],
+            color,
+            material,
+            tangent,
+        });
+        self.push_quad(vs[0], vs[1], vs[2], vs[3]);
+    }
 }

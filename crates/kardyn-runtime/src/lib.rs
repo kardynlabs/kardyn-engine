@@ -7,14 +7,15 @@ use kardyn_audio::LiveAudioSink;
 use kardyn_core::{
     AnimationState, AudioClipDesc, AudioEvent, BodyDesc, BodyType, CameraDesc, ColliderDesc,
     ColliderShape, CollisionEvent, DeterministicRng, EntityAllocator, EntityDesc, EntityId,
-    EntitySnapshot, InputLog, InputState, PhysicsMode, RaycastHit, RenderPrimitive, Scene,
-    SimClock, SnapshotDiff, TileVisualQuad, TransformDesc, WorldSnapshot,
+    EntitySnapshot, HudItem, InputLog, InputState, ParticleSnapshot, PhysicsMode, PointLightDesc,
+    RaycastHit, RenderPrimitive, Scene, SimClock, SnapshotDiff, TileVisualQuad, TransformDesc,
+    WorldSnapshot,
 };
 use kardyn_physics::PhysicsWorld;
 use kardyn_render::WindowHost;
 use kardyn_script::{
-    AnimationControlSpec, ScriptEntityView, ScriptHost, ScriptRuntime, ScriptSnapshot,
-    SpawnEntitySpec,
+    AnimationControlSpec, ParticleBurstSpec, PointLightUpdateSpec, ScriptEntityView, ScriptHost,
+    ScriptRuntime, ScriptSnapshot, SpawnEntitySpec,
 };
 use serde::Serialize;
 use std::cell::RefCell;
@@ -26,6 +27,19 @@ use thiserror::Error;
 
 const MAX_LOG_HISTORY: usize = 2048;
 const MAX_AUDIO_EVENT_HISTORY: usize = 4096;
+const MAX_PARTICLES: usize = 1024;
+const MAX_HUD_ITEMS: usize = 256;
+const MAX_POINT_LIGHTS: usize = 8;
+
+struct LiveParticle {
+    position: Vec3,
+    velocity: Vec3,
+    color: [f32; 4],
+    size: f32,
+    age: f32,
+    lifetime: f32,
+    gravity_scale: f32,
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -68,6 +82,9 @@ struct EntityRecord {
 struct SimCore {
     scene: Scene,
     camera: CameraDesc,
+    point_lights: Vec<PointLightDesc>,
+    particles: Vec<LiveParticle>,
+    hud: Vec<HudItem>,
     default_follow_offset_3d: [f32; 3],
     clock: SimClock,
     rng: DeterministicRng,
@@ -321,6 +338,7 @@ impl SimCore {
             };
             let collider = ColliderDesc {
                 shape: collider_shape,
+                is_sensor: false,
             };
             if self
                 .physics
@@ -373,19 +391,31 @@ impl SimCore {
         {
             return false;
         }
+        if let Some(bd) = spec.blend_duration
+            && (!bd.is_finite() || bd < 0.0)
+        {
+            return false;
+        }
         let Some(&idx) = self.name_to_idx.get(name) else {
             return false;
         };
         let anim = self.entities[idx]
             .animation
             .get_or_insert_with(AnimationState::default);
+        let prev_clip = anim.clip.clone();
+        let prev_time = anim.time;
+        let prev_looping = anim.looping;
+
+        let mut clip_changed = false;
         if let Some(clip) = spec.clip {
             let trimmed = clip.trim();
-            anim.clip = if trimmed.is_empty() {
+            let next_clip = if trimmed.is_empty() {
                 None
             } else {
                 Some(trimmed.to_string())
             };
+            clip_changed = next_clip != prev_clip;
+            anim.clip = next_clip;
         }
         if let Some(playing) = spec.playing {
             anim.playing = playing;
@@ -399,7 +429,164 @@ impl SimCore {
         if spec.reset_time {
             anim.time = 0.0;
         }
+        if let Some(bd) = spec.blend_duration
+            && bd > 0.0
+            && (clip_changed || spec.reset_time)
+            && prev_clip.is_some()
+        {
+            anim.previous_clip = prev_clip;
+            anim.previous_time = prev_time;
+            anim.previous_looping = prev_looping;
+            anim.blend_elapsed = 0.0;
+            anim.blend_duration = bd;
+        } else if clip_changed && spec.blend_duration.unwrap_or(0.0) <= 0.0 {
+            anim.previous_clip = None;
+            anim.blend_elapsed = 0.0;
+            anim.blend_duration = 0.0;
+        }
         true
+    }
+
+    fn set_light_control(&mut self, name: &str, spec: PointLightUpdateSpec) -> bool {
+        if name.trim().is_empty() {
+            return false;
+        }
+        if let Some(p) = spec.position
+            && !p.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        if let Some(c) = spec.color
+            && (!c.iter().all(|v| v.is_finite()) || c.iter().any(|&v| v < 0.0))
+        {
+            return false;
+        }
+        if let Some(i) = spec.intensity
+            && (!i.is_finite() || i < 0.0)
+        {
+            return false;
+        }
+        if let Some(r) = spec.range
+            && (!r.is_finite() || r <= 0.0)
+        {
+            return false;
+        }
+
+        if let Some(existing) = self.point_lights.iter_mut().find(|l| l.name == name) {
+            if let Some(p) = spec.position {
+                existing.position = p;
+            }
+            if let Some(c) = spec.color {
+                existing.color = c;
+            }
+            if let Some(i) = spec.intensity {
+                existing.intensity = i;
+            }
+            if let Some(r) = spec.range {
+                existing.range = r;
+            }
+            return true;
+        }
+        if self.point_lights.len() >= MAX_POINT_LIGHTS {
+            return false;
+        }
+        self.point_lights.push(PointLightDesc {
+            name: name.to_string(),
+            position: spec.position.unwrap_or([0.0, 2.0, 0.0]),
+            color: spec.color.unwrap_or([1.0, 0.92, 0.80]),
+            intensity: spec.intensity.unwrap_or(4.0),
+            range: spec.range.unwrap_or(10.0),
+        });
+        true
+    }
+
+    fn spawn_particle_burst(&mut self, spec: ParticleBurstSpec) -> bool {
+        if !spec.position.iter().all(|v| v.is_finite())
+            || !spec.velocity.iter().all(|v| v.is_finite())
+            || !spec.color.iter().all(|v| v.is_finite())
+            || !spec.spread.is_finite()
+            || spec.spread < 0.0
+            || !spec.size.is_finite()
+            || spec.size <= 0.0
+            || !spec.lifetime.is_finite()
+            || spec.lifetime <= 0.0
+            || !spec.gravity_scale.is_finite()
+        {
+            return false;
+        }
+        let count = spec.count.clamp(1, 128) as usize;
+        let base_pos = Vec3::from_array(spec.position);
+        let base_vel = Vec3::from_array(spec.velocity);
+        let is_2d = self.scene.scene.mode == PhysicsMode::Mode2D;
+
+        for _ in 0..count {
+            if self.particles.len() >= MAX_PARTICLES {
+                self.particles.remove(0);
+            }
+            let rx = self.rng.next_f32() * 2.0 - 1.0;
+            let ry = self.rng.next_f32() * 2.0 - 1.0;
+            let rz = if is_2d {
+                0.0
+            } else {
+                self.rng.next_f32() * 2.0 - 1.0
+            };
+            let jitter_dir = Vec3::new(rx, ry, rz).normalize_or(Vec3::Y);
+            let jitter_mag = self.rng.next_f32() * spec.spread;
+            let life_jitter = 0.75 + self.rng.next_f32() * 0.5;
+            self.particles.push(LiveParticle {
+                position: base_pos,
+                velocity: base_vel + jitter_dir * jitter_mag,
+                color: spec.color,
+                size: spec.size,
+                age: 0.0,
+                lifetime: spec.lifetime * life_jitter,
+                gravity_scale: spec.gravity_scale,
+            });
+        }
+        true
+    }
+
+    fn compute_camera_ray(&self, norm_x: f32, norm_y: f32, aspect: f32) -> ([f32; 3], [f32; 3]) {
+        let nx = if norm_x.is_finite() {
+            norm_x.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let ny = if norm_y.is_finite() {
+            norm_y.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let asp = if aspect.is_finite() && aspect > 1e-4 {
+            aspect
+        } else {
+            4.0 / 3.0
+        };
+        let ndc_x = nx * 2.0 - 1.0;
+        let ndc_y = 1.0 - ny * 2.0;
+
+        match self.scene.scene.mode {
+            PhysicsMode::Mode2D => {
+                let half_h = self.camera.ortho_height * 0.5;
+                let half_w = half_h * asp;
+                let wx = self.camera.target[0] + ndc_x * half_w;
+                let wy = self.camera.target[1] + ndc_y * half_h;
+                ([wx, wy, 0.0], [0.0, 0.0, -1.0])
+            }
+            PhysicsMode::Mode3D => {
+                let eye = Vec3::from_array(self.camera.position);
+                let target = Vec3::from_array(self.camera.target);
+                let up = Vec3::from_array(self.camera.up).normalize_or(Vec3::Y);
+                let forward = (target - eye).normalize_or(-Vec3::Z);
+                let right = forward.cross(up).normalize_or(Vec3::X);
+                let cam_up = right.cross(forward).normalize_or(Vec3::Y);
+                let tan_half = (self.camera.fov_deg.to_radians() * 0.5).tan();
+                let dir =
+                    (forward + right * (ndc_x * asp * tan_half) + cam_up * (ndc_y * tan_half))
+                        .normalize_or(forward);
+                (eye.to_array(), dir.to_array())
+            }
+        }
     }
 
     fn despawn_by_name(&mut self, name: &str) -> bool {
@@ -464,6 +651,19 @@ impl SimCore {
             })
             .collect();
 
+        let particles = self
+            .particles
+            .iter()
+            .map(|p| {
+                let life_left = (1.0 - (p.age / p.lifetime).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                ParticleSnapshot {
+                    position: p.position.to_array(),
+                    color: [p.color[0], p.color[1], p.color[2], p.color[3] * life_left],
+                    size: p.size * (0.45 + 0.55 * life_left),
+                }
+            })
+            .collect();
+
         WorldSnapshot {
             scene_name: self.scene.scene.name.clone(),
             mode: self.scene.scene.mode,
@@ -472,8 +672,11 @@ impl SimCore {
             background: self.scene.scene.background,
             camera: self.camera.clone(),
             lighting: self.scene.lighting.clone().unwrap_or_default(),
+            point_lights: self.point_lights.clone(),
             entities,
             tile_visuals: self.tile_visuals.clone(),
+            particles,
+            hud: self.hud.clone(),
             collisions: self.last_collisions.clone(),
             audio_events: self.audio_events.clone(),
             logs: self.logs.clone(),
@@ -584,6 +787,79 @@ impl ScriptHost for SimCore {
         self.set_animation_control(name, spec)
     }
 
+    fn set_light(&mut self, name: &str, spec: PointLightUpdateSpec) -> bool {
+        self.set_light_control(name, spec)
+    }
+
+    fn spawn_particles(&mut self, spec: ParticleBurstSpec) -> bool {
+        self.spawn_particle_burst(spec)
+    }
+
+    fn hud_clear(&mut self) {
+        self.hud.clear();
+    }
+
+    fn hud_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+        if self.hud.len() < MAX_HUD_ITEMS
+            && x.is_finite()
+            && y.is_finite()
+            && w.is_finite()
+            && h.is_finite()
+            && color.iter().all(|v| v.is_finite())
+        {
+            self.hud.push(HudItem::Rect { x, y, w, h, color });
+        }
+    }
+
+    fn hud_bar(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        value: f32,
+        bg: [f32; 4],
+        fill: [f32; 4],
+    ) {
+        if self.hud.len() < MAX_HUD_ITEMS
+            && x.is_finite()
+            && y.is_finite()
+            && w.is_finite()
+            && h.is_finite()
+            && value.is_finite()
+            && bg.iter().all(|v| v.is_finite())
+            && fill.iter().all(|v| v.is_finite())
+        {
+            self.hud.push(HudItem::Bar {
+                x,
+                y,
+                w,
+                h,
+                value: value.clamp(0.0, 1.0),
+                bg_color: bg,
+                fill_color: fill,
+            });
+        }
+    }
+
+    fn hud_text(&mut self, x: f32, y: f32, text: String, scale: f32, color: [f32; 4]) {
+        if self.hud.len() < MAX_HUD_ITEMS
+            && x.is_finite()
+            && y.is_finite()
+            && scale.is_finite()
+            && scale > 0.0
+            && color.iter().all(|v| v.is_finite())
+        {
+            self.hud.push(HudItem::Text {
+                x,
+                y,
+                text,
+                scale,
+                color,
+            });
+        }
+    }
+
     fn is_key_down(&self, key: &str) -> bool {
         self.input.is_key_down(key)
     }
@@ -596,8 +872,36 @@ impl ScriptHost for SimCore {
         self.input.was_key_released(key)
     }
 
+    fn is_mouse_down(&self, button: &str) -> bool {
+        self.input.is_mouse_down(button)
+    }
+
+    fn was_mouse_pressed(&self, button: &str) -> bool {
+        self.input.was_mouse_pressed(button)
+    }
+
+    fn was_mouse_released(&self, button: &str) -> bool {
+        self.input.was_mouse_released(button)
+    }
+
+    fn mouse_position(&self) -> [f32; 2] {
+        self.input.mouse_position()
+    }
+
+    fn mouse_delta(&self) -> [f32; 2] {
+        self.input.mouse_delta()
+    }
+
+    fn scroll_delta(&self) -> [f32; 2] {
+        self.input.scroll_delta()
+    }
+
     fn input_axis(&self, name: &str) -> f32 {
         self.input.axis(name)
+    }
+
+    fn camera_ray(&self, norm_x: f32, norm_y: f32, aspect: f32) -> ([f32; 3], [f32; 3]) {
+        self.compute_camera_ray(norm_x, norm_y, aspect)
     }
 
     fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_distance: f32) -> Option<RaycastHit> {
@@ -792,6 +1096,7 @@ impl Simulation {
                     shape: ColliderShape::Box {
                         half_extents: [span.half_extents[0], span.half_extents[1], 0.1],
                     },
+                    is_sensor: false,
                 };
                 physics.add_entity(id, name, &transform, &body, &collider)?;
             }
@@ -814,7 +1119,14 @@ impl Simulation {
         for ent in &scene.entities {
             let id = allocator.spawn();
             let body_type = if let (Some(body), Some(collider)) = (&ent.body, &ent.collider) {
-                physics.add_entity(id, ent.name.clone(), &ent.transform, body, collider)?;
+                physics.add_entity_with_root(
+                    id,
+                    ent.name.clone(),
+                    &ent.transform,
+                    body,
+                    collider,
+                    Some(base_dir),
+                )?;
                 Some(body.body_type)
             } else {
                 None
@@ -854,9 +1166,33 @@ impl Simulation {
                     looping: a.looping,
                     speed: a.speed,
                     time: a.time,
+                    ..Default::default()
                 }),
             });
         }
+
+        // Create declared physics joints between registered rigid bodies.
+        for joint in &scene.joints {
+            let Some(&idx_a) = name_to_idx.get(&joint.entity_a) else {
+                anyhow::bail!(
+                    "joint '{}' references unknown entity '{}'",
+                    joint.name,
+                    joint.entity_a
+                );
+            };
+            let Some(&idx_b) = name_to_idx.get(&joint.entity_b) else {
+                anyhow::bail!(
+                    "joint '{}' references unknown entity '{}'",
+                    joint.name,
+                    joint.entity_b
+                );
+            };
+            physics
+                .add_joint(entities[idx_a].id, entities[idx_b].id, joint)
+                .with_context(|| format!("failed to create joint '{}'", joint.name))?;
+        }
+
+        let point_lights = scene.lights.clone();
 
         let script_paths: Vec<PathBuf> = scene
             .scripts
@@ -875,6 +1211,9 @@ impl Simulation {
         let core = Rc::new(RefCell::new(SimCore {
             scene,
             camera,
+            point_lights,
+            particles: Vec::new(),
+            hud: Vec::new(),
             default_follow_offset_3d,
             clock,
             rng,
@@ -1151,18 +1490,22 @@ impl Simulation {
         &mut self,
         keys_down: BTreeSet<String>,
         axes: BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
         mut prof: Option<&mut ProfileAccum>,
     ) -> Result<Vec<CollisionEvent>> {
         let (tick, dt) = {
             let mut core = self.core.borrow_mut();
             let tick = core.clock.advance_tick();
-            core.input.advance(keys_down.clone(), axes.clone());
+            core.input
+                .advance_full(keys_down.clone(), axes.clone(), mouse_pos, scroll_delta);
             core.pending_live_audio.clear();
+            core.hud.clear();
             (tick, core.clock.fixed_dt())
         };
 
         if let Some(rec) = &mut self.recorder {
-            rec.record_if_changed(tick, &keys_down, &axes);
+            rec.record_full_if_changed(tick, &keys_down, &axes, mouse_pos, scroll_delta);
         }
 
         let s0 = prof.is_some().then(Instant::now);
@@ -1181,9 +1524,26 @@ impl Simulation {
                 if let Some(anim) = &mut rec.animation
                     && anim.playing
                 {
-                    anim.time += dt * anim.speed;
+                    let delta = dt * anim.speed;
+                    anim.time += delta;
+                    if anim.blend_duration > 0.0 && anim.previous_clip.is_some() {
+                        anim.blend_elapsed += dt;
+                        anim.previous_time += delta;
+                        if anim.blend_elapsed >= anim.blend_duration {
+                            anim.previous_clip = None;
+                            anim.blend_elapsed = 0.0;
+                            anim.blend_duration = 0.0;
+                        }
+                    }
                 }
             }
+            let gravity = Vec3::from_array(core.scene.scene.gravity);
+            for p in &mut core.particles {
+                p.velocity += gravity * (p.gravity_scale * dt);
+                p.position += p.velocity * dt;
+                p.age += dt;
+            }
+            core.particles.retain(|p| p.age < p.lifetime);
             core.update_camera_follow();
             events
         };
@@ -1207,18 +1567,36 @@ impl Simulation {
         keys_down: BTreeSet<String>,
         axes: BTreeMap<String, f32>,
     ) -> Result<Vec<CollisionEvent>> {
-        self.step_tick_impl(keys_down, axes, None)
+        let cur_mouse = self.core.borrow().input.mouse_position();
+        self.step_tick_impl(keys_down, axes, cur_mouse, [0.0, 0.0], None)
+    }
+
+    pub fn step_once_with_full_input(
+        &mut self,
+        keys_down: BTreeSet<String>,
+        axes: BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+    ) -> Result<Vec<CollisionEvent>> {
+        self.step_tick_impl(keys_down, axes, mouse_pos, scroll_delta, None)
     }
 
     pub fn step_once(&mut self) -> Result<Vec<CollisionEvent>> {
         let next_tick = self.core.borrow().clock.tick() + 1;
-        let (keys, axes) = self
+        let (keys, axes, mouse_pos, scroll_delta) = self
             .replay
             .as_ref()
             .and_then(|log| log.sample(next_tick))
-            .map(|f| (f.keys_down.clone(), f.axes.clone()))
-            .unwrap_or_default();
-        self.step_tick_impl(keys, axes, None)
+            .map(|f| {
+                (
+                    f.keys_down.clone(),
+                    f.axes.clone(),
+                    f.mouse_pos,
+                    f.scroll_delta,
+                )
+            })
+            .unwrap_or_else(|| (BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0.0, 0.0]));
+        self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, None)
     }
 
     pub fn step_ticks(&mut self, ticks: u64) -> Result<()> {
@@ -1234,13 +1612,20 @@ impl Simulation {
 
         for _ in 0..ticks {
             let next_tick = self.core.borrow().clock.tick() + 1;
-            let (keys, axes) = self
+            let (keys, axes, mouse_pos, scroll_delta) = self
                 .replay
                 .as_ref()
                 .and_then(|log| log.sample(next_tick))
-                .map(|f| (f.keys_down.clone(), f.axes.clone()))
-                .unwrap_or_default();
-            self.step_tick_impl(keys, axes, Some(&mut accum))?;
+                .map(|f| {
+                    (
+                        f.keys_down.clone(),
+                        f.axes.clone(),
+                        f.mouse_pos,
+                        f.scroll_delta,
+                    )
+                })
+                .unwrap_or_else(|| (BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0.0, 0.0]));
+            self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, Some(&mut accum))?;
         }
 
         let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
@@ -1343,11 +1728,24 @@ impl WindowHost for InteractiveHost {
     }
 
     fn step_tick(&mut self, keys_down: &BTreeSet<String>) -> Result<()> {
+        self.step_tick_with_mouse(keys_down, [0.5, 0.5], [0.0, 0.0])
+    }
+
+    fn step_tick_with_mouse(
+        &mut self,
+        keys_down: &BTreeSet<String>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+    ) -> Result<()> {
         if self.sim.has_replay() {
             self.sim.step_once()?;
         } else {
-            self.sim
-                .step_once_with_input(keys_down.clone(), BTreeMap::new())?;
+            self.sim.step_once_with_full_input(
+                keys_down.clone(),
+                BTreeMap::new(),
+                mouse_pos,
+                scroll_delta,
+            )?;
         }
         let events = self.sim.drain_live_audio();
         self.audio.push_events(&events);
@@ -1454,12 +1852,14 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
             [*radius, *radius, *radius]
         }
         ColliderShape::Plane { half_extent, .. } => [*half_extent, 0.1, *half_extent],
+        ColliderShape::ConvexHull { .. } => [1.0, 1.0, 1.0],
     });
     let collider_prim = ent.collider.as_ref().map(|c| match &c.shape {
         ColliderShape::Box { .. } => RenderPrimitive::Box,
         ColliderShape::Sphere { .. } => RenderPrimitive::Sphere,
         ColliderShape::Circle { .. } => RenderPrimitive::Circle,
         ColliderShape::Plane { .. } => RenderPrimitive::Plane,
+        ColliderShape::ConvexHull { .. } => RenderPrimitive::Mesh,
     });
 
     if let Some(render) = &ent.render {

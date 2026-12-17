@@ -10,6 +10,7 @@ description = "Unified deterministic 2D (Box2D) and 3D (Jolt Physics) physics la
 [dependencies]
 boxdd.workspace = true
 glam.workspace = true
+gltf.workspace = true
 kardyn-core = { path = "../kardyn-core" }
 oxijolt.workspace = true
 thiserror.workspace = true

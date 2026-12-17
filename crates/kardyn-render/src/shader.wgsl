@@ -1,10 +1,16 @@
+struct PointLight {
+    pos_range: vec4<f32>,       // xyz: world pos, w: max range
+    color_intensity: vec4<f32>, // rgb: color, w: intensity
+};
+
 struct Uniforms {
     view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     light_dir: vec4<f32>,    // xyz: unit vector toward light, w: intensity
     light_color: vec4<f32>,  // rgb: color, w: shadows_enabled (1.0 / 0.0)
-    mode_flags: vec4<f32>,   // x: 1.0 = 3D PBR, 0.0 = 2D unlit
+    mode_flags: vec4<f32>,   // x: 1.0 = 3D PBR, 0.0 = 2D unlit; y: active point light count
+    point_lights: array<PointLight, 8>,
 };
 
 struct MaterialUniforms {
@@ -36,7 +42,7 @@ struct VertexIn {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
-    @location(4) material: vec2<f32>, // [metallic, roughness]
+    @location(4) material: vec2<f32>, // [metallic, roughness] (roughness < 0.01 = unlit glowing particle)
     @location(5) tangent: vec4<f32>,  // [tx, ty, tz, handedness]
 };
 
@@ -108,6 +114,32 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+fn cook_torrance_brdf(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    f0: vec3<f32>,
+    ndotv: f32,
+) -> vec3<f32> {
+    let ndotl = max(dot(n, l), 0.0);
+    if (ndotl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let h = normalize(v + l);
+    let ndoth = max(dot(n, h), 0.0);
+    let hdotv = max(dot(h, v), 0.0);
+    let ndf = distribution_ggx(ndoth, roughness);
+    let g = geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
+    let f = fresnel_schlick(hdotv, f0);
+    let spec = (ndf * g * f) / (4.0 * ndotv * ndotl + 0.001);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    let diffuse = kd * albedo / PI;
+    return (diffuse + spec) * ndotl;
+}
+
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     let a = 2.51;
     let b = 0.03;
@@ -129,11 +161,23 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         return base_color;
     }
 
+    let map_n_sample = textureSample(normal_tex, pbr_sampler, input.uv).xyz;
+    let mr_sample = textureSample(mr_tex, pbr_sampler, input.uv);
+
+    // Self-lit 3D glowing particle billboard path (roughness < 0.01 cannot occur on validated PBR materials).
+    if (input.material.y < 0.01) {
+        let centered = (input.uv - vec2<f32>(0.5, 0.5)) * 2.0;
+        let radial = 1.0 - dot(centered, centered);
+        if (radial <= 0.0) {
+            discard;
+        }
+        let glow = radial * radial;
+        return vec4<f32>(aces_tonemap(base_color.rgb * (1.0 + glow * 0.8)), base_color.a * glow);
+    }
+
     let geom_n = normalize(input.world_normal);
     var n = geom_n;
     let ns = material_u.emissive_and_normal_scale.w;
-    let map_n_sample = textureSample(normal_tex, pbr_sampler, input.uv).xyz;
-    let mr_sample = textureSample(mr_tex, pbr_sampler, input.uv);
 
     if (ns > 0.0) {
         let raw_t = input.world_tangent.xyz;
@@ -150,29 +194,32 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
 
     let v = normalize(uniforms.camera_pos.xyz - input.world_pos);
     let l = normalize(uniforms.light_dir.xyz);
-    let h = normalize(v + l);
 
     let albedo = base_color.rgb;
     let metallic = clamp(input.material.x * mr_sample.b, 0.0, 1.0);
     let roughness = clamp(input.material.y * mr_sample.g, 0.04, 1.0);
-
-    let ndotl = max(dot(n, l), 0.0);
     let ndotv = max(dot(n, v), 0.001);
-    let ndoth = max(dot(n, h), 0.0);
-    let hdotv = max(dot(h, v), 0.0);
-
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-    let ndf = distribution_ggx(ndoth, roughness);
-    let g = geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
-    let f = fresnel_schlick(hdotv, f0);
-
-    let spec = (ndf * g * f) / (4.0 * ndotv * ndotl + 0.001);
-    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
-    let diffuse = kd * albedo / PI;
 
     let shadow = sample_shadow_pcf(input.world_pos, geom_n, l);
     let radiance = uniforms.light_color.rgb * uniforms.light_dir.w;
-    let direct = (diffuse + spec) * radiance * ndotl * shadow;
+    var direct = cook_torrance_brdf(n, v, l, albedo, metallic, roughness, f0, ndotv) * radiance * shadow;
+
+    // Accumulate up to 8 dynamic point lights with smooth range falloff.
+    let point_count = min(u32(uniforms.mode_flags.y + 0.5), 8u);
+    for (var i: u32 = 0u; i < point_count; i = i + 1u) {
+        let pl = uniforms.point_lights[i];
+        let to_light = pl.pos_range.xyz - input.world_pos;
+        let dist = length(to_light);
+        let range = max(pl.pos_range.w, 0.001);
+        if (dist < range && dist > 0.0001) {
+            let pl_dir = to_light / dist;
+            let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
+            let atten = (falloff * falloff) / (1.0 + dist * dist * 0.22);
+            let pl_rad = pl.color_intensity.rgb * pl.color_intensity.w * atten;
+            direct += cook_torrance_brdf(n, v, pl_dir, albedo, metallic, roughness, f0, ndotv) * pl_rad;
+        }
+    }
 
     // Sky/ground hemisphere ambient + cool secondary fill light, modulated by baked ORM occlusion (R).
     let ao = clamp(mr_sample.r, 0.0, 1.0);
@@ -183,7 +230,8 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
 
     let fill_l = normalize(vec3<f32>(-0.65, 0.35, -0.55));
     let fill_ndotl = max(dot(n, fill_l), 0.0);
-    let fill = diffuse * vec3<f32>(0.30, 0.38, 0.52) * fill_ndotl;
+    let kd_fill = (1.0 - metallic) * albedo / PI;
+    let fill = kd_fill * vec3<f32>(0.30, 0.38, 0.52) * fill_ndotl;
 
     let emissive = material_u.emissive_and_normal_scale.xyz;
     let color = aces_tonemap(ambient + env_spec + direct + fill + emissive);

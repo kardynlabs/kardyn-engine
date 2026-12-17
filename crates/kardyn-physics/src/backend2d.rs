@@ -2,13 +2,14 @@
 
 use crate::{BodyState, PhysicsError};
 use boxdd::{
-    BodyDef, BodyId, BodyType as B2BodyType, Circle, ContactId, Polygon, QueryFilter, Rot, Segment,
-    ShapeDef, ShapeId, SurfaceMaterial, World, WorldDef,
+    BodyDef, BodyId, BodyType as B2BodyType, Circle, ContactId, DistanceJointDef, Polygon,
+    QueryFilter, RevoluteJointDef, Rot, Segment, ShapeDef, ShapeId, SurfaceMaterial, WeldJointDef,
+    World, WorldDef,
 };
 use glam::{Quat, Vec3};
 use kardyn_core::{
-    BodyDesc, BodyType, ColliderDesc, ColliderShape, CollisionEvent, EntityId, RaycastHit,
-    TransformDesc,
+    BodyDesc, BodyType, ColliderDesc, ColliderShape, CollisionEvent, EntityId, JointDesc,
+    JointKind, RaycastHit, TransformDesc,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -96,6 +97,11 @@ impl Physics2D {
                     "sphere is not supported in 2d mode".into(),
                 ));
             }
+            ColliderShape::ConvexHull { .. } => {
+                return Err(PhysicsError::UnsupportedCollider(
+                    "convex_hull is not supported in 2d mode".into(),
+                ));
+            }
         };
         let density = if body.body_type == BodyType::Dynamic && area > 1e-6 {
             (body.mass / area).max(1e-4)
@@ -106,9 +112,11 @@ impl Physics2D {
         let shape_def = ShapeDef::default()
             .material(material)
             .density(density)
-            .enable_contact_events(true)
-            .enable_hit_events(true)
-            .enable_pre_solve_events(true);
+            .is_sensor(collider.is_sensor)
+            .enable_sensor_events(true)
+            .enable_contact_events(!collider.is_sensor)
+            .enable_hit_events(!collider.is_sensor)
+            .enable_pre_solve_events(!collider.is_sensor);
 
         match &collider.shape {
             ColliderShape::Circle { radius } => {
@@ -134,11 +142,84 @@ impl Physics2D {
                     .create_segment_shape(b2_body, shape_def, seg)
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
             }
-            ColliderShape::Sphere { .. } => unreachable!(),
+            ColliderShape::Sphere { .. } | ColliderShape::ConvexHull { .. } => unreachable!(),
         }
 
         self.entity_to_body.insert(id, b2_body);
         self.body_to_entity.insert(b2_body, (id, name));
+        Ok(())
+    }
+
+    pub fn add_joint(
+        &mut self,
+        id_a: EntityId,
+        id_b: EntityId,
+        joint: &JointDesc,
+    ) -> Result<(), PhysicsError> {
+        let body_a = *self
+            .entity_to_body
+            .get(&id_a)
+            .ok_or(PhysicsError::UnknownEntity(id_a))?;
+        let body_b = *self
+            .entity_to_body
+            .get(&id_b)
+            .ok_or(PhysicsError::UnknownEntity(id_b))?;
+        let anchor_a = [joint.anchor_a[0], joint.anchor_a[1]];
+        let anchor_b_raw = joint.anchor_b.unwrap_or(joint.anchor_a);
+        let anchor_b = [anchor_b_raw[0], anchor_b_raw[1]];
+
+        match joint.kind {
+            JointKind::Distance => {
+                let mut def = DistanceJointDef::from_world_anchors(
+                    &self.world,
+                    body_a,
+                    body_b,
+                    anchor_a,
+                    anchor_b,
+                )
+                .map_err(|e| PhysicsError::Box2D(e.to_string()))?
+                .collide_connected(joint.collide_connected);
+                if let Some(len) = joint.length {
+                    def = def.rest_length(len.max(1e-3));
+                }
+                if joint.min_length.is_some() || joint.max_length.is_some() {
+                    let lo = joint.min_length.unwrap_or(def.rest_length).max(1e-3);
+                    let hi = joint.max_length.unwrap_or(def.rest_length).max(lo);
+                    def = def.enable_limit(true).limits(lo, hi);
+                }
+                self.world
+                    .create_distance_joint(def)
+                    .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
+            }
+            JointKind::Revolute => {
+                let mut def =
+                    RevoluteJointDef::from_world_anchor(&self.world, body_a, body_b, anchor_a)
+                        .map_err(|e| PhysicsError::Box2D(e.to_string()))?
+                        .collide_connected(joint.collide_connected);
+                if let Some([lo_deg, hi_deg]) = joint.limits_deg {
+                    def = def
+                        .enable_limit(true)
+                        .limits(lo_deg.to_radians(), hi_deg.to_radians());
+                }
+                if let Some(speed) = joint.motor_speed {
+                    def = def
+                        .enable_motor(true)
+                        .target_motor_speed(speed)
+                        .max_motor_torque(joint.max_motor_torque.unwrap_or(50.0));
+                }
+                self.world
+                    .create_revolute_joint(def)
+                    .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
+            }
+            JointKind::Fixed => {
+                let def = WeldJointDef::from_world_anchor(&self.world, body_a, body_b, anchor_a)
+                    .map_err(|e| PhysicsError::Box2D(e.to_string()))?
+                    .collide_connected(joint.collide_connected);
+                self.world
+                    .create_weld_joint(def)
+                    .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
+            }
+        }
         Ok(())
     }
 
@@ -157,6 +238,7 @@ impl Physics2D {
                 hit.shape_b,
                 [hit.point.x, hit.point.y, 0.0],
                 [hit.normal.x, hit.normal.y, 0.0],
+                false,
             ) {
                 out.push(ev);
             }
@@ -169,7 +251,8 @@ impl Physics2D {
             else {
                 continue;
             };
-            if let Some(ev) = self.map_shape_pair(tick, begin.shape_a, begin.shape_b, point, normal)
+            if let Some(ev) =
+                self.map_shape_pair(tick, begin.shape_a, begin.shape_b, point, normal, false)
             {
                 let already = out.iter().any(|e| {
                     (e.entity_a == ev.entity_a && e.entity_b == ev.entity_b)
@@ -178,6 +261,30 @@ impl Physics2D {
                 if !already {
                     out.push(ev);
                 }
+            }
+        }
+
+        // Capture sensor overlap begin events without physical response.
+        let sensor_events = self.world.sensor_events();
+        for begin in &sensor_events.begin {
+            let point = self
+                .world
+                .shape(begin.visitor_shape)
+                .and_then(|s| self.world.body(s.body_id()))
+                .map(|b| {
+                    let p = b.position();
+                    [p.x, p.y, 0.0]
+                })
+                .unwrap_or([0.0, 0.0, 0.0]);
+            if let Some(ev) = self.map_shape_pair(
+                tick,
+                begin.sensor_shape,
+                begin.visitor_shape,
+                point,
+                [0.0, 0.0, 0.0],
+                true,
+            ) {
+                out.push(ev);
             }
         }
 
@@ -245,6 +352,7 @@ impl Physics2D {
         shape_b: boxdd::ShapeId,
         point: [f32; 3],
         normal: [f32; 3],
+        is_sensor: bool,
     ) -> Option<CollisionEvent> {
         let body_a = self.world.shape(shape_a)?.body_id();
         let body_b = self.world.shape(shape_b)?.body_id();
@@ -258,6 +366,7 @@ impl Physics2D {
             name_b,
             point,
             normal,
+            is_sensor,
         })
     }
 

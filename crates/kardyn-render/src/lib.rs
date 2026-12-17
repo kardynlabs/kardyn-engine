@@ -2,11 +2,13 @@
 //! 4x MSAA, textured 2D sprites/tilemaps, glTF 3D meshes, and persistent GPU buffers.
 
 pub mod assets;
+pub mod font;
 pub mod mesh;
 pub mod window;
 
 use assets::{AssetCache, RgbaImage};
 use bytemuck::{Pod, Zeroable};
+use font::{HudVertex, build_hud_geometry, build_sky_quad};
 use glam::{Mat4, Quat, Vec3};
 use kardyn_core::{CameraDesc, PhysicsMode, RenderPrimitive, WorldSnapshot};
 use mesh::{MaterialKey, MeshBatch, Vertex};
@@ -59,6 +61,15 @@ struct ShadowUniforms {
     light_view_proj: [[f32; 4]; 4],
 }
 
+const MAX_POINT_LIGHTS: usize = 8;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuPointLight {
+    pos_range: [f32; 4],
+    color_intensity: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct MainUniforms {
@@ -68,6 +79,7 @@ struct MainUniforms {
     light_dir: [f32; 4],
     light_color: [f32; 4],
     mode_flags: [f32; 4],
+    point_lights: [GpuPointLight; MAX_POINT_LIGHTS],
 }
 
 #[repr(C)]
@@ -142,6 +154,7 @@ pub(crate) struct RenderCore {
     shadow_ubuf: wgpu::Buffer,
     shadow_bg: wgpu::BindGroup,
     main_pipeline: wgpu::RenderPipeline,
+    hud_pipeline: wgpu::RenderPipeline,
     main_ubuf: wgpu::Buffer,
     main_frame_bg: wgpu::BindGroup,
     material_bgl: wgpu::BindGroupLayout,
@@ -154,6 +167,8 @@ pub(crate) struct RenderCore {
     gpu_textures: HashMap<(String, bool), (u64, wgpu::TextureView)>,
     material_bgs: HashMap<MaterialKey, (u64, wgpu::BindGroup)>,
     batch_pool: Vec<DynamicBatchBuffer>,
+    sky_buf: DynamicBatchBuffer,
+    hud_buf: DynamicBatchBuffer,
     assets: AssetCache,
     pub color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
@@ -474,6 +489,77 @@ impl RenderCore {
             cache: None,
         });
 
+        let hud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kardyn-hud-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("hud.wgsl").into()),
+        });
+        let hud_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kardyn-hud-layout"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let hud_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<HudVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let hud_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kardyn-hud-pipeline"),
+            layout: Some(&hud_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &hud_shader,
+                entry_point: Some("vs_hud"),
+                buffers: &[Some(hud_vertex_layout)],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &hud_shader,
+                entry_point: Some("fs_hud"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+        let sky_buf = DynamicBatchBuffer::new(&device, 256, 64);
+        let hud_buf = DynamicBatchBuffer::new(&device, 4096, 2048);
+
         let shadow_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kardyn-shadow-ubuf"),
             size: std::mem::size_of::<ShadowUniforms>() as u64,
@@ -566,6 +652,7 @@ impl RenderCore {
             shadow_ubuf,
             shadow_bg,
             main_pipeline,
+            hud_pipeline,
             main_ubuf,
             main_frame_bg,
             material_bgl,
@@ -578,6 +665,8 @@ impl RenderCore {
             gpu_textures: HashMap::new(),
             material_bgs: HashMap::new(),
             batch_pool: Vec::new(),
+            sky_buf,
+            hud_buf,
             assets: AssetCache::new(),
             color_format,
             depth_format,
@@ -741,6 +830,13 @@ impl RenderCore {
         self.queue
             .write_buffer(&self.shadow_ubuf, 0, bytemuck::bytes_of(&shadow_uniforms));
 
+        let mut gpu_lights = [GpuPointLight::zeroed(); MAX_POINT_LIGHTS];
+        let active_lights = snapshot.point_lights.len().min(MAX_POINT_LIGHTS);
+        for (dst, pl) in gpu_lights.iter_mut().zip(snapshot.point_lights.iter()) {
+            dst.pos_range = [pl.position[0], pl.position[1], pl.position[2], pl.range];
+            dst.color_intensity = [pl.color[0], pl.color[1], pl.color[2], pl.intensity];
+        }
+
         let main_uniforms = MainUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             light_view_proj: light_view_proj.to_cols_array_2d(),
@@ -757,10 +853,45 @@ impl RenderCore {
                 light.color[2],
                 if is_3d && light.shadows { 1.0 } else { 0.0 },
             ],
-            mode_flags: [if is_3d { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            mode_flags: [
+                if is_3d { 1.0 } else { 0.0 },
+                active_lights as f32,
+                0.0,
+                0.0,
+            ],
+            point_lights: gpu_lights,
         };
         self.queue
             .write_buffer(&self.main_ubuf, 0, bytemuck::bytes_of(&main_uniforms));
+
+        // Prepare optional 3D procedural sky gradient and 2D screen-space HUD buffers.
+        let has_sky = is_3d && (light.sky_top.is_some() || light.sky_horizon.is_some());
+        if has_sky {
+            let bg = snapshot.background;
+            let top = light.sky_top.unwrap_or([bg[0], bg[1], bg[2]]);
+            let horizon = light.sky_horizon.unwrap_or([bg[0], bg[1], bg[2]]);
+            let (sv, si) = build_sky_quad(top, horizon);
+            self.sky_buf.upload(
+                &self.device,
+                &self.queue,
+                bytemuck::cast_slice(&sv),
+                bytemuck::cast_slice(&si),
+            );
+        }
+        let hud_index_count = if !snapshot.hud.is_empty() {
+            let (hv, hi) = build_hud_geometry(&snapshot.hud, width, height);
+            if !hi.is_empty() {
+                self.hud_buf.upload(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(&hv),
+                    bytemuck::cast_slice(&hi),
+                );
+            }
+            hi.len() as u32
+        } else {
+            0
+        };
 
         struct DrawSlot {
             pool_idx: usize,
@@ -857,6 +988,13 @@ impl RenderCore {
                 multiview_mask: None,
             });
 
+            if has_sky {
+                rpass.set_pipeline(&self.hud_pipeline);
+                rpass.set_vertex_buffer(0, self.sky_buf.vb.slice(..));
+                rpass.set_index_buffer(self.sky_buf.ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..6, 0, 0..1);
+            }
+
             rpass.set_pipeline(&self.main_pipeline);
             rpass.set_bind_group(0, &self.main_frame_bg, &[]);
             for slot in &draw_slots {
@@ -870,6 +1008,13 @@ impl RenderCore {
                 rpass.set_vertex_buffer(0, bufs.vb.slice(..));
                 rpass.set_index_buffer(bufs.ib.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..slot.index_count, 0, 0..1);
+            }
+
+            if hud_index_count > 0 {
+                rpass.set_pipeline(&self.hud_pipeline);
+                rpass.set_vertex_buffer(0, self.hud_buf.vb.slice(..));
+                rpass.set_index_buffer(self.hud_buf.ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..hud_index_count, 0, 0..1);
             }
         }
 
@@ -1452,6 +1597,50 @@ fn build_scene_batches(
         }
     }
 
+    // Render deterministic particles last (camera-facing glowing billboards in 3D, unlit quads in 2D).
+    if !snapshot.particles.is_empty() {
+        let bi = get_batch(
+            &mut batches,
+            &mut batch_index,
+            MaterialKey::default(),
+            false,
+        );
+        let batch = &mut batches[bi];
+        match snapshot.mode {
+            PhysicsMode::Mode2D => {
+                for p in &snapshot.particles {
+                    let hs = (p.size * 0.5).max(0.01);
+                    batch.append_rect_2d(
+                        Vec3::from_array(p.position),
+                        Quat::IDENTITY,
+                        [hs, hs],
+                        p.color,
+                        [0.0, 0.0, 1.0, 1.0],
+                        0.60,
+                    );
+                }
+            }
+            PhysicsMode::Mode3D => {
+                let eye = Vec3::from_array(camera.position);
+                let target = Vec3::from_array(camera.target);
+                let forward = (target - eye).normalize_or(-Vec3::Z);
+                let up_hint = Vec3::from_array(camera.up).normalize_or(Vec3::Y);
+                let right = forward.cross(up_hint).normalize_or(Vec3::X);
+                let cam_up = right.cross(forward).normalize_or(Vec3::Y);
+                for p in &snapshot.particles {
+                    let hs = (p.size * 0.5).max(0.01);
+                    batch.append_billboard_3d(
+                        Vec3::from_array(p.position),
+                        right,
+                        cam_up,
+                        hs,
+                        p.color,
+                    );
+                }
+            }
+        }
+    }
+
     Ok(BuiltScene {
         batches,
         pending_textures,
@@ -1554,7 +1743,10 @@ fn perspective_rh(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kardyn_core::{AnimationState, EntityId, EntitySnapshot, LightingDesc, TileVisualQuad};
+    use kardyn_core::{
+        AnimationState, EntityId, EntitySnapshot, HudItem, LightingDesc, ParticleSnapshot,
+        PointLightDesc, TileVisualQuad,
+    };
 
     fn make_entity(
         id: EntityId,
@@ -1633,8 +1825,11 @@ mod tests {
             background: [0.05, 0.07, 0.12, 1.0],
             camera: CameraDesc::default(),
             lighting: LightingDesc::default(),
+            point_lights: vec![],
             entities: vec![floor_2d, ball_2d],
             tile_visuals: vec![],
+            particles: vec![],
+            hud: vec![],
             collisions: vec![],
             audio_events: vec![],
             logs: vec![],
@@ -1682,8 +1877,11 @@ mod tests {
             background: [0.08, 0.12, 0.18, 1.0],
             camera: CameraDesc::default(),
             lighting: LightingDesc::default(),
+            point_lights: vec![],
             entities: vec![floor_3d, crate_3d],
             tile_visuals: vec![],
+            particles: vec![],
+            hud: vec![],
             collisions: vec![],
             audio_events: vec![],
             logs: vec![],
@@ -1739,8 +1937,11 @@ mod tests {
             background: [0.05, 0.06, 0.09, 1.0],
             camera: cam.clone(),
             lighting: LightingDesc::default(),
+            point_lights: vec![],
             entities: vec![ent],
             tile_visuals: vec![],
+            particles: vec![],
+            hud: vec![],
             collisions: vec![],
             audio_events: vec![],
             logs: vec![],
@@ -1869,6 +2070,7 @@ mod tests {
             looping: true,
             speed: 1.0,
             time: 0.0,
+            ..Default::default()
         });
         let mut arm_t1 = arm_t0.clone();
         arm_t1.animation.as_mut().unwrap().time = 0.5;
@@ -1953,8 +2155,11 @@ mod tests {
             background: [0.05, 0.06, 0.10, 1.0],
             camera: CameraDesc::default(),
             lighting: LightingDesc::default(),
+            point_lights: vec![],
             entities,
             tile_visuals,
+            particles: vec![],
+            hud: vec![],
             collisions: vec![],
             audio_events: vec![],
             logs: vec![],
@@ -1969,6 +2174,103 @@ mod tests {
                 .iter()
                 .any(|p| p[0] > 220 && p[1] < 130 && p[2] < 130),
             "player at index 1500 with 2000 tiles must remain visible and unclipped"
+        );
+    }
+
+    #[test]
+    fn point_lights_sky_gradient_particles_and_hud_render_visibly() {
+        let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+        let cam = CameraDesc {
+            position: [0.0, 2.0, 5.0],
+            target: [0.0, 0.8, 0.0],
+            ..Default::default()
+        };
+        let mut floor = make_entity(
+            EntityId::new(0, 1),
+            "floor",
+            [0.0, 0.0, 0.0],
+            RenderPrimitive::Plane,
+            [0.5, 0.5, 0.5, 1.0],
+            [10.0, 0.1, 10.0],
+        );
+        floor.roughness = 0.7;
+
+        let dark_lighting = LightingDesc {
+            direction: [0.2, 0.9, 0.2],
+            color: [1.0, 1.0, 1.0],
+            intensity: 0.05,
+            shadows: false,
+            sky_top: Some([0.05, 0.10, 0.28]),
+            sky_horizon: Some([0.35, 0.22, 0.18]),
+        };
+
+        let base_snap = WorldSnapshot {
+            scene_name: "m4-render".into(),
+            mode: PhysicsMode::Mode3D,
+            tick: 1,
+            elapsed_secs: 0.016,
+            background: [0.0, 0.0, 0.0, 1.0],
+            camera: cam.clone(),
+            lighting: dark_lighting.clone(),
+            point_lights: vec![],
+            entities: vec![floor.clone()],
+            tile_visuals: vec![],
+            particles: vec![],
+            hud: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            logs: vec![],
+        };
+        let px_dark = renderer
+            .render_to_rgba(&base_snap, &cam, 160, 120, None)
+            .unwrap();
+
+        let mut lit_snap = base_snap.clone();
+        lit_snap.point_lights.push(PointLightDesc {
+            name: "forge".into(),
+            position: [0.0, 1.2, 0.0],
+            color: [1.0, 0.45, 0.1],
+            intensity: 14.0,
+            range: 8.0,
+        });
+        lit_snap.particles.push(ParticleSnapshot {
+            position: [0.0, 1.4, 0.5],
+            color: [0.2, 0.95, 1.0, 1.0],
+            size: 0.5,
+        });
+        lit_snap.hud.push(HudItem::Text {
+            x: 0.05,
+            y: 0.05,
+            text: "SCORE 100".into(),
+            scale: 1.5,
+            color: [0.1, 1.0, 0.2, 1.0],
+        });
+        let px_lit = renderer
+            .render_to_rgba(&lit_snap, &cam, 160, 120, None)
+            .unwrap();
+
+        // Point light + particle + green HUD text must brighten many pixels.
+        let brighter: usize = px_lit
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(px_dark.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| (a[0] as i32 - b[0] as i32) > 25 || (a[1] as i32 - b[1] as i32) > 25)
+            .count();
+        assert!(
+            brighter > 1000,
+            "expected point light, particle, and HUD text to illuminate > 1000 pixels, got {brighter}"
+        );
+        // Verify bright green HUD text pixels in top-left quadrant.
+        let green_hud = px_lit
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[1] > 200 && p[0] < 90 && p[2] < 100)
+            .count();
+        assert!(
+            green_hud > 50,
+            "expected crisp green HUD text pixels, got {green_hud}"
         );
     }
 }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -27,6 +27,14 @@ pub struct WindowConfig {
 pub trait WindowHost {
     fn fixed_dt(&self) -> f32;
     fn step_tick(&mut self, keys_down: &BTreeSet<String>) -> anyhow::Result<()>;
+    fn step_tick_with_mouse(
+        &mut self,
+        keys_down: &BTreeSet<String>,
+        _mouse_pos: [f32; 2],
+        _scroll_delta: [f32; 2],
+    ) -> anyhow::Result<()> {
+        self.step_tick(keys_down)
+    }
     fn check_hot_reload(&mut self) -> anyhow::Result<bool>;
     fn snapshot(&self) -> WorldSnapshot;
     fn on_reset(&mut self) -> anyhow::Result<()>;
@@ -45,8 +53,10 @@ struct WindowRunner<H: WindowHost> {
     host: H,
     clock: SimClock,
     keys_down: BTreeSet<String>,
-    /// Keys pressed between fixed ticks so brief taps are never missed.
+    /// Keys and mouse buttons pressed between fixed ticks so brief taps are never missed.
     buffered_presses: BTreeSet<String>,
+    mouse_pos: [f32; 2],
+    scroll_accum: [f32; 2],
     paused_on_error: bool,
     last_frame: Instant,
     last_reload_poll: Instant,
@@ -155,7 +165,15 @@ impl<H: WindowHost> WindowRunner<H> {
                 } else {
                     self.keys_down.clone()
                 };
-                if let Err(err) = self.host.step_tick(&effective_keys) {
+                let scroll = if step_idx == 0 {
+                    std::mem::take(&mut self.scroll_accum)
+                } else {
+                    [0.0, 0.0]
+                };
+                if let Err(err) =
+                    self.host
+                        .step_tick_with_mouse(&effective_keys, self.mouse_pos, scroll)
+                {
                     eprintln!(
                         "[sim] paused on error (press R to reset or edit script to hot-reload): {err}"
                     );
@@ -230,6 +248,46 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
             WindowEvent::Focused(false) => {
                 self.keys_down.clear();
                 self.buffered_presses.clear();
+                self.scroll_accum = [0.0, 0.0];
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(gpu) = &self.gpu {
+                    let w = gpu.config.width.max(1) as f64;
+                    let h = gpu.config.height.max(1) as f64;
+                    self.mouse_pos = [
+                        (position.x / w).clamp(0.0, 1.0) as f32,
+                        (position.y / h).clamp(0.0, 1.0) as f32,
+                    ];
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let name = match button {
+                    MouseButton::Left => Some("MouseLeft"),
+                    MouseButton::Right => Some("MouseRight"),
+                    MouseButton::Middle => Some("MouseMiddle"),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    match state {
+                        ElementState::Pressed => {
+                            self.keys_down.insert(name.to_string());
+                            self.buffered_presses.insert(name.to_string());
+                        }
+                        ElementState::Released => {
+                            self.keys_down.remove(name);
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y),
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        ((pos.x / 32.0) as f32, (pos.y / 32.0) as f32)
+                    }
+                };
+                self.scroll_accum[0] += dx;
+                self.scroll_accum[1] += dy;
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut()
@@ -308,6 +366,8 @@ pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), Ren
         clock: SimClock::new(fixed_dt),
         keys_down: BTreeSet::new(),
         buffered_presses: BTreeSet::new(),
+        mouse_pos: [0.5, 0.5],
+        scroll_accum: [0.0, 0.0],
         paused_on_error: false,
         last_frame: Instant::now(),
         last_reload_poll: Instant::now(),

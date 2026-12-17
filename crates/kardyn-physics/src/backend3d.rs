@@ -1,22 +1,45 @@
 //! Jolt Physics 5.7 backend (`oxijolt` with `cross-platform-deterministic`).
 
 use crate::{BodyState, PhysicsError};
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use kardyn_core::{
-    BodyDesc, BodyType, ColliderDesc, ColliderShape, CollisionEvent, EntityId, RaycastHit,
-    TransformDesc,
+    BodyDesc, BodyType, ColliderDesc, ColliderShape, CollisionEvent, EntityId, JointDesc,
+    JointKind, RaycastHit, TransformDesc,
 };
 use oxijolt::{
-    Activation, AllowedDofs, BodyId, BodySettings, ContactEvent, EventSettings,
+    Activation, AllowedDofs, BodyId, BodySettings, CompoundChild, ContactCandidate, ContactEvent,
+    ContactListener, DistanceConstraintSettings, DistanceRange, EventSettings,
+    FixedConstraintSettings, HingeConstraintSettings, MotorSettings, MotorState,
     PhysicsWorld as JoltWorld, Quat as JQuat, QueryFilter, RVec3 as JRVec3, RayCast, Shape,
-    Vec3 as JVec3, WorldSettings,
+    ValidateResult, Vec3 as JVec3, WorldSettings,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+struct JointPairFilter {
+    ignored_pairs: Arc<RwLock<HashSet<(u64, u64)>>>,
+}
+
+impl ContactListener for JointPairFilter {
+    fn contact_validate(&self, contact: &ContactCandidate) -> ValidateResult {
+        let a = contact.user_data[0];
+        let b = contact.user_data[1];
+        let key = if a <= b { (a, b) } else { (b, a) };
+        if let Ok(guard) = self.ignored_pairs.read()
+            && guard.contains(&key)
+        {
+            return ValidateResult::RejectAllContactsForThisBodyPair;
+        }
+        ValidateResult::AcceptAllContactsForThisBodyPair
+    }
+}
 
 pub struct Physics3D {
     world: JoltWorld,
     entity_to_body: HashMap<EntityId, BodyId>,
     body_to_entity: HashMap<BodyId, (EntityId, String)>,
+    ignored_pairs: Arc<RwLock<HashSet<(u64, u64)>>>,
 }
 
 fn to_jvec3(v: Vec3) -> JVec3 {
@@ -47,10 +70,15 @@ impl Physics3D {
         let mut world =
             JoltWorld::new(settings).map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
         world.set_event_settings(EventSettings::default().contacts(true));
+        let ignored_pairs = Arc::new(RwLock::new(HashSet::new()));
+        world.set_contact_listener(Some(Arc::new(JointPairFilter {
+            ignored_pairs: Arc::clone(&ignored_pairs),
+        })));
         Ok(Self {
             world,
             entity_to_body: HashMap::new(),
             body_to_entity: HashMap::new(),
+            ignored_pairs,
         })
     }
 
@@ -61,6 +89,7 @@ impl Physics3D {
         transform: &TransformDesc,
         body: &BodyDesc,
         collider: &ColliderDesc,
+        asset_root: Option<&Path>,
     ) -> Result<(), PhysicsError> {
         let shape = match &collider.shape {
             ColliderShape::Box { half_extents } => Shape::new_box(JVec3::new(
@@ -79,6 +108,10 @@ impl Physics3D {
                 let n = Vec3::from_array(*normal).normalize_or(Vec3::Y);
                 Shape::new_plane(to_jvec3(n), 0.0, *half_extent)
                     .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?
+            }
+            ColliderShape::ConvexHull { mesh } => {
+                let full_path = resolve_mesh_path(mesh, asset_root);
+                build_gltf_convex_hull_shape(&full_path, transform.scale_vec())?
             }
             ColliderShape::Circle { .. } => {
                 return Err(PhysicsError::UnsupportedCollider(
@@ -122,8 +155,9 @@ impl Physics3D {
             .rotation(to_jquat(transform.rotation_quat()))
             .friction(body.friction)
             .restitution(body.restitution)
+            .sensor(collider.is_sensor)
             .user_data(id.to_u64());
-        if body.fixed_rotation {
+        if body.fixed_rotation && body.body_type != BodyType::Static {
             settings = settings.allowed_dofs(
                 AllowedDofs::TRANSLATION_X
                     | AllowedDofs::TRANSLATION_Y
@@ -141,6 +175,104 @@ impl Physics3D {
         Ok(())
     }
 
+    pub fn add_joint(
+        &mut self,
+        id_a: EntityId,
+        id_b: EntityId,
+        joint: &JointDesc,
+    ) -> Result<(), PhysicsError> {
+        let body_a = *self
+            .entity_to_body
+            .get(&id_a)
+            .ok_or(PhysicsError::UnknownEntity(id_a))?;
+        let body_b = *self
+            .entity_to_body
+            .get(&id_b)
+            .ok_or(PhysicsError::UnknownEntity(id_b))?;
+
+        let p1 = to_jrvec3(Vec3::from_array(joint.anchor_a));
+        let p2 = to_jrvec3(Vec3::from_array(joint.anchor_b.unwrap_or(joint.anchor_a)));
+
+        match joint.kind {
+            JointKind::Distance => {
+                let mut settings = DistanceConstraintSettings::new(p1, p2);
+                if joint.length.is_some()
+                    || joint.min_length.is_some()
+                    || joint.max_length.is_some()
+                {
+                    let initial = (Vec3::from_array(joint.anchor_b.unwrap_or(joint.anchor_a))
+                        - Vec3::from_array(joint.anchor_a))
+                    .length();
+                    let target = joint.length.unwrap_or(initial);
+                    let min = joint.min_length.unwrap_or(target).max(0.0);
+                    let max = joint.max_length.unwrap_or(target).max(min);
+                    settings = settings.range(DistanceRange::Range { min, max });
+                }
+                self.world
+                    .create_constraint(body_a, body_b, &settings)
+                    .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+            }
+            JointKind::Revolute => {
+                let hinge_axis = Vec3::from_array(joint.axis).normalize_or(Vec3::Z);
+                let ref_vec = if hinge_axis.y.abs() < 0.9 {
+                    Vec3::Y
+                } else {
+                    Vec3::X
+                };
+                let normal_axis = ref_vec.cross(hinge_axis).normalize_or(Vec3::X);
+                let mut settings =
+                    HingeConstraintSettings::new(p1, to_jvec3(hinge_axis), to_jvec3(normal_axis));
+                if let Some([lo_deg, hi_deg]) = joint.limits_deg {
+                    let pi = std::f32::consts::PI;
+                    let lo = lo_deg.to_radians().clamp(-pi, 0.0);
+                    let hi = hi_deg.to_radians().clamp(0.0, pi);
+                    settings = settings.limits(lo, hi);
+                }
+                if joint.motor_speed.is_some() {
+                    let max_t = joint.max_motor_torque.unwrap_or(50.0).max(0.0);
+                    settings =
+                        settings.motor(MotorSettings::default().torque_limits(-max_t, max_t));
+                }
+                let cid = self
+                    .world
+                    .create_constraint(body_a, body_b, &settings)
+                    .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+                if let Some(speed) = joint.motor_speed
+                    && let Ok(mut c) = self.world.constraint_mut(cid)
+                {
+                    c.set_motor_state(MotorState::Velocity);
+                    c.set_target_angular_velocity(speed)
+                        .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+                }
+            }
+            JointKind::Fixed => {
+                let settings = FixedConstraintSettings::new(
+                    p1,
+                    JVec3::new(1.0, 0.0, 0.0),
+                    JVec3::new(0.0, 1.0, 0.0),
+                );
+                self.world
+                    .create_constraint(body_a, body_b, &settings)
+                    .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+            }
+        }
+        if !joint.collide_connected {
+            let a = id_a.to_u64();
+            let b = id_b.to_u64();
+            let key = if a <= b { (a, b) } else { (b, a) };
+            if let Ok(mut guard) = self.ignored_pairs.write() {
+                guard.insert(key);
+            }
+            if let Ok(mut ba) = self.world.body_mut(body_a) {
+                ba.invalidate_contact_cache();
+            }
+            if let Ok(mut bb) = self.world.body_mut(body_b) {
+                bb.invalidate_contact_cache();
+            }
+        }
+        Ok(())
+    }
+
     pub fn step(&mut self, dt: f32, tick: u64) -> Result<Vec<CollisionEvent>, PhysicsError> {
         let report = self
             .world
@@ -154,7 +286,10 @@ impl Physics3D {
         let events = self.world.take_events();
         let mut out = Vec::new();
         for ev in events.contacts {
-            if let ContactEvent::Added { manifold, .. } = ev {
+            if let ContactEvent::Added {
+                manifold, settings, ..
+            } = ev
+            {
                 let Some((entity_a, name_a)) =
                     self.body_to_entity.get(&manifold.pair.body1).cloned()
                 else {
@@ -178,6 +313,7 @@ impl Physics3D {
                     name_b,
                     point,
                     normal: [manifold.normal.x, manifold.normal.y, manifold.normal.z],
+                    is_sensor: settings.is_sensor(),
                 });
             }
         }
@@ -201,6 +337,10 @@ impl Physics3D {
             return Err(PhysicsError::UnknownEntity(id));
         };
         self.body_to_entity.remove(&body_id);
+        let raw = id.to_u64();
+        if let Ok(mut guard) = self.ignored_pairs.write() {
+            guard.retain(|&(a, b)| a != raw && b != raw);
+        }
         self.world
             .remove_body(body_id)
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
@@ -296,5 +436,173 @@ impl Physics3D {
             normal: [hit.normal.x, hit.normal.y, hit.normal.z],
             distance: hit.distance,
         }))
+    }
+}
+
+fn is_valid_vec3_f32_accessor(acc: &gltf::Accessor<'_>, buffers: &[gltf::buffer::Data]) -> bool {
+    let count = acc.count();
+    if count == 0
+        || acc.dimensions() != gltf::accessor::Dimensions::Vec3
+        || acc.data_type() != gltf::accessor::DataType::F32
+    {
+        return false;
+    }
+    if let Some(sparse) = acc.sparse()
+        && (sparse.count() == 0 || sparse.count() > count)
+    {
+        return false;
+    }
+    if let Some(view) = acc.view() {
+        let Some(buf) = buffers.get(view.buffer().index()) else {
+            return false;
+        };
+        let elem_size = acc.size();
+        let stride = view.stride().unwrap_or(elem_size);
+        if stride < elem_size {
+            return false;
+        }
+        let Some(span) = (count - 1)
+            .checked_mul(stride)
+            .and_then(|s| s.checked_add(elem_size))
+            .and_then(|s| s.checked_add(acc.offset()))
+        else {
+            return false;
+        };
+        if span > view.length() {
+            return false;
+        }
+        let Some(buf_end) = view.offset().checked_add(view.length()) else {
+            return false;
+        };
+        buf_end <= buf.0.len()
+    } else {
+        acc.sparse().is_some()
+    }
+}
+
+fn resolve_mesh_path(rel: &str, asset_root: Option<&Path>) -> PathBuf {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(root) = asset_root {
+        root.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Build a Jolt convex hull (or compound of `UCX_*` convex hulls) from a `.gltf`/`.glb` file.
+/// If any scene nodes start with `UCX_`, each `UCX_*` mesh becomes a convex child hull.
+/// Otherwise, all visual mesh vertices are combined into a single convex hull.
+fn build_gltf_convex_hull_shape(path: &Path, scale: Vec3) -> Result<Shape, PhysicsError> {
+    let (doc, buffers, _) = gltf::import(path).map_err(|e| {
+        PhysicsError::Jolt3D(format!("failed to load hull mesh {}: {e}", path.display()))
+    })?;
+
+    let mut ucx_clouds: Vec<Vec<JVec3>> = Vec::new();
+    let mut fallback_cloud: Vec<JVec3> = Vec::new();
+
+    fn collect_node(
+        node: &gltf::Node<'_>,
+        parent: Mat4,
+        scale: Vec3,
+        buffers: &[gltf::buffer::Data],
+        ucx_clouds: &mut Vec<Vec<JVec3>>,
+        fallback_cloud: &mut Vec<JVec3>,
+    ) {
+        let local = Mat4::from_cols_array_2d(&node.transform().matrix());
+        let world = parent * local;
+        let is_ucx = node.name().is_some_and(|n| n.starts_with("UCX_"));
+
+        if let Some(mesh) = node.mesh() {
+            let mut pts = Vec::new();
+            for prim in mesh.primitives() {
+                let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
+                    continue;
+                };
+                if !is_valid_vec3_f32_accessor(&pos_acc, buffers) {
+                    continue;
+                }
+                let reader = prim.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
+                if let Some(iter) = reader.read_positions() {
+                    for p in iter {
+                        let wp = world.transform_point3(Vec3::from_array(p)) * scale;
+                        if wp.is_finite() {
+                            pts.push(to_jvec3(wp));
+                        }
+                    }
+                }
+            }
+            if pts.len() >= 4 {
+                if is_ucx {
+                    ucx_clouds.push(pts);
+                } else {
+                    fallback_cloud.extend(pts);
+                }
+            }
+        }
+
+        for child in node.children() {
+            collect_node(&child, world, scale, buffers, ucx_clouds, fallback_cloud);
+        }
+    }
+
+    if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
+        for root in scene.nodes() {
+            collect_node(
+                &root,
+                Mat4::IDENTITY,
+                scale,
+                &buffers,
+                &mut ucx_clouds,
+                &mut fallback_cloud,
+            );
+        }
+    }
+
+    let clouds = if !ucx_clouds.is_empty() {
+        ucx_clouds
+    } else {
+        vec![fallback_cloud]
+    };
+
+    let mut hull_shapes = Vec::new();
+    for cloud in clouds {
+        if cloud.len() < 4 {
+            continue;
+        }
+        let hull = Shape::new_convex_hull(&cloud).map_err(|e| {
+            PhysicsError::Jolt3D(format!(
+                "convex hull build failed for {}: {e}",
+                path.display()
+            ))
+        })?;
+        hull_shapes.push(hull);
+    }
+
+    match hull_shapes.len() {
+        0 => Err(PhysicsError::Jolt3D(format!(
+            "convex hull mesh '{}' contained fewer than 4 finite vertices",
+            path.display()
+        ))),
+        1 => Ok(hull_shapes.pop().unwrap()),
+        _ => {
+            let children: Vec<CompoundChild<'_>> = hull_shapes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| CompoundChild {
+                    shape: s,
+                    position: JVec3::ZERO,
+                    rotation: JQuat::IDENTITY,
+                    user_data: i as u32,
+                })
+                .collect();
+            Shape::new_compound(&children).map_err(|e| {
+                PhysicsError::Jolt3D(format!(
+                    "compound UCX hull build failed for {}: {e}",
+                    path.display()
+                ))
+            })
+        }
     }
 }

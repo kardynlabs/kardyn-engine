@@ -1,4 +1,4 @@
-//! Deterministic input state, recording, and replay logs.
+//! Deterministic input state, mouse/gamepad support, recording, and replay logs.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +23,19 @@ pub enum InputError {
     Json(#[from] serde_json::Error),
 }
 
-/// Snapshot of held keys and analog axes active starting at `tick`.
+fn default_mouse_pos() -> [f32; 2] {
+    [0.5, 0.5]
+}
+
+fn is_default_mouse_pos(pos: &[f32; 2]) -> bool {
+    pos[0].to_bits() == 0.5f32.to_bits() && pos[1].to_bits() == 0.5f32.to_bits()
+}
+
+fn is_zero_scroll(scroll: &[f32; 2]) -> bool {
+    scroll[0] == 0.0 && scroll[1] == 0.0
+}
+
+/// Snapshot of held keys, analog axes, mouse coordinates, and wheel scroll active starting at `tick`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputFrame {
     pub tick: u64,
@@ -31,6 +43,13 @@ pub struct InputFrame {
     pub keys_down: BTreeSet<String>,
     #[serde(default)]
     pub axes: BTreeMap<String, f32>,
+    #[serde(
+        default = "default_mouse_pos",
+        skip_serializing_if = "is_default_mouse_pos"
+    )]
+    pub mouse_pos: [f32; 2],
+    #[serde(default, skip_serializing_if = "is_zero_scroll")]
+    pub scroll_delta: [f32; 2],
 }
 
 /// Sparse keyframe-based input log for deterministic replay.
@@ -83,16 +102,32 @@ impl InputLog {
         })
     }
 
-    /// Record a keyframe if the input state changed since the previous keyframe.
+    /// Record a keyframe if keys or axes changed since the previous keyframe.
     pub fn record_if_changed(
         &mut self,
         tick: u64,
         keys_down: &BTreeSet<String>,
         axes: &BTreeMap<String, f32>,
     ) {
+        self.record_full_if_changed(tick, keys_down, axes, default_mouse_pos(), [0.0, 0.0]);
+    }
+
+    /// Record a keyframe if keys, axes, mouse position, or wheel scroll changed since the previous keyframe.
+    pub fn record_full_if_changed(
+        &mut self,
+        tick: u64,
+        keys_down: &BTreeSet<String>,
+        axes: &BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+    ) {
         if let Some(last) = self.frames.last()
             && &last.keys_down == keys_down
             && &last.axes == axes
+            && last.mouse_pos[0].to_bits() == mouse_pos[0].to_bits()
+            && last.mouse_pos[1].to_bits() == mouse_pos[1].to_bits()
+            && last.scroll_delta[0].to_bits() == scroll_delta[0].to_bits()
+            && last.scroll_delta[1].to_bits() == scroll_delta[1].to_bits()
         {
             return;
         }
@@ -100,6 +135,8 @@ impl InputLog {
             tick,
             keys_down: keys_down.clone(),
             axes: axes.clone(),
+            mouse_pos,
+            scroll_delta,
         });
     }
 
@@ -110,12 +147,38 @@ impl InputLog {
     }
 }
 
-/// Per-tick input state with edge detection (`pressed`, `released`) and virtual axes.
-#[derive(Debug, Default, Clone, PartialEq)]
+/// Normalize a mouse button name (`"left"`, `"right"`, `"middle"`, or raw `"MouseLeft"`).
+pub fn normalize_mouse_button(button: &str) -> &str {
+    match button {
+        "left" | "MouseLeft" => "MouseLeft",
+        "right" | "MouseRight" => "MouseRight",
+        "middle" | "MouseMiddle" => "MouseMiddle",
+        other => other,
+    }
+}
+
+/// Per-tick input state with edge detection (`pressed`, `released`), mouse state, and virtual axes.
+#[derive(Debug, Clone, PartialEq)]
 pub struct InputState {
     current_keys: BTreeSet<String>,
     previous_keys: BTreeSet<String>,
     axes: BTreeMap<String, f32>,
+    current_mouse_pos: [f32; 2],
+    previous_mouse_pos: [f32; 2],
+    scroll_delta: [f32; 2],
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            current_keys: BTreeSet::new(),
+            previous_keys: BTreeSet::new(),
+            axes: BTreeMap::new(),
+            current_mouse_pos: default_mouse_pos(),
+            previous_mouse_pos: default_mouse_pos(),
+            scroll_delta: [0.0, 0.0],
+        }
+    }
 }
 
 impl InputState {
@@ -123,10 +186,46 @@ impl InputState {
         Self::default()
     }
 
-    /// Advance input state by one simulation tick with the newly active keys and axes.
+    /// Advance input state by one simulation tick with newly active keys and axes.
     pub fn advance(&mut self, keys_down: BTreeSet<String>, axes: BTreeMap<String, f32>) {
+        self.advance_full(keys_down, axes, self.current_mouse_pos, [0.0, 0.0]);
+    }
+
+    /// Advance input state including normalized mouse position `[0..1, 0..1]` and scroll delta.
+    pub fn advance_full(
+        &mut self,
+        keys_down: BTreeSet<String>,
+        axes: BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+    ) {
         self.previous_keys = std::mem::replace(&mut self.current_keys, keys_down);
         self.axes = axes;
+        self.previous_mouse_pos = self.current_mouse_pos;
+        self.current_mouse_pos = [
+            if mouse_pos[0].is_finite() {
+                mouse_pos[0].clamp(0.0, 1.0)
+            } else {
+                self.current_mouse_pos[0]
+            },
+            if mouse_pos[1].is_finite() {
+                mouse_pos[1].clamp(0.0, 1.0)
+            } else {
+                self.current_mouse_pos[1]
+            },
+        ];
+        self.scroll_delta = [
+            if scroll_delta[0].is_finite() {
+                scroll_delta[0]
+            } else {
+                0.0
+            },
+            if scroll_delta[1].is_finite() {
+                scroll_delta[1]
+            } else {
+                0.0
+            },
+        ];
     }
 
     pub fn is_key_down(&self, key: &str) -> bool {
@@ -141,6 +240,33 @@ impl InputState {
         !self.current_keys.contains(key) && self.previous_keys.contains(key)
     }
 
+    pub fn is_mouse_down(&self, button: &str) -> bool {
+        self.is_key_down(normalize_mouse_button(button))
+    }
+
+    pub fn was_mouse_pressed(&self, button: &str) -> bool {
+        self.was_key_pressed(normalize_mouse_button(button))
+    }
+
+    pub fn was_mouse_released(&self, button: &str) -> bool {
+        self.was_key_released(normalize_mouse_button(button))
+    }
+
+    pub fn mouse_position(&self) -> [f32; 2] {
+        self.current_mouse_pos
+    }
+
+    pub fn mouse_delta(&self) -> [f32; 2] {
+        [
+            self.current_mouse_pos[0] - self.previous_mouse_pos[0],
+            self.current_mouse_pos[1] - self.previous_mouse_pos[1],
+        ]
+    }
+
+    pub fn scroll_delta(&self) -> [f32; 2] {
+        self.scroll_delta
+    }
+
     pub fn keys_down(&self) -> &BTreeSet<String> {
         &self.current_keys
     }
@@ -149,20 +275,28 @@ impl InputState {
         &self.axes
     }
 
-    /// Read a named axis, falling back to virtual WASD/Arrow axes for `"horizontal"` and `"vertical"`.
+    /// Read a named axis, falling back to virtual WASD/Arrow/Gamepad axes for `"horizontal"` and `"vertical"`.
     pub fn axis(&self, name: &str) -> f32 {
         if let Some(&v) = self.axes.get(name) {
             return v.clamp(-1.0, 1.0);
         }
         match name {
             "horizontal" => {
-                let right = self.is_key_down("KeyD") || self.is_key_down("ArrowRight");
-                let left = self.is_key_down("KeyA") || self.is_key_down("ArrowLeft");
+                let right = self.is_key_down("KeyD")
+                    || self.is_key_down("ArrowRight")
+                    || self.is_key_down("GamepadDPadRight");
+                let left = self.is_key_down("KeyA")
+                    || self.is_key_down("ArrowLeft")
+                    || self.is_key_down("GamepadDPadLeft");
                 (right as i32 - left as i32) as f32
             }
             "vertical" => {
-                let up = self.is_key_down("KeyW") || self.is_key_down("ArrowUp");
-                let down = self.is_key_down("KeyS") || self.is_key_down("ArrowDown");
+                let up = self.is_key_down("KeyW")
+                    || self.is_key_down("ArrowUp")
+                    || self.is_key_down("GamepadDPadUp");
+                let down = self.is_key_down("KeyS")
+                    || self.is_key_down("ArrowDown")
+                    || self.is_key_down("GamepadDPadDown");
                 (up as i32 - down as i32) as f32
             }
             _ => 0.0,
@@ -186,18 +320,26 @@ mod tests {
         assert_eq!(log.frames.len(), 1);
 
         keys.insert("Space".to_string());
-        log.record_if_changed(10, &keys, &axes);
+        keys.insert("MouseLeft".to_string());
+        log.record_full_if_changed(10, &keys, &axes, [0.25, 0.75], [0.0, 1.0]);
         keys.clear();
-        log.record_if_changed(20, &keys, &axes);
+        log.record_full_if_changed(20, &keys, &axes, [0.5, 0.75], [0.0, 0.0]);
         assert_eq!(log.frames.len(), 3);
 
         let mut state = InputState::new();
         for tick in 1..=22 {
-            let (k, a) = log
+            let (k, a, mp, sc) = log
                 .sample(tick)
-                .map(|f| (f.keys_down.clone(), f.axes.clone()))
-                .unwrap_or_default();
-            state.advance(k, a);
+                .map(|f| {
+                    (
+                        f.keys_down.clone(),
+                        f.axes.clone(),
+                        f.mouse_pos,
+                        f.scroll_delta,
+                    )
+                })
+                .unwrap_or_else(|| (BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0.0, 0.0]));
+            state.advance_full(k, a, mp, sc);
             if tick == 4 {
                 assert!(!state.is_key_down("KeyD"));
                 assert_eq!(state.axis("horizontal"), 0.0);
@@ -209,9 +351,15 @@ mod tests {
                 assert!(state.is_key_down("KeyD"));
             } else if tick == 10 {
                 assert!(state.was_key_pressed("Space"));
+                assert!(state.was_mouse_pressed("left"));
+                assert_eq!(state.mouse_position(), [0.25, 0.75]);
+                assert_eq!(state.mouse_delta(), [-0.25, 0.25]);
+                assert_eq!(state.scroll_delta(), [0.0, 1.0]);
             } else if tick == 20 {
                 assert!(state.was_key_released("KeyD"));
                 assert!(state.was_key_released("Space"));
+                assert!(state.was_mouse_released("left"));
+                assert_eq!(state.mouse_delta(), [0.25, 0.0]);
             }
         }
     }

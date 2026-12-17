@@ -148,36 +148,62 @@ impl LoadedMesh {
             return Cow::Borrowed(&self.sections);
         };
 
-        let sample_time = if clip.duration <= 1e-6 || !state.time.is_finite() {
-            0.0
-        } else if state.looping {
-            state.time.rem_euclid(clip.duration)
-        } else {
-            state.time.clamp(0.0, clip.duration)
+        let sample_clip = |c: &GltfAnimation, time: f32, looping: bool| {
+            let st = if c.duration <= 1e-6 || !time.is_finite() {
+                0.0
+            } else if looping {
+                time.rem_euclid(c.duration)
+            } else {
+                time.clamp(0.0, c.duration)
+            };
+            let mut translations: Vec<Vec3> =
+                self.nodes.iter().map(|n| n.rest_translation).collect();
+            let mut rotations: Vec<Quat> = self.nodes.iter().map(|n| n.rest_rotation).collect();
+            let mut scales: Vec<Vec3> = self.nodes.iter().map(|n| n.rest_scale).collect();
+            let mut modified = vec![false; self.nodes.len()];
+            for ch in &c.channels {
+                if ch.node_idx >= self.nodes.len() {
+                    continue;
+                }
+                modified[ch.node_idx] = true;
+                match &ch.output {
+                    AnimChannelOutput::Translation(vals) => {
+                        translations[ch.node_idx] =
+                            sample_vec3(&ch.times, vals, ch.interpolation, st);
+                    }
+                    AnimChannelOutput::Scale(vals) => {
+                        scales[ch.node_idx] = sample_vec3(&ch.times, vals, ch.interpolation, st);
+                    }
+                    AnimChannelOutput::Rotation(vals) => {
+                        rotations[ch.node_idx] = sample_quat(&ch.times, vals, ch.interpolation, st);
+                    }
+                }
+            }
+            (translations, rotations, scales, modified)
         };
 
-        let mut translations: Vec<Vec3> = self.nodes.iter().map(|n| n.rest_translation).collect();
-        let mut rotations: Vec<Quat> = self.nodes.iter().map(|n| n.rest_rotation).collect();
-        let mut scales: Vec<Vec3> = self.nodes.iter().map(|n| n.rest_scale).collect();
-        let mut modified = vec![false; self.nodes.len()];
+        let (mut translations, mut rotations, mut scales, mut modified) =
+            sample_clip(clip, state.time, state.looping);
 
-        for ch in &clip.channels {
-            if ch.node_idx >= self.nodes.len() {
-                continue;
-            }
-            modified[ch.node_idx] = true;
-            match &ch.output {
-                AnimChannelOutput::Translation(vals) => {
-                    translations[ch.node_idx] =
-                        sample_vec3(&ch.times, vals, ch.interpolation, sample_time);
-                }
-                AnimChannelOutput::Scale(vals) => {
-                    scales[ch.node_idx] =
-                        sample_vec3(&ch.times, vals, ch.interpolation, sample_time);
-                }
-                AnimChannelOutput::Rotation(vals) => {
-                    rotations[ch.node_idx] =
-                        sample_quat(&ch.times, vals, ch.interpolation, sample_time);
+        // Smooth crossfade blending from previous_clip -> clip when blend_duration > 0.
+        if state.blend_duration > 1e-6
+            && state.blend_elapsed < state.blend_duration
+            && let Some(prev_name) = &state.previous_clip
+            && let Some(prev_clip) = self
+                .animations
+                .iter()
+                .find(|a| a.name.as_deref() == Some(prev_name.as_str()))
+        {
+            let raw_alpha = (state.blend_elapsed / state.blend_duration).clamp(0.0, 1.0);
+            let alpha = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
+            let (pt, pr, ps, pmod) =
+                sample_clip(prev_clip, state.previous_time, state.previous_looping);
+            for i in 0..self.nodes.len() {
+                if pmod[i] || modified[i] {
+                    translations[i] = pt[i].lerp(translations[i], alpha);
+                    rotations[i] = pr[i].slerp(rotations[i], alpha);
+                    scales[i] = ps[i].lerp(scales[i], alpha);
+                    modified[i] = true;
                 }
             }
         }
@@ -1922,6 +1948,7 @@ mod tests {
             looping: false,
             speed: 1.0,
             time: 0.0,
+            ..Default::default()
         }));
         let tip0 = Vec3::from_array(s0[0].vertices[2].position);
         assert!(
@@ -1936,6 +1963,7 @@ mod tests {
             looping: false,
             speed: 1.0,
             time: 1.0,
+            ..Default::default()
         }));
         let tip1 = Vec3::from_array(s1[0].vertices[2].position);
         assert!(
@@ -1950,6 +1978,7 @@ mod tests {
             looping: true,
             speed: 1.0,
             time: 0.5,
+            ..Default::default()
         }));
         let tip_mid = Vec3::from_array(s_mid[0].vertices[2].position);
         let expected_mid = Vec3::new(
@@ -1960,6 +1989,25 @@ mod tests {
         assert!(
             (tip_mid - expected_mid).length() < 1e-4,
             "expected midpoint {expected_mid:?}, got {tip_mid:?}"
+        );
+
+        // Crossfade halfway between wave(t=1.0) and wave(t=0.0) lands smoothly at midpoint (+45 deg).
+        let s_blend = loaded.evaluate(Some(&AnimationState {
+            clip: Some("wave".into()),
+            playing: true,
+            looping: false,
+            speed: 1.0,
+            time: 0.0,
+            previous_clip: Some("wave".into()),
+            previous_time: 1.0,
+            previous_looping: false,
+            blend_elapsed: 0.25,
+            blend_duration: 0.5,
+        }));
+        let tip_blend = Vec3::from_array(s_blend[0].vertices[2].position);
+        assert!(
+            (tip_blend - expected_mid).length() < 1e-4,
+            "expected smooth crossfade midpoint {expected_mid:?}, got {tip_blend:?}"
         );
 
         // Base vertices bound to joint 0 remain stationary.

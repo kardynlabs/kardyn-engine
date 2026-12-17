@@ -5,8 +5,10 @@ mod backend3d;
 
 use glam::{Quat, Vec3};
 use kardyn_core::{
-    BodyDesc, ColliderDesc, CollisionEvent, EntityId, PhysicsMode, RaycastHit, TransformDesc,
+    BodyDesc, ColliderDesc, CollisionEvent, EntityId, JointDesc, PhysicsMode, RaycastHit,
+    TransformDesc,
 };
+use std::path::Path;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -62,9 +64,33 @@ impl PhysicsWorld {
         body: &BodyDesc,
         collider: &ColliderDesc,
     ) -> Result<(), PhysicsError> {
+        self.add_entity_with_root(id, name, transform, body, collider, None)
+    }
+
+    pub fn add_entity_with_root(
+        &mut self,
+        id: EntityId,
+        name: String,
+        transform: &TransformDesc,
+        body: &BodyDesc,
+        collider: &ColliderDesc,
+        asset_root: Option<&Path>,
+    ) -> Result<(), PhysicsError> {
         match &mut self.backend {
             Backend::Mode2D(w) => w.add_entity(id, name, transform, body, collider),
-            Backend::Mode3D(w) => w.add_entity(id, name, transform, body, collider),
+            Backend::Mode3D(w) => w.add_entity(id, name, transform, body, collider, asset_root),
+        }
+    }
+
+    pub fn add_joint(
+        &mut self,
+        id_a: EntityId,
+        id_b: EntityId,
+        joint: &JointDesc,
+    ) -> Result<(), PhysicsError> {
+        match &mut self.backend {
+            Backend::Mode2D(w) => w.add_joint(id_a, id_b, joint),
+            Backend::Mode3D(w) => w.add_joint(id_a, id_b, joint),
         }
     }
 
@@ -177,6 +203,7 @@ mod tests {
                         normal: [0.0, 1.0, 0.0],
                         half_extent: 20.0,
                     },
+                    is_sensor: false,
                 },
             )
             .unwrap();
@@ -203,6 +230,7 @@ mod tests {
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Circle { radius: 0.5 },
+                    is_sensor: false,
                 },
             )
             .unwrap();
@@ -254,6 +282,7 @@ mod tests {
                         normal: [0.0, 1.0, 0.0],
                         half_extent: 50.0,
                     },
+                    is_sensor: false,
                 },
             )
             .unwrap();
@@ -282,6 +311,7 @@ mod tests {
                     shape: ColliderShape::Box {
                         half_extents: [0.5, 0.5, 0.5],
                     },
+                    is_sensor: false,
                 },
             )
             .unwrap();
@@ -308,6 +338,7 @@ mod tests {
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Sphere { radius: 0.4 },
+                    is_sensor: false,
                 },
             )
             .unwrap();
@@ -409,7 +440,10 @@ mod tests {
                         gravity_scale: 1.0,
                         fixed_rotation: true,
                     },
-                    &ColliderDesc { shape },
+                    &ColliderDesc {
+                        shape,
+                        is_sensor: false,
+                    },
                 )
                 .unwrap();
             assert_eq!(world.body_count(), 1);
@@ -452,6 +486,7 @@ mod tests {
                     shape: ColliderShape::Box {
                         half_extents: [0.2, 2.0, 0.1],
                     },
+                    is_sensor: false,
                 },
             )
             .unwrap();
@@ -481,6 +516,7 @@ mod tests {
                     shape: ColliderShape::Box {
                         half_extents: [0.5, 0.5, 0.1],
                     },
+                    is_sensor: false,
                 },
             )
             .unwrap();
@@ -541,7 +577,10 @@ mod tests {
                         gravity_scale: 0.0,
                         fixed_rotation: true,
                     },
-                    &ColliderDesc { shape },
+                    &ColliderDesc {
+                        shape,
+                        is_sensor: false,
+                    },
                 )
                 .unwrap();
             for tick in 1..=5 {
@@ -555,5 +594,284 @@ mod tests {
                 pos.x
             );
         }
+    }
+
+    #[test]
+    fn sensors_fire_overlap_events_without_blocking_in_2d_and_3d() {
+        for mode in [PhysicsMode::Mode2D, PhysicsMode::Mode3D] {
+            let mut alloc = EntityAllocator::new();
+            let sensor = alloc.spawn();
+            let ball = alloc.spawn();
+            let mut world = PhysicsWorld::new(mode, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+
+            let sensor_shape = match mode {
+                PhysicsMode::Mode2D => ColliderShape::Box {
+                    half_extents: [2.0, 0.4, 0.1],
+                },
+                PhysicsMode::Mode3D => ColliderShape::Box {
+                    half_extents: [2.0, 0.4, 2.0],
+                },
+            };
+            let ball_shape = match mode {
+                PhysicsMode::Mode2D => ColliderShape::Circle { radius: 0.4 },
+                PhysicsMode::Mode3D => ColliderShape::Sphere { radius: 0.4 },
+            };
+
+            world
+                .add_entity(
+                    sensor,
+                    "trigger_zone".into(),
+                    &TransformDesc {
+                        position: [0.0, 0.0, 0.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Static,
+                        mass: 1.0,
+                        friction: 0.5,
+                        restitution: 0.0,
+                        linear_velocity: [0.0; 3],
+                        angular_velocity: [0.0; 3],
+                        linear_damping: 0.0,
+                        angular_damping: 0.0,
+                        gravity_scale: 1.0,
+                        fixed_rotation: true,
+                    },
+                    &ColliderDesc {
+                        shape: sensor_shape,
+                        is_sensor: true,
+                    },
+                )
+                .unwrap();
+
+            world
+                .add_entity(
+                    ball,
+                    "runner".into(),
+                    &TransformDesc {
+                        position: [0.0, 2.0, 0.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Dynamic,
+                        mass: 1.0,
+                        friction: 0.2,
+                        restitution: 0.5,
+                        linear_velocity: [0.0; 3],
+                        angular_velocity: [0.0; 3],
+                        linear_damping: 0.0,
+                        angular_damping: 0.0,
+                        gravity_scale: 1.0,
+                        fixed_rotation: false,
+                    },
+                    &ColliderDesc {
+                        shape: ball_shape,
+                        is_sensor: false,
+                    },
+                )
+                .unwrap();
+
+            let mut saw_sensor = false;
+            for tick in 1..=90 {
+                for ev in world.step(1.0 / 60.0, tick).unwrap() {
+                    if ev.is_sensor {
+                        saw_sensor = true;
+                    }
+                }
+            }
+            assert!(saw_sensor, "mode={mode:?}: expected sensor overlap event");
+            // Because the sensor does not physically block, the ball must pass straight through y < -1.0.
+            let y = world.body_state(ball).unwrap().position.y;
+            assert!(
+                y < -1.0,
+                "mode={mode:?}: ball should pass unimpeded through sensor, got y={y}"
+            );
+        }
+    }
+
+    #[test]
+    fn distance_and_revolute_joints_constrain_bodies_in_2d_and_3d() {
+        use kardyn_core::{JointDesc, JointKind};
+
+        for mode in [PhysicsMode::Mode2D, PhysicsMode::Mode3D] {
+            let mut alloc = EntityAllocator::new();
+            let anchor = alloc.spawn();
+            let bob = alloc.spawn();
+            let mut world = PhysicsWorld::new(mode, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+
+            let box_shape = match mode {
+                PhysicsMode::Mode2D => ColliderShape::Box {
+                    half_extents: [0.2, 0.2, 0.1],
+                },
+                PhysicsMode::Mode3D => ColliderShape::Box {
+                    half_extents: [0.2, 0.2, 0.2],
+                },
+            };
+            world
+                .add_entity(
+                    anchor,
+                    "pivot".into(),
+                    &TransformDesc {
+                        position: [0.0, 5.0, 0.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Static,
+                        mass: 1.0,
+                        friction: 0.3,
+                        restitution: 0.0,
+                        linear_velocity: [0.0; 3],
+                        angular_velocity: [0.0; 3],
+                        linear_damping: 0.0,
+                        angular_damping: 0.0,
+                        gravity_scale: 1.0,
+                        fixed_rotation: true,
+                    },
+                    &ColliderDesc {
+                        shape: box_shape.clone(),
+                        is_sensor: false,
+                    },
+                )
+                .unwrap();
+
+            // Place bob horizontally offset by 2.0m so it swings like a pendulum under gravity.
+            world
+                .add_entity(
+                    bob,
+                    "bob".into(),
+                    &TransformDesc {
+                        position: [2.0, 5.0, 0.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Dynamic,
+                        mass: 1.0,
+                        friction: 0.3,
+                        restitution: 0.0,
+                        linear_velocity: [0.0; 3],
+                        angular_velocity: [0.0; 3],
+                        linear_damping: 0.0,
+                        angular_damping: 0.0,
+                        gravity_scale: 1.0,
+                        fixed_rotation: false,
+                    },
+                    &ColliderDesc {
+                        shape: box_shape,
+                        is_sensor: false,
+                    },
+                )
+                .unwrap();
+
+            let joint = JointDesc {
+                name: "pendulum".into(),
+                kind: JointKind::Revolute,
+                entity_a: "pivot".into(),
+                entity_b: "bob".into(),
+                anchor_a: [0.0, 5.0, 0.0],
+                anchor_b: None,
+                axis: [0.0, 0.0, 1.0],
+                length: None,
+                min_length: None,
+                max_length: None,
+                limits_deg: None,
+                motor_speed: None,
+                max_motor_torque: None,
+                collide_connected: false,
+            };
+            world.add_joint(anchor, bob, &joint).unwrap();
+
+            for tick in 1..=45 {
+                world.step(1.0 / 60.0, tick).unwrap();
+            }
+            let pos = world.body_state(bob).unwrap().position;
+            let dist = (pos - Vec3::new(0.0, 5.0, 0.0)).length();
+            assert!(
+                (dist - 2.0).abs() < 0.15,
+                "mode={mode:?}: revolute pendulum must keep radius ~2.0, got dist={dist} at {pos:?}"
+            );
+            assert!(
+                pos.y < 4.5,
+                "mode={mode:?}: pendulum bob should have swung downward, got y={}",
+                pos.y
+            );
+        }
+    }
+
+    #[test]
+    fn jolt_convex_hull_collider_loads_cad_glb_and_supports_falling_sphere() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples/animated-3d");
+        let mut alloc = EntityAllocator::new();
+        let hull_id = alloc.spawn();
+        let orb_id = alloc.spawn();
+        let mut world = PhysicsWorld::new(PhysicsMode::Mode3D, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+
+        world
+            .add_entity_with_root(
+                hull_id,
+                "cad_pedestal".into(),
+                &TransformDesc::default(),
+                &BodyDesc {
+                    body_type: BodyType::Static,
+                    mass: 1.0,
+                    friction: 0.6,
+                    restitution: 0.2,
+                    linear_velocity: [0.0; 3],
+                    angular_velocity: [0.0; 3],
+                    linear_damping: 0.0,
+                    angular_damping: 0.0,
+                    gravity_scale: 1.0,
+                    fixed_rotation: true,
+                },
+                &ColliderDesc {
+                    shape: ColliderShape::ConvexHull {
+                        mesh: "assets/cad_pedestal.glb".into(),
+                    },
+                    is_sensor: false,
+                },
+                Some(&root),
+            )
+            .unwrap();
+
+        world
+            .add_entity(
+                orb_id,
+                "orb".into(),
+                &TransformDesc {
+                    position: [0.0, 2.0, 0.0],
+                    ..Default::default()
+                },
+                &BodyDesc {
+                    body_type: BodyType::Dynamic,
+                    mass: 1.0,
+                    friction: 0.4,
+                    restitution: 0.1,
+                    linear_velocity: [0.0; 3],
+                    angular_velocity: [0.0; 3],
+                    linear_damping: 0.1,
+                    angular_damping: 0.1,
+                    gravity_scale: 1.0,
+                    fixed_rotation: false,
+                },
+                &ColliderDesc {
+                    shape: ColliderShape::Sphere { radius: 0.3 },
+                    is_sensor: false,
+                },
+            )
+            .unwrap();
+
+        for tick in 1..=90 {
+            world.step(1.0 / 60.0, tick).unwrap();
+        }
+        let y = world.body_state(orb_id).unwrap().position.y;
+        // Pedestal top is y=0.42, sphere radius 0.3 -> sphere rests near y ~ 0.72!
+        assert!(
+            y > 0.55 && y < 0.95,
+            "orb should rest on top of cad_pedestal.glb convex hull, got y={y}"
+        );
     }
 }

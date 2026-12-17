@@ -1,7 +1,7 @@
 //! Standalone deterministic scene bundler (`kardyn package`).
 
 use anyhow::{Context, Result, bail};
-use kardyn_core::{InputLog, PhysicsMode};
+use kardyn_core::{ColliderShape, InputLog, PhysicsMode};
 use kardyn_render::assets::gltf_external_dependencies;
 use kardyn_runtime::Simulation;
 use serde::Serialize;
@@ -124,8 +124,17 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
         add_under_root(&mut staged, src_path)?;
     }
 
-    // 3. Entity render assets (meshes + glTF external dependencies, albedo, normal, MR maps).
+    // 3. Entity render and convex-hull collider assets (meshes + glTF external dependencies, albedo, normal, MR maps).
     for ent in &scene.entities {
+        if let Some(collider) = &ent.collider
+            && let ColliderShape::ConvexHull { mesh: mesh_rel } = &collider.shape
+        {
+            let mesh_path = base_dir.join(mesh_rel);
+            add_under_root(&mut staged, &mesh_path)?;
+            for dep in gltf_external_dependencies(&mesh_path)? {
+                add_under_root(&mut staged, &dep)?;
+            }
+        }
         if let Some(render) = &ent.render {
             if let Some(mesh_rel) = &render.mesh {
                 let mesh_path = base_dir.join(mesh_rel);

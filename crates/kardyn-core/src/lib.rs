@@ -15,17 +15,17 @@ pub use audio::{
 pub use clock::SimClock;
 pub use entity::{EntityAllocator, EntityId};
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
-pub use input::{InputError, InputFrame, InputLog, InputState};
+pub use input::{InputError, InputFrame, InputLog, InputState, normalize_mouse_button};
 pub use rng::DeterministicRng;
 pub use scene::{
     AnimationDesc, BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape, EntityDesc,
-    LightingDesc, PhysicsMode, PrefabFile, PrefabTemplate, RenderDesc, RenderPrimitive, Scene,
-    SceneError, SceneMeta, ScriptDesc, SpriteAtlasDesc, TileColliderSpan, TileRenderCell,
-    TilemapDesc, TransformDesc, ValidationIssue,
+    JointDesc, JointKind, LightingDesc, PhysicsMode, PointLightDesc, PrefabFile, PrefabTemplate,
+    RenderDesc, RenderPrimitive, Scene, SceneError, SceneMeta, ScriptDesc, SpriteAtlasDesc,
+    TileColliderSpan, TileRenderCell, TilemapDesc, TransformDesc, ValidationIssue,
 };
 pub use snapshot::{
-    AnimationState, CollisionEvent, EntitySnapshot, RaycastHit, SnapshotDiff, TileVisualQuad,
-    WorldSnapshot,
+    AnimationState, CollisionEvent, EntitySnapshot, HudItem, ParticleSnapshot, RaycastHit,
+    SnapshotDiff, TileVisualQuad, WorldSnapshot,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

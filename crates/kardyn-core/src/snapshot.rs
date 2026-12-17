@@ -1,6 +1,8 @@
 //! Serializable snapshots of simulation state, tilemap visuals, collisions, audio, and bit-exact diffing.
 
-use crate::{AudioEvent, CameraDesc, EntityId, LightingDesc, PhysicsMode, RenderPrimitive};
+use crate::{
+    AudioEvent, CameraDesc, EntityId, LightingDesc, PhysicsMode, PointLightDesc, RenderPrimitive,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -12,6 +14,8 @@ pub struct CollisionEvent {
     pub name_b: String,
     pub point: [f32; 3],
     pub normal: [f32; 3],
+    #[serde(default)]
+    pub is_sensor: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,7 +37,8 @@ pub struct TileVisualQuad {
     pub uv_rect: [f32; 4],
 }
 
-/// Deterministic runtime animation playback state captured in [`EntitySnapshot`].
+/// Deterministic runtime animation playback state captured in [`EntitySnapshot`],
+/// including optional crossfade blending from a previous clip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnimationState {
     #[serde(default)]
@@ -42,6 +47,16 @@ pub struct AnimationState {
     pub looping: bool,
     pub speed: f32,
     pub time: f32,
+    #[serde(default)]
+    pub previous_clip: Option<String>,
+    #[serde(default)]
+    pub previous_time: f32,
+    #[serde(default)]
+    pub previous_looping: bool,
+    #[serde(default)]
+    pub blend_elapsed: f32,
+    #[serde(default)]
+    pub blend_duration: f32,
 }
 
 impl Default for AnimationState {
@@ -52,6 +67,11 @@ impl Default for AnimationState {
             looping: true,
             speed: 1.0,
             time: 0.0,
+            previous_clip: None,
+            previous_time: 0.0,
+            previous_looping: true,
+            blend_elapsed: 0.0,
+            blend_duration: 0.0,
         }
     }
 }
@@ -63,6 +83,136 @@ impl AnimationState {
             && self.looping == other.looping
             && self.speed.to_bits() == other.speed.to_bits()
             && self.time.to_bits() == other.time.to_bits()
+            && self.previous_clip == other.previous_clip
+            && self.previous_time.to_bits() == other.previous_time.to_bits()
+            && self.previous_looping == other.previous_looping
+            && self.blend_elapsed.to_bits() == other.blend_elapsed.to_bits()
+            && self.blend_duration.to_bits() == other.blend_duration.to_bits()
+    }
+}
+
+/// Deterministic single particle captured in [`WorldSnapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParticleSnapshot {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+    pub size: f32,
+}
+
+impl ParticleSnapshot {
+    pub fn bit_eq(&self, other: &Self) -> bool {
+        f32_slice_bit_eq(&self.position, &other.position)
+            && f32_slice_bit_eq(&self.color, &other.color)
+            && self.size.to_bits() == other.size.to_bits()
+    }
+}
+
+/// Screen-space HUD element rendered on top of 2D and 3D scenes in normalized `[0..1, 0..1]` coords.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum HudItem {
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: [f32; 4],
+    },
+    Bar {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        value: f32,
+        bg_color: [f32; 4],
+        fill_color: [f32; 4],
+    },
+    Text {
+        x: f32,
+        y: f32,
+        text: String,
+        scale: f32,
+        color: [f32; 4],
+    },
+}
+
+impl HudItem {
+    pub fn bit_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Rect {
+                    x: ax,
+                    y: ay,
+                    w: aw,
+                    h: ah,
+                    color: ac,
+                },
+                Self::Rect {
+                    x: bx,
+                    y: by,
+                    w: bw,
+                    h: bh,
+                    color: bc,
+                },
+            ) => {
+                ax.to_bits() == bx.to_bits()
+                    && ay.to_bits() == by.to_bits()
+                    && aw.to_bits() == bw.to_bits()
+                    && ah.to_bits() == bh.to_bits()
+                    && f32_slice_bit_eq(ac, bc)
+            }
+            (
+                Self::Bar {
+                    x: ax,
+                    y: ay,
+                    w: aw,
+                    h: ah,
+                    value: av,
+                    bg_color: abg,
+                    fill_color: af,
+                },
+                Self::Bar {
+                    x: bx,
+                    y: by,
+                    w: bw,
+                    h: bh,
+                    value: bv,
+                    bg_color: bbg,
+                    fill_color: bf,
+                },
+            ) => {
+                ax.to_bits() == bx.to_bits()
+                    && ay.to_bits() == by.to_bits()
+                    && aw.to_bits() == bw.to_bits()
+                    && ah.to_bits() == bh.to_bits()
+                    && av.to_bits() == bv.to_bits()
+                    && f32_slice_bit_eq(abg, bbg)
+                    && f32_slice_bit_eq(af, bf)
+            }
+            (
+                Self::Text {
+                    x: ax,
+                    y: ay,
+                    text: at,
+                    scale: asc,
+                    color: ac,
+                },
+                Self::Text {
+                    x: bx,
+                    y: by,
+                    text: bt,
+                    scale: bsc,
+                    color: bc,
+                },
+            ) => {
+                ax.to_bits() == bx.to_bits()
+                    && ay.to_bits() == by.to_bits()
+                    && at == bt
+                    && asc.to_bits() == bsc.to_bits()
+                    && f32_slice_bit_eq(ac, bc)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -135,9 +285,15 @@ pub struct WorldSnapshot {
     pub camera: CameraDesc,
     #[serde(default)]
     pub lighting: LightingDesc,
+    #[serde(default)]
+    pub point_lights: Vec<PointLightDesc>,
     pub entities: Vec<EntitySnapshot>,
     #[serde(default)]
     pub tile_visuals: Vec<TileVisualQuad>,
+    #[serde(default)]
+    pub particles: Vec<ParticleSnapshot>,
+    #[serde(default)]
+    pub hud: Vec<HudItem>,
     pub collisions: Vec<CollisionEvent>,
     #[serde(default)]
     pub audio_events: Vec<AudioEvent>,
@@ -199,6 +355,7 @@ impl CollisionEvent {
             && self.name_b == other.name_b
             && f32_slice_bit_eq(&self.point, &other.point)
             && f32_slice_bit_eq(&self.normal, &other.normal)
+            && self.is_sensor == other.is_sensor
     }
 }
 
@@ -235,6 +392,16 @@ fn lighting_bit_eq(a: &LightingDesc, b: &LightingDesc) -> bool {
         && f32_slice_bit_eq(&a.color, &b.color)
         && a.intensity.to_bits() == b.intensity.to_bits()
         && a.shadows == b.shadows
+        && opt_f32_3_bit_eq(a.sky_top, b.sky_top)
+        && opt_f32_3_bit_eq(a.sky_horizon, b.sky_horizon)
+}
+
+fn point_light_bit_eq(a: &PointLightDesc, b: &PointLightDesc) -> bool {
+    a.name == b.name
+        && f32_slice_bit_eq(&a.position, &b.position)
+        && f32_slice_bit_eq(&a.color, &b.color)
+        && a.intensity.to_bits() == b.intensity.to_bits()
+        && a.range.to_bits() == b.range.to_bits()
 }
 
 impl WorldSnapshot {
@@ -289,6 +456,23 @@ impl WorldSnapshot {
                 detail: format!("run_a={:?} run_b={:?}", self.lighting, other.lighting),
             });
         }
+        if self.point_lights.len() != other.point_lights.len()
+            || !self
+                .point_lights
+                .iter()
+                .zip(other.point_lights.iter())
+                .all(|(a, b)| point_light_bit_eq(a, b))
+        {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "point_lights".into(),
+                detail: format!(
+                    "run_a_count={} run_b_count={}",
+                    self.point_lights.len(),
+                    other.point_lights.len()
+                ),
+            });
+        }
         if self.entities.len() != other.entities.len() {
             return Some(SnapshotDiff {
                 tick: self.tick,
@@ -326,6 +510,40 @@ impl WorldSnapshot {
                     "run_a_count={} run_b_count={}",
                     self.tile_visuals.len(),
                     other.tile_visuals.len()
+                ),
+            });
+        }
+        if self.particles.len() != other.particles.len()
+            || !self
+                .particles
+                .iter()
+                .zip(other.particles.iter())
+                .all(|(a, b)| a.bit_eq(b))
+        {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "particles".into(),
+                detail: format!(
+                    "run_a_count={} run_b_count={}",
+                    self.particles.len(),
+                    other.particles.len()
+                ),
+            });
+        }
+        if self.hud.len() != other.hud.len()
+            || !self
+                .hud
+                .iter()
+                .zip(other.hud.iter())
+                .all(|(a, b)| a.bit_eq(b))
+        {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "hud".into(),
+                detail: format!(
+                    "run_a_count={} run_b_count={}",
+                    self.hud.len(),
+                    other.hud.len()
                 ),
             });
         }
@@ -400,6 +618,7 @@ mod tests {
             background: [0.1, 0.2, 0.3, 1.0],
             camera: CameraDesc::default(),
             lighting: LightingDesc::default(),
+            point_lights: Vec::new(),
             entities: Vec::new(),
             tile_visuals: vec![TileVisualQuad {
                 position: [1.0, 2.0],
@@ -408,6 +627,8 @@ mod tests {
                 texture_path: None,
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
             }],
+            particles: Vec::new(),
+            hud: Vec::new(),
             collisions: Vec::new(),
             audio_events: Vec::new(),
             logs: Vec::new(),
