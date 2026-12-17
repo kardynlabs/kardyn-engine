@@ -1,0 +1,362 @@
+[scene]
+name = "flappy-bird-3d"
+mode = "3d"
+fixed_dt = 0.016666668
+gravity = [0.0, -24.5, 0.0]
+seed = 42
+background = [0.22, 0.62, 0.94, 1.0]
+default_ticks = 900
+
+[camera]
+position = [-4.6, 1.65, 12.2]
+target = [1.2, 0.25, -0.4]
+up = [0.0, 1.0, 0.0]
+fov_deg = 42.0
+
+[lighting]
+direction = [0.46, 0.80, 0.38]
+color = [1.0, 0.94, 0.80]
+intensity = 2.25
+shadows = true
+skybox = "assets/daylight_skybox.png"
+ibl_intensity = 0.58
+
+[post_process]
+tonemap = true
+exposure = 1.06
+bloom_intensity = 0.28
+bloom_threshold = 0.94
+ssao_intensity = 0.55
+ssao_radius = 0.50
+fog_color = [0.80, 0.90, 0.98]
+fog_start = 32.0
+fog_end = 92.0
+
+[[lights]]
+name = "coin_glow"
+position = [8.0, 0.5, 0.8]
+color = [1.0, 0.84, 0.26]
+intensity = 6.5
+range = 6.5
+
+[[lights]]
+name = "bird_rim"
+position = [-3.0, -0.4, 2.4]
+color = [1.0, 0.93, 0.76]
+intensity = 3.2
+range = 5.5
+
+[[scripts]]
+path = "script.ts"
+
+[[audio]]
+name = "flap"
+path = "assets/flap.wav"
+gain = 0.80
+
+[[audio]]
+name = "score"
+path = "assets/score.wav"
+gain = 0.92
+
+[[audio]]
+name = "hit"
+path = "assets/hit.wav"
+gain = 0.95
+
+[[audio]]
+name = "music"
+path = "assets/music.ogg"
+gain = 0.55
+
+# Physics floor boundary (Rapier3D static collider, visually hidden so ground_tile.glb renders cleanly)
+[[entities]]
+name = "ground_collider"
+tags = ["ground"]
+transform = { position = [0.0, -4.55, 0.0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [40.0, 1.0, 6.0] }
+render = { primitive = "box", size = [0.001, 0.001, 0.001], color = [0.0, 0.0, 0.0, 0.0], alpha_mode = "blend", cast_shadow = false }
+
+# 4 seamless scrolling 3D runway ground tiles (width = 12.0 each, top surface at y = -3.55)
+[[entities]]
+name = "ground_0"
+tags = ["ground_visual"]
+transform = { position = [-12.0, -3.55, 0.0] }
+render = { primitive = "mesh", mesh = "assets/ground_tile.glb", cast_shadow = false }
+
+[[entities]]
+name = "ground_1"
+tags = ["ground_visual"]
+transform = { position = [0.0, -3.55, 0.0] }
+render = { primitive = "mesh", mesh = "assets/ground_tile.glb", cast_shadow = false }
+
+[[entities]]
+name = "ground_2"
+tags = ["ground_visual"]
+transform = { position = [12.0, -3.55, 0.0] }
+render = { primitive = "mesh", mesh = "assets/ground_tile.glb", cast_shadow = false }
+
+[[entities]]
+name = "ground_3"
+tags = ["ground_visual"]
+transform = { position = [24.0, -3.55, 0.0] }
+render = { primitive = "mesh", mesh = "assets/ground_tile.glb", cast_shadow = false }
+
+# 6 rolling 3D meadow hills (mid-distance parallax)
+[[entities]]
+name = "hill_0"
+tags = ["scenery"]
+transform = { position = [-14.0, -4.1, -9.8], scale = [1.15, 1.05, 1.0] }
+render = { primitive = "mesh", mesh = "assets/hill.glb", cast_shadow = false }
+
+[[entities]]
+name = "hill_1"
+tags = ["scenery"]
+transform = { position = [-4.0, -4.3, -11.4], scale = [1.35, 1.25, 1.1] }
+render = { primitive = "mesh", mesh = "assets/hill.glb", cast_shadow = false }
+
+[[entities]]
+name = "hill_2"
+tags = ["scenery"]
+transform = { position = [6.5, -4.0, -9.4], scale = [1.05, 0.95, 1.0] }
+render = { primitive = "mesh", mesh = "assets/hill.glb", cast_shadow = false }
+
+[[entities]]
+name = "hill_3"
+tags = ["scenery"]
+transform = { position = [16.5, -4.2, -12.0], scale = [1.45, 1.30, 1.15] }
+render = { primitive = "mesh", mesh = "assets/hill.glb", cast_shadow = false }
+
+[[entities]]
+name = "hill_4"
+tags = ["scenery"]
+transform = { position = [26.5, -4.1, -10.2], scale = [1.20, 1.10, 1.0] }
+render = { primitive = "mesh", mesh = "assets/hill.glb", cast_shadow = false }
+
+[[entities]]
+name = "hill_5"
+tags = ["scenery"]
+transform = { position = [36.5, -4.3, -11.6], scale = [1.30, 1.15, 1.05] }
+render = { primitive = "mesh", mesh = "assets/hill.glb", cast_shadow = false }
+
+# 7 distant sunlit 3D skyline towers (deep parallax layer)
+[[entities]]
+name = "tower_0"
+tags = ["scenery"]
+transform = { position = [-18.0, -5.8, -19.0], scale = [1.2, 0.95, 1.2] }
+render = { primitive = "mesh", mesh = "assets/tower.glb", cast_shadow = false }
+
+[[entities]]
+name = "tower_1"
+tags = ["scenery"]
+transform = { position = [-10.0, -5.8, -21.5], scale = [1.4, 1.35, 1.3] }
+render = { primitive = "mesh", mesh = "assets/tower.glb", cast_shadow = false }
+
+[[entities]]
+name = "tower_2"
+tags = ["scenery"]
+transform = { position = [-2.0, -5.8, -18.5], scale = [1.1, 1.10, 1.1] }
+render = { primitive = "mesh", mesh = "assets/tower.glb", cast_shadow = false }
+
+[[entities]]
+name = "tower_3"
+tags = ["scenery"]
+transform = { position = [6.5, -5.8, -22.5], scale = [1.5, 1.50, 1.4] }
+render = { primitive = "mesh", mesh = "assets/tower.glb", cast_shadow = false }
+
+[[entities]]
+name = "tower_4"
+tags = ["scenery"]
+transform = { position = [15.0, -5.8, -19.5], scale = [1.2, 1.15, 1.2] }
+render = { primitive = "mesh", mesh = "assets/tower.glb", cast_shadow = false }
+
+[[entities]]
+name = "tower_5"
+tags = ["scenery"]
+transform = { position = [23.5, -5.8, -21.0], scale = [1.35, 1.38, 1.3] }
+render = { primitive = "mesh", mesh = "assets/tower.glb", cast_shadow = false }
+
+[[entities]]
+name = "tower_6"
+tags = ["scenery"]
+transform = { position = [32.0, -5.8, -18.8], scale = [1.15, 1.05, 1.15] }
+render = { primitive = "mesh", mesh = "assets/tower.glb", cast_shadow = false }
+
+# 6 sculpted 3D fluffy clouds drifting slowly across the sky
+[[entities]]
+name = "cloud_0"
+tags = ["scenery"]
+transform = { position = [-13.0, 4.4, -10.5], scale = [1.15, 0.95, 1.0] }
+render = { primitive = "mesh", mesh = "assets/cloud.glb", cast_shadow = false }
+
+[[entities]]
+name = "cloud_1"
+tags = ["scenery"]
+transform = { position = [-3.0, 5.4, -14.5], scale = [1.45, 1.10, 1.2] }
+render = { primitive = "mesh", mesh = "assets/cloud.glb", cast_shadow = false }
+
+[[entities]]
+name = "cloud_2"
+tags = ["scenery"]
+transform = { position = [7.5, 4.1, -9.2], scale = [1.05, 0.90, 0.95] }
+render = { primitive = "mesh", mesh = "assets/cloud.glb", cast_shadow = false }
+
+[[entities]]
+name = "cloud_3"
+tags = ["scenery"]
+transform = { position = [17.0, 5.8, -15.5], scale = [1.55, 1.15, 1.25] }
+render = { primitive = "mesh", mesh = "assets/cloud.glb", cast_shadow = false }
+
+[[entities]]
+name = "cloud_4"
+tags = ["scenery"]
+transform = { position = [26.0, 4.7, -11.5], scale = [1.20, 1.00, 1.05] }
+render = { primitive = "mesh", mesh = "assets/cloud.glb", cast_shadow = false }
+
+[[entities]]
+name = "cloud_5"
+tags = ["scenery"]
+transform = { position = [35.5, 5.2, -13.5], scale = [1.35, 1.05, 1.1] }
+render = { primitive = "mesh", mesh = "assets/cloud.glb", cast_shadow = false }
+
+# 5 cycling 3D cylindrical emerald pipe pairs + spinning 3D golden coins inside every gap
+[[entities]]
+name = "pipe_0_top"
+tags = ["pipe"]
+transform = { position = [18.0, 6.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "box", half_extents = [0.74, 3.9, 0.74] }
+render = { primitive = "mesh", mesh = "assets/pipe_top.glb", cast_shadow = true }
+
+[[entities]]
+name = "pipe_0_bot"
+tags = ["pipe"]
+transform = { position = [18.0, -5.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "box", half_extents = [0.74, 3.9, 0.74] }
+render = { primitive = "mesh", mesh = "assets/pipe_bot.glb", cast_shadow = true }
+
+[[entities]]
+name = "coin_0"
+tags = ["coin"]
+transform = { position = [18.0, -50.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/coin.glb", cast_shadow = true }
+
+[[entities]]
+name = "pipe_1_top"
+tags = ["pipe"]
+transform = { position = [24.2, 6.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "box", half_extents = [0.74, 3.9, 0.74] }
+render = { primitive = "mesh", mesh = "assets/pipe_top.glb", cast_shadow = true }
+
+[[entities]]
+name = "pipe_1_bot"
+tags = ["pipe"]
+transform = { position = [24.2, -5.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "box", half_extents = [0.74, 3.9, 0.74] }
+render = { primitive = "mesh", mesh = "assets/pipe_bot.glb", cast_shadow = true }
+
+[[entities]]
+name = "coin_1"
+tags = ["coin"]
+transform = { position = [24.2, -50.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/coin.glb", cast_shadow = true }
+
+[[entities]]
+name = "pipe_2_top"
+tags = ["pipe"]
+transform = { position = [30.4, 6.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "box", half_extents = [0.74, 3.9, 0.74] }
+render = { primitive = "mesh", mesh = "assets/pipe_top.glb", cast_shadow = true }
+
+[[entities]]
+name = "pipe_2_bot"
+tags = ["pipe"]
+transform = { position = [30.4, -5.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "box", half_extents = [0.74, 3.9, 0.74] }
+render = { primitive = "mesh", mesh = "assets/pipe_bot.glb", cast_shadow = true }
+
+[[entities]]
+name = "coin_2"
+tags = ["coin"]
+transform = { position = [30.4, -50.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/coin.glb", cast_shadow = true }
+
+[[entities]]
+name = "pipe_3_top"
+tags = ["pipe"]
+transform = { position = [36.6, 6.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "box", half_extents = [0.74, 3.9, 0.74] }
+render = { primitive = "mesh", mesh = "assets/pipe_top.glb", cast_shadow = true }
+
+[[entities]]
+name = "pipe_3_bot"
+tags = ["pipe"]
+transform = { position = [36.6, -5.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "box", half_extents = [0.74, 3.9, 0.74] }
+render = { primitive = "mesh", mesh = "assets/pipe_bot.glb", cast_shadow = true }
+
+[[entities]]
+name = "coin_3"
+tags = ["coin"]
+transform = { position = [36.6, -50.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/coin.glb", cast_shadow = true }
+
+[[entities]]
+name = "pipe_4_top"
+tags = ["pipe"]
+transform = { position = [42.8, 6.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "box", half_extents = [0.74, 3.9, 0.74] }
+render = { primitive = "mesh", mesh = "assets/pipe_top.glb", cast_shadow = true }
+
+[[entities]]
+name = "pipe_4_bot"
+tags = ["pipe"]
+transform = { position = [42.8, -5.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "box", half_extents = [0.74, 3.9, 0.74] }
+render = { primitive = "mesh", mesh = "assets/pipe_bot.glb", cast_shadow = true }
+
+[[entities]]
+name = "coin_4"
+tags = ["coin"]
+transform = { position = [42.8, -50.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/coin.glb", cast_shadow = true }
+
+# Rapier3D dynamic bird physics sphere (hidden proxy; bird_rig renders the sculpted 3D bird)
+[[entities]]
+name = "bird"
+tags = ["player"]
+transform = { position = [-3.0, 0.75, 0.0] }
+body = { body_type = "dynamic", mass = 1.0, fixed_rotation = true, ccd = true }
+collider = { shape = "sphere", radius = 0.40 }
+render = { primitive = "sphere", size = [0.001, 0.001, 0.001], color = [0.0, 0.0, 0.0, 0.0], alpha_mode = "blend", cast_shadow = false }
+
+# Sculpted 3D bird visual rig + parented articulated left & right flapping wings
+[[entities]]
+name = "bird_rig"
+tags = ["player_visual"]
+transform = { position = [-3.0, 0.75, 0.0], scale = [1.10, 1.10, 1.10] }
+render = { primitive = "mesh", mesh = "assets/bird_body.glb", cast_shadow = true }
+
+[[entities]]
+name = "bird_wing_l"
+parent = "bird_rig"
+tags = ["player_visual"]
+transform = { position = [0.02, 0.05, 0.36] }
+render = { primitive = "mesh", mesh = "assets/bird_wing_l.glb", cast_shadow = true }
+
+[[entities]]
+name = "bird_wing_r"
+parent = "bird_rig"
+tags = ["player_visual"]
+transform = { position = [0.02, 0.05, -0.36] }
+render = { primitive = "mesh", mesh = "assets/bird_wing_r.glb", cast_shadow = true }
