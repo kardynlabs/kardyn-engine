@@ -21,11 +21,11 @@
 <p align="center">
   <a href="https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-release.mp4">Watch v0.1.0 Release Video (1080p)</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0">Download v0.1.0 Binaries</a>
+  <a href="#install">Install</a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0">Releases</a>
   &nbsp;&middot;&nbsp;
   <a href="docs/architecture.md">Architecture</a>
-  &nbsp;&middot;&nbsp;
-  <a href="#quickstart">Quickstart</a>
 </p>
 
 ---
@@ -118,32 +118,60 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
 }
 ```
 
-## Quickstart
+## Install
 
-### Build from Source
-
-Requires Rust (stable, edition 2024), CMake, and a C++ compiler (for Box2D and Jolt Physics). `ffmpeg` is optional and used when exporting compressed videos via `kardyn video`.
+Install the prebuilt `kardyn` binary in one command (no Rust toolchain or source build required):
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/youhanasheriff/kardyn/main/install.sh | sh
+```
+
+Then scaffold and run a 3D or 2D project right away:
+
+```bash
+kardyn init my-game --mode 3d
+kardyn test --headless my-game/scene.toml
+kardyn capture my-game/scene.toml --ticks 60 --out preview.png
+kardyn run my-game/scene.toml --window
+```
+
+Installer options:
+- `KARDYN_VERSION=latest` installs the newest published GitHub release tag (defaults to `v0.1.0`).
+- `KARDYN_INSTALL_DIR=/custom/bin` changes the install location (defaults to `~/.local/bin`).
+- Prebuilt binaries currently ship for **Linux x86_64** on the [v0.1.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0) (with SHA-256 verification).
+
+### Install via Cargo (macOS / ARM64 / Source)
+
+On platforms without a prebuilt release binary yet, you can install directly with Cargo (requires Rust, CMake, and a C++ compiler):
+
+```bash
+cargo install --git https://github.com/youhanasheriff/kardyn kardyn-cli
+```
+
+## Working with Examples and Source
+
+```bash
+git clone https://github.com/youhanasheriff/kardyn.git
+cd kardyn
+
 # Run the full test suite (71 tests across 8 crates)
 cargo test --workspace --locked
 
 # Run headless deterministic verification on the examples
-cargo run --bin kardyn -- test --headless examples/sentinel-3d/scene.toml
-cargo run --bin kardyn -- test --headless examples/citadel-3d/scene.toml
-cargo run --bin kardyn -- test --headless examples/foundry-3d/scene.toml
-cargo run --bin kardyn -- test --headless examples/platformer-2d/scene.toml --replay examples/platformer-2d/replay.json
+kardyn test --headless examples/sentinel-3d/scene.toml
+kardyn test --headless examples/citadel-3d/scene.toml
+kardyn test --headless examples/foundry-3d/scene.toml
+kardyn test --headless examples/platformer-2d/scene.toml --replay examples/platformer-2d/replay.json
 
 # Capture an offscreen PNG frame or render a 60 fps stereo MP4
-cargo run --bin kardyn -- capture examples/sentinel-3d/scene.toml --ticks 108 --out captures/sentinel.png
-cargo run --bin kardyn -- video examples/sentinel-3d/scene.toml --ticks 240 --width 960 --height 540 --fps 60 --out captures/sentinel.mp4
+kardyn capture examples/sentinel-3d/scene.toml --ticks 108 --out captures/sentinel.png
+kardyn video examples/sentinel-3d/scene.toml --ticks 240 --width 960 --height 540 --fps 60 --out captures/sentinel.mp4
 
 # Launch an interactive window with live input, stereo audio, and hot reload
-cargo run --bin kardyn -- run examples/sentinel-3d/scene.toml --window --record captures/run.json
+kardyn run examples/sentinel-3d/scene.toml --window --record captures/run.json
 
-# Scaffold a new project or package an existing one standalone
-cargo run --bin kardyn -- init my-game --mode 3d
-cargo run --bin kardyn -- package examples/citadel-3d/scene.toml --verify --out dist/citadel-3d
+# Package a standalone multi-scene bundle
+kardyn package examples/citadel-3d/scene.toml --verify --out dist/citadel-3d
 ```
 
 ### WebAssembly Browser Runner
@@ -153,11 +181,7 @@ cargo run --bin kardyn -- package examples/citadel-3d/scene.toml --verify --out 
 python3 -m http.server -d web 8080
 ```
 
-Open `http://localhost:8080` to validate TOML scenes live inside `kardyn_wasm.wasm`, orbit 3D / inspect 2D scenes on Canvas, and play stereo tones mixed by `kardyn-audio`.
-
-### Prebuilt Binaries
-
-Download prebuilt Linux x86_64 and `wasm32` release archives with SHA-256 checksums from the [v0.1.0 GitHub Release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0).
+Open `http://localhost:8080` to validate TOML scenes live inside `kardyn_wasm.wasm`, orbit 3D / inspect 2D scenes on Canvas, and play stereo tones mixed by `kardyn-audio`. You can also grab the prebuilt `kardyn-v0.1.0-wasm32.tar.gz` bundle from the [v0.1.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0).
 
 For faster local incremental links on Linux, you can configure `lld` or `mold` in your `~/.cargo/config.toml`.
 
