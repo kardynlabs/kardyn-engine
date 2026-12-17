@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0%20early%20preview-38BDF8?style=flat-square" alt="Release v0.1.0" /></a>
-  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-22C55E?style=flat-square" alt="License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22C55E?style=flat-square" alt="License" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/rust-wgpu%20%7C%20Box2D%20%7C%20Jolt-F97316?style=flat-square" alt="Rust Core" /></a>
   <a href="web/index.html"><img src="https://img.shields.io/badge/target-native%20%2B%20wasm32-8B5CF6?style=flat-square" alt="Native and WASM" /></a>
 </p>
@@ -204,4 +204,4 @@ Planned work toward `v0.2` / `v0.5` to handle large, complex 3D games cleanly:
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Licensed under the [MIT License](LICENSE).
