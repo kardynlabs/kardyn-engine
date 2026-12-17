@@ -5,7 +5,7 @@
 //! [`LiveAudioSink`] streams blocks on a dedicated thread to PipeWire/PulseAudio or ALSA on Linux,
 //! degrading cleanly to a silent no-op sink on headless/CI hosts without an audio server.
 
-use kardyn_core::{AudioClipDesc, AudioError, AudioEvent, decode_wav_file};
+use kardyn_core::{AudioClipDesc, AudioError, AudioEvent, decode_wav_file, stereo_pan_gains};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +37,10 @@ struct Voice {
     samples: Arc<Vec<f32>>,
     pos: f64,
     step: f64,
-    gain: f32,
+    gain_l: f32,
+    gain_r: f32,
+    looping: bool,
+    is_music: bool,
 }
 
 /// Pure-Rust real-time polyphonic software mixer with linear resampling and soft limiting.
@@ -114,8 +117,15 @@ impl LiveAudioMixer {
         Ok(())
     }
 
-    /// Trigger a declared audio clip. Unknown clip names and non-positive volumes are ignored.
+    /// Trigger a declared audio clip (one-shot spatial/centered SFX or looping music channel).
+    /// Unknown clip names and non-positive volumes are ignored; `is_music` with an empty clip stops music.
     pub fn trigger(&mut self, event: &AudioEvent) {
+        if event.is_music {
+            self.voices.retain(|v| !v.is_music);
+            if event.clip.is_empty() {
+                return;
+            }
+        }
         let Some(samples) = self.clips.get(&event.clip) else {
             return;
         };
@@ -123,28 +133,37 @@ impl LiveAudioMixer {
             return;
         }
         let gain = event.volume.clamp(0.0, 2.0);
+        let (pl, pr) = stereo_pan_gains(event.pan);
         let pitch = if event.pitch.is_finite() && event.pitch > 0.0 {
             event.pitch.clamp(0.125, 8.0) as f64
         } else {
             1.0
         };
         if self.voices.len() >= self.max_voices {
-            self.voices.remove(0);
+            if let Some(pos) = self.voices.iter().position(|v| !v.is_music) {
+                self.voices.remove(pos);
+            } else {
+                self.voices.remove(0);
+            }
         }
         self.voices.push(Voice {
             samples: samples.clone(),
             pos: 0.0,
             step: pitch,
-            gain,
+            gain_l: gain * pl,
+            gain_r: gain * pr,
+            looping: event.looping,
+            is_music: event.is_music,
         });
     }
 
-    /// Mix active voices into a mono `f32` output buffer in `[-1.0, 1.0]`.
-    pub fn render_mono_f32(&mut self, out: &mut [f32]) {
+    /// Mix active voices into an interleaved stereo `f32` buffer (`[L0, R0, L1, R1, ...]`) in `[-1.0, 1.0]`.
+    pub fn render_stereo_f32(&mut self, out: &mut [f32]) {
         out.fill(0.0);
-        if self.voices.is_empty() {
+        if self.voices.is_empty() || out.len() < 2 {
             return;
         }
+        let frames = out.len() / 2;
 
         let mut i = 0;
         while i < self.voices.len() {
@@ -152,7 +171,10 @@ impl LiveAudioMixer {
             let len = v.samples.len();
             let mut finished = false;
 
-            for slot in out.iter_mut() {
+            for f in 0..frames {
+                if v.looping {
+                    v.pos %= len as f64;
+                }
                 let idx = v.pos as usize;
                 if idx >= len {
                     finished = true;
@@ -162,14 +184,18 @@ impl LiveAudioMixer {
                 let s0 = v.samples[idx];
                 let s1 = if idx + 1 < len {
                     v.samples[idx + 1]
+                } else if v.looping {
+                    v.samples[0]
                 } else {
                     0.0
                 };
-                *slot += (s0 + (s1 - s0) * frac) * v.gain;
+                let sample = s0 + (s1 - s0) * frac;
+                out[f * 2] += sample * v.gain_l;
+                out[f * 2 + 1] += sample * v.gain_r;
                 v.pos += v.step;
             }
 
-            if finished || (v.pos as usize) >= len {
+            if !v.looping && (finished || (v.pos as usize) >= len) {
                 self.voices.swap_remove(i);
             } else {
                 i += 1;
@@ -183,6 +209,25 @@ impl LiveAudioMixer {
             } else {
                 scaled
             };
+        }
+    }
+
+    /// Mix active voices directly into an interleaved stereo 16-bit signed PCM buffer (`[L0, R0, ...]`).
+    pub fn render_stereo_i16(&mut self, out: &mut [i16]) {
+        let mut f32_buf = vec![0.0f32; out.len()];
+        self.render_stereo_f32(&mut f32_buf);
+        for (dst, src) in out.iter_mut().zip(f32_buf) {
+            *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        }
+    }
+
+    /// Mix active voices into a mono `f32` output buffer in `[-1.0, 1.0]`.
+    pub fn render_mono_f32(&mut self, out: &mut [f32]) {
+        let mut stereo = vec![0.0f32; out.len() * 2];
+        self.render_stereo_f32(&mut stereo);
+        for (i, dst) in out.iter_mut().enumerate() {
+            let sum = (stereo[i * 2] + stereo[i * 2 + 1]) * 0.707_106_77;
+            *dst = if sum.abs() > 0.95 { sum.tanh() } else { sum };
         }
     }
 
@@ -327,10 +372,10 @@ fn spawn_platform_backend(
         .spawn(move || {
             if let Some(pa) = linux_pulse::PulseOutput::try_open(DEFAULT_LIVE_SAMPLE_RATE) {
                 let _ = tx.send(AudioBackendKind::PulseSimple);
-                let mut pcm = [0i16; BLOCK_FRAMES];
+                let mut pcm = [0i16; BLOCK_FRAMES * 2];
                 while !stop_flag.load(Ordering::Relaxed) {
                     if let Ok(mut m) = mixer.lock() {
-                        m.render_mono_i16(&mut pcm);
+                        m.render_stereo_i16(&mut pcm);
                     } else {
                         pcm.fill(0);
                     }
@@ -343,14 +388,14 @@ fn spawn_platform_backend(
 
             if let Some(alsa) = linux_alsa::AlsaOutput::try_open(DEFAULT_LIVE_SAMPLE_RATE) {
                 let _ = tx.send(AudioBackendKind::Alsa);
-                let mut pcm = [0i16; BLOCK_FRAMES];
+                let mut pcm = [0i16; BLOCK_FRAMES * 2];
                 while !stop_flag.load(Ordering::Relaxed) {
                     if let Ok(mut m) = mixer.lock() {
-                        m.render_mono_i16(&mut pcm);
+                        m.render_stereo_i16(&mut pcm);
                     } else {
                         pcm.fill(0);
                     }
-                    if !alsa.write_i16(&pcm) {
+                    if !alsa.write_stereo_i16(&pcm) {
                         break;
                     }
                 }
@@ -446,9 +491,9 @@ mod linux_pulse {
                 let spec = PaSampleSpec {
                     format: PA_SAMPLE_S16LE,
                     rate: sample_rate,
-                    channels: 1,
+                    channels: 2,
                 };
-                let target_bytes = (BLOCK_FRAMES * 2 * 2) as u32;
+                let target_bytes = (BLOCK_FRAMES * 2 * 2 * 2) as u32;
                 let attr = PaBufferAttr {
                     maxlength: u32::MAX,
                     tlength: target_bytes,
@@ -560,7 +605,7 @@ mod linux_alsa {
                     handle,
                     SND_PCM_FORMAT_S16_LE,
                     SND_PCM_ACCESS_RW_INTERLEAVED,
-                    1,
+                    2,
                     sample_rate,
                     1,
                     40_000,
@@ -579,12 +624,14 @@ mod linux_alsa {
             }
         }
 
-        pub(super) fn write_i16(&self, pcm: &[i16]) -> bool {
-            let mut offset = 0usize;
-            while offset < pcm.len() {
-                let slice = &pcm[offset..];
+        pub(super) fn write_stereo_i16(&self, pcm: &[i16]) -> bool {
+            let total_frames = pcm.len() / 2;
+            let mut offset_frames = 0usize;
+            while offset_frames < total_frames {
+                let slice = &pcm[offset_frames * 2..];
+                let remaining = total_frames - offset_frames;
                 let frames = unsafe {
-                    (self.writei_fn)(self.handle, slice.as_ptr().cast(), slice.len() as c_ulong)
+                    (self.writei_fn)(self.handle, slice.as_ptr().cast(), remaining as c_ulong)
                 };
                 if frames < 0 {
                     let rec = unsafe { (self.recover_fn)(self.handle, frames as c_int, 1) };
@@ -592,7 +639,7 @@ mod linux_alsa {
                         return false;
                     }
                 } else {
-                    offset += frames as usize;
+                    offset_frames += frames as usize;
                 }
             }
             true
@@ -647,27 +694,12 @@ mod tests {
         assert_eq!(mixer.loaded_clip_count(), 2);
 
         // Unknown clip must be ignored safely.
-        mixer.trigger(&AudioEvent {
-            tick: 0,
-            clip: "missing".into(),
-            volume: 1.0,
-            pitch: 1.0,
-        });
+        mixer.trigger(&AudioEvent::one_shot(0, "missing".into(), 1.0, 1.0));
         assert_eq!(mixer.active_voice_count(), 0);
 
         // Trigger WAV + tone simultaneously and verify bounded non-zero output.
-        mixer.trigger(&AudioEvent {
-            tick: 1,
-            clip: "chime".into(),
-            volume: 1.0,
-            pitch: 1.0,
-        });
-        mixer.trigger(&AudioEvent {
-            tick: 1,
-            clip: "beep".into(),
-            volume: 1.0,
-            pitch: 1.5,
-        });
+        mixer.trigger(&AudioEvent::one_shot(1, "chime".into(), 1.0, 1.0));
+        mixer.trigger(&AudioEvent::one_shot(1, "beep".into(), 1.0, 1.5));
         assert_eq!(mixer.active_voice_count(), 2);
 
         let mut block = [0.0f32; 512];
@@ -681,12 +713,7 @@ mod tests {
 
         // Polyphony cap steals oldest voices instead of growing unboundedly.
         for _ in 0..(DEFAULT_MAX_VOICES + 20) {
-            mixer.trigger(&AudioEvent {
-                tick: 2,
-                clip: "beep".into(),
-                volume: 1.0,
-                pitch: 1.0,
-            });
+            mixer.trigger(&AudioEvent::one_shot(2, "beep".into(), 1.0, 1.0));
         }
         assert_eq!(mixer.active_voice_count(), DEFAULT_MAX_VOICES);
 
@@ -704,15 +731,47 @@ mod tests {
         }
         assert_eq!(mixer.active_voice_count(), 0);
 
+        // Stereo panning puts energy solely into the right channel when pan = +1.0.
+        let mut panned = AudioEvent::one_shot(3, "beep".into(), 1.0, 1.0);
+        panned.pan = 1.0;
+        mixer.trigger(&panned);
+        let mut stereo = [0.0f32; 1024];
+        mixer.render_stereo_f32(&mut stereo);
+        let l_peak = stereo
+            .iter()
+            .step_by(2)
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        let r_peak = stereo
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            r_peak > 0.1 && l_peak < 1e-4,
+            "expected hard-right pan: L={l_peak} R={r_peak}"
+        );
+
+        // Looping music stays active across many blocks until explicitly stopped.
+        mixer.clear_voices();
+        let mut music = AudioEvent::one_shot(4, "beep".into(), 0.6, 1.0);
+        music.looping = true;
+        music.is_music = true;
+        mixer.trigger(&music);
+        for _ in 0..25 {
+            mixer.render_stereo_f32(&mut stereo);
+        }
+        assert_eq!(mixer.active_voice_count(), 1);
+        let mut stop_music = AudioEvent::one_shot(5, String::new(), 0.0, 1.0);
+        stop_music.is_music = true;
+        mixer.trigger(&stop_music);
+        assert_eq!(mixer.active_voice_count(), 0);
+
         // Muted sink starts and drops cleanly without blocking.
         let sink = LiveAudioSink::start(&clips, Some(&dir), true);
         assert_eq!(sink.backend(), AudioBackendKind::Null);
-        sink.push_events(&[AudioEvent {
-            tick: 1,
-            clip: "beep".into(),
-            volume: 0.8,
-            pitch: 1.0,
-        }]);
+        sink.push_events(&[AudioEvent::one_shot(1, "beep".into(), 0.8, 1.0)]);
         drop(sink);
 
         // Live unmuted sink either opens an OS backend or falls back to Null, and shuts down cleanly.

@@ -3,6 +3,7 @@
 
 pub mod assets;
 pub mod font;
+pub mod gamepad;
 pub mod mesh;
 pub mod window;
 
@@ -79,7 +80,16 @@ struct MainUniforms {
     light_dir: [f32; 4],
     light_color: [f32; 4],
     mode_flags: [f32; 4],
+    fog_color: [f32; 4],
+    fog_params: [f32; 4],
     point_lights: [GpuPointLight; MAX_POINT_LIGHTS],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct PostUniforms {
+    params0: [f32; 4], // exposure, bloom_intensity, bloom_threshold, tonemap
+    params1: [f32; 4], // blur_dir_x, blur_dir_y, 0, 0
 }
 
 #[repr(C)]
@@ -154,7 +164,19 @@ pub(crate) struct RenderCore {
     shadow_ubuf: wgpu::Buffer,
     shadow_bg: wgpu::BindGroup,
     main_pipeline: wgpu::RenderPipeline,
+    main_hdr_pipeline: wgpu::RenderPipeline,
     hud_pipeline: wgpu::RenderPipeline,
+    sky_hdr_pipeline: wgpu::RenderPipeline,
+    hud_final_pipeline: wgpu::RenderPipeline,
+    post_bgl: wgpu::BindGroupLayout,
+    post_sampler: wgpu::Sampler,
+    post_bright_pipeline: wgpu::RenderPipeline,
+    post_blur_pipeline: wgpu::RenderPipeline,
+    post_composite_pipeline: wgpu::RenderPipeline,
+    post_ubuf_extract: wgpu::Buffer,
+    post_ubuf_blur_h: wgpu::Buffer,
+    post_ubuf_blur_v: wgpu::Buffer,
+    post_ubuf_comp: wgpu::Buffer,
     main_ubuf: wgpu::Buffer,
     main_frame_bg: wgpu::BindGroup,
     material_bgl: wgpu::BindGroupLayout,
@@ -174,6 +196,14 @@ pub(crate) struct RenderCore {
     depth_format: wgpu::TextureFormat,
     msaa_color_view: Option<wgpu::TextureView>,
     msaa_depth_view: Option<wgpu::TextureView>,
+    hdr_msaa_view: Option<wgpu::TextureView>,
+    hdr_resolve_view: Option<wgpu::TextureView>,
+    bloom_a_view: Option<wgpu::TextureView>,
+    bloom_b_view: Option<wgpu::TextureView>,
+    post_bg_extract: Option<wgpu::BindGroup>,
+    post_bg_blur_h: Option<wgpu::BindGroup>,
+    post_bg_blur_v: Option<wgpu::BindGroup>,
+    post_bg_comp: Option<wgpu::BindGroup>,
     cached_size: (u32, u32),
 }
 
@@ -445,49 +475,54 @@ impl RenderCore {
             immediate_size: 0,
         });
 
-        let main_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kardyn-main-pipeline"),
-            layout: Some(&main_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &main_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(vertex_layout)],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &main_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: MSAA_SAMPLES,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_main_pipeline = |label: &str, target_fmt: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&main_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &main_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(vertex_layout.clone())],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &main_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_fmt,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: MSAA_SAMPLES,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let hdr_format = wgpu::TextureFormat::Rgba16Float;
+        let main_pipeline = make_main_pipeline("kardyn-main-pipeline", color_format);
+        let main_hdr_pipeline = make_main_pipeline("kardyn-main-hdr-pipeline", hdr_format);
 
         let hud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kardyn-hud-shader"),
@@ -514,49 +549,172 @@ impl RenderCore {
                 },
             ],
         };
-        let hud_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kardyn-hud-pipeline"),
-            layout: Some(&hud_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &hud_shader,
-                entry_point: Some("vs_hud"),
-                buffers: &[Some(hud_vertex_layout)],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &hud_shader,
-                entry_point: Some("fs_hud"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: MSAA_SAMPLES,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
+        let make_hud_pipeline =
+            |label: &str, target_fmt: wgpu::TextureFormat, samples: u32, with_depth: bool| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&hud_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &hud_shader,
+                        entry_point: Some("vs_hud"),
+                        buffers: &[Some(hud_vertex_layout.clone())],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &hud_shader,
+                        entry_point: Some("fs_hud"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: target_fmt,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        unclipped_depth: false,
+                        conservative: false,
+                    },
+                    depth_stencil: with_depth.then_some(wgpu::DepthStencilState {
+                        format: depth_format,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: samples,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let hud_pipeline =
+            make_hud_pipeline("kardyn-hud-pipeline", color_format, MSAA_SAMPLES, true);
+        let sky_hdr_pipeline =
+            make_hud_pipeline("kardyn-sky-hdr-pipeline", hdr_format, MSAA_SAMPLES, true);
+        let hud_final_pipeline =
+            make_hud_pipeline("kardyn-hud-final-pipeline", color_format, 1, false);
+
+        // HDR bloom + ACES filmic tone-mapping pipelines.
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kardyn-post-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()),
         });
+        let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kardyn-post-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let post_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kardyn-post-layout"),
+            bind_group_layouts: &[Some(&post_bgl)],
+            immediate_size: 0,
+        });
+        let make_post_pipeline = |label: &str, entry: &str, target_fmt: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&post_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &post_shader,
+                    entry_point: Some("vs_fullscreen"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &post_shader,
+                    entry_point: Some(entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_fmt,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let post_bright_pipeline =
+            make_post_pipeline("kardyn-post-bright", "fs_bright_extract", hdr_format);
+        let post_blur_pipeline = make_post_pipeline("kardyn-post-blur", "fs_blur", hdr_format);
+        let post_composite_pipeline =
+            make_post_pipeline("kardyn-post-composite", "fs_composite", color_format);
+        let post_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kardyn-post-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let make_post_ubuf = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<PostUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let post_ubuf_extract = make_post_ubuf("kardyn-post-ubuf-extract");
+        let post_ubuf_blur_h = make_post_ubuf("kardyn-post-ubuf-blur-h");
+        let post_ubuf_blur_v = make_post_ubuf("kardyn-post-ubuf-blur-v");
+        let post_ubuf_comp = make_post_ubuf("kardyn-post-ubuf-comp");
         let sky_buf = DynamicBatchBuffer::new(&device, 256, 64);
         let hud_buf = DynamicBatchBuffer::new(&device, 4096, 2048);
 
@@ -652,7 +810,19 @@ impl RenderCore {
             shadow_ubuf,
             shadow_bg,
             main_pipeline,
+            main_hdr_pipeline,
             hud_pipeline,
+            sky_hdr_pipeline,
+            hud_final_pipeline,
+            post_bgl,
+            post_sampler,
+            post_bright_pipeline,
+            post_blur_pipeline,
+            post_composite_pipeline,
+            post_ubuf_extract,
+            post_ubuf_blur_h,
+            post_ubuf_blur_v,
+            post_ubuf_comp,
             main_ubuf,
             main_frame_bg,
             material_bgl,
@@ -672,6 +842,14 @@ impl RenderCore {
             depth_format,
             msaa_color_view: None,
             msaa_depth_view: None,
+            hdr_msaa_view: None,
+            hdr_resolve_view: None,
+            bloom_a_view: None,
+            bloom_b_view: None,
+            post_bg_extract: None,
+            post_bg_blur_h: None,
+            post_bg_blur_v: None,
+            post_bg_comp: None,
             cached_size: (0, 0),
         }
     }
@@ -717,6 +895,119 @@ impl RenderCore {
             Some(msaa_color.create_view(&wgpu::TextureViewDescriptor::default()));
         self.msaa_depth_view =
             Some(msaa_depth.create_view(&wgpu::TextureViewDescriptor::default()));
+
+        let hdr_format = wgpu::TextureFormat::Rgba16Float;
+        let hdr_msaa = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kardyn-hdr-msaa"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: hdr_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let hdr_resolve = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kardyn-hdr-resolve"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: hdr_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let bw = (width / 2).max(1);
+        let bh = (height / 2).max(1);
+        let make_bloom_tex = |label: &str| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: bw,
+                    height: bh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: hdr_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let hdr_msaa_view = hdr_msaa.create_view(&wgpu::TextureViewDescriptor::default());
+        let hdr_resolve_view = hdr_resolve.create_view(&wgpu::TextureViewDescriptor::default());
+        let bloom_a_view =
+            make_bloom_tex("kardyn-bloom-a").create_view(&wgpu::TextureViewDescriptor::default());
+        let bloom_b_view =
+            make_bloom_tex("kardyn-bloom-b").create_view(&wgpu::TextureViewDescriptor::default());
+
+        let make_post_bg =
+            |label: &str, src: &wgpu::TextureView, aux: &wgpu::TextureView, ubuf: &wgpu::Buffer| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &self.post_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(src),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(aux),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.post_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: ubuf.as_entire_binding(),
+                        },
+                    ],
+                })
+            };
+
+        self.post_bg_extract = Some(make_post_bg(
+            "kardyn-post-bg-extract",
+            &hdr_resolve_view,
+            &bloom_b_view,
+            &self.post_ubuf_extract,
+        ));
+        self.post_bg_blur_h = Some(make_post_bg(
+            "kardyn-post-bg-blur-h",
+            &bloom_a_view,
+            &hdr_resolve_view,
+            &self.post_ubuf_blur_h,
+        ));
+        self.post_bg_blur_v = Some(make_post_bg(
+            "kardyn-post-bg-blur-v",
+            &bloom_b_view,
+            &hdr_resolve_view,
+            &self.post_ubuf_blur_v,
+        ));
+        self.post_bg_comp = Some(make_post_bg(
+            "kardyn-post-bg-comp",
+            &hdr_resolve_view,
+            &bloom_a_view,
+            &self.post_ubuf_comp,
+        ));
+        self.hdr_msaa_view = Some(hdr_msaa_view);
+        self.hdr_resolve_view = Some(hdr_resolve_view);
+        self.bloom_a_view = Some(bloom_a_view);
+        self.bloom_b_view = Some(bloom_b_view);
         self.cached_size = (width, height);
     }
 
@@ -837,6 +1128,14 @@ impl RenderCore {
             dst.color_intensity = [pl.color[0], pl.color[1], pl.color[2], pl.intensity];
         }
 
+        let pp = &snapshot.post_process;
+        let use_post =
+            is_3d && (pp.bloom_intensity > 0.0 || pp.tonemap || (pp.exposure - 1.0).abs() > 1e-4);
+        let fog_linear = pp
+            .fog_color
+            .map(|c| [c[0].powf(2.2), c[1].powf(2.2), c[2].powf(2.2), 1.0])
+            .unwrap_or([0.0; 4]);
+
         let main_uniforms = MainUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             light_view_proj: light_view_proj.to_cols_array_2d(),
@@ -857,6 +1156,13 @@ impl RenderCore {
                 if is_3d { 1.0 } else { 0.0 },
                 active_lights as f32,
                 0.0,
+                0.0,
+            ],
+            fog_color: fog_linear,
+            fog_params: [
+                pp.fog_start,
+                pp.fog_end,
+                if use_post { 1.0 } else { 0.0 },
                 0.0,
             ],
             point_lights: gpu_lights,
@@ -954,11 +1260,210 @@ impl RenderCore {
             }
         }
 
-        // Pass 2: Main 4x MSAA render pass resolved to `resolve_view`.
-        let msaa_color_view = self.msaa_color_view.as_ref().unwrap();
+        // Pass 2+: Main 4x MSAA render pass (with optional HDR bloom + ACES composite).
         let msaa_depth_view = self.msaa_depth_view.as_ref().unwrap();
-        {
-            let bg = snapshot.background;
+        let bg = snapshot.background;
+        if use_post {
+            let hdr_msaa_view = self.hdr_msaa_view.as_ref().unwrap();
+            let hdr_resolve_view = self.hdr_resolve_view.as_ref().unwrap();
+            let bloom_a_view = self.bloom_a_view.as_ref().unwrap();
+            let bloom_b_view = self.bloom_b_view.as_ref().unwrap();
+
+            let bw = (width / 2).max(1) as f32;
+            let bh = (height / 2).max(1) as f32;
+            let params0 = [
+                pp.exposure,
+                pp.bloom_intensity,
+                pp.bloom_threshold,
+                if pp.tonemap || pp.bloom_intensity > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                },
+            ];
+            let u_extract = PostUniforms {
+                params0,
+                params1: [0.0; 4],
+            };
+            let u_blur_h = PostUniforms {
+                params0,
+                params1: [1.5 / bw, 0.0, 0.0, 0.0],
+            };
+            let u_blur_v = PostUniforms {
+                params0,
+                params1: [0.0, 1.5 / bh, 0.0, 0.0],
+            };
+            let u_comp = PostUniforms {
+                params0,
+                params1: [0.0; 4],
+            };
+            self.queue
+                .write_buffer(&self.post_ubuf_extract, 0, bytemuck::bytes_of(&u_extract));
+            self.queue
+                .write_buffer(&self.post_ubuf_blur_h, 0, bytemuck::bytes_of(&u_blur_h));
+            self.queue
+                .write_buffer(&self.post_ubuf_blur_v, 0, bytemuck::bytes_of(&u_blur_v));
+            self.queue
+                .write_buffer(&self.post_ubuf_comp, 0, bytemuck::bytes_of(&u_comp));
+
+            // 2a. Render sky + 3D PBR scene into 4x MSAA Rgba16Float HDR buffer.
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("kardyn-hdr-main-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: hdr_msaa_view,
+                        depth_slice: None,
+                        resolve_target: Some(hdr_resolve_view),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: bg[0].powf(2.2) as f64,
+                                g: bg[1].powf(2.2) as f64,
+                                b: bg[2].powf(2.2) as f64,
+                                a: bg[3] as f64,
+                            }),
+                            store: wgpu::StoreOp::Discard,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: msaa_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                if has_sky {
+                    rpass.set_pipeline(&self.sky_hdr_pipeline);
+                    rpass.set_vertex_buffer(0, self.sky_buf.vb.slice(..));
+                    rpass.set_index_buffer(self.sky_buf.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..6, 0, 0..1);
+                }
+
+                rpass.set_pipeline(&self.main_hdr_pipeline);
+                rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                for slot in &draw_slots {
+                    let mat_bg = self
+                        .material_bgs
+                        .get(&slot.material_key)
+                        .map(|(_, bg)| bg)
+                        .unwrap_or(&self.default_material_bg);
+                    let bufs = &self.batch_pool[slot.pool_idx];
+                    rpass.set_bind_group(1, mat_bg, &[]);
+                    rpass.set_vertex_buffer(0, bufs.vb.slice(..));
+                    rpass.set_index_buffer(bufs.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..slot.index_count, 0, 0..1);
+                }
+            }
+
+            // 2b. Bright-pass extract into half-res bloom_a.
+            {
+                let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("kardyn-bloom-extract"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: bloom_a_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if pp.bloom_intensity > 0.0 {
+                    bpass.set_pipeline(&self.post_bright_pipeline);
+                    bpass.set_bind_group(0, self.post_bg_extract.as_ref().unwrap(), &[]);
+                    bpass.draw(0..3, 0..1);
+                }
+            }
+
+            // 2c. Two ping-pong separable Gaussian blur iterations (bloom_a <-> bloom_b).
+            if pp.bloom_intensity > 0.0 {
+                for _ in 0..2 {
+                    {
+                        let mut hpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("kardyn-bloom-blur-h"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: bloom_b_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        hpass.set_pipeline(&self.post_blur_pipeline);
+                        hpass.set_bind_group(0, self.post_bg_blur_h.as_ref().unwrap(), &[]);
+                        hpass.draw(0..3, 0..1);
+                    }
+                    {
+                        let mut vpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("kardyn-bloom-blur-v"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: bloom_a_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        vpass.set_pipeline(&self.post_blur_pipeline);
+                        vpass.set_bind_group(0, self.post_bg_blur_v.as_ref().unwrap(), &[]);
+                        vpass.draw(0..3, 0..1);
+                    }
+                }
+            }
+
+            // 2d. Composite HDR + Bloom -> ACES filmic tone-map -> crisp unbloomed HUD overlay.
+            {
+                let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("kardyn-post-composite-hud"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: resolve_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                cpass.set_pipeline(&self.post_composite_pipeline);
+                cpass.set_bind_group(0, self.post_bg_comp.as_ref().unwrap(), &[]);
+                cpass.draw(0..3, 0..1);
+
+                if hud_index_count > 0 {
+                    cpass.set_pipeline(&self.hud_final_pipeline);
+                    cpass.set_vertex_buffer(0, self.hud_buf.vb.slice(..));
+                    cpass.set_index_buffer(self.hud_buf.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    cpass.draw_indexed(0..hud_index_count, 0, 0..1);
+                }
+            }
+        } else {
+            let msaa_color_view = self.msaa_color_view.as_ref().unwrap();
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("kardyn-main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1825,6 +2330,7 @@ mod tests {
             background: [0.05, 0.07, 0.12, 1.0],
             camera: CameraDesc::default(),
             lighting: LightingDesc::default(),
+            post_process: Default::default(),
             point_lights: vec![],
             entities: vec![floor_2d, ball_2d],
             tile_visuals: vec![],
@@ -1832,6 +2338,7 @@ mod tests {
             hud: vec![],
             collisions: vec![],
             audio_events: vec![],
+            state: Default::default(),
             logs: vec![],
         };
         let px_2d = renderer
@@ -1877,6 +2384,7 @@ mod tests {
             background: [0.08, 0.12, 0.18, 1.0],
             camera: CameraDesc::default(),
             lighting: LightingDesc::default(),
+            post_process: Default::default(),
             point_lights: vec![],
             entities: vec![floor_3d, crate_3d],
             tile_visuals: vec![],
@@ -1884,6 +2392,7 @@ mod tests {
             hud: vec![],
             collisions: vec![],
             audio_events: vec![],
+            state: Default::default(),
             logs: vec![],
         };
         let px_3d = renderer
@@ -1937,6 +2446,7 @@ mod tests {
             background: [0.05, 0.06, 0.09, 1.0],
             camera: cam.clone(),
             lighting: LightingDesc::default(),
+            post_process: Default::default(),
             point_lights: vec![],
             entities: vec![ent],
             tile_visuals: vec![],
@@ -1944,6 +2454,7 @@ mod tests {
             hud: vec![],
             collisions: vec![],
             audio_events: vec![],
+            state: Default::default(),
             logs: vec![],
         };
 
@@ -2155,6 +2666,7 @@ mod tests {
             background: [0.05, 0.06, 0.10, 1.0],
             camera: CameraDesc::default(),
             lighting: LightingDesc::default(),
+            post_process: Default::default(),
             point_lights: vec![],
             entities,
             tile_visuals,
@@ -2162,6 +2674,7 @@ mod tests {
             hud: vec![],
             collisions: vec![],
             audio_events: vec![],
+            state: Default::default(),
             logs: vec![],
         };
 
@@ -2212,6 +2725,7 @@ mod tests {
             background: [0.0, 0.0, 0.0, 1.0],
             camera: cam.clone(),
             lighting: dark_lighting.clone(),
+            post_process: Default::default(),
             point_lights: vec![],
             entities: vec![floor.clone()],
             tile_visuals: vec![],
@@ -2219,6 +2733,7 @@ mod tests {
             hud: vec![],
             collisions: vec![],
             audio_events: vec![],
+            state: Default::default(),
             logs: vec![],
         };
         let px_dark = renderer
@@ -2271,6 +2786,122 @@ mod tests {
         assert!(
             green_hud > 50,
             "expected crisp green HUD text pixels, got {green_hud}"
+        );
+    }
+
+    #[test]
+    fn hdr_bloom_and_fog_visibly_affect_3d_output() {
+        use kardyn_core::PostProcessDesc;
+
+        let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+        let cam = CameraDesc {
+            position: [0.0, 0.0, 8.0],
+            target: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let mut orb = make_entity(
+            EntityId::new(0, 1),
+            "glow_orb",
+            [0.0, 0.0, 0.0],
+            RenderPrimitive::Sphere,
+            [1.0, 0.5, 0.1, 1.0],
+            [0.6, 0.6, 0.6],
+        );
+        orb.emissive = [4.0, 2.0, 0.4];
+
+        let mut snap = WorldSnapshot {
+            scene_name: "bloom-test".into(),
+            mode: PhysicsMode::Mode3D,
+            tick: 1,
+            elapsed_secs: 0.016,
+            background: [0.0, 0.0, 0.0, 1.0],
+            camera: cam.clone(),
+            lighting: LightingDesc {
+                intensity: 0.2,
+                shadows: false,
+                ..Default::default()
+            },
+            post_process: PostProcessDesc::default(),
+            point_lights: vec![],
+            entities: vec![orb],
+            tile_visuals: vec![],
+            particles: vec![],
+            hud: vec![HudItem::Text {
+                x: 0.05,
+                y: 0.05,
+                text: "HDR".into(),
+                scale: 1.5,
+                color: [0.2, 1.0, 0.3, 1.0],
+            }],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            logs: vec![],
+        };
+
+        let px_no_bloom = renderer
+            .render_to_rgba(&snap, &cam, 160, 120, None)
+            .unwrap();
+        let lit_no_bloom = px_no_bloom
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 10 && p[1] < 220)
+            .count();
+
+        snap.post_process = PostProcessDesc {
+            tonemap: true,
+            exposure: 1.05,
+            bloom_intensity: 0.85,
+            bloom_threshold: 0.85,
+            fog_color: None,
+            fog_start: 12.0,
+            fog_end: 45.0,
+        };
+        let px_bloom = renderer
+            .render_to_rgba(&snap, &cam, 160, 120, None)
+            .unwrap();
+        let lit_bloom = px_bloom
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 10 && p[1] < 220)
+            .count();
+        assert!(
+            lit_bloom > lit_no_bloom + 150,
+            "HDR bloom halo should illuminate > 150 extra surrounding pixels (no_bloom={lit_no_bloom}, bloom={lit_bloom})"
+        );
+        // HUD drawn after HDR composite remains crisp bright green.
+        let green_hud = px_bloom
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[1] > 200 && p[0] < 90)
+            .count();
+        assert!(
+            green_hud > 20,
+            "unbloomed HUD text must stay crisp in HDR path"
+        );
+
+        // Enable heavy cyan distance fog on a non-emissive distant sphere and verify center shifts strongly blue/cyan.
+        snap.entities[0].emissive = [0.0, 0.0, 0.0];
+        snap.entities[0].color = [0.6, 0.12, 0.05, 1.0];
+        snap.post_process.bloom_intensity = 0.0;
+        let px_no_fog = renderer
+            .render_to_rgba(&snap, &cam, 160, 120, None)
+            .unwrap();
+        snap.post_process.fog_color = Some([0.1, 0.65, 0.95]);
+        snap.post_process.fog_start = 1.0;
+        snap.post_process.fog_end = 9.0;
+        let px_fog = renderer
+            .render_to_rgba(&snap, &cam, 160, 120, None)
+            .unwrap();
+        let center_idx = (60 * 160 + 80) * 4;
+        assert!(
+            px_fog[center_idx + 2] > px_no_fog[center_idx + 2].saturating_add(80),
+            "distance fog should shift orb center toward cyan/blue: no_fog={} fog={}",
+            px_no_fog[center_idx + 2],
+            px_fog[center_idx + 2]
         );
     }
 }

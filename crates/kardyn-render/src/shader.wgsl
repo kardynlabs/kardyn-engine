@@ -10,6 +10,8 @@ struct Uniforms {
     light_dir: vec4<f32>,    // xyz: unit vector toward light, w: intensity
     light_color: vec4<f32>,  // rgb: color, w: shadows_enabled (1.0 / 0.0)
     mode_flags: vec4<f32>,   // x: 1.0 = 3D PBR, 0.0 = 2D unlit; y: active point light count
+    fog_color: vec4<f32>,    // rgb: linear fog color, w: fog_enabled (1.0 / 0.0)
+    fog_params: vec4<f32>,   // x: fog_start, y: fog_end, z: hdr_mode (1.0 skips inline tonemap)
     point_lights: array<PointLight, 8>,
 };
 
@@ -172,7 +174,9 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             discard;
         }
         let glow = radial * radial;
-        return vec4<f32>(aces_tonemap(base_color.rgb * (1.0 + glow * 0.8)), base_color.a * glow);
+        let raw_glow = base_color.rgb * (1.2 + glow * 1.4);
+        let out_rgb = select(aces_tonemap(raw_glow), raw_glow, uniforms.fog_params.z > 0.5);
+        return vec4<f32>(out_rgb, base_color.a * glow);
     }
 
     let geom_n = normalize(input.world_normal);
@@ -234,6 +238,13 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let fill = kd_fill * vec3<f32>(0.30, 0.38, 0.52) * fill_ndotl;
 
     let emissive = material_u.emissive_and_normal_scale.xyz;
-    let color = aces_tonemap(ambient + env_spec + direct + fill + emissive);
+    var linear_color = ambient + env_spec + direct + fill + emissive;
+    if (uniforms.fog_color.w > 0.5) {
+        let cam_dist = length(uniforms.camera_pos.xyz - input.world_pos);
+        let fog_range = max(uniforms.fog_params.y - uniforms.fog_params.x, 0.001);
+        let fog_t = clamp((cam_dist - uniforms.fog_params.x) / fog_range, 0.0, 1.0);
+        linear_color = mix(linear_color, uniforms.fog_color.rgb, fog_t * fog_t);
+    }
+    let color = select(aces_tonemap(linear_color), linear_color, uniforms.fog_params.z > 0.5);
     return vec4<f32>(color, base_color.a);
 }

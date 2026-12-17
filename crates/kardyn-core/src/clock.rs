@@ -26,6 +26,13 @@ impl SimClock {
         }
     }
 
+    /// Create a clock starting at a specific tick (used across continuous multi-scene transitions).
+    pub fn new_at_tick(fixed_dt: f32, start_tick: u64) -> Self {
+        let mut clock = Self::new(fixed_dt);
+        clock.tick = start_tick;
+        clock
+    }
+
     pub fn with_max_substeps(mut self, max_substeps: u32) -> Self {
         self.max_substeps = max_substeps.max(1);
         self

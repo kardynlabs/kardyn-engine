@@ -173,6 +173,54 @@ fn default_particle_gravity_scale() -> f32 {
     0.4
 }
 
+/// Character controller sweep options sent from TypeScript.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CharacterMoveOptionsSpec {
+    #[serde(default = "default_max_slope_deg")]
+    pub max_slope_deg: f32,
+    #[serde(default = "default_step_height")]
+    pub step_height: f32,
+    #[serde(default = "default_skin_width")]
+    pub skin_width: f32,
+    #[serde(default = "default_max_slides")]
+    pub max_slides: u32,
+}
+
+fn default_max_slope_deg() -> f32 {
+    45.0
+}
+fn default_step_height() -> f32 {
+    0.3
+}
+fn default_skin_width() -> f32 {
+    0.02
+}
+fn default_max_slides() -> u32 {
+    4
+}
+
+impl Default for CharacterMoveOptionsSpec {
+    fn default() -> Self {
+        Self {
+            max_slope_deg: default_max_slope_deg(),
+            step_height: default_step_height(),
+            skin_width: default_skin_width(),
+            max_slides: default_max_slides(),
+        }
+    }
+}
+
+/// Character controller sweep result returned to TypeScript.
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptCharacterMoveResult {
+    pub position: [f32; 3],
+    pub grounded: bool,
+    pub hit_wall: bool,
+    pub hit_ceiling: bool,
+    pub ground_normal: [f32; 3],
+}
+
 /// Host interface implemented by the simulation runtime and called by JS scripts.
 pub trait ScriptHost {
     fn tick(&self) -> u64;
@@ -202,7 +250,40 @@ pub trait ScriptHost {
         false
     }
     fn set_camera(&mut self, _pos: [f32; 3], _target: [f32; 3], _ortho_height: Option<f32>) {}
+    fn move_character(
+        &mut self,
+        _name: &str,
+        _delta: [f32; 3],
+        _options: CharacterMoveOptionsSpec,
+    ) -> Option<ScriptCharacterMoveResult> {
+        None
+    }
     fn play_sound(&mut self, _clip: String, _volume: f32, _pitch: f32) {}
+    fn play_sound_at(
+        &mut self,
+        _clip: String,
+        _position: [f32; 3],
+        _volume: f32,
+        _pitch: f32,
+        _max_distance: f32,
+    ) {
+    }
+    fn play_music(&mut self, _clip: String, _volume: f32, _looping: bool, _pitch: f32) {}
+    fn stop_music(&mut self) {}
+    fn load_scene(&mut self, _relative_path: String) -> bool {
+        false
+    }
+    fn state_get(&self, _key: &str) -> Option<String> {
+        None
+    }
+    fn state_set(&mut self, _key: String, _json_value: String) {}
+    fn state_delete(&mut self, _key: &str) -> bool {
+        false
+    }
+    fn state_keys(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn state_clear(&mut self) {}
     fn set_animation(&mut self, _name: &str, _spec: AnimationControlSpec) -> bool {
         false
     }
@@ -549,9 +630,70 @@ impl ScriptHost for SwitchableHost {
             h.borrow_mut().set_camera(pos, target, ortho_height);
         }
     }
+    fn move_character(
+        &mut self,
+        name: &str,
+        delta: [f32; 3],
+        options: CharacterMoveOptionsSpec,
+    ) -> Option<ScriptCharacterMoveResult> {
+        self.live
+            .as_ref()
+            .and_then(|h| h.borrow_mut().move_character(name, delta, options))
+    }
     fn play_sound(&mut self, clip: String, volume: f32, pitch: f32) {
         if let Some(h) = &self.live {
             h.borrow_mut().play_sound(clip, volume, pitch);
+        }
+    }
+    fn play_sound_at(
+        &mut self,
+        clip: String,
+        position: [f32; 3],
+        volume: f32,
+        pitch: f32,
+        max_distance: f32,
+    ) {
+        if let Some(h) = &self.live {
+            h.borrow_mut()
+                .play_sound_at(clip, position, volume, pitch, max_distance);
+        }
+    }
+    fn play_music(&mut self, clip: String, volume: f32, looping: bool, pitch: f32) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().play_music(clip, volume, looping, pitch);
+        }
+    }
+    fn stop_music(&mut self) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().stop_music();
+        }
+    }
+    fn load_scene(&mut self, relative_path: String) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().load_scene(relative_path))
+    }
+    fn state_get(&self, key: &str) -> Option<String> {
+        self.live.as_ref().and_then(|h| h.borrow().state_get(key))
+    }
+    fn state_set(&mut self, key: String, json_value: String) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().state_set(key, json_value);
+        }
+    }
+    fn state_delete(&mut self, key: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().state_delete(key))
+    }
+    fn state_keys(&self) -> Vec<String> {
+        self.live
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.borrow().state_keys())
+    }
+    fn state_clear(&mut self) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().state_clear();
         }
     }
     fn set_animation(&mut self, name: &str, spec: AnimationControlSpec) -> bool {
@@ -1414,6 +1556,150 @@ fn install_in_ctx<'js>(
         .map_err(js_err)?;
         bridge.set("playSound", f).map_err(js_err)?;
     }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |clip: String,
+                  px: f64,
+                  py: f64,
+                  pz: f64,
+                  vol: rquickjs::function::Opt<f64>,
+                  pitch: rquickjs::function::Opt<f64>,
+                  max_dist: rquickjs::function::Opt<f64>| {
+                h.borrow_mut().play_sound_at(
+                    clip,
+                    [px as f32, py as f32, pz as f32],
+                    vol.0.unwrap_or(1.0) as f32,
+                    pitch.0.unwrap_or(1.0) as f32,
+                    max_dist.0.unwrap_or(20.0) as f32,
+                );
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_playSoundAt", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |clip: String,
+                  vol: rquickjs::function::Opt<f64>,
+                  looping: rquickjs::function::Opt<bool>,
+                  pitch: rquickjs::function::Opt<f64>| {
+                h.borrow_mut().play_music(
+                    clip,
+                    vol.0.unwrap_or(0.6) as f32,
+                    looping.0.unwrap_or(true),
+                    pitch.0.unwrap_or(1.0) as f32,
+                );
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("playMusic", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move || {
+            h.borrow_mut().stop_music();
+        })
+        .map_err(js_err)?;
+        bridge.set("stopMusic", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |rel: String| -> bool {
+            h.borrow_mut().load_scene(rel)
+        })
+        .map_err(js_err)?;
+        bridge.set("loadScene", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  name: String,
+                  dx: f64,
+                  dy: f64,
+                  dz: f64,
+                  opts_json: String|
+                  -> rquickjs::Result<Value<'js>> {
+                let opts = serde_json::from_str::<CharacterMoveOptionsSpec>(&opts_json)
+                    .unwrap_or_default();
+                let res =
+                    h.borrow_mut()
+                        .move_character(&name, [dx as f32, dy as f32, dz as f32], opts);
+                match res {
+                    Some(r) => {
+                        let obj = Object::new(ctx.clone())?;
+                        obj.set("position", vec3_to_js(&ctx, r.position)?)?;
+                        obj.set("grounded", r.grounded)?;
+                        obj.set("hitWall", r.hit_wall)?;
+                        obj.set("hitCeiling", r.hit_ceiling)?;
+                        obj.set("groundNormal", vec3_to_js(&ctx, r.ground_normal)?)?;
+                        Ok(obj.into_value())
+                    }
+                    None => Ok(Value::new_null(ctx)),
+                }
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_moveCharacter", f).map_err(js_err)?;
+    }
+    let state_obj = Object::new(ctx.clone()).map_err(js_err)?;
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
+                match h.borrow().state_get(&key) {
+                    Some(s) => Ok(rquickjs::String::from_str(ctx, &s)?.into_value()),
+                    None => Ok(Value::new_null(ctx)),
+                }
+            },
+        )
+        .map_err(js_err)?;
+        state_obj.set("_getJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |key: String, val: String| {
+            h.borrow_mut().state_set(key, val);
+        })
+        .map_err(js_err)?;
+        state_obj.set("_setJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |key: String| -> bool {
+            h.borrow_mut().state_delete(&key)
+        })
+        .map_err(js_err)?;
+        state_obj.set("delete", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            let keys = h.borrow().state_keys();
+            let arr = rquickjs::Array::new(ctx.clone())?;
+            for (i, k) in keys.into_iter().enumerate() {
+                arr.set(i, k)?;
+            }
+            Ok::<_, rquickjs::Error>(arr)
+        })
+        .map_err(js_err)?;
+        state_obj.set("keys", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move || {
+            h.borrow_mut().state_clear();
+        })
+        .map_err(js_err)?;
+        state_obj.set("clear", f).map_err(js_err)?;
+    }
+    bridge.set("state", state_obj).map_err(js_err)?;
     // Strictly returns JS `null` (not `undefined`) when ray misses, matching sdk/kardyn.d.ts.
     {
         let h = host.clone();
@@ -1548,6 +1834,39 @@ fn install_in_ctx<'js>(
         };
         globalThis.__kardyn_world.spawnParticles = function(spec) {
             return globalThis.__kardyn_bridge._spawnParticlesJson(JSON.stringify(spec || {}));
+        };
+        globalThis.__kardyn_world.playSoundAt = function(clip, pos, volume, pitch, maxDistance) {
+            const p = pos || [0, 0, 0];
+            globalThis.__kardyn_bridge._playSoundAt(
+                clip,
+                p[0] || 0,
+                p[1] || 0,
+                p[2] || 0,
+                volume === undefined ? 1.0 : volume,
+                pitch === undefined ? 1.0 : pitch,
+                maxDistance === undefined ? 20.0 : maxDistance,
+            );
+        };
+        globalThis.__kardyn_world.moveCharacter = function(name, dx, dy, dz, options) {
+            return globalThis.__kardyn_bridge._moveCharacter(
+                name,
+                dx || 0,
+                dy || 0,
+                dz === undefined ? 0 : dz,
+                JSON.stringify(options || {}),
+            );
+        };
+        globalThis.__kardyn_bridge.state.get = function(key) {
+            const raw = globalThis.__kardyn_bridge.state._getJson(key);
+            if (raw === null || raw === undefined) return null;
+            try { return JSON.parse(raw); } catch (_) { return null; }
+        };
+        globalThis.__kardyn_bridge.state.set = function(key, value) {
+            if (value === undefined) {
+                globalThis.__kardyn_bridge.state.delete(key);
+                return;
+            }
+            globalThis.__kardyn_bridge.state._setJson(key, JSON.stringify(value));
         };
         globalThis.__kardyn_bridge.ui.rect = function(x, y, w, h, color) {
             globalThis.__kardyn_bridge.ui._rectJson(JSON.stringify({ x, y, w, h, color: color || [0.1, 0.12, 0.16, 0.8] }));

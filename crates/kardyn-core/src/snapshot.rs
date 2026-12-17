@@ -1,9 +1,11 @@
 //! Serializable snapshots of simulation state, tilemap visuals, collisions, audio, and bit-exact diffing.
 
 use crate::{
-    AudioEvent, CameraDesc, EntityId, LightingDesc, PhysicsMode, PointLightDesc, RenderPrimitive,
+    AudioEvent, CameraDesc, EntityId, LightingDesc, PhysicsMode, PointLightDesc, PostProcessDesc,
+    RenderPrimitive,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CollisionEvent {
@@ -286,6 +288,8 @@ pub struct WorldSnapshot {
     #[serde(default)]
     pub lighting: LightingDesc,
     #[serde(default)]
+    pub post_process: PostProcessDesc,
+    #[serde(default)]
     pub point_lights: Vec<PointLightDesc>,
     pub entities: Vec<EntitySnapshot>,
     #[serde(default)]
@@ -297,6 +301,8 @@ pub struct WorldSnapshot {
     pub collisions: Vec<CollisionEvent>,
     #[serde(default)]
     pub audio_events: Vec<AudioEvent>,
+    #[serde(default)]
+    pub state: BTreeMap<String, String>,
     pub logs: Vec<String>,
 }
 
@@ -564,6 +570,22 @@ impl WorldSnapshot {
                 ),
             });
         }
+        if self.post_process.tonemap != other.post_process.tonemap
+            || self.post_process.exposure.to_bits() != other.post_process.exposure.to_bits()
+            || self.post_process.bloom_intensity.to_bits()
+                != other.post_process.bloom_intensity.to_bits()
+            || self.post_process.bloom_threshold.to_bits()
+                != other.post_process.bloom_threshold.to_bits()
+            || !opt_f32_3_bit_eq(self.post_process.fog_color, other.post_process.fog_color)
+            || self.post_process.fog_start.to_bits() != other.post_process.fog_start.to_bits()
+            || self.post_process.fog_end.to_bits() != other.post_process.fog_end.to_bits()
+        {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "post_process".into(),
+                detail: "post_process settings differ".into(),
+            });
+        }
         if self.audio_events.len() != other.audio_events.len()
             || !self
                 .audio_events
@@ -574,6 +596,10 @@ impl WorldSnapshot {
                         && a.clip == b.clip
                         && a.volume.to_bits() == b.volume.to_bits()
                         && a.pitch.to_bits() == b.pitch.to_bits()
+                        && a.pan.to_bits() == b.pan.to_bits()
+                        && opt_f32_3_bit_eq(a.position, b.position)
+                        && a.looping == b.looping
+                        && a.is_music == b.is_music
                 })
         {
             return Some(SnapshotDiff {
@@ -583,6 +609,17 @@ impl WorldSnapshot {
                     "run_a_count={} run_b_count={}",
                     self.audio_events.len(),
                     other.audio_events.len()
+                ),
+            });
+        }
+        if self.state != other.state {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "state".into(),
+                detail: format!(
+                    "run_a_keys={} run_b_keys={}",
+                    self.state.len(),
+                    other.state.len()
                 ),
             });
         }
@@ -618,6 +655,7 @@ mod tests {
             background: [0.1, 0.2, 0.3, 1.0],
             camera: CameraDesc::default(),
             lighting: LightingDesc::default(),
+            post_process: PostProcessDesc::default(),
             point_lights: Vec::new(),
             entities: Vec::new(),
             tile_visuals: vec![TileVisualQuad {
@@ -631,6 +669,7 @@ mod tests {
             hud: Vec::new(),
             collisions: Vec::new(),
             audio_events: Vec::new(),
+            state: BTreeMap::new(),
             logs: Vec::new(),
         }
     }

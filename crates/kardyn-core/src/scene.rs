@@ -67,6 +67,8 @@ pub struct Scene {
     #[serde(default)]
     pub lighting: Option<LightingDesc>,
     #[serde(default)]
+    pub post_process: Option<PostProcessDesc>,
+    #[serde(default)]
     pub lights: Vec<PointLightDesc>,
     #[serde(default)]
     pub scripts: Vec<ScriptDesc>,
@@ -95,6 +97,9 @@ pub struct SceneMeta {
     pub background: [f32; 4],
     #[serde(default = "default_test_ticks")]
     pub default_ticks: u64,
+    /// Optional list of relative scene paths reachable via `world.loadScene(...)` (used by `kardyn package`).
+    #[serde(default)]
+    pub scenes: Vec<String>,
 }
 
 fn default_fixed_dt() -> f32 {
@@ -183,6 +188,63 @@ pub struct LightingDesc {
     /// Optional 3D sky horizon RGB color for procedural sky gradient.
     #[serde(default)]
     pub sky_horizon: Option<[f32; 3]>,
+}
+
+/// Post-processing and atmospheric distance fog settings for 3D rendering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostProcessDesc {
+    /// Enable ACES filmic tone-mapping on the HDR color buffer.
+    #[serde(default)]
+    pub tonemap: bool,
+    /// Exposure multiplier applied before tone-mapping.
+    #[serde(default = "default_exposure")]
+    pub exposure: f32,
+    /// Additive HDR bloom strength (0.0 disables bloom).
+    #[serde(default)]
+    pub bloom_intensity: f32,
+    /// Luminance threshold above which bright pixels feed the bloom pass.
+    #[serde(default = "default_bloom_threshold")]
+    pub bloom_threshold: f32,
+    /// Optional 3D atmospheric distance fog RGB color.
+    #[serde(default)]
+    pub fog_color: Option<[f32; 3]>,
+    /// Camera distance where linear fog starts.
+    #[serde(default = "default_fog_start")]
+    pub fog_start: f32,
+    /// Camera distance where linear fog reaches full opacity.
+    #[serde(default = "default_fog_end")]
+    pub fog_end: f32,
+}
+
+fn default_exposure() -> f32 {
+    1.0
+}
+
+fn default_bloom_threshold() -> f32 {
+    0.95
+}
+
+fn default_fog_start() -> f32 {
+    12.0
+}
+
+fn default_fog_end() -> f32 {
+    45.0
+}
+
+impl Default for PostProcessDesc {
+    fn default() -> Self {
+        Self {
+            tonemap: false,
+            exposure: default_exposure(),
+            bloom_intensity: 0.0,
+            bloom_threshold: default_bloom_threshold(),
+            fog_color: None,
+            fog_start: default_fog_start(),
+            fog_end: default_fog_end(),
+        }
+    }
 }
 
 /// Dynamic point light source for multi-light 3D PBR shading.
@@ -807,6 +869,55 @@ impl Scene {
                 issues.push(ValidationIssue {
                     path: "lighting.sky_horizon".into(),
                     message: "RGB components must be finite and >= 0.0".into(),
+                });
+            }
+        }
+
+        if let Some(pp) = &self.post_process {
+            if !pp.exposure.is_finite() || pp.exposure <= 0.0 {
+                issues.push(ValidationIssue {
+                    path: "post_process.exposure".into(),
+                    message: "must be finite and > 0.0".into(),
+                });
+            }
+            if !pp.bloom_intensity.is_finite() || pp.bloom_intensity < 0.0 {
+                issues.push(ValidationIssue {
+                    path: "post_process.bloom_intensity".into(),
+                    message: "must be finite and >= 0.0".into(),
+                });
+            }
+            if !pp.bloom_threshold.is_finite() || pp.bloom_threshold < 0.0 {
+                issues.push(ValidationIssue {
+                    path: "post_process.bloom_threshold".into(),
+                    message: "must be finite and >= 0.0".into(),
+                });
+            }
+            if let Some(fc) = pp.fog_color {
+                if !all_finite(&fc) || fc.iter().any(|&c| c < 0.0) {
+                    issues.push(ValidationIssue {
+                        path: "post_process.fog_color".into(),
+                        message: "RGB components must be finite and >= 0.0".into(),
+                    });
+                }
+                if !pp.fog_start.is_finite() || pp.fog_start < 0.0 {
+                    issues.push(ValidationIssue {
+                        path: "post_process.fog_start".into(),
+                        message: "must be finite and >= 0.0".into(),
+                    });
+                }
+                if !pp.fog_end.is_finite() || pp.fog_end <= pp.fog_start {
+                    issues.push(ValidationIssue {
+                        path: "post_process.fog_end".into(),
+                        message: "must be finite and > fog_start".into(),
+                    });
+                }
+            }
+        }
+        for (idx, sp) in self.scene.scenes.iter().enumerate() {
+            if sp.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    path: format!("scene.scenes[{idx}]"),
+                    message: "must not be empty".into(),
                 });
             }
         }
@@ -1886,5 +1997,44 @@ entity_b = "a"
         let msg = err.to_string();
         assert!(msg.contains("range"));
         assert!(msg.contains("cannot connect an entity to itself"));
+    }
+
+    #[test]
+    fn validates_post_process_and_linked_scenes() {
+        let valid = r#"
+[scene]
+name = "m5-pp"
+mode = "3d"
+scenes = ["level2.toml"]
+[post_process]
+tonemap = true
+exposure = 1.1
+bloom_intensity = 0.6
+bloom_threshold = 0.85
+fog_color = [0.1, 0.2, 0.3]
+fog_start = 8.0
+fog_end = 30.0
+"#;
+        let scene = Scene::from_toml_str(valid).expect("valid post_process scene");
+        assert_eq!(scene.scene.scenes, vec!["level2.toml"]);
+        assert!(scene.post_process.as_ref().unwrap().tonemap);
+
+        let invalid = r#"
+[scene]
+name = "m5-pp-bad"
+mode = "3d"
+scenes = [""]
+[post_process]
+exposure = 0.0
+bloom_intensity = -0.2
+fog_color = [0.1, 0.2, 0.3]
+fog_start = 20.0
+fog_end = 10.0
+"#;
+        let err = Scene::from_toml_str(invalid).unwrap_err().to_string();
+        assert!(err.contains("post_process.exposure"));
+        assert!(err.contains("post_process.bloom_intensity"));
+        assert!(err.contains("post_process.fog_end"));
+        assert!(err.contains("scene.scenes[0]"));
     }
 }

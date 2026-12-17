@@ -32,8 +32,49 @@ pub struct BodyState {
     pub angular_velocity: Vec3,
 }
 
+/// Configuration for [`PhysicsWorld::move_character`] collide-and-slide sweeps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMoveOptions {
+    /// Maximum walkable floor slope angle in degrees (default `45.0`).
+    pub max_slope_deg: f32,
+    /// Maximum vertical stair step-up height in world units (default `0.3`).
+    pub step_height: f32,
+    /// Small collision clearance margin kept away from walls and floors (default `0.02`).
+    pub skin_width: f32,
+    /// Maximum number of horizontal slide iterations per call (default `4`).
+    pub max_slides: u32,
+}
+
+impl Default for CharacterMoveOptions {
+    fn default() -> Self {
+        Self {
+            max_slope_deg: 45.0,
+            step_height: 0.3,
+            skin_width: 0.02,
+            max_slides: 4,
+        }
+    }
+}
+
+/// Result of a [`PhysicsWorld::move_character`] sweep.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMoveResult {
+    pub position: Vec3,
+    pub grounded: bool,
+    pub hit_wall: bool,
+    pub hit_ceiling: bool,
+    pub ground_normal: Vec3,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SweepHit {
+    pub fraction: f32,
+    pub normal: Vec3,
+    pub penetration_depth: f32,
+}
+
 enum Backend {
-    Mode2D(backend2d::Physics2D),
+    Mode2D(Box<backend2d::Physics2D>),
     Mode3D(Box<backend3d::Physics3D>),
 }
 
@@ -46,7 +87,7 @@ pub struct PhysicsWorld {
 impl PhysicsWorld {
     pub fn new(mode: PhysicsMode, gravity: Vec3) -> Result<Self, PhysicsError> {
         let backend = match mode {
-            PhysicsMode::Mode2D => Backend::Mode2D(backend2d::Physics2D::new(gravity)?),
+            PhysicsMode::Mode2D => Backend::Mode2D(Box::new(backend2d::Physics2D::new(gravity)?)),
             PhysicsMode::Mode3D => Backend::Mode3D(Box::new(backend3d::Physics3D::new(gravity)?)),
         };
         Ok(Self { mode, backend })
@@ -165,6 +206,226 @@ impl PhysicsWorld {
             Backend::Mode3D(w) => w.raycast(origin, direction, max_distance),
         }
     }
+
+    /// Move a rigid body as a kinematic character using shape-sweep collide-and-slide,
+    /// walkable slope projection, optional stair step-up, and ground probing.
+    /// Sensor colliders are automatically ignored so trigger volumes do not block movement.
+    pub fn move_character(
+        &mut self,
+        id: EntityId,
+        delta: Vec3,
+        options: CharacterMoveOptions,
+    ) -> Result<CharacterMoveResult, PhysicsError> {
+        let start = self
+            .body_state(id)
+            .ok_or(PhysicsError::UnknownEntity(id))?
+            .position;
+        let clamped_delta = match self.mode {
+            PhysicsMode::Mode2D => Vec3::new(delta.x, delta.y, 0.0),
+            PhysicsMode::Mode3D => delta,
+        };
+        let is_2d = self.mode == PhysicsMode::Mode2D;
+        let result =
+            sweep_move_character(
+                start,
+                clamped_delta,
+                options,
+                is_2d,
+                |orig, d| match &self.backend {
+                    Backend::Mode2D(w) => w.sweep_entity(id, orig, d),
+                    Backend::Mode3D(w) => w.sweep_entity(id, orig, d),
+                },
+            )?;
+        self.set_position(id, result.position)?;
+        Ok(result)
+    }
+}
+
+fn sweep_move_character<F>(
+    start: Vec3,
+    delta: Vec3,
+    options: CharacterMoveOptions,
+    is_2d: bool,
+    mut sweep: F,
+) -> Result<CharacterMoveResult, PhysicsError>
+where
+    F: FnMut(Vec3, Vec3) -> Result<Option<SweepHit>, PhysicsError>,
+{
+    let skin = options.skin_width.clamp(0.001, 0.25);
+    let max_slides = options.max_slides.clamp(1, 8);
+    let min_ground_ny = options.max_slope_deg.clamp(0.0, 89.0).to_radians().cos();
+    let step_height = options.step_height.max(0.0);
+
+    let mut pos = start;
+    let mut grounded = false;
+    let mut hit_wall = false;
+    let mut hit_ceiling = false;
+    let mut ground_normal = Vec3::Y;
+
+    // 1. Horizontal collide-and-slide with walkable slope projection and optional stair step-up.
+    let mut rem_h = Vec3::new(delta.x, 0.0, if is_2d { 0.0 } else { delta.z });
+    let mut stepped_this_move = false;
+    for _ in 0..max_slides {
+        let dist = rem_h.length();
+        if dist <= 1e-5 {
+            break;
+        }
+        let dir = rem_h / dist;
+        let cast_len = dist + skin;
+        let Some(hit) = sweep(pos, dir * cast_len)? else {
+            pos += rem_h;
+            break;
+        };
+
+        let n = if is_2d {
+            Vec3::new(hit.normal.x, hit.normal.y, 0.0).normalize_or(-dir)
+        } else {
+            hit.normal.normalize_or(-dir)
+        };
+
+        let hit_dist = hit.fraction * cast_len;
+        if hit_dist >= cast_len - 1e-5 {
+            pos += rem_h;
+            break;
+        }
+
+        // Ignore grazing floor contacts when moving parallel to a flat walkable surface.
+        if n.y >= 0.92 && dir.dot(n) >= -1e-3 {
+            pos += rem_h;
+            break;
+        }
+
+        // If starting genuinely penetrating an obstacle, nudge gently out along outward normal.
+        if hit.fraction <= 0.0 && hit.penetration_depth > 1e-4 && n.dot(dir) < 0.0 {
+            let push = (hit.penetration_depth + skin * 0.5).min(0.25);
+            pos += n * push;
+        }
+
+        let safe_dist = (hit_dist - skin).clamp(0.0, dist);
+        let moved = dir * safe_dist;
+        pos += moved;
+        let leftover = rem_h - moved;
+
+        if n.y >= min_ground_ny {
+            // Walkable slope: project remaining motion up the slope surface.
+            grounded = true;
+            ground_normal = n;
+            let proj = leftover - n * leftover.dot(n);
+            rem_h = if is_2d {
+                Vec3::new(proj.x, proj.y, 0.0)
+            } else {
+                proj
+            };
+        } else {
+            // Steep obstacle: attempt stair step-up once before wall sliding.
+            let mut stepped = false;
+            if step_height > skin && !stepped_this_move && leftover.length_squared() > 1e-6 {
+                let up_cast = step_height + skin;
+                let lift = match sweep(pos, Vec3::new(0.0, up_cast, 0.0))? {
+                    Some(up_hit) => (up_hit.fraction * up_cast - skin).clamp(0.0, step_height),
+                    None => step_height,
+                };
+                if lift > skin * 1.5 {
+                    let lifted_pos = pos + Vec3::new(0.0, lift, 0.0);
+                    let fwd_dist = leftover.length();
+                    let fwd_dir = leftover / fwd_dist;
+                    let fwd_cast = fwd_dist + skin;
+                    let fwd_advance = match sweep(lifted_pos, fwd_dir * fwd_cast)? {
+                        Some(fh) => (fh.fraction * fwd_cast - skin).clamp(0.0, fwd_dist),
+                        None => fwd_dist,
+                    };
+                    if fwd_advance > skin * 0.5 {
+                        let advanced_pos = lifted_pos + fwd_dir * fwd_advance;
+                        let drop_dist = lift + skin * 2.0;
+                        if let Some(land) = sweep(advanced_pos, Vec3::new(0.0, -drop_dist, 0.0))? {
+                            let ln = if is_2d {
+                                Vec3::new(land.normal.x, land.normal.y, 0.0).normalize_or(Vec3::Y)
+                            } else {
+                                land.normal.normalize_or(Vec3::Y)
+                            };
+                            if ln.y >= min_ground_ny {
+                                let drop = (land.fraction * drop_dist - skin).clamp(0.0, drop_dist);
+                                pos = advanced_pos - Vec3::new(0.0, drop, 0.0);
+                                grounded = true;
+                                ground_normal = ln;
+                                rem_h = leftover - fwd_dir * fwd_advance;
+                                stepped = true;
+                                stepped_this_move = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !stepped {
+                hit_wall = true;
+                let n_h = Vec3::new(n.x, 0.0, if is_2d { 0.0 } else { n.z }).normalize_or_zero();
+                if n_h.length_squared() > 1e-6 {
+                    let into = leftover.dot(n_h);
+                    if into < 0.0 {
+                        rem_h = leftover - n_h * into;
+                    } else {
+                        rem_h = leftover;
+                    }
+                    rem_h.y = 0.0;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Vertical movement sweep (extended by `skin` so gravity never erodes the clearance margin).
+    if delta.y.abs() > 1e-6 {
+        let sign = delta.y.signum();
+        let dist = delta.y.abs();
+        let cast_len = dist + skin;
+        let vert = Vec3::new(0.0, sign * cast_len, 0.0);
+        if let Some(hit) = sweep(pos, vert)? {
+            let n = if is_2d {
+                Vec3::new(hit.normal.x, hit.normal.y, 0.0).normalize_or(Vec3::Y)
+            } else {
+                hit.normal.normalize_or(Vec3::Y)
+            };
+            let hit_dist = hit.fraction * cast_len;
+            let safe = (hit_dist - skin).clamp(0.0, dist);
+            pos.y += safe * sign;
+            if delta.y < 0.0 && n.y >= min_ground_ny {
+                grounded = true;
+                ground_normal = n;
+            } else if delta.y > 0.0 && n.y < -0.5 {
+                hit_ceiling = true;
+            }
+        } else {
+            pos.y += delta.y;
+        }
+    }
+
+    // 3. Short ground probe when not ascending so standing/walking characters report grounded reliably.
+    if !grounded && delta.y <= 1e-4 {
+        let probe = Vec3::new(0.0, -(skin + 0.06), 0.0);
+        if let Some(hit) = sweep(pos, probe)? {
+            let n = if is_2d {
+                Vec3::new(hit.normal.x, hit.normal.y, 0.0).normalize_or(Vec3::Y)
+            } else {
+                hit.normal.normalize_or(Vec3::Y)
+            };
+            if n.y >= min_ground_ny {
+                grounded = true;
+                ground_normal = n;
+            }
+        }
+    }
+
+    if is_2d {
+        pos.z = 0.0;
+    }
+    Ok(CharacterMoveResult {
+        position: pos,
+        grounded,
+        hit_wall,
+        hit_ceiling,
+        ground_normal,
+    })
 }
 
 #[cfg(test)]
@@ -872,6 +1133,250 @@ mod tests {
         assert!(
             y > 0.55 && y < 0.95,
             "orb should rest on top of cad_pedestal.glb convex hull, got y={y}"
+        );
+    }
+
+    #[test]
+    fn kinematic_character_controller_slides_steps_and_ignores_sensors_in_2d_and_3d() {
+        let static_body = BodyDesc {
+            body_type: BodyType::Static,
+            mass: 1.0,
+            friction: 0.5,
+            restitution: 0.0,
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            gravity_scale: 1.0,
+            fixed_rotation: false,
+        };
+        let kin_body = BodyDesc {
+            body_type: BodyType::Kinematic,
+            ..static_body.clone()
+        };
+
+        // 2D test: floor, step (height 0.25), sensor gate, and tall wall.
+        let mut alloc2 = EntityAllocator::new();
+        let floor2 = alloc2.spawn();
+        let step2 = alloc2.spawn();
+        let sensor2 = alloc2.spawn();
+        let wall2 = alloc2.spawn();
+        let player2 = alloc2.spawn();
+        let mut w2 = PhysicsWorld::new(PhysicsMode::Mode2D, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+        w2.add_entity(
+            floor2,
+            "floor".into(),
+            &TransformDesc {
+                position: [0.0, -0.5, 0.0],
+                ..Default::default()
+            },
+            &static_body,
+            &ColliderDesc {
+                shape: ColliderShape::Box {
+                    half_extents: [15.0, 0.5, 0.5],
+                },
+                is_sensor: false,
+            },
+        )
+        .unwrap();
+        w2.add_entity(
+            step2,
+            "step".into(),
+            &TransformDesc {
+                position: [2.0, 0.125, 0.0],
+                ..Default::default()
+            },
+            &static_body,
+            &ColliderDesc {
+                shape: ColliderShape::Box {
+                    half_extents: [1.0, 0.125, 0.5],
+                },
+                is_sensor: false,
+            },
+        )
+        .unwrap();
+        w2.add_entity(
+            sensor2,
+            "sensor".into(),
+            &TransformDesc {
+                position: [0.8, 0.5, 0.0],
+                ..Default::default()
+            },
+            &static_body,
+            &ColliderDesc {
+                shape: ColliderShape::Box {
+                    half_extents: [0.15, 0.5, 0.5],
+                },
+                is_sensor: true,
+            },
+        )
+        .unwrap();
+        w2.add_entity(
+            wall2,
+            "wall".into(),
+            &TransformDesc {
+                position: [3.6, 1.5, 0.0],
+                ..Default::default()
+            },
+            &static_body,
+            &ColliderDesc {
+                shape: ColliderShape::Box {
+                    half_extents: [0.3, 1.5, 0.5],
+                },
+                is_sensor: false,
+            },
+        )
+        .unwrap();
+        w2.add_entity(
+            player2,
+            "player".into(),
+            &TransformDesc {
+                position: [0.0, 0.52, 0.0],
+                ..Default::default()
+            },
+            &kin_body,
+            &ColliderDesc {
+                shape: ColliderShape::Box {
+                    half_extents: [0.3, 0.5, 0.3],
+                },
+                is_sensor: false,
+            },
+        )
+        .unwrap();
+
+        let opts = CharacterMoveOptions {
+            step_height: 0.35,
+            ..Default::default()
+        };
+        let mut hit_wall_2d = false;
+        let mut climbed_2d = false;
+        for _ in 0..30 {
+            let res = w2
+                .move_character(player2, Vec3::new(0.18, -0.15, 0.0), opts)
+                .unwrap();
+            if res.position.y > 0.70 && res.grounded {
+                climbed_2d = true;
+            }
+            if res.hit_wall {
+                hit_wall_2d = true;
+            }
+        }
+        assert!(climbed_2d, "2D character must step up onto 0.25m ledge");
+        assert!(
+            hit_wall_2d,
+            "2D character must detect and stop at tall wall"
+        );
+        let p2_end = w2.body_state(player2).unwrap().position;
+        assert!(
+            p2_end.x > 2.2 && p2_end.x < 3.1,
+            "2D character should pass sensor, climb step, and stop before wall, x={}",
+            p2_end.x
+        );
+
+        // 3D test: floor, diagonal wall slide, step up, and sensor pass-through.
+        let mut alloc3 = EntityAllocator::new();
+        let floor3 = alloc3.spawn();
+        let step3 = alloc3.spawn();
+        let wall3 = alloc3.spawn();
+        let sensor3 = alloc3.spawn();
+        let player3 = alloc3.spawn();
+        let mut w3 = PhysicsWorld::new(PhysicsMode::Mode3D, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+        w3.add_entity(
+            floor3,
+            "floor".into(),
+            &TransformDesc::default(),
+            &static_body,
+            &ColliderDesc {
+                shape: ColliderShape::Plane {
+                    normal: [0.0, 1.0, 0.0],
+                    half_extent: 20.0,
+                },
+                is_sensor: false,
+            },
+        )
+        .unwrap();
+        w3.add_entity(
+            step3,
+            "step".into(),
+            &TransformDesc {
+                position: [1.8, 0.12, 0.0],
+                ..Default::default()
+            },
+            &static_body,
+            &ColliderDesc {
+                shape: ColliderShape::Box {
+                    half_extents: [0.8, 0.12, 2.0],
+                },
+                is_sensor: false,
+            },
+        )
+        .unwrap();
+        w3.add_entity(
+            wall3,
+            "wall".into(),
+            &TransformDesc {
+                position: [3.2, 1.5, 0.0],
+                ..Default::default()
+            },
+            &static_body,
+            &ColliderDesc {
+                shape: ColliderShape::Box {
+                    half_extents: [0.3, 1.5, 4.0],
+                },
+                is_sensor: false,
+            },
+        )
+        .unwrap();
+        w3.add_entity(
+            sensor3,
+            "sensor".into(),
+            &TransformDesc {
+                position: [0.7, 0.5, 0.0],
+                ..Default::default()
+            },
+            &static_body,
+            &ColliderDesc {
+                shape: ColliderShape::Box {
+                    half_extents: [0.15, 0.5, 1.0],
+                },
+                is_sensor: true,
+            },
+        )
+        .unwrap();
+        w3.add_entity(
+            player3,
+            "player".into(),
+            &TransformDesc {
+                position: [0.0, 0.55, 0.0],
+                ..Default::default()
+            },
+            &kin_body,
+            &ColliderDesc {
+                shape: ColliderShape::Box {
+                    half_extents: [0.3, 0.5, 0.3],
+                },
+                is_sensor: false,
+            },
+        )
+        .unwrap();
+
+        let mut climbed_3d = false;
+        let mut slid_z_against_wall = false;
+        for _ in 0..35 {
+            let res = w3
+                .move_character(player3, Vec3::new(0.16, -0.15, 0.12), opts)
+                .unwrap();
+            if res.position.y > 0.68 && res.grounded {
+                climbed_3d = true;
+            }
+            if res.hit_wall && res.position.z > 1.0 {
+                slid_z_against_wall = true;
+            }
+        }
+        assert!(climbed_3d, "3D character must step up onto 0.24m stair");
+        assert!(
+            slid_z_against_wall,
+            "3D character must slide smoothly along Z when hitting X wall"
         );
     }
 }

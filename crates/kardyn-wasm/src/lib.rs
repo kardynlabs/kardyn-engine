@@ -148,12 +148,7 @@ pub extern "C" fn kardyn_mix_tone_rms(freq_hz: f32, duration_secs: f32, sample_r
     if mixer.load_clips(&clips, None).is_err() {
         return -1.0;
     }
-    mixer.trigger(&AudioEvent {
-        tick: 0,
-        clip: "tone".into(),
-        volume: 1.0,
-        pitch: 1.0,
-    });
+    mixer.trigger(&AudioEvent::one_shot(0, "tone".into(), 1.0, 1.0));
     let frames = ((duration_secs * sample_rate as f32).round() as usize).clamp(64, 96_000);
     let mut buf = vec![0.0f32; frames];
     mixer.render_mono_f32(&mut buf);

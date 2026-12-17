@@ -9,13 +9,14 @@ use kardyn_core::{
     ColliderShape, CollisionEvent, DeterministicRng, EntityAllocator, EntityDesc, EntityId,
     EntitySnapshot, HudItem, InputLog, InputState, ParticleSnapshot, PhysicsMode, PointLightDesc,
     RaycastHit, RenderPrimitive, Scene, SimClock, SnapshotDiff, TileVisualQuad, TransformDesc,
-    WorldSnapshot,
+    WorldSnapshot, compute_spatial_pan_and_gain,
 };
-use kardyn_physics::PhysicsWorld;
+use kardyn_physics::{CharacterMoveOptions, PhysicsWorld};
 use kardyn_render::WindowHost;
 use kardyn_script::{
-    AnimationControlSpec, ParticleBurstSpec, PointLightUpdateSpec, ScriptEntityView, ScriptHost,
-    ScriptRuntime, ScriptSnapshot, SpawnEntitySpec,
+    AnimationControlSpec, CharacterMoveOptionsSpec, ParticleBurstSpec, PointLightUpdateSpec,
+    ScriptCharacterMoveResult, ScriptEntityView, ScriptHost, ScriptRuntime, ScriptSnapshot,
+    SpawnEntitySpec,
 };
 use serde::Serialize;
 use std::cell::RefCell;
@@ -81,6 +82,7 @@ struct EntityRecord {
 
 struct SimCore {
     scene: Scene,
+    base_dir: PathBuf,
     camera: CameraDesc,
     point_lights: Vec<PointLightDesc>,
     particles: Vec<LiveParticle>,
@@ -103,6 +105,8 @@ struct SimCore {
     pending_live_audio: Vec<AudioEvent>,
     record_full_audio: bool,
     recorded_audio_events: Vec<AudioEvent>,
+    persistent_state: BTreeMap<String, String>,
+    pending_scene_transition: Option<String>,
     logs: Vec<String>,
     assertion_failure: Option<String>,
 }
@@ -182,6 +186,19 @@ impl SimCore {
             self.logs.remove(0);
         }
         self.logs.push(message);
+    }
+
+    fn push_audio_event(&mut self, ev: AudioEvent) {
+        if self.record_full_audio {
+            self.recorded_audio_events.push(ev.clone());
+        }
+        if self.pending_live_audio.len() < MAX_AUDIO_EVENT_HISTORY {
+            self.pending_live_audio.push(ev.clone());
+        }
+        if self.audio_events.len() >= MAX_AUDIO_EVENT_HISTORY {
+            self.audio_events.remove(0);
+        }
+        self.audio_events.push(ev);
     }
 
     fn set_position_checked(&mut self, name: &str, pos: [f32; 3]) -> Result<(), RuntimeError> {
@@ -672,6 +689,7 @@ impl SimCore {
             background: self.scene.scene.background,
             camera: self.camera.clone(),
             lighting: self.scene.lighting.clone().unwrap_or_default(),
+            post_process: self.scene.post_process.clone().unwrap_or_default(),
             point_lights: self.point_lights.clone(),
             entities,
             tile_visuals: self.tile_visuals.clone(),
@@ -679,6 +697,7 @@ impl SimCore {
             hud: self.hud.clone(),
             collisions: self.last_collisions.clone(),
             audio_events: self.audio_events.clone(),
+            state: self.persistent_state.clone(),
             logs: self.logs.clone(),
         }
     }
@@ -764,23 +783,141 @@ impl ScriptHost for SimCore {
         }
     }
 
+    fn move_character(
+        &mut self,
+        name: &str,
+        delta: [f32; 3],
+        options: CharacterMoveOptionsSpec,
+    ) -> Option<ScriptCharacterMoveResult> {
+        if !delta.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let &idx = self.name_to_idx.get(name)?;
+        let rec = &mut self.entities[idx];
+        rec.body_type?;
+        let phys_opts = CharacterMoveOptions {
+            max_slope_deg: options.max_slope_deg,
+            step_height: options.step_height,
+            skin_width: options.skin_width,
+            max_slides: options.max_slides,
+        };
+        let res = self
+            .physics
+            .move_character(rec.id, Vec3::from_array(delta), phys_opts)
+            .ok()?;
+        rec.static_pos = res.position;
+        Some(ScriptCharacterMoveResult {
+            position: res.position.to_array(),
+            grounded: res.grounded,
+            hit_wall: res.hit_wall,
+            hit_ceiling: res.hit_ceiling,
+            ground_normal: res.ground_normal.to_array(),
+        })
+    }
+
     fn play_sound(&mut self, clip: String, volume: f32, pitch: f32) {
-        let ev = AudioEvent {
+        self.push_audio_event(AudioEvent::one_shot(self.clock.tick(), clip, volume, pitch));
+    }
+
+    fn play_sound_at(
+        &mut self,
+        clip: String,
+        position: [f32; 3],
+        volume: f32,
+        pitch: f32,
+        max_distance: f32,
+    ) {
+        if !position.iter().all(|v| v.is_finite()) || !volume.is_finite() || !pitch.is_finite() {
+            return;
+        }
+        let (pan, atten) = compute_spatial_pan_and_gain(
+            position,
+            self.camera.position,
+            self.camera.target,
+            self.camera.up,
+            if max_distance.is_finite() && max_distance > 0.0 {
+                max_distance
+            } else {
+                20.0
+            },
+        );
+        let eff_vol = (volume.max(0.0) * atten).clamp(0.0, 2.0);
+        if eff_vol <= 1e-4 {
+            return;
+        }
+        self.push_audio_event(AudioEvent {
             tick: self.clock.tick(),
             clip,
-            volume,
+            volume: eff_vol,
             pitch,
-        };
-        if self.record_full_audio {
-            self.recorded_audio_events.push(ev.clone());
+            pan,
+            position: Some(position),
+            looping: false,
+            is_music: false,
+        });
+    }
+
+    fn play_music(&mut self, clip: String, volume: f32, looping: bool, pitch: f32) {
+        if !volume.is_finite() || !pitch.is_finite() {
+            return;
         }
-        if self.pending_live_audio.len() < MAX_AUDIO_EVENT_HISTORY {
-            self.pending_live_audio.push(ev.clone());
+        self.push_audio_event(AudioEvent {
+            tick: self.clock.tick(),
+            clip,
+            volume: volume.clamp(0.0, 2.0),
+            pitch: pitch.clamp(0.125, 8.0),
+            pan: 0.0,
+            position: None,
+            looping,
+            is_music: true,
+        });
+    }
+
+    fn stop_music(&mut self) {
+        self.push_audio_event(AudioEvent {
+            tick: self.clock.tick(),
+            clip: String::new(),
+            volume: 0.0,
+            pitch: 1.0,
+            pan: 0.0,
+            position: None,
+            looping: false,
+            is_music: true,
+        });
+    }
+
+    fn load_scene(&mut self, relative_path: String) -> bool {
+        if relative_path.trim().is_empty() {
+            return false;
         }
-        if self.audio_events.len() >= MAX_AUDIO_EVENT_HISTORY {
-            self.audio_events.remove(0);
+        let candidate = self.base_dir.join(&relative_path);
+        if !candidate.is_file() {
+            return false;
         }
-        self.audio_events.push(ev);
+        self.pending_scene_transition = Some(relative_path);
+        true
+    }
+
+    fn state_get(&self, key: &str) -> Option<String> {
+        self.persistent_state.get(key).cloned()
+    }
+
+    fn state_set(&mut self, key: String, json_value: String) {
+        if !key.is_empty() && self.persistent_state.len() < 1024 {
+            self.persistent_state.insert(key, json_value);
+        }
+    }
+
+    fn state_delete(&mut self, key: &str) -> bool {
+        self.persistent_state.remove(key).is_some()
+    }
+
+    fn state_keys(&self) -> Vec<String> {
+        self.persistent_state.keys().cloned().collect()
+    }
+
+    fn state_clear(&mut self) {
+        self.persistent_state.clear();
     }
 
     fn set_animation(&mut self, name: &str, spec: AnimationControlSpec) -> bool {
@@ -987,6 +1124,8 @@ pub struct Simulation {
     scripts: ScriptRuntime,
     replay: Option<InputLog>,
     recorder: Option<InputLog>,
+    scene_transitioned: bool,
+    recorded_audio_clips: Vec<AudioClipDesc>,
 }
 
 impl Simulation {
@@ -1210,6 +1349,7 @@ impl Simulation {
 
         let core = Rc::new(RefCell::new(SimCore {
             scene,
+            base_dir: base_dir.to_path_buf(),
             camera,
             point_lights,
             particles: Vec::new(),
@@ -1232,6 +1372,8 @@ impl Simulation {
             pending_live_audio: Vec::new(),
             record_full_audio,
             recorded_audio_events: Vec::new(),
+            persistent_state: BTreeMap::new(),
+            pending_scene_transition: None,
             logs: Vec::new(),
             assertion_failure: None,
         }));
@@ -1251,6 +1393,21 @@ impl Simulation {
         }
         scripts.call_init()?;
 
+        let initial_clips: Vec<AudioClipDesc> = core
+            .borrow()
+            .scene
+            .audio
+            .iter()
+            .map(|c| {
+                let mut resolved = c.clone();
+                if let Some(rel_p) = &resolved.path
+                    && !Path::new(rel_p).is_absolute()
+                {
+                    resolved.path = Some(base_dir.join(rel_p).display().to_string());
+                }
+                resolved
+            })
+            .collect();
         Ok(Self {
             scene_path: None,
             base_dir: base_dir.to_path_buf(),
@@ -1261,6 +1418,8 @@ impl Simulation {
             scripts,
             replay,
             recorder: None,
+            scene_transitioned: false,
+            recorded_audio_clips: initial_clips,
         })
     }
 
@@ -1346,6 +1505,39 @@ impl Simulation {
     /// Return a disk-independent snapshot of the active script generation (entry paths, sources, imports).
     pub fn script_snapshot(&self) -> ScriptSnapshot {
         self.scripts.loaded_snapshot()
+    }
+
+    /// Parse a scene and resolve all transitive script imports without invoking `onInit`.
+    /// Used by `kardyn package` for secondary scenes whose `onInit` expects state carried from a prior scene.
+    pub fn inspect_scene_for_packaging(path: impl AsRef<Path>) -> Result<(Scene, ScriptSnapshot)> {
+        let path = path.as_ref();
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let scene = Scene::from_file(&canonical)
+            .with_context(|| format!("failed to load scene {}", canonical.display()))?;
+        let base_dir = canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let script_paths: Vec<PathBuf> = scene
+            .scripts
+            .iter()
+            .map(|s| base_dir.join(&s.path))
+            .collect();
+        let mut dummy_sim = Self::from_scene_with_config(
+            Scene {
+                scripts: Vec::new(),
+                ..scene.clone()
+            },
+            &base_dir,
+            SimulationConfig::default(),
+        )?;
+        for sp in &script_paths {
+            dummy_sim
+                .scripts
+                .load_file(sp)
+                .with_context(|| format!("failed to load script {}", sp.display()))?;
+        }
+        Ok((scene, dummy_sim.scripts.loaded_snapshot()))
     }
 
     /// Reload scripts strictly from an in-memory [`ScriptSnapshot`] without touching disk.
@@ -1559,7 +1751,298 @@ impl Simulation {
             p.script_ns += t0.elapsed().as_nanos();
         }
 
+        // Execute queued `world.loadScene(...)` transition cleanly at the tick boundary.
+        let pending_rel = self.core.borrow_mut().pending_scene_transition.take();
+        if let Some(rel) = pending_rel {
+            self.apply_scene_transition(&rel)?;
+        }
+
         Ok(collisions)
+    }
+
+    fn apply_scene_transition(&mut self, relative_path: &str) -> Result<()> {
+        let target_raw = self.base_dir.join(relative_path);
+        let canonical = std::fs::canonicalize(&target_raw).unwrap_or_else(|_| target_raw.clone());
+        let next_scene = Scene::from_file(&canonical)
+            .with_context(|| format!("failed to load transition scene {}", canonical.display()))?;
+        let next_base = canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.base_dir.clone());
+
+        let (
+            cur_tick,
+            is_test,
+            has_replay,
+            record_full_audio,
+            prev_total_collisions,
+            prev_recorded_audio,
+            prev_audio_events,
+            prev_logs,
+            prev_state,
+        ) = {
+            let core = self.core.borrow();
+            (
+                core.clock.tick(),
+                core.is_test,
+                core.has_replay,
+                core.record_full_audio,
+                core.total_collisions,
+                core.recorded_audio_events.clone(),
+                core.audio_events.clone(),
+                core.logs.clone(),
+                core.persistent_state.clone(),
+            )
+        };
+
+        let mut next_sim = Self::from_scene_with_carry(
+            next_scene,
+            &next_base,
+            is_test,
+            has_replay,
+            record_full_audio,
+            cur_tick,
+            prev_total_collisions,
+            prev_recorded_audio,
+            prev_audio_events,
+            prev_logs,
+            prev_state,
+        )?;
+        next_sim.scene_path = Some(canonical);
+        next_sim.replay = self.replay.take();
+        next_sim.recorder = self.recorder.take();
+        next_sim.scene_transitioned = true;
+
+        // Preserve audio clip declarations from previously visited scenes for continuous stereo mixdown.
+        let mut merged_clips = std::mem::take(&mut self.recorded_audio_clips);
+        for clip in next_sim.core.borrow().scene.audio.iter() {
+            if !merged_clips.iter().any(|c| c.name == clip.name) {
+                let mut resolved = clip.clone();
+                if let Some(rel_p) = &resolved.path
+                    && !Path::new(rel_p).is_absolute()
+                {
+                    resolved.path = Some(next_base.join(rel_p).display().to_string());
+                }
+                merged_clips.push(resolved);
+            }
+        }
+        next_sim.recorded_audio_clips = merged_clips;
+        next_sim.refresh_watched_mtimes();
+        *self = next_sim;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_scene_with_carry(
+        scene_owned: Scene,
+        base_dir: &Path,
+        is_test: bool,
+        has_replay: bool,
+        record_full_audio: bool,
+        start_tick: u64,
+        prev_total_collisions: usize,
+        prev_recorded_audio: Vec<AudioEvent>,
+        prev_audio_events: Vec<AudioEvent>,
+        prev_logs: Vec<String>,
+        persistent_state: BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let clock = SimClock::new_at_tick(scene_owned.scene.fixed_dt, start_tick);
+        let rng = DeterministicRng::from_seed(scene_owned.scene.seed.wrapping_add(start_tick));
+        let mut allocator = EntityAllocator::new();
+        let mut physics = PhysicsWorld::new(
+            scene_owned.scene.mode,
+            Vec3::from_array(scene_owned.scene.gravity),
+        )?;
+
+        let mut tile_visuals = Vec::new();
+        for tm in &scene_owned.tilemaps {
+            for (span_idx, span) in tm.build_collider_spans().into_iter().enumerate() {
+                let id = allocator.spawn();
+                let name = format!("{}__col_{}", tm.name, span_idx);
+                let transform = TransformDesc {
+                    position: [span.center[0], span.center[1], 0.0],
+                    ..Default::default()
+                };
+                let body = BodyDesc {
+                    body_type: BodyType::Static,
+                    mass: 1.0,
+                    friction: tm.friction,
+                    restitution: tm.restitution,
+                    linear_velocity: [0.0; 3],
+                    angular_velocity: [0.0; 3],
+                    linear_damping: 0.0,
+                    angular_damping: 0.0,
+                    gravity_scale: 1.0,
+                    fixed_rotation: false,
+                };
+                let collider = ColliderDesc {
+                    shape: ColliderShape::Box {
+                        half_extents: [span.half_extents[0], span.half_extents[1], 0.1],
+                    },
+                    is_sensor: false,
+                };
+                physics.add_entity_with_root(
+                    id,
+                    name,
+                    &transform,
+                    &body,
+                    &collider,
+                    Some(base_dir),
+                )?;
+            }
+            for cell in tm.build_render_cells() {
+                tile_visuals.push(TileVisualQuad {
+                    position: cell.center,
+                    half_size: cell.half_size,
+                    color: cell.color,
+                    texture_path: tm.texture.clone(),
+                    uv_rect: cell.uv_rect,
+                });
+            }
+        }
+
+        let mut entities = Vec::with_capacity(scene_owned.entities.len());
+        let mut name_to_idx = HashMap::with_capacity(scene_owned.entities.len());
+        let mut tag_index: HashMap<String, Vec<usize>> = HashMap::new();
+        for ent in &scene_owned.entities {
+            let id = allocator.spawn();
+            let body_type = if let (Some(body), Some(collider)) = (&ent.body, &ent.collider) {
+                physics
+                    .add_entity_with_root(
+                        id,
+                        ent.name.clone(),
+                        &ent.transform,
+                        body,
+                        collider,
+                        Some(base_dir),
+                    )
+                    .with_context(|| format!("failed to add physics entity '{}'", ent.name))?;
+                Some(body.body_type)
+            } else {
+                None
+            };
+            let props = derive_render_props(ent, scene_owned.scene.mode);
+            let tags = dedup_tags(&ent.tags);
+            let idx = entities.len();
+            name_to_idx.insert(ent.name.clone(), idx);
+            for tag in &tags {
+                tag_index.entry(tag.clone()).or_default().push(idx);
+            }
+            entities.push(EntityRecord {
+                id,
+                name: ent.name.clone(),
+                tags,
+                static_pos: ent.transform.position_vec(),
+                static_rot: ent.transform.rotation_quat(),
+                scale: ent.transform.scale_vec(),
+                body_type,
+                primitive: props.primitive,
+                color: props.color,
+                render_size: props.render_size,
+                mesh_path: props.mesh_path,
+                texture_path: props.texture_path,
+                normal_texture_path: props.normal_texture_path,
+                metallic_roughness_texture_path: props.metallic_roughness_texture_path,
+                normal_scale: props.normal_scale,
+                emissive: props.emissive,
+                uv_rect: props.uv_rect,
+                metallic: props.metallic,
+                roughness: props.roughness,
+                cast_shadow: props.cast_shadow,
+                animation: ent.animation.as_ref().map(|a| AnimationState {
+                    clip: a.clip.clone(),
+                    playing: a.playing,
+                    looping: a.looping,
+                    speed: a.speed,
+                    time: a.time,
+                    ..Default::default()
+                }),
+            });
+        }
+        for joint in &scene_owned.joints {
+            let idx_a = name_to_idx[&joint.entity_a];
+            let idx_b = name_to_idx[&joint.entity_b];
+            physics
+                .add_joint(entities[idx_a].id, entities[idx_b].id, joint)
+                .with_context(|| format!("failed to create joint '{}'", joint.name))?;
+        }
+        let point_lights = scene_owned.lights.clone();
+        let script_paths: Vec<PathBuf> = scene_owned
+            .scripts
+            .iter()
+            .map(|s| base_dir.join(&s.path))
+            .collect();
+        let prefab_paths = scene_owned.referenced_prefabs(base_dir);
+        let camera = scene_owned.camera.clone().unwrap_or_default();
+        let raw_3d_offset = Vec3::from_array(camera.position) - Vec3::from_array(camera.target);
+        let default_follow_offset_3d = if raw_3d_offset.length_squared() >= 1e-6 {
+            raw_3d_offset.to_array()
+        } else {
+            [0.0, 4.0, 10.0]
+        };
+
+        let core = Rc::new(RefCell::new(SimCore {
+            scene: scene_owned,
+            base_dir: base_dir.to_path_buf(),
+            camera,
+            point_lights,
+            particles: Vec::new(),
+            hud: Vec::new(),
+            default_follow_offset_3d,
+            clock,
+            rng,
+            allocator,
+            entities,
+            name_to_idx,
+            tag_index,
+            tile_visuals,
+            physics,
+            input: InputState::new(),
+            has_replay,
+            is_test,
+            last_collisions: Vec::new(),
+            total_collisions: prev_total_collisions,
+            audio_events: prev_audio_events,
+            pending_live_audio: Vec::new(),
+            record_full_audio,
+            recorded_audio_events: prev_recorded_audio,
+            persistent_state,
+            pending_scene_transition: None,
+            logs: prev_logs,
+            assertion_failure: None,
+        }));
+        core.borrow_mut().update_camera_follow();
+
+        let mut scripts = ScriptRuntime::new(core.clone())?;
+        for sp in &script_paths {
+            scripts
+                .load_file(sp)
+                .with_context(|| format!("failed to load script {}", sp.display()))?;
+        }
+        scripts.call_init()?;
+
+        Ok(Self {
+            scene_path: None,
+            base_dir: base_dir.to_path_buf(),
+            script_paths,
+            prefab_paths,
+            watched_mtimes: HashMap::new(),
+            core,
+            scripts,
+            replay: None,
+            recorder: None,
+            scene_transitioned: true,
+            recorded_audio_clips: Vec::new(),
+        })
+    }
+
+    pub fn take_scene_transitioned(&mut self) -> bool {
+        std::mem::replace(&mut self.scene_transitioned, false)
+    }
+
+    /// Return all audio clip definitions collected across the initial scene and any transitioned scenes.
+    pub fn all_recorded_audio_clips(&self) -> Vec<AudioClipDesc> {
+        self.recorded_audio_clips.clone()
     }
 
     pub fn step_once_with_input(
@@ -1737,15 +2220,29 @@ impl WindowHost for InteractiveHost {
         mouse_pos: [f32; 2],
         scroll_delta: [f32; 2],
     ) -> Result<()> {
+        self.step_tick_with_input(keys_down, &BTreeMap::new(), mouse_pos, scroll_delta)
+    }
+
+    fn step_tick_with_input(
+        &mut self,
+        keys_down: &BTreeSet<String>,
+        axes: &BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+    ) -> Result<()> {
         if self.sim.has_replay() {
             self.sim.step_once()?;
         } else {
             self.sim.step_once_with_full_input(
                 keys_down.clone(),
-                BTreeMap::new(),
+                axes.clone(),
                 mouse_pos,
                 scroll_delta,
             )?;
+        }
+        if self.sim.take_scene_transitioned() {
+            self.audio
+                .reload_clips(&self.sim.audio_clips(), Some(self.sim.base_dir()));
         }
         let events = self.sim.drain_live_audio();
         self.audio.push_events(&events);

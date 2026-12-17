@@ -1,5 +1,6 @@
 //! Headless-safe deterministic audio clip definitions, WAV decoding, event log, and offline mixer.
 
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
@@ -52,6 +53,74 @@ pub struct AudioEvent {
     pub clip: String,
     pub volume: f32,
     pub pitch: f32,
+    /// Stereo pan in `[-1.0, 1.0]` (`-1.0` = hard left, `0.0` = center, `1.0` = hard right).
+    #[serde(default)]
+    pub pan: f32,
+    /// Optional 3D world position recorded for spatial audio events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<[f32; 3]>,
+    /// Whether this event loops until replaced or stopped.
+    #[serde(default)]
+    pub looping: bool,
+    /// True when this event targets the dedicated music channel (`clip == ""` stops active music).
+    #[serde(default)]
+    pub is_music: bool,
+}
+
+impl AudioEvent {
+    /// Construct a standard non-spatial centered one-shot audio event.
+    pub fn one_shot(tick: u64, clip: String, volume: f32, pitch: f32) -> Self {
+        Self {
+            tick,
+            clip,
+            volume,
+            pitch,
+            pan: 0.0,
+            position: None,
+            looping: false,
+            is_music: false,
+        }
+    }
+}
+
+/// Compute equal-power stereo pan in `[-1.0, 1.0]` and smooth quadratic distance attenuation in `[0.0, 1.0]`
+/// for a 3D sound source relative to a camera listener.
+pub fn compute_spatial_pan_and_gain(
+    source: [f32; 3],
+    listener_pos: [f32; 3],
+    listener_target: [f32; 3],
+    listener_up: [f32; 3],
+    max_distance: f32,
+) -> (f32, f32) {
+    let src = Vec3::from_array(source);
+    let pos = Vec3::from_array(listener_pos);
+    let target = Vec3::from_array(listener_target);
+    let up = Vec3::from_array(listener_up).normalize_or(Vec3::Y);
+    let forward = (target - pos).normalize_or(Vec3::NEG_Z);
+    let right = forward.cross(up).normalize_or(Vec3::X);
+
+    let to_src = src - pos;
+    let dist = to_src.length();
+    let range = max_distance.max(0.1);
+    let norm = (dist / range).clamp(0.0, 1.0);
+    let attenuation = (1.0 - norm) * (1.0 - norm);
+    let pan = if dist > 1e-4 {
+        (to_src / dist).dot(right).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (pan, attenuation)
+}
+
+/// Equal-power left/right stereo channel gains for pan in `[-1.0, 1.0]`.
+pub fn stereo_pan_gains(pan: f32) -> (f32, f32) {
+    let clamped = if pan.is_finite() {
+        pan.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let angle = (clamped + 1.0) * std::f32::consts::FRAC_PI_4;
+    (angle.cos(), angle.sin())
 }
 
 /// Decoded mono floating-point audio buffer.
@@ -261,10 +330,193 @@ pub fn mix_events_pcm(
         .collect())
 }
 
+/// Mix recorded [`AudioEvent`]s into interleaved stereo 16-bit PCM samples (`[L0, R0, L1, R1, ...]`).
+///
+/// Applies equal-power panning from [`AudioEvent::pan`] and renders looping music channel events
+/// (`is_music == true`) until replaced, stopped (`clip == ""`), or the simulation duration ends.
+pub fn mix_events_stereo_pcm(
+    sample_rate: u32,
+    fixed_dt: f32,
+    total_ticks: u64,
+    clips: &[AudioClipDesc],
+    events: &[AudioEvent],
+    asset_root: Option<&Path>,
+) -> Result<Vec<i16>, AudioError> {
+    let clip_map: HashMap<&str, &AudioClipDesc> =
+        clips.iter().map(|c| (c.name.as_str(), c)).collect();
+
+    let mut decoded_assets: HashMap<&str, DecodedAudio> = HashMap::new();
+    for clip in clips {
+        if let Some(rel) = &clip.path {
+            let full = match asset_root {
+                Some(root) if !Path::new(rel).is_absolute() => root.join(rel),
+                _ => Path::new(rel).to_path_buf(),
+            };
+            let audio = decode_wav_file(&full)?;
+            decoded_assets.insert(clip.name.as_str(), audio);
+        }
+    }
+
+    let sim_duration_secs = (total_ticks as f64 * fixed_dt as f64).max(0.1);
+    let mut max_end_secs = sim_duration_secs;
+    for ev in events {
+        if ev.is_music {
+            continue;
+        }
+        let Some(clip) = clip_map.get(ev.clip.as_str()) else {
+            continue;
+        };
+        let pitch = ev.pitch.clamp(0.25, 4.0) as f64;
+        let start_sec = ev.tick as f64 * fixed_dt as f64;
+        let clip_dur = if let Some(wav) = decoded_assets.get(clip.name.as_str()) {
+            (wav.samples.len() as f64 / wav.sample_rate as f64) / pitch
+        } else {
+            clip.duration_secs.max(0.0) as f64
+        };
+        max_end_secs = max_end_secs.max(start_sec + clip_dur);
+    }
+
+    let total_frames = ((max_end_secs * sample_rate as f64).ceil() as usize).max(1);
+    let mut mix_l = vec![0.0f32; total_frames];
+    let mut mix_r = vec![0.0f32; total_frames];
+
+    // Collect music channel timeline so each track plays until replaced/stopped or sim end.
+    let music_events: Vec<&AudioEvent> = events.iter().filter(|e| e.is_music).collect();
+
+    let mix_one = |mix_l: &mut [f32],
+                   mix_r: &mut [f32],
+                   ev: &AudioEvent,
+                   clip: &AudioClipDesc,
+                   start_idx: usize,
+                   end_idx: usize,
+                   looping: bool| {
+        let pitch = ev.pitch.clamp(0.25, 4.0) as f64;
+        let amp = (clip.gain * ev.volume.clamp(0.0, 2.0)).clamp(0.0, 1.0);
+        let (gl, gr) = stereo_pan_gains(ev.pan);
+        let max_idx = end_idx.min(mix_l.len());
+        if start_idx >= max_idx || amp <= 0.0 {
+            return;
+        }
+        if let Some(wav) = decoded_assets.get(clip.name.as_str()) {
+            if wav.samples.is_empty() {
+                return;
+            }
+            let ratio = (wav.sample_rate as f64 / sample_rate as f64) * pitch;
+            let src_len = wav.samples.len() as f64;
+            let one_len = (src_len / ratio).ceil() as usize;
+            let render_len = if looping {
+                max_idx - start_idx
+            } else {
+                one_len.min(max_idx - start_idx)
+            };
+            for i in 0..render_len {
+                let idx = start_idx + i;
+                let mut src_pos = i as f64 * ratio;
+                if looping {
+                    src_pos %= src_len;
+                }
+                let s0 = src_pos.floor() as usize;
+                let frac = (src_pos - s0 as f64) as f32;
+                let a = wav.samples.get(s0).copied().unwrap_or(0.0);
+                let next_idx = if looping {
+                    (s0 + 1) % wav.samples.len()
+                } else {
+                    s0 + 1
+                };
+                let b = wav.samples.get(next_idx).copied().unwrap_or(a);
+                let sample = (a + (b - a) * frac) * amp;
+                mix_l[idx] += sample * gl;
+                mix_r[idx] += sample * gr;
+            }
+        } else {
+            let one_len = ((clip.duration_secs.max(0.01) as f64) * sample_rate as f64) as usize;
+            let actual_freq = clip.frequency_hz as f64 * pitch;
+            let render_len = if looping {
+                max_idx - start_idx
+            } else {
+                one_len.min(max_idx - start_idx)
+            };
+            for i in 0..render_len {
+                let idx = start_idx + i;
+                let phase_i = if looping { i % one_len.max(1) } else { i };
+                let t = phase_i as f64 / sample_rate as f64;
+                let env = if looping {
+                    1.0
+                } else {
+                    1.0 - (phase_i as f32 / one_len.max(1) as f32)
+                };
+                let sample = (std::f64::consts::TAU * actual_freq * t).sin() as f32 * amp * env;
+                mix_l[idx] += sample * gl;
+                mix_r[idx] += sample * gr;
+            }
+        }
+    };
+
+    for ev in events.iter().filter(|e| !e.is_music) {
+        let Some(clip) = clip_map.get(ev.clip.as_str()) else {
+            continue;
+        };
+        let start_idx = ((ev.tick as f64 * fixed_dt as f64) * sample_rate as f64) as usize;
+        mix_one(
+            &mut mix_l,
+            &mut mix_r,
+            ev,
+            clip,
+            start_idx,
+            total_frames,
+            false,
+        );
+    }
+
+    let sim_end_frame =
+        ((sim_duration_secs * sample_rate as f64).ceil() as usize).min(total_frames);
+    for (i, ev) in music_events.iter().enumerate() {
+        if ev.clip.is_empty() {
+            continue;
+        }
+        let Some(clip) = clip_map.get(ev.clip.as_str()) else {
+            continue;
+        };
+        let start_idx = ((ev.tick as f64 * fixed_dt as f64) * sample_rate as f64) as usize;
+        let end_idx = music_events
+            .get(i + 1)
+            .map(|next| ((next.tick as f64 * fixed_dt as f64) * sample_rate as f64) as usize)
+            .unwrap_or(sim_end_frame);
+        mix_one(
+            &mut mix_l, &mut mix_r, ev, clip, start_idx, end_idx, ev.looping,
+        );
+    }
+
+    let mut interleaved = Vec::with_capacity(total_frames * 2);
+    for (l, r) in mix_l.into_iter().zip(mix_r) {
+        interleaved.push((l.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+        interleaved.push((r.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+    }
+    Ok(interleaved)
+}
+
 /// Write mono 16-bit PCM samples as a standard RIFF WAV file.
 pub fn write_wav_mono_i16(
     path: impl AsRef<Path>,
     sample_rate: u32,
+    samples: &[i16],
+) -> std::io::Result<()> {
+    write_wav_i16(path, sample_rate, 1, samples)
+}
+
+/// Write interleaved stereo 16-bit PCM samples (`[L0, R0, ...]`) as a standard RIFF WAV file.
+pub fn write_wav_stereo_i16(
+    path: impl AsRef<Path>,
+    sample_rate: u32,
+    samples: &[i16],
+) -> std::io::Result<()> {
+    write_wav_i16(path, sample_rate, 2, samples)
+}
+
+fn write_wav_i16(
+    path: impl AsRef<Path>,
+    sample_rate: u32,
+    channels: u16,
     samples: &[i16],
 ) -> std::io::Result<()> {
     if let Some(parent) = path.as_ref().parent()
@@ -272,6 +524,7 @@ pub fn write_wav_mono_i16(
     {
         std::fs::create_dir_all(parent)?;
     }
+    let block_align = channels * 2;
     let data_bytes = (samples.len() * 2) as u32;
     let mut f = std::fs::File::create(path)?;
     f.write_all(b"RIFF")?;
@@ -280,10 +533,10 @@ pub fn write_wav_mono_i16(
     f.write_all(b"fmt ")?;
     f.write_all(&16u32.to_le_bytes())?;
     f.write_all(&1u16.to_le_bytes())?; // PCM
-    f.write_all(&1u16.to_le_bytes())?; // mono
+    f.write_all(&channels.to_le_bytes())?;
     f.write_all(&sample_rate.to_le_bytes())?;
-    f.write_all(&(sample_rate * 2).to_le_bytes())?;
-    f.write_all(&2u16.to_le_bytes())?;
+    f.write_all(&(sample_rate * block_align as u32).to_le_bytes())?;
+    f.write_all(&block_align.to_le_bytes())?;
     f.write_all(&16u16.to_le_bytes())?;
     f.write_all(b"data")?;
     f.write_all(&data_bytes.to_le_bytes())?;
@@ -307,18 +560,8 @@ mod tests {
             gain: 0.5,
         }];
         let events = vec![
-            AudioEvent {
-                tick: 60,
-                clip: "long_bell".into(),
-                volume: 1.0,
-                pitch: 1.0,
-            },
-            AudioEvent {
-                tick: 60,
-                clip: "unknown_clip".into(),
-                volume: 1.0,
-                pitch: 1.0,
-            },
+            AudioEvent::one_shot(60, "long_bell".into(), 1.0, 1.0),
+            AudioEvent::one_shot(60, "unknown_clip".into(), 1.0, 1.0),
         ];
         let a = mix_events_pcm(22050, 1.0 / 60.0, 60, &clips, &events, None).unwrap();
         let b = mix_events_pcm(22050, 1.0 / 60.0, 60, &clips, &events, None).unwrap();
@@ -345,12 +588,7 @@ mod tests {
             duration_secs: 0.1,
             gain: 1.0,
         }];
-        let events = vec![AudioEvent {
-            tick: 0,
-            clip: "beep".into(),
-            volume: 1.0,
-            pitch: 1.0,
-        }];
+        let events = vec![AudioEvent::one_shot(0, "beep".into(), 1.0, 1.0)];
         let mixed = mix_events_pcm(22050, 1.0 / 60.0, 10, &clips, &events, Some(&dir)).unwrap();
         assert!(mixed.iter().any(|&s| s.abs() > 8000));
         let _ = std::fs::remove_dir_all(&dir);
@@ -375,5 +613,75 @@ mod tests {
         assert!(decode_wav_bytes(&odd, "misaligned").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spatial_pan_and_stereo_music_mix_deterministically() {
+        // Camera at (0,0,5) looking at (0,0,0) with up (0,1,0) -> right vector is +X.
+        let (pan_r, gain_r) = compute_spatial_pan_and_gain(
+            [4.0, 0.0, 5.0],
+            [0.0, 0.0, 5.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            20.0,
+        );
+        assert!(
+            (pan_r - 1.0).abs() < 1e-4,
+            "expected hard right pan, got {pan_r}"
+        );
+        assert!(gain_r > 0.5 && gain_r < 0.9);
+
+        let (pan_l, _) = compute_spatial_pan_and_gain(
+            [-4.0, 0.0, 5.0],
+            [0.0, 0.0, 5.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            20.0,
+        );
+        assert!(
+            (pan_l + 1.0).abs() < 1e-4,
+            "expected hard left pan, got {pan_l}"
+        );
+
+        let (_, gain_far) = compute_spatial_pan_and_gain(
+            [30.0, 0.0, 5.0],
+            [0.0, 0.0, 5.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            20.0,
+        );
+        assert_eq!(gain_far, 0.0);
+
+        let clips = vec![AudioClipDesc {
+            name: "tone".into(),
+            path: None,
+            frequency_hz: 440.0,
+            duration_secs: 0.2,
+            gain: 0.6,
+        }];
+        let mut right_ev = AudioEvent::one_shot(0, "tone".into(), 1.0, 1.0);
+        right_ev.pan = 1.0;
+        let pcm = mix_events_stereo_pcm(22_050, 1.0 / 60.0, 15, &clips, &[right_ev], None).unwrap();
+        let left_peak = pcm
+            .iter()
+            .step_by(2)
+            .map(|&s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        let right_peak = pcm
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|&s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            right_peak > 8000,
+            "right channel should carry signal, got {right_peak}"
+        );
+        assert!(
+            left_peak < 10,
+            "left channel should be silent on pan=1.0, got {left_peak}"
+        );
     }
 }

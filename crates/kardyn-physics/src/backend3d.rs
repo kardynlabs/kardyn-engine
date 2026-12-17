@@ -1,6 +1,6 @@
 //! Jolt Physics 5.7 backend (`oxijolt` with `cross-platform-deterministic`).
 
-use crate::{BodyState, PhysicsError};
+use crate::{BodyState, PhysicsError, SweepHit};
 use glam::{Mat4, Quat, Vec3};
 use kardyn_core::{
     BodyDesc, BodyType, ColliderDesc, ColliderShape, CollisionEvent, EntityId, JointDesc,
@@ -11,7 +11,7 @@ use oxijolt::{
     ContactListener, DistanceConstraintSettings, DistanceRange, EventSettings,
     FixedConstraintSettings, HingeConstraintSettings, MotorSettings, MotorState,
     PhysicsWorld as JoltWorld, Quat as JQuat, QueryFilter, RVec3 as JRVec3, RayCast, Shape,
-    ValidateResult, Vec3 as JVec3, WorldSettings,
+    ShapeCast, ValidateResult, Vec3 as JVec3, WorldSettings,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,8 @@ pub struct Physics3D {
     world: JoltWorld,
     entity_to_body: HashMap<EntityId, BodyId>,
     body_to_entity: HashMap<BodyId, (EntityId, String)>,
+    entity_shapes: HashMap<EntityId, Shape>,
+    sensor_bodies: HashSet<BodyId>,
     ignored_pairs: Arc<RwLock<HashSet<(u64, u64)>>>,
 }
 
@@ -78,6 +80,8 @@ impl Physics3D {
             world,
             entity_to_body: HashMap::new(),
             body_to_entity: HashMap::new(),
+            entity_shapes: HashMap::new(),
+            sensor_bodies: HashSet::new(),
             ignored_pairs,
         })
     }
@@ -172,6 +176,12 @@ impl Physics3D {
 
         self.entity_to_body.insert(id, jolt_body);
         self.body_to_entity.insert(jolt_body, (id, name));
+        if collider.is_sensor {
+            self.sensor_bodies.insert(jolt_body);
+        }
+        if !matches!(collider.shape, ColliderShape::Plane { .. }) {
+            self.entity_shapes.insert(id, shape);
+        }
         Ok(())
     }
 
@@ -337,6 +347,8 @@ impl Physics3D {
             return Err(PhysicsError::UnknownEntity(id));
         };
         self.body_to_entity.remove(&body_id);
+        self.entity_shapes.remove(&id);
+        self.sensor_bodies.remove(&body_id);
         let raw = id.to_u64();
         if let Ok(mut guard) = self.ignored_pairs.write() {
             guard.retain(|&(a, b)| a != raw && b != raw);
@@ -436,6 +448,57 @@ impl Physics3D {
             normal: [hit.normal.x, hit.normal.y, hit.normal.z],
             distance: hit.distance,
         }))
+    }
+
+    pub fn sweep_entity(
+        &self,
+        id: EntityId,
+        origin: Vec3,
+        delta: Vec3,
+    ) -> Result<Option<SweepHit>, PhysicsError> {
+        let body_id = *self
+            .entity_to_body
+            .get(&id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        let shape = self.entity_shapes.get(&id).ok_or_else(|| {
+            PhysicsError::UnsupportedCollider("entity shape cannot be swept as a character".into())
+        })?;
+        let rot = self
+            .world
+            .body(body_id)
+            .map(|b| b.rotation())
+            .unwrap_or(JQuat::IDENTITY);
+        let cast = ShapeCast::new(shape, to_jrvec3(origin), rot, to_jvec3(delta))
+            .return_deepest_point(true);
+        let filter = QueryFilter::new().exclude_body(body_id);
+        let hits = self
+            .world
+            .cast_shape_all(&cast, &filter)
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        let mut best: Option<SweepHit> = None;
+        for h in hits {
+            if h.body == body_id || self.sensor_bodies.contains(&h.body) {
+                continue;
+            }
+            let cand = SweepHit {
+                fraction: h.fraction.clamp(0.0, 1.0),
+                normal: Vec3::new(h.normal.x, h.normal.y, h.normal.z).normalize_or_zero(),
+                penetration_depth: h.penetration_depth.max(0.0),
+            };
+            let is_better = match best {
+                None => true,
+                Some(b) => {
+                    cand.fraction < b.fraction
+                        || (cand.fraction == 0.0
+                            && b.fraction == 0.0
+                            && cand.penetration_depth > b.penetration_depth)
+                }
+            };
+            if is_better {
+                best = Some(cand);
+            }
+        }
+        Ok(best)
     }
 }
 

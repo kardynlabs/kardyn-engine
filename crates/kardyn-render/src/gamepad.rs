@@ -1,0 +1,208 @@
+//! Zero-dependency non-blocking gamepad poller for interactive windows.
+//!
+//! On Linux, reads standard 8-byte joystick events from `/dev/input/js0..js3` using `O_NONBLOCK`.
+//! On non-Linux platforms or when no controller is attached, degrades cleanly to a no-op.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Live polled controller button and analog axis state.
+#[derive(Debug, Default)]
+pub struct GamepadPoller {
+    buttons_down: BTreeSet<String>,
+    axes: BTreeMap<String, f32>,
+    #[cfg(target_os = "linux")]
+    file: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    last_probe: Option<std::time::Instant>,
+}
+
+impl GamepadPoller {
+    pub fn new() -> Self {
+        let mut poller = Self::default();
+        poller.try_connect();
+        poller
+    }
+
+    pub fn buttons_down(&self) -> &BTreeSet<String> {
+        &self.buttons_down
+    }
+
+    pub fn axes(&self) -> &BTreeMap<String, f32> {
+        &self.axes
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_connect(&mut self) {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const O_NONBLOCK: i32 = 0o4000;
+        self.last_probe = Some(std::time::Instant::now());
+        for idx in 0..4 {
+            let path = format!("/dev/input/js{idx}");
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NONBLOCK)
+                .open(path)
+            {
+                self.file = Some(file);
+                return;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_connect(&mut self) {}
+
+    /// Drain pending non-blocking controller events and update button/axis state.
+    #[cfg(target_os = "linux")]
+    pub fn poll(&mut self) {
+        use std::io::{ErrorKind, Read};
+
+        if self.file.is_none() {
+            let should_retry = self
+                .last_probe
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
+            if should_retry {
+                self.try_connect();
+            }
+        }
+
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+
+        let mut buf = [0u8; 8];
+        let mut disconnected = false;
+        loop {
+            match file.read_exact(&mut buf) {
+                Ok(()) => {
+                    let value = i16::from_le_bytes([buf[4], buf[5]]);
+                    let ev_type = buf[6] & !0x80; // strip JS_EVENT_INIT
+                    let number = buf[7];
+                    match ev_type {
+                        1 => apply_button(&mut self.buttons_down, number, value != 0),
+                        2 => apply_axis(&mut self.buttons_down, &mut self.axes, number, value),
+                        _ => {}
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.file = None;
+            self.buttons_down.clear();
+            self.axes.clear();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn poll(&mut self) {}
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_button(buttons: &mut BTreeSet<String>, number: u8, pressed: bool) {
+    let name = match number {
+        0 => "GamepadSouth",
+        1 => "GamepadEast",
+        2 => "GamepadWest",
+        3 => "GamepadNorth",
+        4 => "GamepadLB",
+        5 => "GamepadRB",
+        6 => "GamepadBack",
+        7 => "GamepadStart",
+        8 => "GamepadHome",
+        9 => "GamepadL3",
+        10 => "GamepadR3",
+        _ => return,
+    };
+    if pressed {
+        buttons.insert(name.to_string());
+    } else {
+        buttons.remove(name);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_axis(
+    buttons: &mut BTreeSet<String>,
+    axes: &mut BTreeMap<String, f32>,
+    number: u8,
+    raw: i16,
+) {
+    let norm = (raw as f32 / i16::MAX as f32).clamp(-1.0, 1.0);
+    let deadzoned = if norm.abs() < 0.15 { 0.0 } else { norm };
+    match number {
+        0 => {
+            axes.insert("gamepad_lx".into(), deadzoned);
+        }
+        1 => {
+            axes.insert("gamepad_ly".into(), -deadzoned);
+        }
+        2 => {
+            axes.insert("gamepad_lt".into(), ((norm + 1.0) * 0.5).clamp(0.0, 1.0));
+        }
+        3 => {
+            axes.insert("gamepad_rx".into(), deadzoned);
+        }
+        4 => {
+            axes.insert("gamepad_ry".into(), -deadzoned);
+        }
+        5 => {
+            axes.insert("gamepad_rt".into(), ((norm + 1.0) * 0.5).clamp(0.0, 1.0));
+        }
+        6 => {
+            if norm < -0.5 {
+                buttons.insert("GamepadDPadLeft".into());
+                buttons.remove("GamepadDPadRight");
+            } else if norm > 0.5 {
+                buttons.insert("GamepadDPadRight".into());
+                buttons.remove("GamepadDPadLeft");
+            } else {
+                buttons.remove("GamepadDPadLeft");
+                buttons.remove("GamepadDPadRight");
+            }
+        }
+        7 => {
+            if norm < -0.5 {
+                buttons.insert("GamepadDPadUp".into());
+                buttons.remove("GamepadDPadDown");
+            } else if norm > 0.5 {
+                buttons.insert("GamepadDPadDown".into());
+                buttons.remove("GamepadDPadUp");
+            } else {
+                buttons.remove("GamepadDPadUp");
+                buttons.remove("GamepadDPadDown");
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gamepad_mapping_applies_deadzone_and_dpad_buttons() {
+        let mut buttons = BTreeSet::new();
+        let mut axes = BTreeMap::new();
+        apply_button(&mut buttons, 0, true);
+        assert!(buttons.contains("GamepadSouth"));
+        apply_button(&mut buttons, 0, false);
+        assert!(!buttons.contains("GamepadSouth"));
+
+        apply_axis(&mut buttons, &mut axes, 0, 1000);
+        assert_eq!(axes["gamepad_lx"], 0.0);
+        apply_axis(&mut buttons, &mut axes, 0, 20_000);
+        assert!(axes["gamepad_lx"] > 0.5);
+
+        apply_axis(&mut buttons, &mut axes, 6, -32_767);
+        assert!(buttons.contains("GamepadDPadLeft"));
+        apply_axis(&mut buttons, &mut axes, 6, 0);
+        assert!(!buttons.contains("GamepadDPadLeft"));
+    }
+}

@@ -7,7 +7,7 @@ mod video;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use kardyn_core::{InputLog, PhysicsMode, mix_events_pcm, write_wav_mono_i16};
+use kardyn_core::{InputLog, PhysicsMode, mix_events_stereo_pcm, write_wav_stereo_i16};
 use kardyn_render::{HeadlessRenderer, WindowConfig, run_windowed};
 use kardyn_runtime::{InteractiveHost, Simulation, SimulationConfig};
 use std::path::{Path, PathBuf};
@@ -250,18 +250,18 @@ fn main() -> Result<()> {
                 println!("  [script] {line}");
             }
             if let Some(wav_path) = audio_out {
-                let pcm = mix_events_pcm(
+                let pcm = mix_events_stereo_pcm(
                     22050,
                     sim.fixed_dt(),
                     snap.tick,
-                    &sim.audio_clips(),
+                    &sim.all_recorded_audio_clips(),
                     &full_audio,
                     Some(sim.base_dir()),
                 )?;
-                write_wav_mono_i16(&wav_path, 22050, &pcm)?;
+                write_wav_stereo_i16(&wav_path, 22050, &pcm)?;
                 println!(
-                    "Wrote mixed audio ({} samples) to {}",
-                    pcm.len(),
+                    "Wrote mixed stereo audio ({} frames) to {}",
+                    pcm.len() / 2,
                     wav_path.display()
                 );
             }

@@ -1,9 +1,10 @@
 //! Interactive `winit` + `wgpu` swapchain runtime loop with fixed-timestep stepping,
 //! focus-safe input buffering, timestep-synchronized hot reload, and fault isolation.
 
+use crate::gamepad::GamepadPoller;
 use crate::{RenderCore, RenderError, request_best_adapter};
 use kardyn_core::{SimClock, WorldSnapshot};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,6 +36,15 @@ pub trait WindowHost {
     ) -> anyhow::Result<()> {
         self.step_tick(keys_down)
     }
+    fn step_tick_with_input(
+        &mut self,
+        keys_down: &BTreeSet<String>,
+        _axes: &BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+    ) -> anyhow::Result<()> {
+        self.step_tick_with_mouse(keys_down, mouse_pos, scroll_delta)
+    }
     fn check_hot_reload(&mut self) -> anyhow::Result<bool>;
     fn snapshot(&self) -> WorldSnapshot;
     fn on_reset(&mut self) -> anyhow::Result<()>;
@@ -57,6 +67,7 @@ struct WindowRunner<H: WindowHost> {
     buffered_presses: BTreeSet<String>,
     mouse_pos: [f32; 2],
     scroll_accum: [f32; 2],
+    gamepad: GamepadPoller,
     paused_on_error: bool,
     last_frame: Instant,
     last_reload_poll: Instant,
@@ -155,25 +166,26 @@ impl<H: WindowHost> WindowRunner<H> {
         }
 
         if !self.paused_on_error {
+            self.gamepad.poll();
             let steps = self.clock.accumulate(frame_dt);
             for step_idx in 0..steps {
-                let effective_keys = if step_idx == 0 && !self.buffered_presses.is_empty() {
-                    let mut merged = self.keys_down.clone();
-                    merged.extend(self.buffered_presses.iter().cloned());
+                let mut effective_keys = self.keys_down.clone();
+                effective_keys.extend(self.gamepad.buttons_down().iter().cloned());
+                if step_idx == 0 && !self.buffered_presses.is_empty() {
+                    effective_keys.extend(self.buffered_presses.iter().cloned());
                     self.buffered_presses.clear();
-                    merged
-                } else {
-                    self.keys_down.clone()
-                };
+                }
                 let scroll = if step_idx == 0 {
                     std::mem::take(&mut self.scroll_accum)
                 } else {
                     [0.0, 0.0]
                 };
-                if let Err(err) =
-                    self.host
-                        .step_tick_with_mouse(&effective_keys, self.mouse_pos, scroll)
-                {
+                if let Err(err) = self.host.step_tick_with_input(
+                    &effective_keys,
+                    self.gamepad.axes(),
+                    self.mouse_pos,
+                    scroll,
+                ) {
                     eprintln!(
                         "[sim] paused on error (press R to reset or edit script to hot-reload): {err}"
                     );
@@ -368,6 +380,7 @@ pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), Ren
         buffered_presses: BTreeSet::new(),
         mouse_pos: [0.5, 0.5],
         scroll_accum: [0.0, 0.0],
+        gamepad: GamepadPoller::new(),
         paused_on_error: false,
         last_frame: Instant::now(),
         last_reload_poll: Instant::now(),

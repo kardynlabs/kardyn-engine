@@ -9,8 +9,9 @@ pub mod scene;
 pub mod snapshot;
 
 pub use audio::{
-    AudioClipDesc, AudioError, AudioEvent, DecodedAudio, decode_wav_bytes, decode_wav_file,
-    mix_events_pcm, write_wav_mono_i16,
+    AudioClipDesc, AudioError, AudioEvent, DecodedAudio, compute_spatial_pan_and_gain,
+    decode_wav_bytes, decode_wav_file, mix_events_pcm, mix_events_stereo_pcm, stereo_pan_gains,
+    write_wav_mono_i16, write_wav_stereo_i16,
 };
 pub use clock::SimClock;
 pub use entity::{EntityAllocator, EntityId};
@@ -19,9 +20,9 @@ pub use input::{InputError, InputFrame, InputLog, InputState, normalize_mouse_bu
 pub use rng::DeterministicRng;
 pub use scene::{
     AnimationDesc, BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape, EntityDesc,
-    JointDesc, JointKind, LightingDesc, PhysicsMode, PointLightDesc, PrefabFile, PrefabTemplate,
-    RenderDesc, RenderPrimitive, Scene, SceneError, SceneMeta, ScriptDesc, SpriteAtlasDesc,
-    TileColliderSpan, TileRenderCell, TilemapDesc, TransformDesc, ValidationIssue,
+    JointDesc, JointKind, LightingDesc, PhysicsMode, PointLightDesc, PostProcessDesc, PrefabFile,
+    PrefabTemplate, RenderDesc, RenderPrimitive, Scene, SceneError, SceneMeta, ScriptDesc,
+    SpriteAtlasDesc, TileColliderSpan, TileRenderCell, TilemapDesc, TransformDesc, ValidationIssue,
 };
 pub use snapshot::{
     AnimationState, CollisionEvent, EntitySnapshot, HudItem, ParticleSnapshot, RaycastHit,

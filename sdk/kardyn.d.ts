@@ -48,6 +48,29 @@ export interface RaycastHit {
   distance: number;
 }
 
+export interface CharacterMoveOptions {
+  maxSlopeDeg?: number;
+  stepHeight?: number;
+  skinWidth?: number;
+  maxSlides?: number;
+}
+
+export interface CharacterMoveResult {
+  position: Vec3;
+  grounded: boolean;
+  hitWall: boolean;
+  hitCeiling: boolean;
+  groundNormal: Vec3;
+}
+
+export interface StateApi {
+  get<T = unknown>(key: string): T | null;
+  set(key: string, value: unknown): void;
+  delete(key: string): boolean;
+  keys(): string[];
+  clear(): void;
+}
+
 export type MouseButton = "left" | "right" | "middle" | "MouseLeft" | "MouseRight" | "MouseMiddle";
 
 export interface InputApi {
@@ -136,6 +159,7 @@ export interface WorldApi {
   readonly isTest: boolean;
   readonly input: InputApi;
   readonly ui: HudApi;
+  readonly state: StateApi;
 
   getEntity(name: string): EntityState | null;
   listEntities(): EntityState[];
@@ -144,6 +168,13 @@ export interface WorldApi {
   setPosition(name: string, x: number, y: number, z?: number): boolean;
   setVelocity(name: string, x: number, y: number, z?: number): boolean;
   applyImpulse(name: string, x: number, y: number, z?: number): boolean;
+  moveCharacter(
+    name: string,
+    dx: number,
+    dy: number,
+    dz?: number,
+    options?: CharacterMoveOptions,
+  ): CharacterMoveResult | null;
 
   spawnEntity(spec: SpawnEntitySpec): boolean;
   despawnEntity(name: string): boolean;
@@ -156,6 +187,16 @@ export interface WorldApi {
   cameraRay(normX: number, normY: number, aspect?: number): Ray;
 
   playSound(clip: string, volume?: number, pitch?: number): void;
+  playSoundAt(
+    clip: string,
+    position: [number, number, number],
+    volume?: number,
+    pitch?: number,
+    maxDistance?: number,
+  ): void;
+  playMusic(clip: string, volume?: number, looping?: boolean, pitch?: number): void;
+  stopMusic(): void;
+  loadScene(relativePath: string): boolean;
   setAnimation(name: string, spec: AnimationControlSpec): boolean;
   setLight(name: string, spec: PointLightSpec): boolean;
   spawnParticles(spec: ParticleBurstSpec): boolean;

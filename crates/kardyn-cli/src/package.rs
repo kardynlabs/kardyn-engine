@@ -110,63 +110,82 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
         Ok(())
     };
 
-    // 1. Entry scene and prefabs.
-    add_under_root(&mut staged, &canonical_scene)?;
-    for prefab in scene.referenced_prefabs(&base_dir) {
-        add_under_root(&mut staged, &prefab)?;
-    }
-
-    // 2. Scripts and all transitive runtime imports.
-    for s in &scene.scripts {
-        add_under_root(&mut staged, &base_dir.join(&s.path))?;
-    }
-    for src_path in script_snap.sources.keys() {
-        add_under_root(&mut staged, src_path)?;
-    }
-
-    // 3. Entity render and convex-hull collider assets (meshes + glTF external dependencies, albedo, normal, MR maps).
-    for ent in &scene.entities {
-        if let Some(collider) = &ent.collider
-            && let ColliderShape::ConvexHull { mesh: mesh_rel } = &collider.shape
-        {
-            let mesh_path = base_dir.join(mesh_rel);
-            add_under_root(&mut staged, &mesh_path)?;
-            for dep in gltf_external_dependencies(&mesh_path)? {
-                add_under_root(&mut staged, &dep)?;
-            }
+    // 1..5. Recursively gather entry scene and any linked transition scenes declared in `scene.scenes`.
+    let mut pending_scenes = vec![canonical_scene.clone()];
+    let mut visited_scenes = std::collections::BTreeSet::new();
+    while let Some(cur_scene_path) = pending_scenes.pop() {
+        let canon_cur = std::fs::canonicalize(&cur_scene_path)
+            .with_context(|| format!("missing linked scene '{}'", cur_scene_path.display()))?;
+        if !visited_scenes.insert(canon_cur.clone()) {
+            continue;
         }
-        if let Some(render) = &ent.render {
-            if let Some(mesh_rel) = &render.mesh {
-                let mesh_path = base_dir.join(mesh_rel);
+        add_under_root(&mut staged, &canon_cur)?;
+        let cur_base = canon_cur
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| base_dir.clone());
+        let (cur_scene, cur_snap) = if canon_cur == canonical_scene {
+            (scene.clone(), script_snap.clone())
+        } else {
+            Simulation::inspect_scene_for_packaging(&canon_cur)?
+        };
+
+        for linked in &cur_scene.scene.scenes {
+            pending_scenes.push(cur_base.join(linked));
+        }
+
+        for prefab in cur_scene.referenced_prefabs(&cur_base) {
+            add_under_root(&mut staged, &prefab)?;
+        }
+
+        for s in &cur_scene.scripts {
+            add_under_root(&mut staged, &cur_base.join(&s.path))?;
+        }
+        for src_path in cur_snap.sources.keys() {
+            add_under_root(&mut staged, src_path)?;
+        }
+
+        for ent in &cur_scene.entities {
+            if let Some(collider) = &ent.collider
+                && let ColliderShape::ConvexHull { mesh: mesh_rel } = &collider.shape
+            {
+                let mesh_path = cur_base.join(mesh_rel);
                 add_under_root(&mut staged, &mesh_path)?;
                 for dep in gltf_external_dependencies(&mesh_path)? {
                     add_under_root(&mut staged, &dep)?;
                 }
             }
-            for tex_rel in [
-                &render.texture,
-                &render.normal_texture,
-                &render.metallic_roughness_texture,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                add_under_root(&mut staged, &base_dir.join(tex_rel))?;
+            if let Some(render) = &ent.render {
+                if let Some(mesh_rel) = &render.mesh {
+                    let mesh_path = cur_base.join(mesh_rel);
+                    add_under_root(&mut staged, &mesh_path)?;
+                    for dep in gltf_external_dependencies(&mesh_path)? {
+                        add_under_root(&mut staged, &dep)?;
+                    }
+                }
+                for tex_rel in [
+                    &render.texture,
+                    &render.normal_texture,
+                    &render.metallic_roughness_texture,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    add_under_root(&mut staged, &cur_base.join(tex_rel))?;
+                }
             }
         }
-    }
 
-    // 4. Tilemap textures.
-    for tm in &scene.tilemaps {
-        if let Some(tex_rel) = &tm.texture {
-            add_under_root(&mut staged, &base_dir.join(tex_rel))?;
+        for tm in &cur_scene.tilemaps {
+            if let Some(tex_rel) = &tm.texture {
+                add_under_root(&mut staged, &cur_base.join(tex_rel))?;
+            }
         }
-    }
 
-    // 5. Audio clip WAV files.
-    for clip in &scene.audio {
-        if let Some(audio_rel) = &clip.path {
-            add_under_root(&mut staged, &base_dir.join(audio_rel))?;
+        for clip in &cur_scene.audio {
+            if let Some(audio_rel) = &clip.path {
+                add_under_root(&mut staged, &cur_base.join(audio_rel))?;
+            }
         }
     }
 

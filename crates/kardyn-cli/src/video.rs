@@ -1,7 +1,7 @@
 //! Deterministic offline video and frame-sequence exporter for Kardyn scenes.
 
 use anyhow::{Context, Result, bail};
-use kardyn_core::{AudioEvent, InputLog, mix_events_pcm, write_wav_mono_i16};
+use kardyn_core::{AudioEvent, InputLog, mix_events_stereo_pcm, write_wav_stereo_i16};
 use kardyn_render::HeadlessRenderer;
 use kardyn_runtime::{Simulation, SimulationConfig};
 use std::io::Write;
@@ -155,7 +155,6 @@ pub fn export_video(opts: VideoExportOptions) -> Result<()> {
     }
 
     let mut renderer = HeadlessRenderer::new()?;
-    let asset_root = sim.base_dir().to_path_buf();
 
     if format == OutputFormat::PngSequence {
         let stem = opts
@@ -180,7 +179,7 @@ pub fn export_video(opts: VideoExportOptions) -> Result<()> {
                 &cam,
                 opts.width,
                 opts.height,
-                Some(&asset_root),
+                Some(sim.base_dir()),
                 &frame_path,
             )?;
         }
@@ -240,8 +239,13 @@ pub fn export_video(opts: VideoExportOptions) -> Result<()> {
             }
             let snap = sim.snapshot();
             let cam = sim.camera();
-            let rgba =
-                renderer.render_to_rgba(&snap, &cam, opts.width, opts.height, Some(&asset_root))?;
+            let rgba = renderer.render_to_rgba(
+                &snap,
+                &cam,
+                opts.width,
+                opts.height,
+                Some(sim.base_dir()),
+            )?;
             stdin
                 .write_all(&rgba)
                 .context("failed while piping RGBA frame to ffmpeg")?;
@@ -293,15 +297,15 @@ pub fn export_video(opts: VideoExportOptions) -> Result<()> {
                 .out
                 .with_file_name(format!(".kardyn_aud_{pid}_{seq}.wav"));
             let _wav_guard = TempFileGuard(wav_path.clone());
-            let pcm = mix_events_pcm(
+            let pcm = mix_events_stereo_pcm(
                 44100,
                 sim.fixed_dt(),
                 total_ticks,
-                &sim.audio_clips(),
+                &sim.all_recorded_audio_clips(),
                 &window_events,
-                Some(&asset_root),
+                Some(sim.base_dir()),
             )?;
-            write_wav_mono_i16(&wav_path, 44100, &pcm)?;
+            write_wav_stereo_i16(&wav_path, 44100, &pcm)?;
             mux_audio_track(format, &raw_video_target, &wav_path, &opts.out)?;
         }
     }

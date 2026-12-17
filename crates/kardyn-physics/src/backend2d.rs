@@ -1,10 +1,10 @@
 //! Box2D v3 physics backend (`boxdd`).
 
-use crate::{BodyState, PhysicsError};
+use crate::{BodyState, PhysicsError, SweepHit};
 use boxdd::{
     BodyDef, BodyId, BodyType as B2BodyType, Circle, ContactId, DistanceJointDef, Polygon,
-    QueryFilter, RevoluteJointDef, Rot, Segment, ShapeDef, ShapeId, SurfaceMaterial, WeldJointDef,
-    World, WorldDef,
+    Position as B2Position, QueryFilter, RevoluteJointDef, Rot, Segment, ShapeDef, ShapeId,
+    ShapeProxy, SurfaceMaterial, WeldJointDef, World, WorldDef,
 };
 use glam::{Quat, Vec3};
 use kardyn_core::{
@@ -20,6 +20,7 @@ pub struct Physics2D {
     world: World,
     entity_to_body: HashMap<EntityId, BodyId>,
     body_to_entity: HashMap<BodyId, (EntityId, String)>,
+    entity_proxies: HashMap<EntityId, ShapeProxy>,
     pre_solve_manifolds: Arc<Mutex<HashMap<(ShapeId, ShapeId), ManifoldSample>>>,
 }
 
@@ -47,6 +48,7 @@ impl Physics2D {
             world,
             entity_to_body: HashMap::new(),
             body_to_entity: HashMap::new(),
+            entity_proxies: HashMap::new(),
             pre_solve_manifolds,
         })
     }
@@ -118,11 +120,13 @@ impl Physics2D {
             .enable_hit_events(!collider.is_sensor)
             .enable_pre_solve_events(!collider.is_sensor);
 
-        match &collider.shape {
+        let sweep_proxy = match &collider.shape {
             ColliderShape::Circle { radius } => {
+                let c = Circle::unit(*radius);
                 self.world
-                    .create_circle_shape(b2_body, shape_def, Circle::unit(*radius))
+                    .create_circle_shape(b2_body, shape_def, c)
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
+                Some(ShapeProxy::from_circle(&c))
             }
             ColliderShape::Box { half_extents } => {
                 let poly = Polygon::try_box(half_extents[0], half_extents[1])
@@ -130,6 +134,7 @@ impl Physics2D {
                 self.world
                     .create_polygon_shape(b2_body, shape_def, poly)
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
+                Some(ShapeProxy::from_polygon(&poly))
             }
             ColliderShape::Plane {
                 normal,
@@ -141,12 +146,16 @@ impl Physics2D {
                 self.world
                     .create_segment_shape(b2_body, shape_def, seg)
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
+                None
             }
             ColliderShape::Sphere { .. } | ColliderShape::ConvexHull { .. } => unreachable!(),
-        }
+        };
 
         self.entity_to_body.insert(id, b2_body);
         self.body_to_entity.insert(b2_body, (id, name));
+        if let Some(proxy) = sweep_proxy {
+            self.entity_proxies.insert(id, proxy);
+        }
         Ok(())
     }
 
@@ -391,6 +400,7 @@ impl Physics2D {
             return Err(PhysicsError::UnknownEntity(id));
         };
         self.body_to_entity.remove(&body_id);
+        self.entity_proxies.remove(&id);
         self.world.destroy_body(body_id);
         Ok(())
     }
@@ -482,5 +492,44 @@ impl Physics2D {
             normal: [hit.normal.x, hit.normal.y, 0.0],
             distance: hit.fraction * max_distance,
         })
+    }
+
+    pub fn sweep_entity(
+        &self,
+        id: EntityId,
+        origin: Vec3,
+        delta: Vec3,
+    ) -> Result<Option<SweepHit>, PhysicsError> {
+        let body_id = *self
+            .entity_to_body
+            .get(&id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        let proxy = self.entity_proxies.get(&id).ok_or_else(|| {
+            PhysicsError::UnsupportedCollider("entity shape cannot be swept as a character".into())
+        })?;
+        let hits = self.world.cast_shape_all(
+            B2Position::new(origin.x, origin.y),
+            proxy,
+            [delta.x, delta.y],
+            QueryFilter::all(),
+        );
+        let mut best: Option<SweepHit> = None;
+        for h in hits {
+            let Some(shape_ref) = self.world.shape(h.shape_id) else {
+                continue;
+            };
+            if shape_ref.body_id() == body_id || shape_ref.is_sensor() {
+                continue;
+            }
+            let cand = SweepHit {
+                fraction: h.fraction.clamp(0.0, 1.0),
+                normal: Vec3::new(h.normal.x, h.normal.y, 0.0).normalize_or_zero(),
+                penetration_depth: 0.0,
+            };
+            if best.is_none_or(|b| cand.fraction < b.fraction) {
+                best = Some(cand);
+            }
+        }
+        Ok(best)
     }
 }
