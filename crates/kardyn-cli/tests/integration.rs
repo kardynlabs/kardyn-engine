@@ -699,3 +699,121 @@ export function onFixedUpdate(world: any): void {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_mcp_rollback_uses_snapshotted_scripts_after_reload_and_broken_disk_edit() {
+    use std::io::BufRead;
+
+    let dir = std::env::temp_dir().join("kardyn_it_mcp_rollback_reload");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let scene_path = dir.join("scene.toml");
+    let script_path = dir.join("script.ts");
+    std::fs::write(
+        &scene_path,
+        r#"
+[scene]
+name = "rollback-reload"
+mode = "2d"
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "mover"
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+"#,
+    )
+    .unwrap();
+    // Version 1: moves +1 per tick.
+    std::fs::write(
+        &script_path,
+        r#"
+export function onFixedUpdate(world: any): void {
+  const m = world.getEntity("mover");
+  if (m !== null) world.setPosition("mover", m.position.x + 1.0, 0, 0);
+}
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(kardyn_bin())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn kardyn mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let sp = scene_path.to_str().unwrap();
+
+    let mut rpc = |req: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // 1. Step 2 ticks under v1 -> mover at x = 2.0, tick = 2.
+    let r1 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"step","arguments":{"scene":sp,"ticks":2}}}),
+    );
+    assert!(r1["result"].get("isError").is_none());
+
+    // 2. Edit script to v2 (+10 per tick, fails at tick 4) and reload.
+    std::fs::write(
+        &script_path,
+        r#"
+export function onFixedUpdate(world: any): void {
+  const m = world.getEntity("mover");
+  if (m !== null) world.setPosition("mover", m.position.x + 10.0, 0, 0);
+  world.assert(world.tick < 4, "fail at tick 4");
+}
+"#,
+    )
+    .unwrap();
+    let r2 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mutate","arguments":{"scene":sp,"op":"reload_scripts"}}}),
+    );
+    assert!(r2["result"].get("isError").is_none());
+
+    // 3. Failed despawn must NOT disturb mover x = 2.0.
+    let r3 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mutate","arguments":{"scene":sp,"op":"despawn_entity","entity":"missing"}}}),
+    );
+    assert_eq!(r3["result"]["isError"], true);
+    let r4 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inspect","arguments":{"scene":sp}}}),
+    );
+    let snap4: serde_json::Value =
+        serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!((snap4["entities"][0]["position"][0].as_f64().unwrap() - 2.0).abs() < 1e-4);
+
+    // 4. Corrupt script.ts on disk with broken syntax, then trigger mid-batch step failure at tick 4.
+    std::fs::write(&script_path, "export const BROKEN = @@@;\n").unwrap();
+    let r5 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"step","arguments":{"scene":sp,"ticks":4}}}),
+    );
+    assert_eq!(r5["result"]["isError"], true);
+
+    // 5. Inspect must STILL show tick = 2 and mover x = 2.0 (NOT 20.0, NOT tick 4).
+    let r6 = rpc(
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inspect","arguments":{"scene":sp}}}),
+    );
+    let snap6: serde_json::Value =
+        serde_json::from_str(r6["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap6["tick"], 2);
+    let final_x = snap6["entities"][0]["position"][0].as_f64().unwrap();
+    assert!(
+        (final_x - 2.0).abs() < 1e-4,
+        "rollback after reload + broken disk script must preserve x=2.0, got {final_x}"
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

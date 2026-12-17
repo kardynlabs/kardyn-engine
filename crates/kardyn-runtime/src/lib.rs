@@ -599,6 +599,17 @@ struct ProfileAccum {
     physics_ns: u128,
 }
 
+/// Configuration options for constructing a [`Simulation`].
+#[derive(Debug, Default, Clone)]
+pub struct SimulationConfig {
+    pub is_test: bool,
+    pub replay: Option<InputLog>,
+    /// Record the complete unbounded audio event stream starting before `onInit`.
+    pub record_full_audio: bool,
+    /// Optional in-memory script/module sources used instead of reading script files from disk.
+    pub script_sources: Option<BTreeMap<PathBuf, String>>,
+}
+
 /// Complete deterministic simulation session with replay validation, recording, and hot reload.
 pub struct Simulation {
     scene_path: Option<PathBuf>,
@@ -614,13 +625,28 @@ pub struct Simulation {
 
 impl Simulation {
     pub fn from_scene_file(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_scene_file_with_options(path, false, None)
+        Self::from_scene_file_with_config(path, SimulationConfig::default())
     }
 
     pub fn from_scene_file_with_options(
         path: impl AsRef<Path>,
         is_test: bool,
         replay: Option<InputLog>,
+    ) -> Result<Self> {
+        Self::from_scene_file_with_config(
+            path,
+            SimulationConfig {
+                is_test,
+                replay,
+                record_full_audio: false,
+                script_sources: None,
+            },
+        )
+    }
+
+    pub fn from_scene_file_with_config(
+        path: impl AsRef<Path>,
+        config: SimulationConfig,
     ) -> Result<Self> {
         let path = path.as_ref();
         let scene = Scene::from_file(path)
@@ -629,14 +655,14 @@ impl Simulation {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let mut sim = Self::from_scene_with_options(scene, &base_dir, is_test, replay)?;
+        let mut sim = Self::from_scene_with_config(scene, &base_dir, config)?;
         sim.scene_path = Some(path.to_path_buf());
         sim.refresh_watched_mtimes();
         Ok(sim)
     }
 
     pub fn from_scene(scene: Scene, base_dir: &Path) -> Result<Self> {
-        Self::from_scene_with_options(scene, base_dir, false, None)
+        Self::from_scene_with_config(scene, base_dir, SimulationConfig::default())
     }
 
     pub fn from_scene_with_options(
@@ -645,6 +671,29 @@ impl Simulation {
         is_test: bool,
         replay: Option<InputLog>,
     ) -> Result<Self> {
+        Self::from_scene_with_config(
+            scene,
+            base_dir,
+            SimulationConfig {
+                is_test,
+                replay,
+                record_full_audio: false,
+                script_sources: None,
+            },
+        )
+    }
+
+    pub fn from_scene_with_config(
+        scene: Scene,
+        base_dir: &Path,
+        config: SimulationConfig,
+    ) -> Result<Self> {
+        let SimulationConfig {
+            is_test,
+            replay,
+            record_full_audio,
+            script_sources,
+        } = config;
         if let Some(log) = &replay {
             validate_replay_metadata(&scene, log)?;
         }
@@ -767,7 +816,7 @@ impl Simulation {
             last_collisions: Vec::new(),
             total_collisions: 0,
             audio_events: Vec::new(),
-            record_full_audio: false,
+            record_full_audio,
             recorded_audio_events: Vec::new(),
             logs: Vec::new(),
             assertion_failure: None,
@@ -775,10 +824,16 @@ impl Simulation {
         core.borrow_mut().update_camera_follow();
 
         let mut scripts = ScriptRuntime::new(core.clone())?;
-        for sp in &script_paths {
-            scripts
-                .load_file(sp)
-                .with_context(|| format!("failed to load script {}", sp.display()))?;
+        if let Some(sources) = script_sources {
+            if !script_paths.is_empty() {
+                scripts.load_virtual_files(&script_paths, sources)?;
+            }
+        } else {
+            for sp in &script_paths {
+                scripts
+                    .load_file(sp)
+                    .with_context(|| format!("failed to load script {}", sp.display()))?;
+            }
         }
         scripts.call_init()?;
 
@@ -867,6 +922,25 @@ impl Simulation {
 
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
+    }
+
+    /// Clone the resolved [`Scene`] definition used to build this simulation.
+    pub fn scene_clone(&self) -> Scene {
+        self.core.borrow().scene.clone()
+    }
+
+    /// Return the exact in-memory script/import sources loaded in the active script generation.
+    pub fn loaded_script_sources(&self) -> BTreeMap<PathBuf, String> {
+        self.scripts.loaded_sources()
+    }
+
+    /// Reload scripts strictly from an in-memory source snapshot without touching disk.
+    pub fn reload_script_sources(&mut self, sources: BTreeMap<PathBuf, String>) -> Result<()> {
+        if !self.script_paths.is_empty() {
+            self.scripts
+                .load_virtual_files(&self.script_paths, sources)?;
+        }
+        Ok(())
     }
 
     pub fn fixed_dt(&self) -> f32 {
@@ -1630,27 +1704,36 @@ duration_secs = 0.02
         std::fs::write(
             &script_path,
             r#"
-export function onFixedUpdate(world: any): void {
-  for (let i = 0; i < 42; i++) {
+export function onInit(world: any): void {
+  for (let i = 0; i < 4200; i++) {
     world.playSound("ping", 0.5, 1.0);
   }
+}
+export function onFixedUpdate(world: any): void {
+  world.playSound("ping", 0.5, 1.0);
 }
 "#,
         )
         .unwrap();
 
-        let mut sim = Simulation::from_scene_file(&scene_path).unwrap();
-        sim.enable_audio_recording();
-        sim.step_ticks(100).unwrap();
+        let mut sim = Simulation::from_scene_file_with_config(
+            &scene_path,
+            SimulationConfig {
+                record_full_audio: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        sim.step_ticks(10).unwrap();
 
         // Snapshot audio history stays capped at MAX_AUDIO_EVENT_HISTORY (4096),
-        // while full offline recording preserves all 4,200 events starting from tick 1.
+        // while full offline recording preserves all 4,200 onInit events + 10 tick events.
         let snap = sim.snapshot();
         assert_eq!(snap.audio_events.len(), MAX_AUDIO_EVENT_HISTORY);
         let full = sim.recorded_audio_events();
-        assert_eq!(full.len(), 4200);
-        assert_eq!(full.first().unwrap().tick, 1);
-        assert_eq!(full.last().unwrap().tick, 100);
+        assert_eq!(full.len(), 4210);
+        assert_eq!(full.first().unwrap().tick, 0);
+        assert_eq!(full.last().unwrap().tick, 10);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

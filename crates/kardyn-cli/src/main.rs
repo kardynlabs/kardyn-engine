@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use kardyn_core::{InputLog, PhysicsMode, mix_events_pcm, write_wav_mono_i16};
 use kardyn_render::{HeadlessRenderer, WindowConfig, run_windowed};
-use kardyn_runtime::{InteractiveHost, Simulation};
+use kardyn_runtime::{InteractiveHost, Simulation, SimulationConfig};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -166,10 +166,15 @@ fn main() -> Result<()> {
                 bail!("--record requires --window");
             }
             let replay_log = load_replay(replay.as_ref())?;
-            let mut sim = load_sim(&scene, false, replay_log)?;
-            if audio_out.is_some() {
-                sim.enable_audio_recording();
-            }
+            let mut sim = Simulation::from_scene_file_with_config(
+                &scene,
+                SimulationConfig {
+                    is_test: false,
+                    replay: replay_log,
+                    record_full_audio: audio_out.is_some(),
+                    script_sources: None,
+                },
+            )?;
             let n = ticks.unwrap_or_else(|| sim.default_ticks());
             sim.step_ticks(n)?;
             let snap = sim.snapshot();

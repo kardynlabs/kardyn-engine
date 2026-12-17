@@ -10,7 +10,7 @@ use rquickjs::module::Declared;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Runtime, Value};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -149,7 +149,9 @@ pub trait ScriptHost {
     fn take_assertion_failure(&mut self) -> Option<String>;
 }
 
-struct TsResolver;
+struct TsResolver {
+    virtual_sources: Option<Arc<BTreeMap<PathBuf, String>>>,
+}
 
 impl Resolver for TsResolver {
     fn resolve<'js>(
@@ -162,9 +164,9 @@ impl Resolver for TsResolver {
         let base_dir = Path::new(base).parent().unwrap_or_else(|| Path::new("."));
 
         let candidate_base = if name.starts_with('.') {
-            base_dir.join(name)
+            normalize_lexical_path(&base_dir.join(name))
         } else if Path::new(name).is_absolute() {
-            PathBuf::from(name)
+            normalize_lexical_path(Path::new(name))
         } else {
             return Err(rquickjs::Error::new_resolving_message(
                 base,
@@ -172,6 +174,17 @@ impl Resolver for TsResolver {
                 "only relative or absolute file imports are supported",
             ));
         };
+
+        if let Some(vs) = &self.virtual_sources {
+            let resolved = resolve_virtual_ts_or_js_path(&candidate_base, vs).ok_or_else(|| {
+                rquickjs::Error::new_resolving_message(
+                    base,
+                    name,
+                    format!("virtual module not found at {}", candidate_base.display()),
+                )
+            })?;
+            return Ok(resolved.display().to_string());
+        }
 
         let resolved = resolve_ts_or_js_path(&candidate_base).ok_or_else(|| {
             rquickjs::Error::new_resolving_message(
@@ -188,6 +201,8 @@ impl Resolver for TsResolver {
 
 struct TsLoader {
     tracked_deps: Arc<Mutex<BTreeSet<PathBuf>>>,
+    loaded_sources: Arc<Mutex<BTreeMap<PathBuf, String>>>,
+    virtual_sources: Option<Arc<BTreeMap<PathBuf, String>>>,
 }
 
 impl Loader for TsLoader {
@@ -198,21 +213,67 @@ impl Loader for TsLoader {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
         let path = PathBuf::from(name);
-        let src = std::fs::read_to_string(&path).map_err(|e| {
-            rquickjs::Error::new_loading_message(name, format!("failed to read module: {e}"))
-        })?;
+        let src = if let Some(vs) = &self.virtual_sources {
+            vs.get(&path).cloned().ok_or_else(|| {
+                rquickjs::Error::new_loading_message(name, "virtual module source missing")
+            })?
+        } else {
+            std::fs::read_to_string(&path).map_err(|e| {
+                rquickjs::Error::new_loading_message(name, format!("failed to read module: {e}"))
+            })?
+        };
         let js_source = if name.ends_with(".js") || name.ends_with(".mjs") {
-            src
+            src.clone()
         } else {
             transpile_typescript(name, &src).map_err(|e| {
                 rquickjs::Error::new_loading_message(name, format!("transpile error: {e}"))
             })?
         };
         if let Ok(mut deps) = self.tracked_deps.lock() {
-            deps.insert(path);
+            deps.insert(path.clone());
+        }
+        if let Ok(mut srcs) = self.loaded_sources.lock() {
+            srcs.insert(path, src);
         }
         Module::declare(ctx.clone(), name, js_source)
     }
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_virtual_ts_or_js_path(
+    base: &Path,
+    sources: &BTreeMap<PathBuf, String>,
+) -> Option<PathBuf> {
+    if sources.contains_key(base) {
+        return Some(base.to_path_buf());
+    }
+    for ext in ["ts", "js", "mjs"] {
+        let with_ext = base.with_extension(ext);
+        if sources.contains_key(&with_ext) {
+            return Some(with_ext);
+        }
+    }
+    for idx in ["index.ts", "index.js", "index.mjs"] {
+        let p = base.join(idx);
+        if sources.contains_key(&p) {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn resolve_ts_or_js_path(base: &Path) -> Option<PathBuf> {
@@ -396,29 +457,49 @@ struct JsVm {
     context: Context,
     host_proxy: Rc<RefCell<SwitchableHost>>,
     tracked_deps: Arc<Mutex<BTreeSet<PathBuf>>>,
+    loaded_sources: Arc<Mutex<BTreeMap<PathBuf, String>>>,
     epoch: Instant,
     deadline_ms: Arc<AtomicU64>,
 }
 
 impl JsVm {
-    fn new(host: Rc<RefCell<dyn ScriptHost>>) -> Result<Self, ScriptError> {
-        Self::build(Rc::new(RefCell::new(SwitchableHost::attached(host))))
+    fn new(
+        host: Rc<RefCell<dyn ScriptHost>>,
+        virtual_sources: Option<Arc<BTreeMap<PathBuf, String>>>,
+    ) -> Result<Self, ScriptError> {
+        Self::build(
+            Rc::new(RefCell::new(SwitchableHost::attached(host))),
+            virtual_sources,
+        )
     }
 
-    fn new_detached() -> Result<Self, ScriptError> {
-        Self::build(Rc::new(RefCell::new(SwitchableHost::detached())))
+    fn new_detached(
+        virtual_sources: Option<Arc<BTreeMap<PathBuf, String>>>,
+    ) -> Result<Self, ScriptError> {
+        Self::build(
+            Rc::new(RefCell::new(SwitchableHost::detached())),
+            virtual_sources,
+        )
     }
 
-    fn build(host_proxy: Rc<RefCell<SwitchableHost>>) -> Result<Self, ScriptError> {
+    fn build(
+        host_proxy: Rc<RefCell<SwitchableHost>>,
+        virtual_sources: Option<Arc<BTreeMap<PathBuf, String>>>,
+    ) -> Result<Self, ScriptError> {
         let runtime = Runtime::new().map_err(|e| ScriptError::Runtime(e.to_string()))?;
         runtime.set_memory_limit(DEFAULT_MEMORY_LIMIT_BYTES);
         runtime.set_max_stack_size(DEFAULT_STACK_LIMIT_BYTES);
 
         let tracked_deps = Arc::new(Mutex::new(BTreeSet::new()));
+        let loaded_sources = Arc::new(Mutex::new(BTreeMap::new()));
         runtime.set_loader(
-            TsResolver,
+            TsResolver {
+                virtual_sources: virtual_sources.clone(),
+            },
             TsLoader {
                 tracked_deps: tracked_deps.clone(),
+                loaded_sources: loaded_sources.clone(),
+                virtual_sources,
             },
         );
 
@@ -443,6 +524,7 @@ impl JsVm {
             context,
             host_proxy,
             tracked_deps,
+            loaded_sources,
             epoch,
             deadline_ms,
         })
@@ -491,7 +573,7 @@ pub struct ScriptRuntime {
 
 impl ScriptRuntime {
     pub fn new(host: Rc<RefCell<dyn ScriptHost>>) -> Result<Self, ScriptError> {
-        let vm = JsVm::new(host.clone())?;
+        let vm = JsVm::new(host.clone(), None)?;
         Ok(Self {
             vm,
             host,
@@ -512,6 +594,15 @@ impl ScriptRuntime {
             .unwrap_or_default()
     }
 
+    /// Return the exact in-memory source map for every script and relative import loaded in the active generation.
+    pub fn loaded_sources(&self) -> BTreeMap<PathBuf, String> {
+        self.vm
+            .loaded_sources
+            .lock()
+            .map(|map| map.clone())
+            .unwrap_or_default()
+    }
+
     /// Load a TypeScript or JavaScript file from disk and append its hooks to the current generation.
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<(), ScriptError> {
         let path = path.as_ref();
@@ -523,8 +614,56 @@ impl ScriptRuntime {
         let name = canonical.display().to_string();
         self.load_source(&name, &src)?;
         if let Ok(mut deps) = self.vm.tracked_deps.lock() {
-            deps.insert(canonical);
+            deps.insert(canonical.clone());
         }
+        if let Ok(mut srcs) = self.vm.loaded_sources.lock() {
+            srcs.insert(canonical, src);
+        }
+        Ok(())
+    }
+
+    /// Load entry scripts and their imports strictly from an in-memory source map (without reading disk).
+    pub fn load_virtual_files(
+        &mut self,
+        entry_paths: &[PathBuf],
+        sources: BTreeMap<PathBuf, String>,
+    ) -> Result<(), ScriptError> {
+        let vs = Arc::new(sources);
+        let candidate = JsVm::new_detached(Some(vs.clone()))?;
+        for path in entry_paths {
+            let key = normalize_lexical_path(path);
+            let resolved_key = if vs.contains_key(&key) {
+                key
+            } else {
+                let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                if vs.contains_key(&canon) {
+                    canon
+                } else {
+                    path.clone()
+                }
+            };
+            let src = vs.get(&resolved_key).ok_or_else(|| {
+                ScriptError::Runtime(format!(
+                    "missing virtual script source for {}",
+                    resolved_key.display()
+                ))
+            })?;
+            let fname = resolved_key.display().to_string();
+            let js_source = if fname.ends_with(".js") || fname.ends_with(".mjs") {
+                src.clone()
+            } else {
+                transpile_typescript(&fname, src)?
+            };
+            candidate.append_module(&fname, &js_source, self.hook_timeout_ms)?;
+            if let Ok(mut deps) = candidate.tracked_deps.lock() {
+                deps.insert(resolved_key.clone());
+            }
+            if let Ok(mut srcs) = candidate.loaded_sources.lock() {
+                srcs.insert(resolved_key, src.clone());
+            }
+        }
+        candidate.attach_live_host(self.host.clone());
+        self.vm = candidate;
         Ok(())
     }
 
@@ -547,7 +686,7 @@ impl ScriptRuntime {
         } else {
             transpile_typescript(filename, source)?
         };
-        let candidate = JsVm::new_detached()?;
+        let candidate = JsVm::new_detached(None)?;
         candidate.append_module(filename, &js_source, self.hook_timeout_ms)?;
         candidate.attach_live_host(self.host.clone());
         self.vm = candidate;
@@ -568,18 +707,21 @@ impl ScriptRuntime {
             })?;
             let fname = canonical.display().to_string();
             let js_source = if fname.ends_with(".js") || fname.ends_with(".mjs") {
-                src
+                src.clone()
             } else {
                 transpile_typescript(&fname, &src)?
             };
-            prepared.push((canonical, fname, js_source));
+            prepared.push((canonical, fname, src, js_source));
         }
 
-        let candidate = JsVm::new_detached()?;
-        for (canonical, fname, js_source) in prepared {
+        let candidate = JsVm::new_detached(None)?;
+        for (canonical, fname, raw_src, js_source) in prepared {
             candidate.append_module(&fname, &js_source, self.hook_timeout_ms)?;
             if let Ok(mut deps) = candidate.tracked_deps.lock() {
-                deps.insert(canonical);
+                deps.insert(canonical.clone());
+            }
+            if let Ok(mut srcs) = candidate.loaded_sources.lock() {
+                srcs.insert(canonical, raw_src);
             }
         }
         candidate.attach_live_host(self.host.clone());

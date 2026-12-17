@@ -1,14 +1,15 @@
 //! Stdio JSON-RPC 2.0 MCP server exposing inspect, step, capture, mutate, raycast, profile, and determinism_diff.
 
 use anyhow::Result;
-use kardyn_core::InputLog;
+use kardyn_core::{InputLog, Scene};
 use kardyn_render::HeadlessRenderer;
-use kardyn_runtime::Simulation;
+use kardyn_runtime::{Simulation, SimulationConfig};
 use kardyn_script::SpawnEntitySpec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -319,12 +320,14 @@ enum SessionOp {
     },
     SpawnEntity(SpawnEntitySpec),
     DespawnEntity(String),
-    ReloadScripts,
+    ReloadScripts(BTreeMap<PathBuf, String>),
 }
 
 struct McpSession {
-    scene_path: String,
+    initial_scene: Scene,
+    base_dir: PathBuf,
     replay: Option<InputLog>,
+    initial_sources: BTreeMap<PathBuf, String>,
     sim: Simulation,
     ops: Vec<SessionOp>,
 }
@@ -332,9 +335,14 @@ struct McpSession {
 impl McpSession {
     fn new(scene_path: &str, replay: Option<InputLog>) -> Result<Self> {
         let sim = Simulation::from_scene_file_with_options(scene_path, false, replay.clone())?;
+        let initial_scene = sim.scene_clone();
+        let base_dir = sim.base_dir().to_path_buf();
+        let initial_sources = sim.loaded_script_sources();
         Ok(Self {
-            scene_path: scene_path.to_string(),
+            initial_scene,
+            base_dir,
             replay,
+            initial_sources,
             sim,
             ops: Vec::new(),
         })
@@ -371,17 +379,24 @@ impl McpSession {
                     anyhow::bail!("unknown entity '{entity}'");
                 }
             }
-            SessionOp::ReloadScripts => {
-                sim.reload_scripts()?;
+            SessionOp::ReloadScripts(sources) => {
+                sim.reload_script_sources(sources.clone())?;
             }
         }
         Ok(())
     }
 
     fn rollback(&mut self) {
-        let Ok(mut fresh) =
-            Simulation::from_scene_file_with_options(&self.scene_path, false, self.replay.clone())
-        else {
+        let Ok(mut fresh) = Simulation::from_scene_with_config(
+            self.initial_scene.clone(),
+            &self.base_dir,
+            SimulationConfig {
+                is_test: false,
+                replay: self.replay.clone(),
+                record_full_audio: false,
+                script_sources: Some(self.initial_sources.clone()),
+            },
+        ) else {
             return;
         };
         for op in &self.ops {
@@ -392,12 +407,29 @@ impl McpSession {
         self.sim = fresh;
     }
 
-    fn execute_atomic(&mut self, op: SessionOp) -> Result<()> {
+    /// Execute a multi-tick step atomically: on mid-batch failure, reconstruct the exact
+    /// pre-call state from in-memory scene and script source snapshots without touching disk.
+    fn execute_step_atomic(&mut self, op: SessionOp) -> Result<()> {
         if let Err(err) = Self::apply_op(&mut self.sim, &op) {
             self.rollback();
             return Err(err);
         }
         self.ops.push(op);
+        Ok(())
+    }
+
+    /// Execute a single-shot mutation op (already atomic on Simulation; never invokes rollback on Err).
+    fn execute_mutate(&mut self, op: SessionOp) -> Result<()> {
+        Self::apply_op(&mut self.sim, &op)?;
+        self.ops.push(op);
+        Ok(())
+    }
+
+    /// Transactionally reload scripts from disk, capturing their exact source snapshot on commit.
+    fn reload_scripts_from_disk(&mut self) -> Result<()> {
+        self.sim.reload_scripts()?;
+        let snapshot_sources = self.sim.loaded_script_sources();
+        self.ops.push(SessionOp::ReloadScripts(snapshot_sources));
         Ok(())
     }
 }
@@ -434,7 +466,7 @@ fn handle_tool_call(
                 if let Some(t) = ticks
                     && t > 0
                 {
-                    session.execute_atomic(SessionOp::StepTicks(t))?;
+                    session.execute_step_atomic(SessionOp::StepTicks(t))?;
                 }
                 let snap = session.sim.snapshot();
                 sessions.insert(scene_path.to_string(), session);
@@ -515,7 +547,7 @@ fn handle_tool_call(
             if reset || replay.is_some() || !sessions.contains_key(scene_path) {
                 let mut candidate = McpSession::new(scene_path, replay)?;
                 if ticks > 0 {
-                    candidate.execute_atomic(step_op)?;
+                    candidate.execute_step_atomic(step_op)?;
                 }
                 let snap = candidate.sim.snapshot();
                 sessions.insert(scene_path.to_string(), candidate);
@@ -524,7 +556,7 @@ fn handle_tool_call(
 
             let session = sessions.get_mut(scene_path).unwrap();
             if ticks > 0 {
-                session.execute_atomic(step_op)?;
+                session.execute_step_atomic(step_op)?;
             }
             Ok(serde_json::to_value(session.sim.snapshot())?)
         }
@@ -543,7 +575,7 @@ fn handle_tool_call(
                 if let Some(t) = ticks
                     && t > 0
                 {
-                    session.execute_atomic(SessionOp::StepTicks(t))?;
+                    session.execute_step_atomic(SessionOp::StepTicks(t))?;
                 }
                 let res = (
                     session.sim.snapshot(),
@@ -594,6 +626,17 @@ fn handle_tool_call(
                 .get("op")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing required string argument 'op'"))?;
+            if op == "reload_scripts" {
+                let session = ensure_session(sessions, scene_path)?;
+                session.reload_scripts_from_disk()?;
+                let snap = session.sim.snapshot();
+                return Ok(json!({
+                    "ok": true,
+                    "op": op,
+                    "tick": snap.tick,
+                    "entities": snap.entities.len()
+                }));
+            }
             let session_op = match op {
                 "set_position" => {
                     let ent = args
@@ -642,11 +685,10 @@ fn handle_tool_call(
                         .ok_or_else(|| anyhow::anyhow!("missing 'entity'"))?;
                     SessionOp::DespawnEntity(ent.to_string())
                 }
-                "reload_scripts" => SessionOp::ReloadScripts,
                 other => anyhow::bail!("unknown mutate op: {other}"),
             };
             let session = ensure_session(sessions, scene_path)?;
-            session.execute_atomic(session_op)?;
+            session.execute_mutate(session_op)?;
             let snap = session.sim.snapshot();
             Ok(json!({
                 "ok": true,

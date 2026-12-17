@@ -284,10 +284,6 @@ fn append_gltf_mesh(
             )));
         }
 
-        let reader = prim.reader(|buf| Some(&buffers[buf.index()]));
-        let Some(pos_iter) = reader.read_positions() else {
-            continue;
-        };
         let pbr = prim.material().pbr_metallic_roughness();
         let base_color = pbr.base_color_factor();
         let metallic = pbr.metallic_factor();
@@ -300,6 +296,42 @@ fn append_gltf_mesh(
         let embedded_texture =
             base_color_tex_info.and_then(|ti| images.get(ti.texture().source().index()).cloned());
 
+        // Validate all accessor counts and byte bounds BEFORE constructing gltf crate iterators,
+        // because zero-count or truncated accessors can panic inside the gltf iterator helpers.
+        let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
+            continue;
+        };
+        let pos_count = validate_gltf_accessor(&pos_acc, buffers, label, "POSITION")?;
+        if let Some(norm_acc) = prim.get(&gltf::Semantic::Normals) {
+            let norm_count = validate_gltf_accessor(&norm_acc, buffers, label, "NORMAL")?;
+            if norm_count != pos_count {
+                return Err(RenderError::AssetDecode(format!(
+                    "{label}: glTF NORMAL count ({norm_count}) does not match POSITION count ({pos_count})"
+                )));
+            }
+        }
+        if let Some(uv_acc) = prim.get(&gltf::Semantic::TexCoords(uv_set)) {
+            let uv_name = format!("TEXCOORD_{uv_set}");
+            let uv_count = validate_gltf_accessor(&uv_acc, buffers, label, &uv_name)?;
+            if uv_count != pos_count {
+                return Err(RenderError::AssetDecode(format!(
+                    "{label}: glTF {uv_name} count ({uv_count}) does not match POSITION count ({pos_count})"
+                )));
+            }
+        }
+        if let Some(idx_acc) = prim.indices() {
+            let idx_count = validate_gltf_accessor(&idx_acc, buffers, label, "indices")?;
+            if !idx_count.is_multiple_of(3) {
+                return Err(RenderError::AssetDecode(format!(
+                    "{label}: glTF triangle index count ({idx_count}) is not a multiple of 3"
+                )));
+            }
+        }
+
+        let reader = prim.reader(|buf| buffers.get(buf.index()).map(|d| d.0.as_slice()));
+        let Some(pos_iter) = reader.read_positions() else {
+            continue;
+        };
         let positions: Vec<[f32; 3]> = pos_iter.collect();
         let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(|it| it.collect());
         if let Some(ref norms) = normals
@@ -417,6 +449,62 @@ fn append_gltf_mesh(
         }
     }
     Ok(())
+}
+
+fn validate_gltf_accessor(
+    acc: &gltf::Accessor<'_>,
+    buffers: &[gltf::buffer::Data],
+    label: &str,
+    name: &str,
+) -> Result<usize, RenderError> {
+    let count = acc.count();
+    if count == 0 {
+        return Err(RenderError::AssetDecode(format!(
+            "{label}: glTF {name} accessor has zero count"
+        )));
+    }
+    if let Some(view) = acc.view() {
+        let buf_idx = view.buffer().index();
+        let buf = buffers.get(buf_idx).ok_or_else(|| {
+            RenderError::AssetDecode(format!(
+                "{label}: glTF {name} buffer index {buf_idx} out of bounds"
+            ))
+        })?;
+        let elem_size = acc.size();
+        let stride = view.stride().unwrap_or(elem_size);
+        if stride < elem_size {
+            return Err(RenderError::AssetDecode(format!(
+                "{label}: glTF {name} stride ({stride}) smaller than element size ({elem_size})"
+            )));
+        }
+        let span = (count - 1)
+            .checked_mul(stride)
+            .and_then(|s| s.checked_add(elem_size))
+            .and_then(|s| s.checked_add(acc.offset()))
+            .ok_or_else(|| {
+                RenderError::AssetDecode(format!("{label}: glTF {name} accessor size overflow"))
+            })?;
+        if span > view.length() {
+            return Err(RenderError::AssetDecode(format!(
+                "{label}: glTF {name} accessor exceeds bufferView length ({span} > {})",
+                view.length()
+            )));
+        }
+        let buf_end = view.offset().checked_add(view.length()).ok_or_else(|| {
+            RenderError::AssetDecode(format!("{label}: glTF {name} bufferView offset overflow"))
+        })?;
+        if buf_end > buf.0.len() {
+            return Err(RenderError::AssetDecode(format!(
+                "{label}: glTF {name} bufferView exceeds buffer length ({buf_end} > {})",
+                buf.0.len()
+            )));
+        }
+    } else if acc.sparse().is_none() {
+        return Err(RenderError::AssetDecode(format!(
+            "{label}: glTF {name} accessor has no bufferView"
+        )));
+    }
+    Ok(count)
 }
 
 fn percent_decode_uri(uri: &str) -> String {
@@ -687,7 +775,44 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // 2. Percent-encoded buffer URI (`my%20mesh.bin` -> `my mesh.bin`) must invalidate cache on edit.
+        // 2. Zero-count TEXCOORD_0 accessor must return AssetDecode instead of panicking in gltf crate.
+        let zero_uv_gltf = dir.join("zero_uv.gltf");
+        std::fs::write(
+            &zero_uv_gltf,
+            format!(
+                r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0] }}],
+  "nodes": [{{ "mesh": 0 }}],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0, "TEXCOORD_0": 1 }},
+      "mode": 4
+    }}]
+  }}],
+  "buffers": [{{ "uri": "bad_uv.bin", "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+    {{ "buffer": 0, "byteOffset": {}, "byteLength": 16 }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }},
+    {{ "bufferView": 1, "componentType": 5126, "count": 0, "type": "VEC2" }}
+  ]
+}}"#,
+                bad_bin.len(),
+                uv_offset
+            ),
+        )
+        .unwrap();
+        let zero_err = cache.load_gltf(&zero_uv_gltf).unwrap_err();
+        assert!(
+            zero_err.to_string().contains("zero count"),
+            "expected zero-count error, got: {zero_err}"
+        );
+
+        // 3. Percent-encoded buffer URI (`my%20mesh.bin` resolves to `my mesh.bin`) must invalidate cache on edit.
         let mut sp_bin = Vec::new();
         for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
             for f in v {
