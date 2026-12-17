@@ -32,6 +32,7 @@ fn cli_headless_test_all_examples_pass() {
         ("examples/foundry-3d/scene.toml", None),
         ("examples/citadel-3d/scene.toml", None),
         ("examples/sentinel-3d/scene.toml", None),
+        ("examples/bastion-3d/scene.toml", None),
         (
             "examples/platformer-2d/scene.toml",
             Some("examples/platformer-2d/replay.json"),
@@ -1621,6 +1622,112 @@ fn cli_sentinel_3d_spotlights_debug_gizmos_shake_save_slots_and_package() {
             "expected packaged sentinel-3d file {rel}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_bastion_3d_trimesh_capsule_hierarchy_instancing_and_package() {
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join(format!("kardyn-bastion-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Inspect tick 160 to verify capsule hero reached upper trimesh deck, visor tracks hero,
+    // CCD bolt stopped at layer-1 shield wall, and layer-2 ghost drone passed through.
+    let inspect = test_cli()
+        .current_dir(&root)
+        .args([
+            "inspect",
+            "examples/bastion-3d/scene.toml",
+            "--ticks",
+            "160",
+        ])
+        .output()
+        .expect("inspect bastion-3d");
+    assert!(
+        inspect.status.success(),
+        "inspect bastion-3d failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let snap: serde_json::Value =
+        serde_json::from_slice(&inspect.stdout).expect("parse bastion-3d inspect json");
+    assert_eq!(snap["scene_name"], "bastion-3d");
+    assert_eq!(snap["state"]["reachedUpperDeck"], "true");
+    assert_eq!(snap["state"]["shieldBlocked"], "true");
+
+    // 2. Capture headless PNG confirming retained instanced turrets + capsule + trimesh render cleanly.
+    let png_path = dir.join("bastion.png");
+    let cap = test_cli()
+        .current_dir(&root)
+        .args([
+            "capture",
+            "examples/bastion-3d/scene.toml",
+            "--ticks",
+            "20",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--out",
+            png_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("capture bastion-3d");
+    assert!(
+        cap.status.success(),
+        "capture bastion-3d failed: {}",
+        String::from_utf8_lossy(&cap.stderr)
+    );
+    assert!(png_path.is_file());
+
+    // 3. Package bastion-3d standalone and verify trimesh GLB + instanced GLB + glTF deps bundle and pass.
+    let bundle_dir = dir.join("bundle");
+    let pkg = test_cli()
+        .current_dir(&root)
+        .args([
+            "package",
+            "examples/bastion-3d/scene.toml",
+            "--out",
+            bundle_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("package bastion-3d");
+    assert!(
+        pkg.status.success(),
+        "package bastion-3d failed: {}",
+        String::from_utf8_lossy(&pkg.stderr)
+    );
+    for rel in [
+        "scene.toml",
+        "script.ts",
+        "assets/bastion_arena.glb",
+        "assets/sentinel_turret.glb",
+        "assets/robot_arm.gltf",
+        "assets/robot_arm.bin",
+        "kardyn-bundle.json",
+    ] {
+        assert!(
+            bundle_dir.join(rel).is_file(),
+            "expected packaged bastion-3d file {rel}"
+        );
+    }
+
+    let standalone = test_cli()
+        .args([
+            "test",
+            "--headless",
+            bundle_dir.join("scene.toml").to_str().unwrap(),
+            "--ticks",
+            "180",
+        ])
+        .output()
+        .expect("test packaged bastion-3d");
+    assert!(
+        standalone.status.success(),
+        "standalone packaged bastion-3d failed: {}",
+        String::from_utf8_lossy(&standalone.stderr)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -73,15 +73,35 @@ pub struct SpawnEntitySpec {
     #[serde(default)]
     pub fixed_rotation: bool,
     #[serde(default)]
+    pub ccd: bool,
+    #[serde(default)]
     pub shape: Option<String>,
     #[serde(default)]
     pub half_extents: Option<[f32; 3]>,
     #[serde(default)]
     pub radius: Option<f32>,
+    #[serde(default)]
+    pub half_height: Option<f32>,
+    #[serde(default = "default_layer")]
+    pub layer: u32,
+    #[serde(default = "default_mask")]
+    pub mask: u32,
     #[serde(default = "default_color")]
     pub color: [f32; 4],
     #[serde(default)]
     pub linear_velocity: [f32; 3],
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub parent_bone: Option<String>,
+}
+
+fn default_layer() -> u32 {
+    1
+}
+
+fn default_mask() -> u32 {
+    u32::MAX
 }
 
 fn default_one() -> f32 {
@@ -283,6 +303,9 @@ pub trait ScriptHost {
         false
     }
     fn despawn_entity(&mut self, _name: &str) -> bool {
+        false
+    }
+    fn set_parent(&mut self, _child: &str, _parent: Option<&str>, _bone: Option<&str>) -> bool {
         false
     }
     fn set_camera(&mut self, _pos: [f32; 3], _target: [f32; 3], _ortho_height: Option<f32>) {}
@@ -692,6 +715,11 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .is_some_and(|h| h.borrow_mut().despawn_entity(name))
+    }
+    fn set_parent(&mut self, child: &str, parent: Option<&str>, bone: Option<&str>) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_parent(child, parent, bone))
     }
     fn set_camera(&mut self, pos: [f32; 3], target: [f32; 3], ortho_height: Option<f32>) {
         if let Some(h) = &self.live {
@@ -1680,6 +1708,23 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
+            move |child: String,
+                  parent: rquickjs::function::Opt<Option<String>>,
+                  bone: rquickjs::function::Opt<Option<String>>|
+                  -> bool {
+                let p = parent.0.flatten();
+                let b = bone.0.flatten();
+                h.borrow_mut()
+                    .set_parent(&child, p.as_deref(), b.as_deref())
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_setParent", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
             move |px: f64,
                   py: f64,
                   pz: f64,
@@ -2076,6 +2121,13 @@ fn install_in_ctx<'js>(
         });
         globalThis.__kardyn_world.spawnEntity = function(spec) {
             return globalThis.__kardyn_bridge._spawnEntityJson(JSON.stringify(spec));
+        };
+        globalThis.__kardyn_world.setParent = function(child, parent, bone) {
+            return globalThis.__kardyn_bridge._setParent(
+                child,
+                parent === undefined ? null : parent,
+                bone === undefined ? null : bone,
+            );
         };
         globalThis.__kardyn_world.setAnimation = function(name, spec) {
             return globalThis.__kardyn_bridge._setAnimationJson(name, JSON.stringify(spec || {}));

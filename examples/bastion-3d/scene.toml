@@ -1,0 +1,174 @@
+[scene]
+name = "bastion-3d"
+mode = "3d"
+gravity = [0.0, -9.81, 0.0]
+fixed_dt = 0.016666668
+seed = 202607
+background = [0.04, 0.06, 0.11, 1.0]
+
+[camera]
+position = [-1.5, 7.2, 12.8]
+target = [0.6, 1.2, -0.4]
+up = [0.0, 1.0, 0.0]
+fov_deg = 45.0
+
+[lighting]
+direction = [0.48, 0.86, 0.42]
+color = [1.0, 0.95, 0.88]
+intensity = 1.45
+shadows = true
+sky_top = [0.04, 0.09, 0.22]
+sky_horizon = [0.16, 0.25, 0.38]
+
+[post_process]
+tonemap = true
+exposure = 1.08
+bloom_intensity = 0.36
+bloom_threshold = 0.92
+fog_color = [0.07, 0.11, 0.19]
+fog_start = 18.0
+fog_end = 46.0
+
+[[lights]]
+name = "citadel_spot"
+position = [5.2, 5.4, 0.0]
+color = [0.35, 0.85, 1.0]
+intensity = 16.0
+range = 14.0
+direction = [0.0, -1.0, 0.0]
+cone_deg = 42.0
+
+[[lights]]
+name = "ramp_beacon"
+position = [0.8, 3.2, -1.6]
+color = [1.0, 0.62, 0.22]
+intensity = 10.0
+range = 10.0
+
+[[audio]]
+name = "shield_hit"
+frequency_hz = 640.0
+duration_secs = 0.14
+gain = 0.28
+
+[[audio]]
+name = "deck_reached"
+frequency_hz = 880.0
+duration_secs = 0.22
+gain = 0.24
+
+# Static trimesh architectural level geometry (courtyard + walkable ramp + upper citadel deck)
+[[entities]]
+name = "arena"
+tags = ["level", "trimesh"]
+transform = { position = [0.0, 0.0, 0.0] }
+body = { body_type = "static", friction = 0.7 }
+collider = { shape = "trimesh", mesh = "assets/bastion_arena.glb", layer = 1, mask = 1 }
+render = { primitive = "mesh", mesh = "assets/bastion_arena.glb", color = [1.0, 1.0, 1.0, 1.0], cast_shadow = true }
+
+# Upright capsule character controller ascending the trimesh ramp
+[[entities]]
+name = "hero"
+tags = ["player"]
+transform = { position = [-2.6, 0.90, 0.0] }
+body = { body_type = "kinematic", fixed_rotation = true }
+collider = { shape = "capsule", radius = 0.36, half_height = 0.52, layer = 1, mask = 1 }
+render = { primitive = "capsule", size = [0.36, 0.52, 0.36], color = [0.18, 0.76, 0.92, 1.0], metallic = 0.35, roughness = 0.32 }
+
+# Parent-child attached visor and thruster pack moving with hero
+[[entities]]
+name = "hero_visor"
+parent = "hero"
+tags = ["attachment"]
+transform = { position = [0.30, 0.42, 0.0] }
+render = { primitive = "box", size = [0.12, 0.11, 0.24], color = [0.85, 0.98, 1.0, 1.0], emissive = [0.3, 1.5, 2.0], cast_shadow = false }
+
+[[entities]]
+name = "hero_pack"
+parent = "hero"
+tags = ["attachment"]
+transform = { position = [-0.34, 0.15, 0.0] }
+render = { primitive = "box", size = [0.14, 0.30, 0.22], color = [0.22, 0.26, 0.34, 1.0], metallic = 0.75, roughness = 0.35 }
+
+# Skeletal animated arm on lower plinth with a glowing blade socketed to ElbowJoint
+[[entities]]
+name = "forge_arm"
+tags = ["rig"]
+transform = { position = [-4.4, 0.55, 0.0], scale = [0.95, 0.95, 0.95] }
+render = { primitive = "mesh", mesh = "assets/robot_arm.gltf", color = [0.92, 0.94, 0.98, 1.0] }
+animation = { clip = "wave", playing = true, looping = true, speed = 1.25 }
+
+[[entities]]
+name = "arm_blade"
+parent = "forge_arm"
+parent_bone = "ElbowJoint"
+tags = ["socket"]
+transform = { position = [0.0, 1.35, 0.0] }
+render = { primitive = "box", size = [0.08, 0.58, 0.08], color = [1.0, 0.72, 0.22, 1.0], emissive = [2.4, 1.25, 0.2], cast_shadow = false }
+
+# Thin layer-1 energy barrier that blocks high-speed CCD bolt (layer 1) but lets layer-2 ghost drone pass
+[[entities]]
+name = "shield_wall"
+tags = ["shield"]
+transform = { position = [4.8, 2.05, -2.0] }
+body = { body_type = "static", restitution = 0.55 }
+collider = { shape = "box", half_extents = [0.08, 0.85, 1.2], layer = 1, mask = 1 }
+render = { primitive = "box", size = [0.08, 0.85, 1.2], color = [0.25, 0.72, 1.0, 0.92], emissive = [0.18, 0.65, 1.2], metallic = 0.1, roughness = 0.2 }
+
+# High-speed CCD plasma bolt (layer 1, mask 1) fired at the thin shield wall
+[[entities]]
+name = "ccd_bolt"
+tags = ["projectile"]
+transform = { position = [-1.5, 2.05, -2.0] }
+body = { body_type = "dynamic", mass = 0.6, restitution = 0.5, gravity_scale = 0.0, ccd = true, linear_velocity = [34.0, 0.0, 0.0] }
+collider = { shape = "sphere", radius = 0.18, layer = 1, mask = 1 }
+render = { primitive = "sphere", size = [0.18, 0.18, 0.18], color = [1.0, 0.42, 0.18, 1.0], emissive = [2.4, 0.75, 0.2] }
+
+# Layer-2 ghost drone (mask 0) that flies straight through the layer-1 shield wall
+[[entities]]
+name = "ghost_drone"
+tags = ["drone"]
+transform = { position = [-1.5, 2.45, -2.0] }
+body = { body_type = "dynamic", mass = 0.5, gravity_scale = 0.0, linear_velocity = [11.0, 0.0, 0.0] }
+collider = { shape = "sphere", radius = 0.20, layer = 2, mask = 0 }
+render = { primitive = "sphere", size = [0.20, 0.20, 0.20], color = [0.68, 0.42, 1.0, 1.0], emissive = [1.2, 0.55, 2.2] }
+
+# 6 instanced CAD defense turrets rendered via retained static GPU mesh instancing
+[[entities]]
+name = "turret_0"
+tags = ["turret"]
+transform = { position = [-6.2, 0.36, -4.2], rotation_deg = [0.0, -35.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/sentinel_turret.glb" }
+
+[[entities]]
+name = "turret_1"
+tags = ["turret"]
+transform = { position = [0.0, 0.36, -4.2], rotation_deg = [0.0, -90.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/sentinel_turret.glb" }
+
+[[entities]]
+name = "turret_2"
+tags = ["turret"]
+transform = { position = [6.0, 1.56, -3.4], rotation_deg = [0.0, -140.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/sentinel_turret.glb" }
+
+[[entities]]
+name = "turret_3"
+tags = ["turret"]
+transform = { position = [6.0, 1.56, 3.4], rotation_deg = [0.0, 145.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/sentinel_turret.glb" }
+
+[[entities]]
+name = "turret_4"
+tags = ["turret"]
+transform = { position = [-6.2, 0.36, 3.8], rotation_deg = [0.0, 35.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/sentinel_turret.glb" }
+
+[[entities]]
+name = "turret_5"
+tags = ["turret"]
+transform = { position = [-1.8, 0.36, 3.8], rotation_deg = [0.0, 70.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/sentinel_turret.glb" }
+
+[[scripts]]
+path = "script.ts"

@@ -146,11 +146,17 @@ export interface SpawnEntitySpec {
   friction?: number;
   restitution?: number;
   fixedRotation?: boolean;
-  shape?: "box" | "circle" | "sphere";
+  ccd?: boolean;
+  shape?: "box" | "circle" | "sphere" | "capsule";
   halfExtents?: [number, number, number];
   radius?: number;
+  halfHeight?: number;
+  layer?: number;
+  mask?: number;
   color?: [number, number, number, number];
   linearVelocity?: [number, number, number];
+  parent?: string;
+  parentBone?: string;
 }
 
 export interface AnimationControlSpec {
@@ -214,6 +220,7 @@ export interface WorldApi {
 
   spawnEntity(spec: SpawnEntitySpec): boolean;
   despawnEntity(name: string): boolean;
+  setParent(child: string, parent: string | null, bone?: string): boolean;
 
   setCamera(
     position: [number, number, number],

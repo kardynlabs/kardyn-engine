@@ -12,7 +12,7 @@ use kardyn_core::{
     TileVisualQuad, TransformDesc, WorldSnapshot, compute_spatial_pan_and_gain,
 };
 use kardyn_physics::{CharacterMoveOptions, PhysicsWorld};
-use kardyn_render::WindowHost;
+use kardyn_render::{AssetCache, WindowHost};
 use kardyn_script::{
     AnimationControlSpec, CharacterMoveOptionsSpec, ParticleBurstSpec, PointLightUpdateSpec,
     PostProcessUpdateSpec, ScriptCharacterMoveResult, ScriptEntityView, ScriptHost, ScriptRuntime,
@@ -61,6 +61,11 @@ struct EntityRecord {
     id: EntityId,
     name: String,
     tags: Vec<String>,
+    parent: Option<String>,
+    parent_bone: Option<String>,
+    local_pos: Vec3,
+    local_rot: Quat,
+    local_scale: Vec3,
     static_pos: Vec3,
     static_rot: Quat,
     scale: Vec3,
@@ -103,6 +108,7 @@ struct SimCore {
     tag_index: HashMap<String, Vec<usize>>,
     tile_visuals: Vec<TileVisualQuad>,
     physics: PhysicsWorld,
+    assets: AssetCache,
     input: InputState,
     has_replay: bool,
     is_test: bool,
@@ -217,15 +223,196 @@ impl SimCore {
             .name_to_idx
             .get(name)
             .ok_or_else(|| RuntimeError::UnknownEntity(name.to_string()))?;
-        let rec = &mut self.entities[idx];
-        if rec.body_type.is_some() {
-            self.physics
-                .set_position(rec.id, Vec3::from_array(pos))
-                .map_err(|e| RuntimeError::Physics(name.to_string(), e.to_string()))?;
+        let v = Vec3::from_array(pos);
+        let has_parent = self.entities[idx].parent.is_some();
+        if has_parent {
+            self.entities[idx].local_pos = v;
         } else {
-            rec.static_pos = Vec3::from_array(pos);
+            let rec = &mut self.entities[idx];
+            rec.local_pos = v;
+            if rec.body_type.is_some() {
+                self.physics
+                    .set_position(rec.id, v)
+                    .map_err(|e| RuntimeError::Physics(name.to_string(), e.to_string()))?;
+            }
+            rec.static_pos = v;
         }
+        self.sync_hierarchy_transforms();
         Ok(())
+    }
+
+    fn sync_hierarchy_transforms(&mut self) {
+        if !self.entities.iter().any(|e| e.parent.is_some()) {
+            return;
+        }
+        let count = self.entities.len();
+        let mut resolved = vec![false; count];
+        let mut visiting = vec![false; count];
+        let mut world_trs: Vec<(Vec3, Quat, Vec3)> = self
+            .entities
+            .iter()
+            .map(|rec| {
+                let (p, r) = if rec.body_type.is_some()
+                    && let Some(state) = self.physics.body_state(rec.id)
+                {
+                    (state.position, state.rotation)
+                } else {
+                    (rec.static_pos, rec.static_rot)
+                };
+                (p, r, rec.scale)
+            })
+            .collect();
+
+        #[allow(clippy::too_many_arguments)]
+        fn resolve_idx(
+            idx: usize,
+            entities: &[EntityRecord],
+            name_to_idx: &HashMap<String, usize>,
+            base_dir: &Path,
+            assets: &mut AssetCache,
+            resolved: &mut [bool],
+            visiting: &mut [bool],
+            world_trs: &mut [(Vec3, Quat, Vec3)],
+        ) {
+            if resolved[idx] || visiting[idx] {
+                return;
+            }
+            visiting[idx] = true;
+            let Some(parent_name) = entities[idx].parent.as_deref() else {
+                visiting[idx] = false;
+                resolved[idx] = true;
+                return;
+            };
+            let Some(&p_idx) = name_to_idx.get(parent_name) else {
+                visiting[idx] = false;
+                resolved[idx] = true;
+                return;
+            };
+            if p_idx != idx {
+                resolve_idx(
+                    p_idx,
+                    entities,
+                    name_to_idx,
+                    base_dir,
+                    assets,
+                    resolved,
+                    visiting,
+                    world_trs,
+                );
+            }
+            let (p_pos, p_rot, p_scale) = world_trs[p_idx];
+            let (anchor_pos, anchor_rot, anchor_scale) = if let Some(bone_name) =
+                entities[idx].parent_bone.as_deref()
+                && let Some(mesh_rel) = entities[p_idx].mesh_path.as_deref()
+            {
+                let full = {
+                    let p = Path::new(mesh_rel);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        base_dir.join(p)
+                    }
+                };
+                if let Ok((_, loaded)) = assets.load_gltf(&full)
+                    && let Some((b_pos, b_rot, b_scale)) = loaded
+                        .evaluate_node_transform(bone_name, entities[p_idx].animation.as_ref())
+                {
+                    let eff_p_scale = p_scale * Vec3::from_array(entities[p_idx].render_size);
+                    (
+                        p_pos + p_rot * (b_pos * eff_p_scale),
+                        (p_rot * b_rot).normalize(),
+                        eff_p_scale * b_scale,
+                    )
+                } else {
+                    (p_pos, p_rot, p_scale)
+                }
+            } else {
+                (p_pos, p_rot, p_scale)
+            };
+
+            let rec = &entities[idx];
+            let w_pos = anchor_pos + anchor_rot * (rec.local_pos * anchor_scale);
+            let w_rot = (anchor_rot * rec.local_rot).normalize();
+            let w_scale = anchor_scale * rec.local_scale;
+            world_trs[idx] = (w_pos, w_rot, w_scale);
+            visiting[idx] = false;
+            resolved[idx] = true;
+        }
+
+        for i in 0..count {
+            resolve_idx(
+                i,
+                &self.entities,
+                &self.name_to_idx,
+                &self.base_dir,
+                &mut self.assets,
+                &mut resolved,
+                &mut visiting,
+                &mut world_trs,
+            );
+        }
+
+        for (i, (w_pos, w_rot, w_scale)) in world_trs.into_iter().enumerate() {
+            if self.entities[i].parent.is_some() {
+                let rec = &mut self.entities[i];
+                rec.static_pos = w_pos;
+                rec.static_rot = w_rot;
+                rec.scale = w_scale;
+                if matches!(rec.body_type, Some(BodyType::Kinematic | BodyType::Static)) {
+                    let _ = self.physics.set_position(rec.id, w_pos);
+                    let _ = self.physics.set_rotation(rec.id, w_rot);
+                }
+            }
+        }
+    }
+
+    fn set_parent_by_name(
+        &mut self,
+        child: &str,
+        parent: Option<&str>,
+        bone: Option<&str>,
+    ) -> bool {
+        let Some(&c_idx) = self.name_to_idx.get(child) else {
+            return false;
+        };
+        if self.entities[c_idx].body_type == Some(BodyType::Dynamic) {
+            return false;
+        }
+        let Some(parent_name) = parent else {
+            let rec = &mut self.entities[c_idx];
+            rec.parent = None;
+            rec.parent_bone = None;
+            rec.local_pos = rec.static_pos;
+            rec.local_rot = rec.static_rot;
+            rec.local_scale = rec.scale;
+            return true;
+        };
+        if parent_name == child || !self.name_to_idx.contains_key(parent_name) {
+            return false;
+        }
+        if let Some(b) = bone
+            && b.trim().is_empty()
+        {
+            return false;
+        }
+        // Reject cycles by walking ancestors of the proposed parent.
+        let mut cur = Some(parent_name.to_string());
+        let mut hops = 0usize;
+        while let Some(name) = cur {
+            if name == child || hops > self.entities.len() {
+                return false;
+            }
+            hops += 1;
+            cur = self
+                .name_to_idx
+                .get(&name)
+                .and_then(|&i| self.entities[i].parent.clone());
+        }
+        let rec = &mut self.entities[c_idx];
+        rec.parent = Some(parent_name.to_string());
+        rec.parent_bone = bone.map(|s| s.to_string());
+        self.sync_hierarchy_transforms();
+        true
     }
 
     fn set_velocity_checked(&mut self, name: &str, vel: [f32; 3]) -> Result<(), RuntimeError> {
@@ -329,8 +516,37 @@ impl SimCore {
                     [r, r, r],
                 )
             }
+            "capsule" => {
+                let r = spec.radius.unwrap_or(0.35);
+                let hh = spec.half_height.unwrap_or(0.5);
+                if !r.is_finite() || r <= 0.0 || !hh.is_finite() || hh <= 0.0 {
+                    return false;
+                }
+                (
+                    ColliderShape::Capsule {
+                        radius: r,
+                        half_height: hh,
+                    },
+                    RenderPrimitive::Capsule,
+                    [r, hh, r],
+                )
+            }
             _ => return false,
         };
+
+        if let Some(parent_name) = &spec.parent {
+            if !self.name_to_idx.contains_key(parent_name) {
+                return false;
+            }
+            if spec.body_type.as_deref() == Some("dynamic") {
+                return false;
+            }
+        }
+        if let Some(bone) = &spec.parent_bone
+            && (bone.trim().is_empty() || spec.parent.is_none())
+        {
+            return false;
+        }
 
         let transform = TransformDesc {
             position: spec.position,
@@ -360,10 +576,13 @@ impl SimCore {
                 angular_damping: 0.02,
                 gravity_scale: 1.0,
                 fixed_rotation: spec.fixed_rotation,
+                ccd: spec.ccd,
             };
             let collider = ColliderDesc {
                 shape: collider_shape,
                 is_sensor: false,
+                layer: spec.layer,
+                mask: spec.mask,
             };
             if self
                 .physics
@@ -384,10 +603,16 @@ impl SimCore {
         for tag in &tags {
             self.tag_index.entry(tag.clone()).or_default().push(idx);
         }
+        let has_parent = spec.parent.is_some();
         self.entities.push(EntityRecord {
             id,
             name: spec.name,
             tags,
+            parent: spec.parent,
+            parent_bone: spec.parent_bone,
+            local_pos: transform.position_vec(),
+            local_rot: transform.rotation_quat(),
+            local_scale: Vec3::ONE,
             static_pos: transform.position_vec(),
             static_rot: transform.rotation_quat(),
             scale: Vec3::ONE,
@@ -407,6 +632,9 @@ impl SimCore {
             cast_shadow: mode == PhysicsMode::Mode3D,
             animation: None,
         });
+        if has_parent {
+            self.sync_hierarchy_transforms();
+        }
         true
     }
 
@@ -641,6 +869,15 @@ impl SimCore {
             let _ = self.physics.remove_entity(rec.id);
         }
         self.allocator.despawn(rec.id);
+        for child in &mut self.entities {
+            if child.parent.as_deref() == Some(name) {
+                child.parent = None;
+                child.parent_bone = None;
+                child.local_pos = child.static_pos;
+                child.local_rot = child.static_rot;
+                child.local_scale = child.scale;
+            }
+        }
         self.rebuild_indices();
         true
     }
@@ -797,10 +1034,14 @@ impl ScriptHost for SimCore {
             rot_deg[2].to_radians(),
         );
         let rec = &mut self.entities[idx];
-        rec.static_rot = q;
-        if rec.body_type.is_some() {
-            let _ = self.physics.set_rotation(rec.id, q);
+        rec.local_rot = q;
+        if rec.parent.is_none() {
+            rec.static_rot = q;
+            if rec.body_type.is_some() {
+                let _ = self.physics.set_rotation(rec.id, q);
+            }
         }
+        self.sync_hierarchy_transforms();
         true
     }
 
@@ -811,7 +1052,13 @@ impl ScriptHost for SimCore {
         let Some(&idx) = self.name_to_idx.get(name) else {
             return false;
         };
-        self.entities[idx].scale = Vec3::from_array(scale);
+        let sv = Vec3::from_array(scale);
+        let rec = &mut self.entities[idx];
+        rec.local_scale = sv;
+        if rec.parent.is_none() {
+            rec.scale = sv;
+        }
+        self.sync_hierarchy_transforms();
         true
     }
 
@@ -851,6 +1098,10 @@ impl ScriptHost for SimCore {
 
     fn despawn_entity(&mut self, name: &str) -> bool {
         self.despawn_by_name(name)
+    }
+
+    fn set_parent(&mut self, child: &str, parent: Option<&str>, bone: Option<&str>) -> bool {
+        self.set_parent_by_name(child, parent, bone)
     }
 
     fn set_camera(&mut self, pos: [f32; 3], target: [f32; 3], ortho_height: Option<f32>) {
@@ -1062,6 +1313,10 @@ impl ScriptHost for SimCore {
             .move_character(rec.id, Vec3::from_array(delta), phys_opts)
             .ok()?;
         rec.static_pos = res.position;
+        if rec.parent.is_none() {
+            rec.local_pos = res.position;
+        }
+        self.sync_hierarchy_transforms();
         Some(ScriptCharacterMoveResult {
             position: res.position.to_array(),
             grounded: res.grounded,
@@ -1486,12 +1741,15 @@ impl Simulation {
                     angular_damping: 0.0,
                     gravity_scale: 1.0,
                     fixed_rotation: true,
+                    ccd: false,
                 };
                 let collider = ColliderDesc {
                     shape: ColliderShape::Box {
                         half_extents: [span.half_extents[0], span.half_extents[1], 0.1],
                     },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 };
                 physics.add_entity(id, name, &transform, &body, &collider)?;
             }
@@ -1538,6 +1796,11 @@ impl Simulation {
                 id,
                 name: ent.name.clone(),
                 tags,
+                parent: ent.parent.clone(),
+                parent_bone: ent.parent_bone.clone(),
+                local_pos: ent.transform.position_vec(),
+                local_rot: ent.transform.rotation_quat(),
+                local_scale: ent.transform.scale_vec(),
                 static_pos: ent.transform.position_vec(),
                 static_rot: ent.transform.rotation_quat(),
                 scale: ent.transform.scale_vec(),
@@ -1626,6 +1889,7 @@ impl Simulation {
             tag_index,
             tile_visuals,
             physics,
+            assets: AssetCache::new(),
             input: InputState::new(),
             has_replay: replay.is_some(),
             is_test,
@@ -1641,7 +1905,11 @@ impl Simulation {
             logs: Vec::new(),
             assertion_failure: None,
         }));
-        core.borrow_mut().update_camera_follow();
+        {
+            let mut c = core.borrow_mut();
+            c.sync_hierarchy_transforms();
+            c.update_camera_follow();
+        }
 
         let mut scripts = ScriptRuntime::new(core.clone())?;
         if let Some(snapshot) = script_snapshot {
@@ -1656,6 +1924,7 @@ impl Simulation {
             }
         }
         scripts.call_init()?;
+        core.borrow_mut().sync_hierarchy_transforms();
 
         let initial_clips: Vec<AudioClipDesc> = core
             .borrow()
@@ -2020,6 +2289,7 @@ impl Simulation {
             } else {
                 core.shake_offset = [0.0; 3];
             }
+            core.sync_hierarchy_transforms();
             core.update_camera_follow();
             events
         };
@@ -2162,12 +2432,15 @@ impl Simulation {
                     angular_damping: 0.0,
                     gravity_scale: 1.0,
                     fixed_rotation: false,
+                    ccd: false,
                 };
                 let collider = ColliderDesc {
                     shape: ColliderShape::Box {
                         half_extents: [span.half_extents[0], span.half_extents[1], 0.1],
                     },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 };
                 physics.add_entity_with_root(
                     id,
@@ -2220,6 +2493,11 @@ impl Simulation {
                 id,
                 name: ent.name.clone(),
                 tags,
+                parent: ent.parent.clone(),
+                parent_bone: ent.parent_bone.clone(),
+                local_pos: ent.transform.position_vec(),
+                local_rot: ent.transform.rotation_quat(),
+                local_scale: ent.transform.scale_vec(),
                 static_pos: ent.transform.position_vec(),
                 static_rot: ent.transform.rotation_quat(),
                 scale: ent.transform.scale_vec(),
@@ -2292,6 +2570,7 @@ impl Simulation {
             tag_index,
             tile_visuals,
             physics,
+            assets: AssetCache::new(),
             input: InputState::new(),
             has_replay,
             is_test,
@@ -2307,7 +2586,11 @@ impl Simulation {
             logs: prev_logs,
             assertion_failure: None,
         }));
-        core.borrow_mut().update_camera_follow();
+        {
+            let mut c = core.borrow_mut();
+            c.sync_hierarchy_transforms();
+            c.update_camera_follow();
+        }
 
         let mut scripts = ScriptRuntime::new(core.clone())?;
         for sp in &script_paths {
@@ -2316,6 +2599,7 @@ impl Simulation {
                 .with_context(|| format!("failed to load script {}", sp.display()))?;
         }
         scripts.call_init()?;
+        core.borrow_mut().sync_hierarchy_transforms();
 
         Ok(Self {
             scene_path: None,
@@ -2659,15 +2943,20 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
         ColliderShape::Sphere { radius } | ColliderShape::Circle { radius } => {
             [*radius, *radius, *radius]
         }
+        ColliderShape::Capsule {
+            radius,
+            half_height,
+        } => [*radius, *half_height, *radius],
         ColliderShape::Plane { half_extent, .. } => [*half_extent, 0.1, *half_extent],
-        ColliderShape::ConvexHull { .. } => [1.0, 1.0, 1.0],
+        ColliderShape::ConvexHull { .. } | ColliderShape::TriMesh { .. } => [1.0, 1.0, 1.0],
     });
     let collider_prim = ent.collider.as_ref().map(|c| match &c.shape {
         ColliderShape::Box { .. } => RenderPrimitive::Box,
         ColliderShape::Sphere { .. } => RenderPrimitive::Sphere,
         ColliderShape::Circle { .. } => RenderPrimitive::Circle,
+        ColliderShape::Capsule { .. } => RenderPrimitive::Capsule,
         ColliderShape::Plane { .. } => RenderPrimitive::Plane,
-        ColliderShape::ConvexHull { .. } => RenderPrimitive::Mesh,
+        ColliderShape::ConvexHull { .. } | ColliderShape::TriMesh { .. } => RenderPrimitive::Mesh,
     });
 
     if let Some(render) = &ent.render {
@@ -3068,5 +3357,74 @@ export function onFixedUpdate(world: any): void {
         assert_eq!(full.last().unwrap().tick, 10);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_hierarchy_and_bone_socket_follow_parent_transforms() {
+        let foundry_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/foundry-3d");
+        let toml = r#"
+[scene]
+name = "hierarchy-test"
+mode = "3d"
+gravity = [0.0, 0.0, 0.0]
+
+[[entities]]
+name = "hero"
+transform = { position = [2.0, 1.0, 0.0], rotation_deg = [0.0, 90.0, 0.0] }
+body = { body_type = "kinematic", fixed_rotation = true }
+collider = { shape = "capsule", radius = 0.4, half_height = 0.6 }
+
+[[entities]]
+name = "visor"
+parent = "hero"
+transform = { position = [0.0, 0.5, 1.0] }
+render = { primitive = "box", size = [0.2, 0.1, 0.2] }
+
+[[entities]]
+name = "arm"
+transform = { position = [-3.0, 0.0, 0.0] }
+render = { primitive = "mesh", mesh = "assets/robot_arm.gltf" }
+animation = { clip = "wave", playing = true, looping = true, speed = 1.0 }
+
+[[entities]]
+name = "beacon"
+parent = "arm"
+parent_bone = "ElbowJoint"
+transform = { position = [0.0, 0.4, 0.0] }
+render = { primitive = "sphere", size = [0.15, 0.15, 0.15] }
+"#;
+        let scene = Scene::from_toml_str(toml).unwrap();
+        let mut sim = Simulation::from_scene(scene, &foundry_dir).unwrap();
+        let snap0 = sim.snapshot();
+        let visor0 = snap0.entities.iter().find(|e| e.name == "visor").unwrap();
+        // Hero is at [2, 1, 0] rotated +90 deg around Y, so local +Z (0, 0.5, 1) maps to world (+1, +0.5, 0) -> [3, 1.5, 0].
+        assert!(
+            (visor0.position[0] - 3.0).abs() < 0.02
+                && (visor0.position[1] - 1.5).abs() < 0.02
+                && visor0.position[2].abs() < 0.02,
+            "visor should inherit hero world pos+rot, got {:?}",
+            visor0.position
+        );
+
+        let beacon0 = snap0
+            .entities
+            .iter()
+            .find(|e| e.name == "beacon")
+            .unwrap()
+            .position;
+        sim.step_ticks(30).unwrap();
+        let snap30 = sim.snapshot();
+        let beacon30 = snap30
+            .entities
+            .iter()
+            .find(|e| e.name == "beacon")
+            .unwrap()
+            .position;
+        let moved = Vec3::from_array(beacon30).distance(Vec3::from_array(beacon0));
+        assert!(
+            moved > 0.15,
+            "bone-socket child beacon should follow animated Tip joint (moved={moved:.3}, p0={beacon0:?}, p30={beacon30:?})"
+        );
     }
 }

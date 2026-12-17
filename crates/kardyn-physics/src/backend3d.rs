@@ -9,7 +9,7 @@ use kardyn_core::{
 use oxijolt::{
     Activation, AllowedDofs, BodyId, BodySettings, CompoundChild, ContactCandidate, ContactEvent,
     ContactListener, DistanceConstraintSettings, DistanceRange, EventSettings,
-    FixedConstraintSettings, HingeConstraintSettings, MotorSettings, MotorState,
+    FixedConstraintSettings, HingeConstraintSettings, MotionQuality, MotorSettings, MotorState,
     PhysicsWorld as JoltWorld, Quat as JQuat, QueryFilter, RVec3 as JRVec3, RayCast, Shape,
     ShapeCast, ValidateResult, Vec3 as JVec3, WorldSettings,
 };
@@ -17,17 +17,24 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-struct JointPairFilter {
+struct ContactFilter {
     ignored_pairs: Arc<RwLock<HashSet<(u64, u64)>>>,
+    entity_filters: Arc<RwLock<HashMap<u64, (u32, u32)>>>,
 }
 
-impl ContactListener for JointPairFilter {
+impl ContactListener for ContactFilter {
     fn contact_validate(&self, contact: &ContactCandidate) -> ValidateResult {
         let a = contact.user_data[0];
         let b = contact.user_data[1];
         let key = if a <= b { (a, b) } else { (b, a) };
         if let Ok(guard) = self.ignored_pairs.read()
             && guard.contains(&key)
+        {
+            return ValidateResult::RejectAllContactsForThisBodyPair;
+        }
+        if let Ok(filters) = self.entity_filters.read()
+            && let (Some(&(la, ma)), Some(&(lb, mb))) = (filters.get(&a), filters.get(&b))
+            && ((la & mb) == 0 || (lb & ma) == 0)
         {
             return ValidateResult::RejectAllContactsForThisBodyPair;
         }
@@ -42,6 +49,7 @@ pub struct Physics3D {
     entity_shapes: HashMap<EntityId, Shape>,
     sensor_bodies: HashSet<BodyId>,
     ignored_pairs: Arc<RwLock<HashSet<(u64, u64)>>>,
+    entity_filters: Arc<RwLock<HashMap<u64, (u32, u32)>>>,
 }
 
 fn to_jvec3(v: Vec3) -> JVec3 {
@@ -73,8 +81,10 @@ impl Physics3D {
             JoltWorld::new(settings).map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
         world.set_event_settings(EventSettings::default().contacts(true));
         let ignored_pairs = Arc::new(RwLock::new(HashSet::new()));
-        world.set_contact_listener(Some(Arc::new(JointPairFilter {
+        let entity_filters = Arc::new(RwLock::new(HashMap::new()));
+        world.set_contact_listener(Some(Arc::new(ContactFilter {
             ignored_pairs: Arc::clone(&ignored_pairs),
+            entity_filters: Arc::clone(&entity_filters),
         })));
         Ok(Self {
             world,
@@ -83,6 +93,7 @@ impl Physics3D {
             entity_shapes: HashMap::new(),
             sensor_bodies: HashSet::new(),
             ignored_pairs,
+            entity_filters,
         })
     }
 
@@ -105,6 +116,11 @@ impl Physics3D {
             ColliderShape::Sphere { radius } => {
                 Shape::new_sphere(*radius).map_err(|e| PhysicsError::Jolt3D(e.to_string()))?
             }
+            ColliderShape::Capsule {
+                radius,
+                half_height,
+            } => Shape::new_capsule(*half_height, *radius)
+                .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?,
             ColliderShape::Plane {
                 normal,
                 half_extent,
@@ -116,6 +132,15 @@ impl Physics3D {
             ColliderShape::ConvexHull { mesh } => {
                 let full_path = resolve_mesh_path(mesh, asset_root);
                 build_gltf_convex_hull_shape(&full_path, transform.scale_vec())?
+            }
+            ColliderShape::TriMesh { mesh } => {
+                if body.body_type != BodyType::Static {
+                    return Err(PhysicsError::UnsupportedCollider(
+                        "trimesh collider requires a static body".into(),
+                    ));
+                }
+                let full_path = resolve_mesh_path(mesh, asset_root);
+                build_gltf_trimesh_shape(&full_path, transform.scale_vec())?
             }
             ColliderShape::Circle { .. } => {
                 return Err(PhysicsError::UnsupportedCollider(
@@ -168,6 +193,9 @@ impl Physics3D {
                     | AllowedDofs::TRANSLATION_Z,
             );
         }
+        if body.ccd && body.body_type == BodyType::Dynamic && !collider.is_sensor {
+            settings = settings.motion_quality(MotionQuality::LinearCast);
+        }
 
         let jolt_body = self
             .world
@@ -176,10 +204,16 @@ impl Physics3D {
 
         self.entity_to_body.insert(id, jolt_body);
         self.body_to_entity.insert(jolt_body, (id, name));
+        if let Ok(mut filters) = self.entity_filters.write() {
+            filters.insert(id.to_u64(), (collider.layer, collider.mask));
+        }
         if collider.is_sensor {
             self.sensor_bodies.insert(jolt_body);
         }
-        if !matches!(collider.shape, ColliderShape::Plane { .. }) {
+        if !matches!(
+            collider.shape,
+            ColliderShape::Plane { .. } | ColliderShape::TriMesh { .. }
+        ) {
             self.entity_shapes.insert(id, shape);
         }
         Ok(())
@@ -353,6 +387,9 @@ impl Physics3D {
         if let Ok(mut guard) = self.ignored_pairs.write() {
             guard.retain(|&(a, b)| a != raw && b != raw);
         }
+        if let Ok(mut filters) = self.entity_filters.write() {
+            filters.remove(&raw);
+        }
         self.world
             .remove_body(body_id)
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
@@ -475,9 +512,25 @@ impl Physics3D {
             .world
             .cast_shape_all(&cast, &filter)
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        let my_filter = self
+            .entity_filters
+            .read()
+            .ok()
+            .and_then(|f| f.get(&id.to_u64()).copied());
         let mut best: Option<SweepHit> = None;
         for h in hits {
             if h.body == body_id || self.sensor_bodies.contains(&h.body) {
+                continue;
+            }
+            if let (Some((la, ma)), Some((other_id, _))) =
+                (my_filter, self.body_to_entity.get(&h.body))
+                && let Some((lb, mb)) = self
+                    .entity_filters
+                    .read()
+                    .ok()
+                    .and_then(|f| f.get(&other_id.to_u64()).copied())
+                && ((la & mb) == 0 || (lb & ma) == 0)
+            {
                 continue;
             }
             let cand = SweepHit {
@@ -668,4 +721,107 @@ fn build_gltf_convex_hull_shape(path: &Path, scale: Vec3) -> Result<Shape, Physi
             })
         }
     }
+}
+
+/// Build a static Jolt triangle-mesh collider (`Shape::new_mesh`) directly from a `.gltf`/`.glb` file.
+/// Uses all non-`UCX_*` triangle primitives transformed by node hierarchy and `scale`.
+fn build_gltf_trimesh_shape(path: &Path, scale: Vec3) -> Result<Shape, PhysicsError> {
+    let (doc, buffers, _) = gltf::import(path).map_err(|e| {
+        PhysicsError::Jolt3D(format!("failed to load trimesh {}: {e}", path.display()))
+    })?;
+
+    let mut vertices: Vec<JVec3> = Vec::new();
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+
+    fn collect_node(
+        node: &gltf::Node<'_>,
+        parent: Mat4,
+        scale: Vec3,
+        buffers: &[gltf::buffer::Data],
+        vertices: &mut Vec<JVec3>,
+        triangles: &mut Vec<[u32; 3]>,
+    ) {
+        let local = Mat4::from_cols_array_2d(&node.transform().matrix());
+        let world = parent * local;
+        let is_ucx = node.name().is_some_and(|n| n.starts_with("UCX_"));
+        let scale_mat = Mat4::from_scale(scale);
+        let full = scale_mat * world;
+        let flip_winding = full.determinant() < 0.0;
+
+        if !is_ucx && let Some(mesh) = node.mesh() {
+            for prim in mesh.primitives() {
+                if prim.mode() != gltf::mesh::Mode::Triangles {
+                    continue;
+                }
+                let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
+                    continue;
+                };
+                if !is_valid_vec3_f32_accessor(&pos_acc, buffers) {
+                    continue;
+                }
+                let reader = prim.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
+                let Some(pos_iter) = reader.read_positions() else {
+                    continue;
+                };
+                let base = vertices.len() as u32;
+                let mut local_count = 0u32;
+                for p in pos_iter {
+                    let wp = full.transform_point3(Vec3::from_array(p));
+                    if wp.is_finite() {
+                        vertices.push(to_jvec3(wp));
+                    } else {
+                        vertices.push(JVec3::ZERO);
+                    }
+                    local_count += 1;
+                }
+                if local_count < 3 {
+                    continue;
+                }
+                let raw_indices: Vec<u32> = if let Some(idx_iter) = reader.read_indices() {
+                    idx_iter.into_u32().collect()
+                } else {
+                    (0..local_count).collect()
+                };
+                for tri in raw_indices.as_chunks::<3>().0 {
+                    if tri[0] >= local_count || tri[1] >= local_count || tri[2] >= local_count {
+                        continue;
+                    }
+                    let (i0, i1, i2) = if flip_winding {
+                        (base + tri[0], base + tri[2], base + tri[1])
+                    } else {
+                        (base + tri[0], base + tri[1], base + tri[2])
+                    };
+                    triangles.push([i0, i1, i2]);
+                }
+            }
+        }
+
+        for child in node.children() {
+            collect_node(&child, world, scale, buffers, vertices, triangles);
+        }
+    }
+
+    if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
+        for root in scene.nodes() {
+            collect_node(
+                &root,
+                Mat4::IDENTITY,
+                scale,
+                &buffers,
+                &mut vertices,
+                &mut triangles,
+            );
+        }
+    }
+
+    if triangles.is_empty() {
+        return Err(PhysicsError::Jolt3D(format!(
+            "trimesh '{}' contained no valid triangles",
+            path.display()
+        )));
+    }
+    let (shape, _dropped) = Shape::new_mesh(&vertices, &triangles).map_err(|e| {
+        PhysicsError::Jolt3D(format!("trimesh build failed for {}: {e}", path.display()))
+    })?;
+    Ok(shape)
 }

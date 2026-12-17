@@ -154,7 +154,8 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
 
         for ent in &cur_scene.entities {
             if let Some(collider) = &ent.collider
-                && let ColliderShape::ConvexHull { mesh: mesh_rel } = &collider.shape
+                && let ColliderShape::ConvexHull { mesh: mesh_rel }
+                | ColliderShape::TriMesh { mesh: mesh_rel } = &collider.shape
             {
                 let mesh_path = cur_base.join(mesh_rel);
                 add_under_root(&mut staged, &mesh_path)?;

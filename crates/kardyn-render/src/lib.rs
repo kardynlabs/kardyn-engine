@@ -7,7 +7,6 @@ pub mod gamepad;
 pub mod mesh;
 pub mod window;
 
-use assets::{AssetCache, RgbaImage};
 use bytemuck::{Pod, Zeroable};
 use font::{HudVertex, build_hud_geometry, build_sky_quad};
 use glam::{Mat4, Quat, Vec3};
@@ -21,6 +20,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
+pub use assets::{AssetCache, LoadedMesh, MeshSection, RgbaImage};
 pub use window::{WindowConfig, WindowHost, run_windowed};
 
 const SHADOW_MAP_SIZE: u32 = 2048;
@@ -203,17 +203,33 @@ impl DynamicBatchBuffer {
     }
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct InstanceRaw {
+    model: [[f32; 4]; 4],
+    tint: [f32; 4],
+}
+
+struct StaticGpuMesh {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    index_count: u32,
+}
+
 /// Shared GPU pipeline, persistent uniform & vertex buffers, shadow map, MSAA targets,
-/// and canonical-path texture cache used by headless captures and windowed rendering.
+/// retained static GPU mesh cache + hardware instancing, and canonical-path texture cache.
 pub(crate) struct RenderCore {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     shadow_pipeline: wgpu::RenderPipeline,
+    instanced_shadow_pipeline: wgpu::RenderPipeline,
     shadow_view: wgpu::TextureView,
     shadow_ubuf: wgpu::Buffer,
     shadow_bg: wgpu::BindGroup,
     main_pipeline: wgpu::RenderPipeline,
     main_hdr_pipeline: wgpu::RenderPipeline,
+    instanced_main_pipeline: wgpu::RenderPipeline,
+    instanced_hdr_pipeline: wgpu::RenderPipeline,
     debug_pipeline: wgpu::RenderPipeline,
     debug_hdr_pipeline: wgpu::RenderPipeline,
     hud_pipeline: wgpu::RenderPipeline,
@@ -239,6 +255,9 @@ pub(crate) struct RenderCore {
     default_material_bg: wgpu::BindGroup,
     gpu_textures: HashMap<(String, bool), (u64, wgpu::TextureView)>,
     material_bgs: HashMap<MaterialKey, (u64, wgpu::BindGroup)>,
+    static_meshes: HashMap<(String, usize), (u64, StaticGpuMesh)>,
+    instance_buf: wgpu::Buffer,
+    instance_cap: u64,
     batch_pool: Vec<DynamicBatchBuffer>,
     debug_buf: DynamicBatchBuffer,
     sky_buf: DynamicBatchBuffer,
@@ -469,6 +488,65 @@ impl RenderCore {
             }],
         };
 
+        let instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<InstanceRaw>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 6,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 8,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 9,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 64,
+                    shader_location: 10,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+
+        let shadow_instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<InstanceRaw>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 6,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 8,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 9,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kardyn-shadow-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()),
@@ -487,7 +565,7 @@ impl RenderCore {
             vertex: wgpu::VertexState {
                 module: &shadow_shader,
                 entry_point: Some("vs_shadow"),
-                buffers: &[Some(shadow_vertex_layout)],
+                buffers: &[Some(shadow_vertex_layout.clone())],
                 compilation_options: Default::default(),
             },
             fragment: None,
@@ -516,6 +594,42 @@ impl RenderCore {
             cache: None,
         });
 
+        let instanced_shadow_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("kardyn-instanced-shadow-pipeline"),
+                layout: Some(&shadow_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_shader,
+                    entry_point: Some("vs_shadow_instanced"),
+                    buffers: &[Some(shadow_vertex_layout), Some(shadow_instance_layout)],
+                    compilation_options: Default::default(),
+                },
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
         let main_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kardyn-main-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -527,14 +641,23 @@ impl RenderCore {
             immediate_size: 0,
         });
 
-        let make_main_pipeline = |label: &str, target_fmt: wgpu::TextureFormat| {
+        let make_main_pipeline = |label: &str, target_fmt: wgpu::TextureFormat, instanced: bool| {
+            let bufs: Vec<Option<wgpu::VertexBufferLayout<'_>>> = if instanced {
+                vec![Some(vertex_layout.clone()), Some(instance_layout.clone())]
+            } else {
+                vec![Some(vertex_layout.clone())]
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&main_pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &main_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[Some(vertex_layout.clone())],
+                    entry_point: Some(if instanced {
+                        "vs_main_instanced"
+                    } else {
+                        "vs_main"
+                    }),
+                    buffers: &bufs,
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -573,8 +696,12 @@ impl RenderCore {
             })
         };
         let hdr_format = wgpu::TextureFormat::Rgba16Float;
-        let main_pipeline = make_main_pipeline("kardyn-main-pipeline", color_format);
-        let main_hdr_pipeline = make_main_pipeline("kardyn-main-hdr-pipeline", hdr_format);
+        let main_pipeline = make_main_pipeline("kardyn-main-pipeline", color_format, false);
+        let main_hdr_pipeline = make_main_pipeline("kardyn-main-hdr-pipeline", hdr_format, false);
+        let instanced_main_pipeline =
+            make_main_pipeline("kardyn-instanced-main-pipeline", color_format, true);
+        let instanced_hdr_pipeline =
+            make_main_pipeline("kardyn-instanced-hdr-pipeline", hdr_format, true);
 
         let debug_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kardyn-debug-shader"),
@@ -929,15 +1056,26 @@ impl RenderCore {
             "kardyn-default-material",
         );
 
+        let instance_cap = (std::mem::size_of::<InstanceRaw>() * 64) as u64;
+        let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kardyn-instance-buf"),
+            size: instance_cap,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Self {
             device,
             queue,
             shadow_pipeline,
+            instanced_shadow_pipeline,
             shadow_view,
             shadow_ubuf,
             shadow_bg,
             main_pipeline,
             main_hdr_pipeline,
+            instanced_main_pipeline,
+            instanced_hdr_pipeline,
             debug_pipeline,
             debug_hdr_pipeline,
             hud_pipeline,
@@ -963,6 +1101,9 @@ impl RenderCore {
             default_material_bg,
             gpu_textures: HashMap::new(),
             material_bgs: HashMap::new(),
+            static_meshes: HashMap::new(),
+            instance_buf,
+            instance_cap,
             batch_pool: Vec::new(),
             debug_buf,
             sky_buf,
@@ -1216,6 +1357,64 @@ impl RenderCore {
         self.material_bgs.insert(key.clone(), (combined_stamp, bg));
     }
 
+    fn ensure_static_meshes(&mut self, canon_key: &str, stamp: u64, loaded: &LoadedMesh) {
+        for (sec_idx, section) in loaded.sections.iter().enumerate() {
+            if section.indices.is_empty() {
+                continue;
+            }
+            let key = (canon_key.to_string(), sec_idx);
+            let up_to_date = self
+                .static_meshes
+                .get(&key)
+                .is_some_and(|(cached_stamp, _)| *cached_stamp == stamp);
+            if up_to_date {
+                continue;
+            }
+            let vb = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kardyn-static-mesh-vb"),
+                    contents: bytemuck::cast_slice(&section.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+            let ib = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kardyn-static-mesh-ib"),
+                    contents: bytemuck::cast_slice(&section.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+            self.static_meshes.insert(
+                key,
+                (
+                    stamp,
+                    StaticGpuMesh {
+                        vb,
+                        ib,
+                        index_count: section.indices.len() as u32,
+                    },
+                ),
+            );
+        }
+    }
+
+    fn upload_instances(&mut self, instances: &[InstanceRaw]) {
+        if instances.is_empty() {
+            return;
+        }
+        let bytes = bytemuck::cast_slice(instances);
+        if bytes.len() as u64 > self.instance_cap {
+            self.instance_cap = (bytes.len() as u64).next_power_of_two();
+            self.instance_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kardyn-instance-buf"),
+                size: self.instance_cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        self.queue.write_buffer(&self.instance_buf, 0, bytes);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_into_view(
         &mut self,
@@ -1245,7 +1444,9 @@ impl RenderCore {
         });
         let BuiltScene {
             batches,
+            instanced_batches,
             pending_textures,
+            pending_static_meshes,
         } = build_scene_batches(
             snapshot,
             camera,
@@ -1256,6 +1457,9 @@ impl RenderCore {
         )?;
         for (key, is_srgb, stamp, img) in pending_textures {
             self.ensure_gpu_texture(&key, is_srgb, stamp, &img);
+        }
+        for (canon_key, stamp, loaded) in pending_static_meshes {
+            self.ensure_static_meshes(&canon_key, stamp, &loaded);
         }
 
         let shadow_uniforms = ShadowUniforms {
@@ -1424,6 +1628,32 @@ impl RenderCore {
             });
         }
 
+        struct InstancedDrawSlot {
+            mesh_key: (String, usize),
+            material_key: MaterialKey,
+            cast_shadow: bool,
+            instance_range: std::ops::Range<u32>,
+        }
+
+        let mut all_instances: Vec<InstanceRaw> = Vec::new();
+        let mut instanced_slots: Vec<InstancedDrawSlot> = Vec::new();
+        for ib in instanced_batches {
+            if ib.instances.is_empty() || !self.static_meshes.contains_key(&ib.mesh_key) {
+                continue;
+            }
+            self.ensure_material_bg(&ib.material_key);
+            let start = all_instances.len() as u32;
+            all_instances.extend_from_slice(&ib.instances);
+            let end = all_instances.len() as u32;
+            instanced_slots.push(InstancedDrawSlot {
+                mesh_key: ib.mesh_key,
+                material_key: ib.material_key,
+                cast_shadow: ib.cast_shadow,
+                instance_range: start..end,
+            });
+        }
+        self.upload_instances(&all_instances);
+
         // Pass 1: Directional shadow depth pass.
         {
             let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1452,6 +1682,21 @@ impl RenderCore {
                     spass.set_vertex_buffer(0, bufs.vb.slice(..));
                     spass.set_index_buffer(bufs.ib.slice(..), wgpu::IndexFormat::Uint32);
                     spass.draw_indexed(0..slot.index_count, 0, 0..1);
+                }
+                if !instanced_slots.is_empty() {
+                    spass.set_pipeline(&self.instanced_shadow_pipeline);
+                    spass.set_bind_group(0, &self.shadow_bg, &[]);
+                    spass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                    for slot in &instanced_slots {
+                        if !slot.cast_shadow {
+                            continue;
+                        }
+                        if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                            spass.set_vertex_buffer(0, mesh.vb.slice(..));
+                            spass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            spass.draw_indexed(0..mesh.index_count, 0, slot.instance_range.clone());
+                        }
+                    }
                 }
             }
         }
@@ -1553,6 +1798,25 @@ impl RenderCore {
                     rpass.set_vertex_buffer(0, bufs.vb.slice(..));
                     rpass.set_index_buffer(bufs.ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..slot.index_count, 0, 0..1);
+                }
+
+                if !instanced_slots.is_empty() {
+                    rpass.set_pipeline(&self.instanced_hdr_pipeline);
+                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                    for slot in &instanced_slots {
+                        if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                            let mat_bg = self
+                                .material_bgs
+                                .get(&slot.material_key)
+                                .map(|(_, bg)| bg)
+                                .unwrap_or(&self.default_material_bg);
+                            rpass.set_bind_group(1, mat_bg, &[]);
+                            rpass.set_vertex_buffer(0, mesh.vb.slice(..));
+                            rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            rpass.draw_indexed(0..mesh.index_count, 0, slot.instance_range.clone());
+                        }
+                    }
                 }
 
                 if debug_vertex_count > 0 {
@@ -1716,6 +1980,25 @@ impl RenderCore {
                 rpass.set_vertex_buffer(0, bufs.vb.slice(..));
                 rpass.set_index_buffer(bufs.ib.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..slot.index_count, 0, 0..1);
+            }
+
+            if !instanced_slots.is_empty() {
+                rpass.set_pipeline(&self.instanced_main_pipeline);
+                rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                for slot in &instanced_slots {
+                    if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                        let mat_bg = self
+                            .material_bgs
+                            .get(&slot.material_key)
+                            .map(|(_, bg)| bg)
+                            .unwrap_or(&self.default_material_bg);
+                        rpass.set_bind_group(1, mat_bg, &[]);
+                        rpass.set_vertex_buffer(0, mesh.vb.slice(..));
+                        rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..mesh.index_count, 0, slot.instance_range.clone());
+                    }
+                }
             }
 
             if debug_vertex_count > 0 {
@@ -2058,9 +2341,18 @@ fn resolve_asset_path(rel: &str, asset_root: Option<&Path>) -> PathBuf {
     }
 }
 
+struct InstancedBatch {
+    mesh_key: (String, usize),
+    material_key: MaterialKey,
+    cast_shadow: bool,
+    instances: Vec<InstanceRaw>,
+}
+
 struct BuiltScene {
     batches: Vec<MeshBatch>,
+    instanced_batches: Vec<InstancedBatch>,
     pending_textures: Vec<(String, bool, u64, Arc<RgbaImage>)>,
+    pending_static_meshes: Vec<(String, u64, Arc<LoadedMesh>)>,
 }
 
 fn build_scene_batches(
@@ -2073,7 +2365,12 @@ fn build_scene_batches(
 ) -> Result<BuiltScene, RenderError> {
     let mut batches: Vec<MeshBatch> = Vec::new();
     let mut batch_index: HashMap<(MaterialKey, bool), usize> = HashMap::new();
+    let mut instanced_batches: Vec<InstancedBatch> = Vec::new();
+    let mut instanced_index: HashMap<((String, usize), MaterialKey, bool), usize> = HashMap::new();
     let mut pending_textures: Vec<(String, bool, u64, Arc<RgbaImage>)> = Vec::new();
+    let mut pending_static_meshes: Vec<(String, u64, Arc<LoadedMesh>)> = Vec::new();
+    let mut seen_static_meshes: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     let resolve_png_key = |tex_rel: &str,
                            is_srgb: bool,
@@ -2180,6 +2477,17 @@ fn build_scene_batches(
                             z,
                         );
                     }
+                    RenderPrimitive::Capsule => {
+                        batch.append_capsule_2d(
+                            pos,
+                            rot,
+                            (size.x * scale.x).abs().max(0.05),
+                            (size.y * scale.y).abs().max(0.02),
+                            color,
+                            28,
+                            z,
+                        );
+                    }
                     RenderPrimitive::Plane => {
                         batch.append_plane_2d(pos, size.x.max(10.0), color, -0.50);
                     }
@@ -2226,14 +2534,33 @@ fn build_scene_batches(
                         if let Some(mesh_rel) = &ent.mesh_path {
                             let full = resolve_asset_path(mesh_rel, asset_root);
                             let ((canon, stamp), loaded) = assets.load_gltf(&full)?;
+                            let canon_str = canon.display().to_string();
                             let effective_scale =
                                 Vec3::new(scale.x * size.x, scale.y * size.y, scale.z * size.z);
-                            let evaluated = loaded.evaluate(ent.animation.as_ref());
+                            let is_static = loaded.is_static(ent.animation.as_ref());
+                            if is_static && seen_static_meshes.insert(canon_str.clone()) {
+                                pending_static_meshes.push((
+                                    canon_str.clone(),
+                                    stamp,
+                                    Arc::clone(&loaded),
+                                ));
+                            }
+                            let evaluated = if is_static {
+                                std::borrow::Cow::Borrowed(loaded.sections.as_slice())
+                            } else {
+                                loaded.evaluate(ent.animation.as_ref())
+                            };
+                            let model_mat =
+                                Mat4::from_scale_rotation_translation(effective_scale, rot, pos)
+                                    .to_cols_array_2d();
                             for (sec_idx, section) in evaluated.iter().enumerate() {
+                                if section.indices.is_empty() {
+                                    continue;
+                                }
                                 let albedo_key = if let Some(et) = &explicit_albedo {
                                     Some(et.clone())
                                 } else if let Some(emb) = &section.embedded_texture {
-                                    let k = format!("__gltf_emb::{}#sec{sec_idx}", canon.display());
+                                    let k = format!("__gltf_emb::{canon_str}#sec{sec_idx}");
                                     pending_textures.push((k.clone(), true, stamp, emb.clone()));
                                     Some(k)
                                 } else {
@@ -2244,7 +2571,7 @@ fn build_scene_batches(
                                 {
                                     (Some(en.clone()), ent.normal_scale)
                                 } else if let Some(emb) = &section.embedded_normal_texture {
-                                    let k = format!("__gltf_nrm::{}#sec{sec_idx}", canon.display());
+                                    let k = format!("__gltf_nrm::{canon_str}#sec{sec_idx}");
                                     pending_textures.push((k.clone(), false, stamp, emb.clone()));
                                     (Some(k), section.normal_scale * ent.normal_scale)
                                 } else {
@@ -2253,7 +2580,7 @@ fn build_scene_batches(
                                 let mr_key = if let Some(emr) = &explicit_mr {
                                     Some(emr.clone())
                                 } else if let Some(emb) = &section.embedded_mr_texture {
-                                    let k = format!("__gltf_mr::{}#sec{sec_idx}", canon.display());
+                                    let k = format!("__gltf_mr::{canon_str}#sec{sec_idx}");
                                     pending_textures.push((k.clone(), false, stamp, emb.clone()));
                                     Some(k)
                                 } else {
@@ -2271,19 +2598,42 @@ fn build_scene_batches(
                                     eff_normal_scale,
                                     emissive,
                                 );
-                                let bi = get_batch(
-                                    &mut batches,
-                                    &mut batch_index,
-                                    mat_key,
-                                    ent.cast_shadow,
-                                );
-                                batches[bi].append_mesh_section(
-                                    section,
-                                    pos,
-                                    rot,
-                                    effective_scale,
-                                    color,
-                                );
+                                if is_static {
+                                    let mesh_key = (canon_str.clone(), sec_idx);
+                                    let group_key =
+                                        (mesh_key.clone(), mat_key.clone(), ent.cast_shadow);
+                                    let gi = if let Some(&i) = instanced_index.get(&group_key) {
+                                        i
+                                    } else {
+                                        let i = instanced_batches.len();
+                                        instanced_batches.push(InstancedBatch {
+                                            mesh_key,
+                                            material_key: mat_key,
+                                            cast_shadow: ent.cast_shadow,
+                                            instances: Vec::new(),
+                                        });
+                                        instanced_index.insert(group_key, i);
+                                        i
+                                    };
+                                    instanced_batches[gi].instances.push(InstanceRaw {
+                                        model: model_mat,
+                                        tint: color,
+                                    });
+                                } else {
+                                    let bi = get_batch(
+                                        &mut batches,
+                                        &mut batch_index,
+                                        mat_key,
+                                        ent.cast_shadow,
+                                    );
+                                    batches[bi].append_mesh_section(
+                                        section,
+                                        pos,
+                                        rot,
+                                        effective_scale,
+                                        color,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2336,6 +2686,31 @@ fn build_scene_batches(
                             color,
                             material,
                             (24, 36),
+                        );
+                    }
+                    RenderPrimitive::Capsule => {
+                        let eff_ns = if explicit_normal.is_some() {
+                            ent.normal_scale
+                        } else {
+                            0.0
+                        };
+                        let mat_key = MaterialKey::new(
+                            explicit_albedo,
+                            explicit_normal,
+                            explicit_mr,
+                            eff_ns,
+                            ent.emissive,
+                        );
+                        let bi =
+                            get_batch(&mut batches, &mut batch_index, mat_key, ent.cast_shadow);
+                        batches[bi].append_capsule_3d(
+                            pos,
+                            rot,
+                            (size.x * scale.x).abs().max(0.02),
+                            (size.y * scale.y).abs().max(0.01),
+                            color,
+                            material,
+                            (16, 28),
                         );
                     }
                     RenderPrimitive::Plane => {
@@ -2405,7 +2780,9 @@ fn build_scene_batches(
 
     Ok(BuiltScene {
         batches,
+        instanced_batches,
         pending_textures,
+        pending_static_meshes,
     })
 }
 
@@ -3264,6 +3641,95 @@ mod tests {
         assert!(
             lit_delta > 150,
             "spotlight aimed at floor should strongly brighten > 150 pixels vs aimed away, got {lit_delta}"
+        );
+    }
+
+    #[test]
+    fn static_mesh_instancing_and_capsule_render_correctly() {
+        let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+        let glb_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/foundry-3d");
+        let cam = CameraDesc {
+            position: [0.0, 5.5, 11.5],
+            target: [0.0, 1.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 50.0,
+            ..Default::default()
+        };
+        let mut entities = vec![make_entity(
+            EntityId::new(0, 1),
+            "hero_capsule",
+            [0.0, 1.0, 2.0],
+            RenderPrimitive::Capsule,
+            [0.18, 0.86, 0.95, 1.0],
+            [0.45, 0.75, 0.45],
+        )];
+        entities[0].cast_shadow = true;
+        // 16 instanced copies of the static CAD prop rendered through the retained GPU mesh cache.
+        for i in 0..16u32 {
+            let col = (i % 4) as f32 - 1.5;
+            let row = (i / 4) as f32 - 1.5;
+            let mut e = make_entity(
+                EntityId::new(i + 1, 1),
+                &format!("prop_{i}"),
+                [col * 2.2, 0.6, row * 2.2 - 1.5],
+                RenderPrimitive::Mesh,
+                [1.0, 0.72, 0.25, 1.0],
+                [1.0, 1.0, 1.0],
+            );
+            e.mesh_path = Some("assets/forge_anvil.glb".into());
+            e.cast_shadow = true;
+            entities.push(e);
+        }
+        let snap = WorldSnapshot {
+            scene_name: "instancing-capsule".into(),
+            mode: PhysicsMode::Mode3D,
+            tick: 1,
+            elapsed_secs: 0.016,
+            background: [0.04, 0.05, 0.08, 1.0],
+            camera: cam.clone(),
+            lighting: LightingDesc {
+                shadows: true,
+                intensity: 1.5,
+                ..Default::default()
+            },
+            post_process: Default::default(),
+            point_lights: vec![],
+            entities,
+            tile_visuals: vec![],
+            particles: vec![],
+            debug_lines: vec![],
+            hud: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            logs: vec![],
+        };
+        let px = renderer
+            .render_to_rgba(&snap, &cam, 240, 160, Some(&glb_root))
+            .unwrap();
+        assert!(
+            !renderer.core.static_meshes.is_empty(),
+            "static glTF mesh must be cached in retained GPU buffers"
+        );
+        let cyan_capsule: usize = px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[2] > 140 && p[1] > 120 && p[0] < 100)
+            .count();
+        let warm_instances: usize = px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 110 && p[0] > p[2].saturating_add(30))
+            .count();
+        assert!(
+            cyan_capsule > 120,
+            "3D capsule should render visibly (>120 cyan pixels), got {cyan_capsule}"
+        );
+        assert!(
+            warm_instances > 400,
+            "16 instanced static glTF meshes should render visibly (>400 warm pixels), got {warm_instances}"
         );
     }
 }

@@ -2,9 +2,9 @@
 
 use crate::{BodyState, PhysicsError, SweepHit};
 use boxdd::{
-    BodyDef, BodyId, BodyType as B2BodyType, Circle, ContactId, DistanceJointDef, Polygon,
-    Position as B2Position, QueryFilter, RevoluteJointDef, Rot, Segment, ShapeDef, ShapeId,
-    ShapeProxy, SurfaceMaterial, WeldJointDef, World, WorldDef,
+    BodyDef, BodyId, BodyType as B2BodyType, Capsule, Circle, ContactId, DistanceJointDef, Filter,
+    Polygon, Position as B2Position, QueryFilter, RevoluteJointDef, Rot, Segment, ShapeDef,
+    ShapeId, ShapeProxy, SurfaceMaterial, WeldJointDef, World, WorldDef,
 };
 use glam::{Quat, Vec3};
 use kardyn_core::{
@@ -21,6 +21,7 @@ pub struct Physics2D {
     entity_to_body: HashMap<EntityId, BodyId>,
     body_to_entity: HashMap<BodyId, (EntityId, String)>,
     entity_proxies: HashMap<EntityId, ShapeProxy>,
+    entity_filters: HashMap<EntityId, (u32, u32)>,
     pre_solve_manifolds: Arc<Mutex<HashMap<(ShapeId, ShapeId), ManifoldSample>>>,
 }
 
@@ -49,6 +50,7 @@ impl Physics2D {
             entity_to_body: HashMap::new(),
             body_to_entity: HashMap::new(),
             entity_proxies: HashMap::new(),
+            entity_filters: HashMap::new(),
             pre_solve_manifolds,
         })
     }
@@ -77,7 +79,8 @@ impl Physics2D {
             .linear_damping(body.linear_damping)
             .angular_damping(body.angular_damping)
             .gravity_scale(body.gravity_scale)
-            .fixed_rotation(body.fixed_rotation);
+            .fixed_rotation(body.fixed_rotation)
+            .is_bullet(body.ccd && body.body_type == BodyType::Dynamic);
 
         let b2_body = self
             .world
@@ -93,6 +96,10 @@ impl Physics2D {
         let area = match &collider.shape {
             ColliderShape::Circle { radius } => std::f32::consts::PI * radius * radius,
             ColliderShape::Box { half_extents } => 4.0 * half_extents[0] * half_extents[1],
+            ColliderShape::Capsule {
+                radius,
+                half_height,
+            } => std::f32::consts::PI * radius * radius + 4.0 * radius * half_height,
             ColliderShape::Plane { .. } => 1.0,
             ColliderShape::Sphere { .. } => {
                 return Err(PhysicsError::UnsupportedCollider(
@@ -102,6 +109,11 @@ impl Physics2D {
             ColliderShape::ConvexHull { .. } => {
                 return Err(PhysicsError::UnsupportedCollider(
                     "convex_hull is not supported in 2d mode".into(),
+                ));
+            }
+            ColliderShape::TriMesh { .. } => {
+                return Err(PhysicsError::UnsupportedCollider(
+                    "trimesh is not supported in 2d mode".into(),
                 ));
             }
         };
@@ -115,6 +127,11 @@ impl Physics2D {
             .material(material)
             .density(density)
             .is_sensor(collider.is_sensor)
+            .filter(Filter {
+                category_bits: collider.layer as u64,
+                mask_bits: collider.mask as u64,
+                group_index: 0,
+            })
             .enable_sensor_events(true)
             .enable_contact_events(!collider.is_sensor)
             .enable_hit_events(!collider.is_sensor)
@@ -136,6 +153,16 @@ impl Physics2D {
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
                 Some(ShapeProxy::from_polygon(&poly))
             }
+            ColliderShape::Capsule {
+                radius,
+                half_height,
+            } => {
+                let cap = Capsule::new([0.0, -*half_height], [0.0, *half_height], *radius);
+                self.world
+                    .create_capsule_shape(b2_body, shape_def, cap)
+                    .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
+                Some(ShapeProxy::from_capsule(&cap))
+            }
             ColliderShape::Plane {
                 normal,
                 half_extent,
@@ -148,11 +175,15 @@ impl Physics2D {
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
                 None
             }
-            ColliderShape::Sphere { .. } | ColliderShape::ConvexHull { .. } => unreachable!(),
+            ColliderShape::Sphere { .. }
+            | ColliderShape::ConvexHull { .. }
+            | ColliderShape::TriMesh { .. } => unreachable!(),
         };
 
         self.entity_to_body.insert(id, b2_body);
         self.body_to_entity.insert(b2_body, (id, name));
+        self.entity_filters
+            .insert(id, (collider.layer, collider.mask));
         if let Some(proxy) = sweep_proxy {
             self.entity_proxies.insert(id, proxy);
         }
@@ -401,6 +432,7 @@ impl Physics2D {
         };
         self.body_to_entity.remove(&body_id);
         self.entity_proxies.remove(&id);
+        self.entity_filters.remove(&id);
         self.world.destroy_body(body_id);
         Ok(())
     }
@@ -507,11 +539,19 @@ impl Physics2D {
         let proxy = self.entity_proxies.get(&id).ok_or_else(|| {
             PhysicsError::UnsupportedCollider("entity shape cannot be swept as a character".into())
         })?;
+        let qf = if let Some(&(layer, mask)) = self.entity_filters.get(&id) {
+            QueryFilter {
+                category_bits: layer as u64,
+                mask_bits: mask as u64,
+            }
+        } else {
+            QueryFilter::all()
+        };
         let hits = self.world.cast_shape_all(
             B2Position::new(origin.x, origin.y),
             proxy,
             [delta.x, delta.y],
-            QueryFilter::all(),
+            qf,
         );
         let mut best: Option<SweepHit> = None;
         for h in hits {

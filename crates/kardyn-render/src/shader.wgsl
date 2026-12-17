@@ -61,6 +61,14 @@ struct VertexOut {
     @location(5) world_tangent: vec4<f32>,
 };
 
+struct InstanceIn {
+    @location(6) model_0: vec4<f32>,
+    @location(7) model_1: vec4<f32>,
+    @location(8) model_2: vec4<f32>,
+    @location(9) model_3: vec4<f32>,
+    @location(10) tint: vec4<f32>,
+};
+
 @vertex
 fn vs_main(input: VertexIn) -> VertexOut {
     var out: VertexOut;
@@ -71,6 +79,32 @@ fn vs_main(input: VertexIn) -> VertexOut {
     out.color = input.color;
     out.material = input.material;
     out.world_tangent = input.tangent;
+    return out;
+}
+
+@vertex
+fn vs_main_instanced(input: VertexIn, inst: InstanceIn) -> VertexOut {
+    let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
+    let world_pos = (model * vec4<f32>(input.position, 1.0)).xyz;
+    let c0 = inst.model_0.xyz;
+    let c1 = inst.model_1.xyz;
+    let c2 = inst.model_2.xyz;
+    // Cofactor matrix preserves normals accurately under non-uniform scaling and mirroring.
+    let det_sign = select(1.0, -1.0, dot(c0, cross(c1, c2)) < 0.0);
+    let normal_mat = mat3x3<f32>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+    let world_n_raw = (normal_mat * input.normal) * det_sign;
+    let world_n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(world_n_raw), dot(world_n_raw, world_n_raw) > 1e-8);
+    let world_t_raw = mat3x3<f32>(c0, c1, c2) * input.tangent.xyz;
+    let world_t = select(vec3<f32>(1.0, 0.0, 0.0), normalize(world_t_raw), dot(world_t_raw, world_t_raw) > 1e-8);
+
+    var out: VertexOut;
+    out.clip_position = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_n;
+    out.uv = input.uv;
+    out.color = input.color * inst.tint;
+    out.material = input.material;
+    out.world_tangent = vec4<f32>(world_t, input.tangent.w * det_sign);
     return out;
 }
 

@@ -421,6 +421,12 @@ pub struct EntityDesc {
     pub name: String,
     #[serde(default)]
     pub prefab: Option<String>,
+    /// Optional parent entity name. When set, `transform` is in parent local space.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Optional glTF node/bone name on the parent entity's mesh to attach as a skeletal socket.
+    #[serde(default)]
+    pub parent_bone: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -547,6 +553,9 @@ pub struct BodyDesc {
     pub gravity_scale: f32,
     #[serde(default)]
     pub fixed_rotation: bool,
+    /// Enable Continuous Collision Detection (`LinearCast` in Jolt 3D, `is_bullet` in Box2D 2D).
+    #[serde(default)]
+    pub ccd: bool,
 }
 
 fn default_mass() -> f32 {
@@ -577,6 +586,11 @@ pub enum ColliderShape {
     Circle {
         radius: f32,
     },
+    /// Upright capsule aligned along local Y (`total height = 2 * (half_height + radius)`).
+    Capsule {
+        radius: f32,
+        half_height: f32,
+    },
     Plane {
         #[serde(default = "default_plane_normal")]
         normal: [f32; 3],
@@ -586,6 +600,11 @@ pub enum ColliderShape {
     /// 3D convex hull (or compound of `UCX_*` convex hulls) built from a `.gltf`/`.glb` asset.
     #[serde(rename = "convex_hull")]
     ConvexHull {
+        mesh: String,
+    },
+    /// 3D static triangle-mesh collider built directly from a `.gltf`/`.glb` level mesh.
+    #[serde(rename = "trimesh")]
+    TriMesh {
         mesh: String,
     },
 }
@@ -605,6 +624,20 @@ pub struct ColliderDesc {
     /// When true, detects overlap events (`onCollision` with `isSensor = true`) without physical impulse response.
     #[serde(default)]
     pub is_sensor: bool,
+    /// Collision category bitmask (default `1` = layer 0).
+    #[serde(default = "default_collision_layer")]
+    pub layer: u32,
+    /// Collision filter mask specifying which category bits this collider interacts with (default all bits).
+    #[serde(default = "default_collision_mask")]
+    pub mask: u32,
+}
+
+fn default_collision_layer() -> u32 {
+    1
+}
+
+fn default_collision_mask() -> u32 {
+    u32::MAX
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,6 +646,7 @@ pub enum RenderPrimitive {
     Box,
     Sphere,
     Circle,
+    Capsule,
     Plane,
     Sprite,
     Mesh,
@@ -1250,6 +1284,23 @@ impl Scene {
                             });
                         }
                     }
+                    ColliderShape::Capsule {
+                        radius,
+                        half_height,
+                    } => {
+                        if !radius.is_finite() || *radius <= 0.0 {
+                            issues.push(ValidationIssue {
+                                path: format!("{prefix}.collider.radius"),
+                                message: "capsule radius must be finite and > 0.0".into(),
+                            });
+                        }
+                        if !half_height.is_finite() || *half_height <= 0.0 {
+                            issues.push(ValidationIssue {
+                                path: format!("{prefix}.collider.half_height"),
+                                message: "capsule half_height must be finite and > 0.0".into(),
+                            });
+                        }
+                    }
                     ColliderShape::Plane {
                         normal,
                         half_extent,
@@ -1294,6 +1345,34 @@ impl Scene {
                                 path: format!("{prefix}.collider.mesh"),
                                 message: "convex_hull collider requires a non-empty mesh path"
                                     .into(),
+                            });
+                        }
+                    }
+                    ColliderShape::TriMesh { mesh } => {
+                        if self.scene.mode == PhysicsMode::Mode2D {
+                            issues.push(ValidationIssue {
+                                path: format!("{prefix}.collider.shape"),
+                                message: "trimesh collider is only valid in 3d mode".into(),
+                            });
+                        }
+                        if mesh.trim().is_empty() {
+                            issues.push(ValidationIssue {
+                                path: format!("{prefix}.collider.mesh"),
+                                message: "trimesh collider requires a non-empty mesh path".into(),
+                            });
+                        }
+                        if let Some(body) = &entity.body
+                            && body.body_type != BodyType::Static
+                        {
+                            issues.push(ValidationIssue {
+                                path: format!("{prefix}.body.body_type"),
+                                message: "trimesh colliders must use a static body".into(),
+                            });
+                        }
+                        if collider.is_sensor {
+                            issues.push(ValidationIssue {
+                                path: format!("{prefix}.collider.is_sensor"),
+                                message: "trimesh collider cannot be a sensor".into(),
                             });
                         }
                     }
@@ -1482,6 +1561,65 @@ impl Scene {
                     path: format!("{prefix}.max_motor_torque"),
                     message: "must be finite and >= 0.0".into(),
                 });
+            }
+        }
+
+        // Validate parent-child transform hierarchy (known parents, no cycles, no dynamic children, valid parent_bone).
+        let parent_map: HashMap<&str, &str> = self
+            .entities
+            .iter()
+            .filter_map(|e| e.parent.as_deref().map(|p| (e.name.as_str(), p)))
+            .collect();
+        for entity in &self.entities {
+            let prefix = format!("entities[{}]", entity.name);
+            if let Some(bone) = &entity.parent_bone {
+                if bone.trim().is_empty() {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.parent_bone"),
+                        message: "parent_bone must not be empty".into(),
+                    });
+                }
+                if entity.parent.is_none() {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.parent_bone"),
+                        message: "parent_bone requires parent to be set".into(),
+                    });
+                }
+            }
+            if let Some(parent_name) = &entity.parent {
+                if parent_name == &entity.name {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.parent"),
+                        message: "entity cannot be its own parent".into(),
+                    });
+                } else if !entity_has_body.contains_key(parent_name.as_str()) {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.parent"),
+                        message: format!("references unknown parent entity '{parent_name}'"),
+                    });
+                } else {
+                    let mut cursor = parent_name.as_str();
+                    let mut visited = HashSet::new();
+                    visited.insert(entity.name.as_str());
+                    while let Some(&next) = parent_map.get(cursor) {
+                        if !visited.insert(cursor) || next == entity.name.as_str() {
+                            issues.push(ValidationIssue {
+                                path: format!("{prefix}.parent"),
+                                message: "parent hierarchy contains a cycle".into(),
+                            });
+                            break;
+                        }
+                        cursor = next;
+                    }
+                }
+                if let Some(body) = &entity.body
+                    && body.body_type == BodyType::Dynamic
+                {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.body.body_type"),
+                        message: "parented entities cannot use a dynamic physics body (use kinematic, static, or visual-only)".into(),
+                    });
+                }
             }
         }
 
@@ -2090,5 +2228,78 @@ cone_deg = 180.0
         let err = Scene::from_toml_str(invalid).unwrap_err().to_string();
         assert!(err.contains("lights[0].direction"));
         assert!(err.contains("lights[0].cone_deg"));
+    }
+
+    #[test]
+    fn validates_milestone7_trimesh_capsule_layers_and_parent_hierarchy() {
+        let valid = r#"
+[scene]
+name = "m7-ok"
+mode = "3d"
+[[entities]]
+name = "arena"
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "trimesh"
+mesh = "assets/arena.glb"
+layer = 1
+mask = 6
+[[entities]]
+name = "hero"
+[entities.transform]
+position = [0.0, 1.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+ccd = true
+[entities.collider]
+shape = "capsule"
+radius = 0.35
+half_height = 0.55
+layer = 2
+mask = 1
+[entities.render]
+primitive = "capsule"
+[[entities]]
+name = "visor"
+parent = "hero"
+[entities.transform]
+position = [0.0, 0.4, 0.3]
+[entities.render]
+primitive = "box"
+"#;
+        let scene = Scene::from_toml_str(valid).expect("valid milestone 7 scene");
+        assert_eq!(scene.entities[2].parent.as_deref(), Some("hero"));
+        assert!(scene.entities[1].body.as_ref().unwrap().ccd);
+        assert_eq!(scene.entities[1].collider.as_ref().unwrap().layer, 2);
+
+        let invalid = r#"
+[scene]
+name = "m7-bad"
+mode = "3d"
+[[entities]]
+name = "a"
+parent = "b"
+[entities.body]
+body_type = "dynamic"
+[entities.collider]
+shape = "trimesh"
+mesh = "assets/level.glb"
+[[entities]]
+name = "b"
+parent = "a"
+parent_bone = ""
+[entities.collider]
+shape = "capsule"
+radius = 0.0
+half_height = -1.0
+"#;
+        let err = Scene::from_toml_str(invalid).unwrap_err().to_string();
+        assert!(err.contains("trimesh colliders must use a static body"));
+        assert!(err.contains("capsule radius"));
+        assert!(err.contains("capsule half_height"));
+        assert!(err.contains("parent hierarchy contains a cycle"));
+        assert!(err.contains("parent_bone must not be empty"));
+        assert!(err.contains("parented entities cannot use a dynamic physics body"));
     }
 }

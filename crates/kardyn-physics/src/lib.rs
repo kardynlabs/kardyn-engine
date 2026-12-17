@@ -458,6 +458,7 @@ mod tests {
                     angular_damping: 0.0,
                     gravity_scale: 1.0,
                     fixed_rotation: false,
+                    ccd: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Plane {
@@ -465,6 +466,8 @@ mod tests {
                         half_extent: 20.0,
                     },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 },
             )
             .unwrap();
@@ -488,10 +491,13 @@ mod tests {
                     angular_damping: 0.0,
                     gravity_scale: 1.0,
                     fixed_rotation: false,
+                    ccd: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Circle { radius: 0.5 },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 },
             )
             .unwrap();
@@ -537,6 +543,7 @@ mod tests {
                     angular_damping: 0.0,
                     gravity_scale: 1.0,
                     fixed_rotation: false,
+                    ccd: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Plane {
@@ -544,6 +551,8 @@ mod tests {
                         half_extent: 50.0,
                     },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 },
             )
             .unwrap();
@@ -567,12 +576,15 @@ mod tests {
                     angular_damping: 0.05,
                     gravity_scale: 1.0,
                     fixed_rotation: false,
+                    ccd: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Box {
                         half_extents: [0.5, 0.5, 0.5],
                     },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 },
             )
             .unwrap();
@@ -596,10 +608,13 @@ mod tests {
                     angular_damping: 0.02,
                     gravity_scale: 1.0,
                     fixed_rotation: false,
+                    ccd: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Sphere { radius: 0.4 },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 },
             )
             .unwrap();
@@ -700,10 +715,13 @@ mod tests {
                         angular_damping: 0.0,
                         gravity_scale: 1.0,
                         fixed_rotation: true,
+                        ccd: false,
                     },
                     &ColliderDesc {
                         shape,
                         is_sensor: false,
+                        layer: 1,
+                        mask: u32::MAX,
                     },
                 )
                 .unwrap();
@@ -742,12 +760,15 @@ mod tests {
                     angular_damping: 0.0,
                     gravity_scale: 0.0,
                     fixed_rotation: true,
+                    ccd: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Box {
                         half_extents: [0.2, 2.0, 0.1],
                     },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 },
             )
             .unwrap();
@@ -772,12 +793,15 @@ mod tests {
                     angular_damping: 0.0,
                     gravity_scale: 0.0,
                     fixed_rotation: true,
+                    ccd: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Box {
                         half_extents: [0.5, 0.5, 0.1],
                     },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 },
             )
             .unwrap();
@@ -837,10 +861,13 @@ mod tests {
                         angular_damping: 0.0,
                         gravity_scale: 0.0,
                         fixed_rotation: true,
+                        ccd: false,
                     },
                     &ColliderDesc {
                         shape,
                         is_sensor: false,
+                        layer: 1,
+                        mask: u32::MAX,
                     },
                 )
                 .unwrap();
@@ -897,10 +924,13 @@ mod tests {
                         angular_damping: 0.0,
                         gravity_scale: 1.0,
                         fixed_rotation: true,
+                        ccd: false,
                     },
                     &ColliderDesc {
                         shape: sensor_shape,
                         is_sensor: true,
+                        layer: 1,
+                        mask: u32::MAX,
                     },
                 )
                 .unwrap();
@@ -924,10 +954,13 @@ mod tests {
                         angular_damping: 0.0,
                         gravity_scale: 1.0,
                         fixed_rotation: false,
+                        ccd: false,
                     },
                     &ColliderDesc {
                         shape: ball_shape,
                         is_sensor: false,
+                        layer: 1,
+                        mask: u32::MAX,
                     },
                 )
                 .unwrap();
@@ -987,10 +1020,13 @@ mod tests {
                         angular_damping: 0.0,
                         gravity_scale: 1.0,
                         fixed_rotation: true,
+                        ccd: false,
                     },
                     &ColliderDesc {
                         shape: box_shape.clone(),
                         is_sensor: false,
+                        layer: 1,
+                        mask: u32::MAX,
                     },
                 )
                 .unwrap();
@@ -1015,10 +1051,13 @@ mod tests {
                         angular_damping: 0.0,
                         gravity_scale: 1.0,
                         fixed_rotation: false,
+                        ccd: false,
                     },
                     &ColliderDesc {
                         shape: box_shape,
                         is_sensor: false,
+                        layer: 1,
+                        mask: u32::MAX,
                     },
                 )
                 .unwrap();
@@ -1087,12 +1126,15 @@ mod tests {
                     angular_damping: 0.0,
                     gravity_scale: 1.0,
                     fixed_rotation: true,
+                    ccd: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::ConvexHull {
                         mesh: "assets/cad_pedestal.glb".into(),
                     },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 },
                 Some(&root),
             )
@@ -1117,10 +1159,13 @@ mod tests {
                     angular_damping: 0.1,
                     gravity_scale: 1.0,
                     fixed_rotation: false,
+                    ccd: false,
                 },
                 &ColliderDesc {
                     shape: ColliderShape::Sphere { radius: 0.3 },
                     is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
                 },
             )
             .unwrap();
@@ -1149,6 +1194,7 @@ mod tests {
             angular_damping: 0.0,
             gravity_scale: 1.0,
             fixed_rotation: false,
+            ccd: false,
         };
         let kin_body = BodyDesc {
             body_type: BodyType::Kinematic,
@@ -1176,6 +1222,8 @@ mod tests {
                     half_extents: [15.0, 0.5, 0.5],
                 },
                 is_sensor: false,
+                layer: 1,
+                mask: u32::MAX,
             },
         )
         .unwrap();
@@ -1192,6 +1240,8 @@ mod tests {
                     half_extents: [1.0, 0.125, 0.5],
                 },
                 is_sensor: false,
+                layer: 1,
+                mask: u32::MAX,
             },
         )
         .unwrap();
@@ -1208,6 +1258,8 @@ mod tests {
                     half_extents: [0.15, 0.5, 0.5],
                 },
                 is_sensor: true,
+                layer: 1,
+                mask: u32::MAX,
             },
         )
         .unwrap();
@@ -1224,6 +1276,8 @@ mod tests {
                     half_extents: [0.3, 1.5, 0.5],
                 },
                 is_sensor: false,
+                layer: 1,
+                mask: u32::MAX,
             },
         )
         .unwrap();
@@ -1240,6 +1294,8 @@ mod tests {
                     half_extents: [0.3, 0.5, 0.3],
                 },
                 is_sensor: false,
+                layer: 1,
+                mask: u32::MAX,
             },
         )
         .unwrap();
@@ -1292,6 +1348,8 @@ mod tests {
                     half_extent: 20.0,
                 },
                 is_sensor: false,
+                layer: 1,
+                mask: u32::MAX,
             },
         )
         .unwrap();
@@ -1308,6 +1366,8 @@ mod tests {
                     half_extents: [0.8, 0.12, 2.0],
                 },
                 is_sensor: false,
+                layer: 1,
+                mask: u32::MAX,
             },
         )
         .unwrap();
@@ -1324,6 +1384,8 @@ mod tests {
                     half_extents: [0.3, 1.5, 4.0],
                 },
                 is_sensor: false,
+                layer: 1,
+                mask: u32::MAX,
             },
         )
         .unwrap();
@@ -1340,6 +1402,8 @@ mod tests {
                     half_extents: [0.15, 0.5, 1.0],
                 },
                 is_sensor: true,
+                layer: 1,
+                mask: u32::MAX,
             },
         )
         .unwrap();
@@ -1356,6 +1420,8 @@ mod tests {
                     half_extents: [0.3, 0.5, 0.3],
                 },
                 is_sensor: false,
+                layer: 1,
+                mask: u32::MAX,
             },
         )
         .unwrap();
@@ -1378,5 +1444,315 @@ mod tests {
             slid_z_against_wall,
             "3D character must slide smoothly along Z when hitting X wall"
         );
+    }
+
+    #[test]
+    fn jolt_trimesh_collider_loads_gltf_and_supports_capsule_character_and_ball() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mesh_path = root.join("examples/animated-3d/assets/cad_pedestal.glb");
+        assert!(mesh_path.is_file(), "missing {}", mesh_path.display());
+
+        let mut alloc = EntityAllocator::new();
+        let level_id = alloc.spawn();
+        let ball_id = alloc.spawn();
+        let hero_id = alloc.spawn();
+        let mut world = PhysicsWorld::new(PhysicsMode::Mode3D, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+
+        let static_body = BodyDesc {
+            body_type: BodyType::Static,
+            mass: 1.0,
+            friction: 0.6,
+            restitution: 0.05,
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            gravity_scale: 1.0,
+            fixed_rotation: false,
+            ccd: false,
+        };
+        world
+            .add_entity_with_root(
+                level_id,
+                "pedestal_trimesh".into(),
+                &TransformDesc::default(),
+                &static_body,
+                &ColliderDesc {
+                    shape: ColliderShape::TriMesh {
+                        mesh: mesh_path.display().to_string(),
+                    },
+                    is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
+                },
+                None,
+            )
+            .expect("add trimesh collider");
+
+        // Drop a dynamic sphere onto the trimesh and verify it rests on top.
+        world
+            .add_entity(
+                ball_id,
+                "ball".into(),
+                &TransformDesc {
+                    position: [0.0, 2.5, 0.0],
+                    ..Default::default()
+                },
+                &BodyDesc {
+                    body_type: BodyType::Dynamic,
+                    ..static_body.clone()
+                },
+                &ColliderDesc {
+                    shape: ColliderShape::Sphere { radius: 0.25 },
+                    is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
+                },
+            )
+            .unwrap();
+
+        // Add an upright kinematic capsule above the trimesh and move it down to ground on it.
+        world
+            .add_entity(
+                hero_id,
+                "capsule_hero".into(),
+                &TransformDesc {
+                    position: [0.35, 2.2, 0.0],
+                    ..Default::default()
+                },
+                &BodyDesc {
+                    body_type: BodyType::Kinematic,
+                    fixed_rotation: true,
+                    ..static_body
+                },
+                &ColliderDesc {
+                    shape: ColliderShape::Capsule {
+                        radius: 0.25,
+                        half_height: 0.4,
+                    },
+                    is_sensor: false,
+                    layer: 1,
+                    mask: u32::MAX,
+                },
+            )
+            .unwrap();
+
+        for tick in 1..=90 {
+            world.step(1.0 / 60.0, tick).unwrap();
+        }
+        let y = world.body_state(ball_id).unwrap().position.y;
+        assert!(
+            y > 0.3 && y < 1.6,
+            "ball should rest on trimesh pedestal, got y={y}"
+        );
+
+        let hit = world
+            .raycast(Vec3::new(0.0, 4.0, 0.0), Vec3::NEG_Y, 10.0)
+            .unwrap();
+        assert!(hit.is_some(), "raycast should hit trimesh or ball");
+
+        let mut grounded = false;
+        for _ in 0..25 {
+            let res = world
+                .move_character(
+                    hero_id,
+                    Vec3::new(-0.02, -0.14, 0.0),
+                    CharacterMoveOptions::default(),
+                )
+                .unwrap();
+            if res.grounded {
+                grounded = true;
+            }
+        }
+        assert!(
+            grounded,
+            "capsule character should ground on trimesh surface"
+        );
+    }
+
+    #[test]
+    fn capsule_layers_masks_and_ccd_work_in_2d_and_3d() {
+        for mode in [PhysicsMode::Mode2D, PhysicsMode::Mode3D] {
+            let mut alloc = EntityAllocator::new();
+            let wall_l1 = alloc.spawn();
+            let ghost_l2 = alloc.spawn();
+            let bullet_l1 = alloc.spawn();
+            let cap_id = alloc.spawn();
+            let floor_id = alloc.spawn();
+
+            let mut world = PhysicsWorld::new(mode, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+            let static_body = BodyDesc {
+                body_type: BodyType::Static,
+                mass: 1.0,
+                friction: 0.3,
+                restitution: 0.0,
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                linear_damping: 0.0,
+                angular_damping: 0.0,
+                gravity_scale: 1.0,
+                fixed_rotation: false,
+                ccd: false,
+            };
+
+            // Layer 1 thin static wall at x = 2.0 (thickness 0.1).
+            world
+                .add_entity(
+                    wall_l1,
+                    "wall_l1".into(),
+                    &TransformDesc {
+                        position: [2.0, 2.0, 0.0],
+                        ..Default::default()
+                    },
+                    &static_body,
+                    &ColliderDesc {
+                        shape: ColliderShape::Box {
+                            half_extents: [0.05, 2.0, 2.0],
+                        },
+                        is_sensor: false,
+                        layer: 1,
+                        mask: 1,
+                    },
+                )
+                .unwrap();
+
+            // Layer 2 projectile (mask=2) should pass straight through Layer 1 wall without colliding.
+            world
+                .add_entity(
+                    ghost_l2,
+                    "ghost_l2".into(),
+                    &TransformDesc {
+                        position: [0.0, 2.0, 0.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Dynamic,
+                        gravity_scale: 0.0,
+                        linear_velocity: [15.0, 0.0, 0.0],
+                        ccd: true,
+                        ..static_body.clone()
+                    },
+                    &ColliderDesc {
+                        shape: ColliderShape::Box {
+                            half_extents: [0.15, 0.15, 0.15],
+                        },
+                        is_sensor: false,
+                        layer: 2,
+                        mask: 2,
+                    },
+                )
+                .unwrap();
+
+            // Layer 1 high-speed CCD projectile (mask=1, vx=120 m/s -> 2.0 m/tick) must NOT tunnel past thin wall at x=2.0.
+            world
+                .add_entity(
+                    bullet_l1,
+                    "bullet_l1".into(),
+                    &TransformDesc {
+                        position: [0.0, 2.8, 0.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Dynamic,
+                        gravity_scale: 0.0,
+                        linear_velocity: [120.0, 0.0, 0.0],
+                        ccd: true,
+                        ..static_body.clone()
+                    },
+                    &ColliderDesc {
+                        shape: ColliderShape::Box {
+                            half_extents: [0.12, 0.12, 0.12],
+                        },
+                        is_sensor: false,
+                        layer: 1,
+                        mask: 1,
+                    },
+                )
+                .unwrap();
+
+            // Floor + upright capsule character on layer 4 (mask=4) verifying 2D & 3D capsule sweeps.
+            world
+                .add_entity(
+                    floor_id,
+                    "floor_l4".into(),
+                    &TransformDesc {
+                        position: [0.0, -5.0, 0.0],
+                        ..Default::default()
+                    },
+                    &static_body,
+                    &ColliderDesc {
+                        shape: ColliderShape::Box {
+                            half_extents: [10.0, 0.5, 4.0],
+                        },
+                        is_sensor: false,
+                        layer: 4,
+                        mask: 4,
+                    },
+                )
+                .unwrap();
+            world
+                .add_entity(
+                    cap_id,
+                    "cap_l4".into(),
+                    &TransformDesc {
+                        position: [0.0, -3.5, 0.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Kinematic,
+                        fixed_rotation: true,
+                        ..static_body
+                    },
+                    &ColliderDesc {
+                        shape: ColliderShape::Capsule {
+                            radius: 0.3,
+                            half_height: 0.4,
+                        },
+                        is_sensor: false,
+                        layer: 4,
+                        mask: 4,
+                    },
+                )
+                .unwrap();
+
+            for tick in 1..=20 {
+                world.step(1.0 / 60.0, tick).unwrap();
+            }
+
+            let ghost_x = world.body_state(ghost_l2).unwrap().position.x;
+            assert!(
+                ghost_x > 3.5,
+                "{mode:?}: layer-2 body should pass through layer-1 wall, got x={ghost_x}"
+            );
+
+            let bullet_x = world.body_state(bullet_l1).unwrap().position.x;
+            assert!(
+                bullet_x < 2.2,
+                "{mode:?}: CCD bullet must stop at thin wall x=2.0 instead of tunneling, got x={bullet_x}"
+            );
+
+            let mut cap_grounded = false;
+            for _ in 0..12 {
+                let res = world
+                    .move_character(
+                        cap_id,
+                        Vec3::new(0.05, -0.18, 0.0),
+                        CharacterMoveOptions::default(),
+                    )
+                    .unwrap();
+                if res.grounded {
+                    cap_grounded = true;
+                }
+            }
+            assert!(
+                cap_grounded,
+                "{mode:?}: capsule kinematic character must ground on layer-4 floor"
+            );
+        }
     }
 }

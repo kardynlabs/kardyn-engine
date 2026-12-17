@@ -312,6 +312,90 @@ impl MeshBatch {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_capsule_2d(
+        &mut self,
+        pos: Vec3,
+        rot: Quat,
+        radius: f32,
+        half_height: f32,
+        color: [f32; 4],
+        segments: u32,
+        z: f32,
+    ) {
+        let r = radius.abs().max(0.02);
+        let hh = half_height.abs().max(0.01);
+        self.append_rect_2d(pos, rot, [r, hh], color, [0.0, 0.0, 1.0, 1.0], z);
+        let top = pos + rot * Vec3::new(0.0, hh, 0.0);
+        let bot = pos + rot * Vec3::new(0.0, -hh, 0.0);
+        self.append_circle_2d(top, rot, r, color, segments, z);
+        self.append_circle_2d(bot, rot, r, color, segments, z);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_capsule_3d(
+        &mut self,
+        pos: Vec3,
+        rot: Quat,
+        radius: f32,
+        half_height: f32,
+        color: [f32; 4],
+        material: [f32; 2],
+        segments: (u32, u32),
+    ) {
+        let r = radius.abs().max(0.02);
+        let hh = half_height.abs().max(0.01);
+        let (hemi_stacks, slices) = (segments.0.max(4) / 2, segments.1.max(12));
+        let total_rings = hemi_stacks * 2 + 1;
+        let base = self.vertices.len() as u32;
+
+        for ring in 0..=total_rings {
+            let (y_offset, phi) = if ring <= hemi_stacks {
+                let frac = ring as f32 / hemi_stacks as f32;
+                (hh, frac * std::f32::consts::FRAC_PI_2)
+            } else {
+                let frac = (ring - hemi_stacks - 1) as f32 / hemi_stacks as f32;
+                (
+                    -hh,
+                    std::f32::consts::FRAC_PI_2 + frac * std::f32::consts::FRAC_PI_2,
+                )
+            };
+            let v = ring as f32 / total_rings as f32;
+            let sin_phi = phi.sin();
+            let cos_phi = phi.cos();
+
+            for j in 0..=slices {
+                let u = j as f32 / slices as f32;
+                let theta = u * std::f32::consts::TAU;
+                let local_n = Vec3::new(sin_phi * theta.cos(), cos_phi, sin_phi * theta.sin());
+                let local_p = Vec3::new(local_n.x * r, y_offset + local_n.y * r, local_n.z * r);
+                let local_t = Vec3::new(-theta.sin(), 0.0, theta.cos());
+                let world_n = (rot * local_n).normalize_or(Vec3::Y);
+                let world_t = (rot * local_t).normalize_or(Vec3::X);
+                let world_p = pos + rot * local_p;
+                self.vertices.push(Vertex {
+                    position: world_p.to_array(),
+                    normal: world_n.to_array(),
+                    uv: [u, v],
+                    color,
+                    material,
+                    tangent: [world_t.x, world_t.y, world_t.z, -1.0],
+                });
+            }
+        }
+
+        let stride = slices + 1;
+        for i in 0..total_rings {
+            for j in 0..slices {
+                let a = base + i * stride + j;
+                let b = base + (i + 1) * stride + j;
+                let c = base + (i + 1) * stride + (j + 1);
+                let d = base + i * stride + (j + 1);
+                self.indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+    }
+
     pub fn append_plane_3d(
         &mut self,
         pos: Vec3,

@@ -1,0 +1,374 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "kardyn-asset-builder"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "name": "RobotArmScene",
+      "nodes": [
+        0,
+        1
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "ArmMesh",
+      "mesh": 0,
+      "skin": 0
+    },
+    {
+      "name": "BaseJoint",
+      "translation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "children": [
+        2
+      ]
+    },
+    {
+      "name": "ShoulderJoint",
+      "translation": [
+        0.0,
+        0.42,
+        0.0
+      ],
+      "children": [
+        3
+      ]
+    },
+    {
+      "name": "ElbowJoint",
+      "translation": [
+        0.0,
+        1.3,
+        0.0
+      ]
+    }
+  ],
+  "skins": [
+    {
+      "name": "ArmRig",
+      "joints": [
+        1,
+        2,
+        3
+      ],
+      "inverseBindMatrices": 6
+    }
+  ],
+  "animations": [
+    {
+      "name": "wave",
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 2,
+            "path": "rotation"
+          }
+        },
+        {
+          "sampler": 1,
+          "target": {
+            "node": 3,
+            "path": "rotation"
+          }
+        }
+      ],
+      "samplers": [
+        {
+          "input": 7,
+          "interpolation": "LINEAR",
+          "output": 8
+        },
+        {
+          "input": 7,
+          "interpolation": "LINEAR",
+          "output": 9
+        }
+      ]
+    },
+    {
+      "name": "salute",
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 2,
+            "path": "rotation"
+          }
+        },
+        {
+          "sampler": 1,
+          "target": {
+            "node": 3,
+            "path": "rotation"
+          }
+        }
+      ],
+      "samplers": [
+        {
+          "input": 10,
+          "interpolation": "LINEAR",
+          "output": 11
+        },
+        {
+          "input": 10,
+          "interpolation": "LINEAR",
+          "output": 12
+        }
+      ]
+    }
+  ],
+  "images": [
+    {
+      "uri": "panel_albedo.png"
+    },
+    {
+      "uri": "panel_normal.png"
+    },
+    {
+      "uri": "panel_mr.png"
+    }
+  ],
+  "textures": [
+    {
+      "source": 0
+    },
+    {
+      "source": 1
+    },
+    {
+      "source": 2
+    }
+  ],
+  "materials": [
+    {
+      "name": "MachinedSteel",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "baseColorTexture": {
+          "index": 0
+        },
+        "metallicFactor": 1.0,
+        "roughnessFactor": 1.0,
+        "metallicRoughnessTexture": {
+          "index": 2
+        }
+      },
+      "normalTexture": {
+        "index": 1,
+        "scale": 1.15
+      },
+      "emissiveFactor": [
+        0.02,
+        0.04,
+        0.06
+      ]
+    }
+  ],
+  "meshes": [
+    {
+      "name": "RobotArmMesh",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2,
+            "JOINTS_0": 3,
+            "WEIGHTS_0": 4
+          },
+          "indices": 5,
+          "material": 0,
+          "mode": 4
+        }
+      ]
+    }
+  ],
+  "buffers": [
+    {
+      "uri": "robot_arm.bin",
+      "byteLength": 9720
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 2016
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 2016,
+      "byteLength": 2016
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 4032,
+      "byteLength": 1344
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 5376,
+      "byteLength": 672
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 6048,
+      "byteLength": 2688
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 8736,
+      "byteLength": 504
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 9240,
+      "byteLength": 192
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 9432,
+      "byteLength": 20
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 9452,
+      "byteLength": 80
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 9532,
+      "byteLength": 80
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 9612,
+      "byteLength": 12
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 9624,
+      "byteLength": 48
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 9672,
+      "byteLength": 48
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 168,
+      "type": "VEC3",
+      "min": [
+        -0.42,
+        0.0,
+        -0.28
+      ],
+      "max": [
+        0.42,
+        3.2,
+        0.28
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 168,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 168,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5121,
+      "count": 168,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5126,
+      "count": 168,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 5,
+      "componentType": 5123,
+      "count": 252,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 6,
+      "componentType": 5126,
+      "count": 3,
+      "type": "MAT4"
+    },
+    {
+      "bufferView": 7,
+      "componentType": 5126,
+      "count": 5,
+      "type": "SCALAR",
+      "min": [
+        0.0
+      ],
+      "max": [
+        2.0
+      ]
+    },
+    {
+      "bufferView": 8,
+      "componentType": 5126,
+      "count": 5,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 9,
+      "componentType": 5126,
+      "count": 5,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 10,
+      "componentType": 5126,
+      "count": 3,
+      "type": "SCALAR",
+      "min": [
+        0.0
+      ],
+      "max": [
+        1.0
+      ]
+    },
+    {
+      "bufferView": 11,
+      "componentType": 5126,
+      "count": 3,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 12,
+      "componentType": 5126,
+      "count": 3,
+      "type": "VEC4"
+    }
+  ]
+}

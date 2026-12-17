@@ -128,14 +128,19 @@ impl LoadedMesh {
             .collect()
     }
 
-    /// Evaluate mesh sections for an optional [`AnimationState`].
-    /// Static assets or missing clips return the cached rest-pose sections without reallocating.
-    pub fn evaluate(&self, anim: Option<&AnimationState>) -> Cow<'_, [MeshSection]> {
+    /// Returns true when this asset can use the retained static GPU mesh cache (no active animation).
+    pub fn is_static(&self, anim: Option<&AnimationState>) -> bool {
+        anim.is_none() || self.animations.is_empty() || self.instances.is_empty()
+    }
+
+    fn compute_pose_world_matrices(&self, anim: Option<&AnimationState>) -> Vec<Mat4> {
         let Some(state) = anim else {
-            return Cow::Borrowed(&self.sections);
+            let local_mats: Vec<Mat4> = self.nodes.iter().map(|n| n.rest_local).collect();
+            return compute_world_matrices(&self.nodes, &self.root_nodes, &local_mats);
         };
-        if self.animations.is_empty() || self.instances.is_empty() {
-            return Cow::Borrowed(&self.sections);
+        if self.animations.is_empty() {
+            let local_mats: Vec<Mat4> = self.nodes.iter().map(|n| n.rest_local).collect();
+            return compute_world_matrices(&self.nodes, &self.root_nodes, &local_mats);
         }
         let clip = match &state.clip {
             Some(name) => self
@@ -145,7 +150,8 @@ impl LoadedMesh {
             None => self.animations.first(),
         };
         let Some(clip) = clip else {
-            return Cow::Borrowed(&self.sections);
+            let local_mats: Vec<Mat4> = self.nodes.iter().map(|n| n.rest_local).collect();
+            return compute_world_matrices(&self.nodes, &self.root_nodes, &local_mats);
         };
 
         let sample_clip = |c: &GltfAnimation, time: f32, looping: bool| {
@@ -220,8 +226,36 @@ impl LoadedMesh {
                 local_mats.push(self.nodes[i].rest_local);
             }
         }
+        compute_world_matrices(&self.nodes, &self.root_nodes, &local_mats)
+    }
 
-        let world_mats = compute_world_matrices(&self.nodes, &self.root_nodes, &local_mats);
+    /// Evaluate the local-to-asset transform `(translation, rotation, scale)` of a named glTF node/bone
+    /// for attaching child entities as skeletal sockets.
+    pub fn evaluate_node_transform(
+        &self,
+        bone_name: &str,
+        anim: Option<&AnimationState>,
+    ) -> Option<(Vec3, Quat, Vec3)> {
+        let idx = self
+            .nodes
+            .iter()
+            .position(|n| n.name.as_deref() == Some(bone_name))?;
+        let world_mats = self.compute_pose_world_matrices(anim);
+        let m = *world_mats.get(idx)?;
+        let (scale, rotation, translation) = m.to_scale_rotation_translation();
+        if !translation.is_finite() || !rotation.is_finite() || !scale.is_finite() {
+            return None;
+        }
+        Some((translation, rotation.normalize(), scale))
+    }
+
+    /// Evaluate mesh sections for an optional [`AnimationState`].
+    /// Static assets or missing clips return the cached rest-pose sections without reallocating.
+    pub fn evaluate(&self, anim: Option<&AnimationState>) -> Cow<'_, [MeshSection]> {
+        if self.is_static(anim) {
+            return Cow::Borrowed(&self.sections);
+        }
+        let world_mats = self.compute_pose_world_matrices(anim);
         let evaluated =
             evaluate_instances(&self.instances, &self.raw_meshes, &self.skins, &world_mats);
         Cow::Owned(evaluated)
