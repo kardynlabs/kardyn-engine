@@ -19,10 +19,11 @@ pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 pub use input::{InputError, InputFrame, InputLog, InputState, normalize_mouse_button};
 pub use rng::DeterministicRng;
 pub use scene::{
-    AnimationDesc, BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape, EntityDesc,
-    JointDesc, JointKind, LightingDesc, PhysicsMode, PointLightDesc, PostProcessDesc, PrefabFile,
-    PrefabTemplate, RenderDesc, RenderPrimitive, Scene, SceneError, SceneMeta, ScriptDesc,
-    SpriteAtlasDesc, TileColliderSpan, TileRenderCell, TilemapDesc, TransformDesc, ValidationIssue,
+    AlphaMode, AnimationDesc, BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape,
+    EntityDesc, JointDesc, JointKind, LightingDesc, PhysicsMode, PointLightDesc, PostProcessDesc,
+    PrefabFile, PrefabTemplate, RenderDesc, RenderPrimitive, Scene, SceneError, SceneMeta,
+    ScriptDesc, SpriteAtlasDesc, TileColliderSpan, TileRenderCell, TilemapDesc, TransformDesc,
+    ValidationIssue,
 };
 pub use snapshot::{
     AnimationState, CollisionEvent, DebugLine, EntitySnapshot, HudItem, ParticleSnapshot,

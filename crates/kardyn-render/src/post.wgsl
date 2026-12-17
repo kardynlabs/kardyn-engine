@@ -1,6 +1,6 @@
 struct PostUniforms {
     params0: vec4<f32>, // x: exposure, y: bloom_intensity, z: bloom_threshold, w: tonemap (1.0/0.0)
-    params1: vec4<f32>, // xy: blur step texel direction (dx, dy), zw: unused
+    params1: vec4<f32>, // xy: blur step texel direction (dx, dy), z: ssao_intensity, w: unused
 };
 
 @group(0) @binding(0)
@@ -11,6 +11,8 @@ var bloom_tex: texture_2d<f32>;
 var post_sampler: sampler;
 @group(0) @binding(3)
 var<uniform> post_u: PostUniforms;
+@group(0) @binding(4)
+var ssao_tex: texture_2d<f32>;
 
 struct FullscreenOut {
     @builtin(position) pos: vec4<f32>,
@@ -74,7 +76,13 @@ fn fs_composite(input: FullscreenOut) -> @location(0) vec4<f32> {
     let exposure = post_u.params0.x;
     let bloom_intensity = post_u.params0.y;
     let use_tonemap = post_u.params0.w > 0.5;
-    let hdr = (scene.rgb + bloom * bloom_intensity) * exposure;
+    let ssao_intensity = post_u.params1.z;
+    var ao_factor: f32 = 1.0;
+    if (ssao_intensity > 0.001) {
+        let ao_raw = textureSample(ssao_tex, post_sampler, input.uv).r;
+        ao_factor = clamp(1.0 - (1.0 - ao_raw) * ssao_intensity, 0.12, 1.0);
+    }
+    let hdr = (scene.rgb * ao_factor + bloom * bloom_intensity) * exposure;
     let rgb = select(clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)), aces_filmic(hdr), use_tonemap);
     return vec4<f32>(rgb, scene.a);
 }

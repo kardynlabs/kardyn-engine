@@ -190,6 +190,12 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
             }
         }
 
+        if let Some(lighting) = &cur_scene.lighting
+            && let Some(skybox_rel) = &lighting.skybox
+        {
+            add_under_root(&mut staged, &cur_base.join(skybox_rel))?;
+        }
+
         for clip in &cur_scene.audio {
             if let Some(audio_rel) = &clip.path {
                 add_under_root(&mut staged, &cur_base.join(audio_rel))?;

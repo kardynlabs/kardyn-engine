@@ -1,0 +1,123 @@
+[scene]
+name = "sanctuary-3d"
+mode = "3d"
+gravity = [0.0, -9.81, 0.0]
+fixed_dt = 0.016666668
+seed = 202608
+background = [0.05, 0.07, 0.14, 1.0]
+
+[camera]
+position = [0.0, 4.1, 11.4]
+target = [0.0, 1.85, -1.2]
+up = [0.0, 1.0, 0.0]
+fov_deg = 44.0
+
+[lighting]
+direction = [0.35, 0.42, -0.84]
+color = [1.0, 0.84, 0.66]
+intensity = 1.65
+shadows = true
+skybox = "assets/twilight_skybox.png"
+ibl_intensity = 1.25
+
+[post_process]
+tonemap = true
+exposure = 1.06
+bloom_intensity = 0.34
+bloom_threshold = 0.90
+ssao_intensity = 0.95
+ssao_radius = 0.72
+fog_color = [0.28, 0.20, 0.28]
+fog_start = 24.0
+fog_end = 62.0
+
+# Shadow-casting overhead spotlight illuminating the GPU-skinned guardian on the dais
+[[lights]]
+name = "sanctuary_spot"
+position = [0.0, 6.2, 1.2]
+color = [1.0, 0.90, 0.72]
+intensity = 28.0
+range = 18.0
+direction = [0.0, -0.92, -0.39]
+cone_deg = 38.0
+shadow_caster = true
+
+[[lights]]
+name = "crystal_glow_l"
+position = [-3.0, 2.2, 0.8]
+color = [0.22, 0.78, 1.0]
+intensity = 8.0
+range = 9.0
+
+[[lights]]
+name = "crystal_glow_r"
+position = [3.0, 2.2, 0.8]
+color = [1.0, 0.62, 0.22]
+intensity = 8.0
+range = 9.0
+
+[[audio]]
+name = "chime"
+frequency_hz = 528.0
+duration_secs = 0.28
+gain = 0.22
+
+# Static sanctuary hall architecture (trimesh + retained static GPU instancing + 2-cascade CSM shadows)
+[[entities]]
+name = "hall"
+tags = ["architecture"]
+transform = { position = [0.0, 0.0, 0.0] }
+body = { body_type = "static" }
+collider = { shape = "trimesh", mesh = "assets/sanctuary_hall.glb" }
+render = { primitive = "mesh", mesh = "assets/sanctuary_hall.glb", cast_shadow = true }
+
+# GPU-skinned animated guardian standing on the central stepped altar dais
+[[entities]]
+name = "guardian_arm"
+tags = ["skinned"]
+transform = { position = [0.0, 0.80, -1.2], scale = [1.15, 1.15, 1.15] }
+render = { primitive = "mesh", mesh = "assets/robot_arm.gltf", color = [0.95, 0.96, 1.0, 1.0], cast_shadow = true }
+animation = { clip = "wave", playing = true, looping = true, speed = 1.0 }
+
+# Mirror-polished metallic IBL orb hovering above the altar reflecting the twilight skybox
+[[entities]]
+name = "ibl_orb"
+tags = ["ibl"]
+transform = { position = [0.0, 3.35, -3.2] }
+render = { primitive = "sphere", size = [0.72, 0.72, 0.72], color = [0.96, 0.94, 0.92, 1.0], metallic = 0.96, roughness = 0.08, cast_shadow = true }
+
+# Ornate bronze diamond-lattice screens demonstrating AlphaMode::Mask cutoff
+[[entities]]
+name = "lattice_left"
+tags = ["mask"]
+transform = { position = [-3.6, 1.85, -3.0], rotation_deg = [0.0, 22.0, 0.0] }
+render = { primitive = "box", size = [1.15, 1.55, 0.03], color = [1.0, 1.0, 1.0, 1.0], texture = "assets/lattice_mask.png", metallic = 0.78, roughness = 0.30, alpha_mode = "mask", alpha_cutoff = 0.5, double_sided = true, cast_shadow = false }
+
+[[entities]]
+name = "lattice_right"
+tags = ["mask"]
+transform = { position = [3.6, 1.85, -3.0], rotation_deg = [0.0, -22.0, 0.0] }
+render = { primitive = "box", size = [1.15, 1.55, 0.03], color = [1.0, 1.0, 1.0, 1.0], texture = "assets/lattice_mask.png", metallic = 0.78, roughness = 0.30, alpha_mode = "mask", alpha_cutoff = 0.5, double_sided = true, cast_shadow = false }
+
+# Sorted translucent stained-glass panes (AlphaMode::Blend, depth_write = false, sorted back-to-front)
+[[entities]]
+name = "glass_cobalt"
+tags = ["glass"]
+transform = { position = [-2.55, 1.75, 1.1], rotation_deg = [0.0, 18.0, 0.0] }
+render = { primitive = "box", size = [1.05, 1.45, 0.04], color = [0.18, 0.68, 1.0, 0.44], emissive = [0.06, 0.24, 0.42], metallic = 0.15, roughness = 0.12, alpha_mode = "blend", double_sided = true, cast_shadow = false }
+
+[[entities]]
+name = "glass_amber"
+tags = ["glass"]
+transform = { position = [2.55, 1.75, 1.1], rotation_deg = [0.0, -18.0, 0.0] }
+render = { primitive = "box", size = [1.05, 1.45, 0.04], color = [1.0, 0.56, 0.18, 0.44], emissive = [0.38, 0.18, 0.05], metallic = 0.15, roughness = 0.12, alpha_mode = "blend", double_sided = true, cast_shadow = false }
+
+# Translucent inner crystal veil in front of the cobalt glass to prove multi-layer back-to-front blend sorting
+[[entities]]
+name = "glass_emerald"
+tags = ["glass"]
+transform = { position = [-1.75, 1.55, 2.3], rotation_deg = [0.0, 12.0, 0.0] }
+render = { primitive = "box", size = [0.75, 1.15, 0.04], color = [0.22, 0.95, 0.62, 0.36], emissive = [0.06, 0.30, 0.18], metallic = 0.10, roughness = 0.10, alpha_mode = "blend", double_sided = true, cast_shadow = false }
+
+[[scripts]]
+path = "script.ts"

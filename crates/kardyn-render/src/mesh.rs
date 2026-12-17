@@ -3,6 +3,7 @@
 use crate::assets::{MeshSection, normal_matrix_from_mat4};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Quat, Vec3};
+use kardyn_core::AlphaMode;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -15,7 +16,20 @@ pub struct Vertex {
     pub tangent: [f32; 4],  // [tx, ty, tz, handedness]
 }
 
-/// Canonical material key for batching draw calls with identical PBR bindings.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct SkinnedVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub material: [f32; 2],
+    pub tangent: [f32; 4],
+    pub joints: [u32; 4],
+    pub weights: [f32; 4],
+}
+
+/// Canonical material key for batching draw calls with identical PBR bindings and alpha state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MaterialKey {
     pub albedo_key: Option<String>,
@@ -23,6 +37,9 @@ pub struct MaterialKey {
     pub mr_key: Option<String>,
     pub normal_scale_bits: u32,
     pub emissive_bits: [u32; 3],
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff_bits: u32,
+    pub double_sided: bool,
 }
 
 impl Default for MaterialKey {
@@ -38,6 +55,29 @@ impl MaterialKey {
         mr_key: Option<String>,
         normal_scale: f32,
         emissive: [f32; 3],
+    ) -> Self {
+        Self::with_alpha(
+            albedo_key,
+            normal_key,
+            mr_key,
+            normal_scale,
+            emissive,
+            AlphaMode::Opaque,
+            0.5,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_alpha(
+        albedo_key: Option<String>,
+        normal_key: Option<String>,
+        mr_key: Option<String>,
+        normal_scale: f32,
+        emissive: [f32; 3],
+        alpha_mode: AlphaMode,
+        alpha_cutoff: f32,
+        double_sided: bool,
     ) -> Self {
         let norm_bits = |v: f32| -> u32 {
             if v == 0.0 {
@@ -56,6 +96,9 @@ impl MaterialKey {
                 norm_bits(emissive[1]),
                 norm_bits(emissive[2]),
             ],
+            alpha_mode,
+            alpha_cutoff_bits: norm_bits(alpha_cutoff.clamp(0.0, 1.0)),
+            double_sided,
         }
     }
 
@@ -69,6 +112,10 @@ impl MaterialKey {
             f32::from_bits(self.emissive_bits[1]),
             f32::from_bits(self.emissive_bits[2]),
         ]
+    }
+
+    pub fn alpha_cutoff(&self) -> f32 {
+        f32::from_bits(self.alpha_cutoff_bits)
     }
 }
 

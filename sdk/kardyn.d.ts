@@ -98,6 +98,8 @@ export interface PostProcessSpec {
   fogColor?: [number, number, number] | null;
   fogStart?: number;
   fogEnd?: number;
+  ssaoIntensity?: number;
+  ssaoRadius?: number;
 }
 
 export type MouseButton = "left" | "right" | "middle" | "MouseLeft" | "MouseRight" | "MouseMiddle";
@@ -175,6 +177,7 @@ export interface PointLightSpec {
   range?: number;
   direction?: [number, number, number] | null;
   coneDeg?: number | null;
+  shadowCaster?: boolean;
 }
 
 export interface ParticleBurstSpec {

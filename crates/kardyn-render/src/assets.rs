@@ -2,9 +2,9 @@
 //! PBR texture maps, strict accessor validation, and canonical path + mtime caching.
 
 use crate::RenderError;
-use crate::mesh::{Vertex, fallback_tangent};
+use crate::mesh::{SkinnedVertex, Vertex, fallback_tangent};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
-use kardyn_core::AnimationState;
+use kardyn_core::{AlphaMode, AnimationState};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
@@ -31,6 +31,25 @@ pub struct MeshSection {
     pub embedded_mr_texture: Option<Arc<RgbaImage>>,
     pub normal_scale: f32,
     pub emissive_factor: [f32; 3],
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+}
+
+/// Bind-pose skinned section cached once in GPU buffers and deformed per frame via joint matrices.
+#[derive(Debug, Clone)]
+pub struct SkinnedMeshSection {
+    pub vertices: Vec<SkinnedVertex>,
+    pub indices: Vec<u32>,
+    pub skin_idx: usize,
+    pub embedded_texture: Option<Arc<RgbaImage>>,
+    pub embedded_normal_texture: Option<Arc<RgbaImage>>,
+    pub embedded_mr_texture: Option<Arc<RgbaImage>>,
+    pub normal_scale: f32,
+    pub emissive_factor: [f32; 3],
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +68,9 @@ struct RawPrimitive {
     embedded_mr_texture: Option<Arc<RgbaImage>>,
     normal_scale: f32,
     emissive_factor: [f32; 3],
+    alpha_mode: AlphaMode,
+    alpha_cutoff: f32,
+    double_sided: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +132,8 @@ struct MeshInstance {
 pub struct LoadedMesh {
     /// Pre-evaluated bind/rest-pose sections used directly for static un-animated draws.
     pub sections: Vec<MeshSection>,
+    /// Bind-pose skinned sections used directly by the GPU skinning pipeline when all instances are skinned.
+    pub skinned_sections: Vec<SkinnedMeshSection>,
     nodes: Vec<GltfNodeData>,
     root_nodes: Vec<usize>,
     instances: Vec<MeshInstance>,
@@ -247,6 +271,38 @@ impl LoadedMesh {
             return None;
         }
         Some((translation, rotation.normalize(), scale))
+    }
+
+    /// Returns true when this asset is purely skinned and eligible for GPU joint-matrix skinning.
+    pub fn supports_gpu_skinning(&self) -> bool {
+        !self.skinned_sections.is_empty()
+            && self.instances.iter().all(|inst| inst.skin_idx.is_some())
+    }
+
+    /// Compute per-skin joint matrices (`world_joint * inverse_bind_matrix`) for GPU skinning.
+    pub fn compute_skin_matrices(&self, anim: Option<&AnimationState>) -> Vec<Vec<[[f32; 4]; 4]>> {
+        let world_mats = self.compute_pose_world_matrices(anim);
+        self.skins
+            .iter()
+            .map(|skin| {
+                skin.joints
+                    .iter()
+                    .enumerate()
+                    .map(|(j_idx, &joint_node)| {
+                        let jw = world_mats
+                            .get(joint_node)
+                            .copied()
+                            .unwrap_or(Mat4::IDENTITY);
+                        let ibm = skin
+                            .inverse_bind_matrices
+                            .get(j_idx)
+                            .copied()
+                            .unwrap_or(Mat4::IDENTITY);
+                        (jw * ibm).to_cols_array_2d()
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// Evaluate mesh sections for an optional [`AnimationState`].
@@ -765,6 +821,60 @@ fn decode_gltf_file_with_deps(path: &Path) -> Result<(LoadedMesh, Vec<PathBuf>),
     let rest_locals: Vec<Mat4> = nodes.iter().map(|n| n.rest_local).collect();
     let rest_worlds = compute_world_matrices(&nodes, &root_nodes, &rest_locals);
     let sections = evaluate_instances(&instances, &raw_meshes, &skins, &rest_worlds);
+    let mut skinned_sections = Vec::new();
+    for inst in &instances {
+        let Some(skin_idx) = inst.skin_idx else {
+            continue;
+        };
+        if skin_idx >= skins.len() {
+            continue;
+        }
+        let Some(prims) = raw_meshes.get(inst.mesh_idx) else {
+            continue;
+        };
+        for prim in prims {
+            let (Some(joints_arr), Some(weights_arr)) = (&prim.joints, &prim.weights) else {
+                continue;
+            };
+            if prim.indices.is_empty() {
+                continue;
+            }
+            let mut vertices = Vec::with_capacity(prim.positions.len());
+            for i in 0..prim.positions.len() {
+                let j = joints_arr[i];
+                let w = weights_arr[i];
+                let w_sum = w[0] + w[1] + w[2] + w[3];
+                let norm_w = if w_sum > 1e-6 {
+                    [w[0] / w_sum, w[1] / w_sum, w[2] / w_sum, w[3] / w_sum]
+                } else {
+                    [1.0, 0.0, 0.0, 0.0]
+                };
+                vertices.push(SkinnedVertex {
+                    position: prim.positions[i].to_array(),
+                    normal: prim.normals[i].to_array(),
+                    uv: prim.uvs[i],
+                    color: prim.base_color,
+                    material: prim.material,
+                    tangent: prim.tangents[i].to_array(),
+                    joints: [j[0] as u32, j[1] as u32, j[2] as u32, j[3] as u32],
+                    weights: norm_w,
+                });
+            }
+            skinned_sections.push(SkinnedMeshSection {
+                vertices,
+                indices: prim.indices.clone(),
+                skin_idx,
+                embedded_texture: prim.embedded_texture.clone(),
+                embedded_normal_texture: prim.embedded_normal_texture.clone(),
+                embedded_mr_texture: prim.embedded_mr_texture.clone(),
+                normal_scale: prim.normal_scale,
+                emissive_factor: prim.emissive_factor,
+                alpha_mode: prim.alpha_mode,
+                alpha_cutoff: prim.alpha_cutoff,
+                double_sided: prim.double_sided,
+            });
+        }
+    }
 
     if sections.is_empty() {
         return Err(RenderError::AssetDecode(format!(
@@ -775,6 +885,7 @@ fn decode_gltf_file_with_deps(path: &Path) -> Result<(LoadedMesh, Vec<PathBuf>),
     Ok((
         LoadedMesh {
             sections,
+            skinned_sections,
             nodes,
             root_nodes,
             instances,
@@ -974,6 +1085,9 @@ fn evaluate_instances(
                     embedded_mr_texture: prim.embedded_mr_texture.clone(),
                     normal_scale: prim.normal_scale,
                     emissive_factor: prim.emissive_factor,
+                    alpha_mode: prim.alpha_mode,
+                    alpha_cutoff: prim.alpha_cutoff,
+                    double_sided: prim.double_sided,
                 });
             }
         }
@@ -1006,6 +1120,13 @@ fn decode_gltf_mesh(
         let mr_tex_info = pbr.metallic_roughness_texture();
         let occlusion_tex_info = mat.occlusion_texture();
         let emissive_factor = mat.emissive_factor();
+        let alpha_mode = match mat.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+            gltf::material::AlphaMode::Mask => AlphaMode::Mask,
+            gltf::material::AlphaMode::Blend => AlphaMode::Blend,
+        };
+        let alpha_cutoff = mat.alpha_cutoff().unwrap_or(0.5).clamp(0.0, 1.0);
+        let double_sided = mat.double_sided();
 
         let uv_set = base_color_tex_info
             .as_ref()
@@ -1278,6 +1399,9 @@ fn decode_gltf_mesh(
                 embedded_mr_texture,
                 normal_scale,
                 emissive_factor,
+                alpha_mode,
+                alpha_cutoff,
+                double_sided,
             });
         }
     }

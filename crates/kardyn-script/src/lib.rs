@@ -154,6 +154,8 @@ pub struct PointLightUpdateSpec {
     pub direction: Option<Option<[f32; 3]>>,
     #[serde(default)]
     pub cone_deg: Option<Option<f32>>,
+    #[serde(default)]
+    pub shadow_caster: Option<bool>,
 }
 
 /// Runtime post-processing update command sent from TypeScript.
@@ -174,6 +176,10 @@ pub struct PostProcessUpdateSpec {
     pub fog_start: Option<f32>,
     #[serde(default)]
     pub fog_end: Option<f32>,
+    #[serde(default)]
+    pub ssao_intensity: Option<f32>,
+    #[serde(default)]
+    pub ssao_radius: Option<f32>,
 }
 
 /// Deterministic particle burst command sent from TypeScript.

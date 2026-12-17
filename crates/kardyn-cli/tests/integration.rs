@@ -33,6 +33,7 @@ fn cli_headless_test_all_examples_pass() {
         ("examples/citadel-3d/scene.toml", None),
         ("examples/sentinel-3d/scene.toml", None),
         ("examples/bastion-3d/scene.toml", None),
+        ("examples/sanctuary-3d/scene.toml", None),
         (
             "examples/platformer-2d/scene.toml",
             Some("examples/platformer-2d/replay.json"),
@@ -1726,6 +1727,91 @@ fn cli_bastion_3d_trimesh_capsule_hierarchy_instancing_and_package() {
     assert!(
         standalone.status.success(),
         "standalone packaged bastion-3d failed: {}",
+        String::from_utf8_lossy(&standalone.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_sanctuary_3d_skybox_csm_ssao_alpha_gpu_skinning_and_package() {
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join(format!("kardyn-sanctuary-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Capture PNG exercising equirectangular skybox + IBL, 2-cascade CSM, spotlight shadow,
+    // alpha-masked bronze lattice, sorted translucent glass, GPU skinning, and SSAO.
+    let png_path = dir.join("sanctuary.png");
+    let cap = test_cli()
+        .current_dir(&root)
+        .args([
+            "capture",
+            "examples/sanctuary-3d/scene.toml",
+            "--ticks",
+            "40",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--out",
+            png_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("capture sanctuary-3d");
+    assert!(
+        cap.status.success(),
+        "capture sanctuary-3d failed: {}",
+        String::from_utf8_lossy(&cap.stderr)
+    );
+    assert!(png_path.is_file());
+
+    // 2. Package sanctuary-3d standalone and verify skybox + mask texture + glTF deps bundle and pass.
+    let bundle_dir = dir.join("bundle");
+    let pkg = test_cli()
+        .current_dir(&root)
+        .args([
+            "package",
+            "examples/sanctuary-3d/scene.toml",
+            "--out",
+            bundle_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("package sanctuary-3d");
+    assert!(
+        pkg.status.success(),
+        "package sanctuary-3d failed: {}",
+        String::from_utf8_lossy(&pkg.stderr)
+    );
+    for rel in [
+        "scene.toml",
+        "script.ts",
+        "assets/sanctuary_hall.glb",
+        "assets/twilight_skybox.png",
+        "assets/lattice_mask.png",
+        "assets/robot_arm.gltf",
+        "assets/robot_arm.bin",
+        "kardyn-bundle.json",
+    ] {
+        assert!(
+            bundle_dir.join(rel).is_file(),
+            "expected packaged sanctuary-3d file {rel}"
+        );
+    }
+
+    let standalone = test_cli()
+        .args([
+            "test",
+            "--headless",
+            bundle_dir.join("scene.toml").to_str().unwrap(),
+            "--ticks",
+            "140",
+        ])
+        .output()
+        .expect("test packaged sanctuary-3d");
+    assert!(
+        standalone.status.success(),
+        "standalone packaged sanctuary-3d failed: {}",
         String::from_utf8_lossy(&standalone.stderr)
     );
 

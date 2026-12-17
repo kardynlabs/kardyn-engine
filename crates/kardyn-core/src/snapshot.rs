@@ -1,8 +1,8 @@
 //! Serializable snapshots of simulation state, tilemap visuals, collisions, audio, and bit-exact diffing.
 
 use crate::{
-    AudioEvent, CameraDesc, EntityId, LightingDesc, PhysicsMode, PointLightDesc, PostProcessDesc,
-    RenderPrimitive,
+    AlphaMode, AudioEvent, CameraDesc, EntityId, LightingDesc, PhysicsMode, PointLightDesc,
+    PostProcessDesc, RenderPrimitive,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -269,7 +269,17 @@ pub struct EntitySnapshot {
     #[serde(default = "default_cast_shadow")]
     pub cast_shadow: bool,
     #[serde(default)]
+    pub alpha_mode: Option<AlphaMode>,
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
+    #[serde(default)]
+    pub double_sided: bool,
+    #[serde(default)]
     pub animation: Option<AnimationState>,
+}
+
+fn default_alpha_cutoff() -> f32 {
+    0.5
 }
 
 fn default_normal_scale() -> f32 {
@@ -362,6 +372,9 @@ impl EntitySnapshot {
             && self.metallic.to_bits() == other.metallic.to_bits()
             && self.roughness.to_bits() == other.roughness.to_bits()
             && self.cast_shadow == other.cast_shadow
+            && self.alpha_mode == other.alpha_mode
+            && self.alpha_cutoff.to_bits() == other.alpha_cutoff.to_bits()
+            && self.double_sided == other.double_sided
             && match (&self.animation, &other.animation) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.bit_eq(b),
@@ -418,6 +431,8 @@ fn lighting_bit_eq(a: &LightingDesc, b: &LightingDesc) -> bool {
         && a.shadows == b.shadows
         && opt_f32_3_bit_eq(a.sky_top, b.sky_top)
         && opt_f32_3_bit_eq(a.sky_horizon, b.sky_horizon)
+        && a.skybox == b.skybox
+        && a.ibl_intensity.to_bits() == b.ibl_intensity.to_bits()
 }
 
 fn point_light_bit_eq(a: &PointLightDesc, b: &PointLightDesc) -> bool {
@@ -428,6 +443,7 @@ fn point_light_bit_eq(a: &PointLightDesc, b: &PointLightDesc) -> bool {
         && a.range.to_bits() == b.range.to_bits()
         && opt_f32_3_bit_eq(a.direction, b.direction)
         && a.cone_deg.map(f32::to_bits) == b.cone_deg.map(f32::to_bits)
+        && a.shadow_caster == b.shadow_caster
 }
 
 impl WorldSnapshot {
@@ -616,6 +632,9 @@ impl WorldSnapshot {
             || !opt_f32_3_bit_eq(self.post_process.fog_color, other.post_process.fog_color)
             || self.post_process.fog_start.to_bits() != other.post_process.fog_start.to_bits()
             || self.post_process.fog_end.to_bits() != other.post_process.fog_end.to_bits()
+            || self.post_process.ssao_intensity.to_bits()
+                != other.post_process.ssao_intensity.to_bits()
+            || self.post_process.ssao_radius.to_bits() != other.post_process.ssao_radius.to_bits()
         {
             return Some(SnapshotDiff {
                 tick: self.tick,

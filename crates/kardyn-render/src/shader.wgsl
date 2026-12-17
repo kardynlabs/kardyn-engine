@@ -6,28 +6,36 @@ struct PointLight {
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    light_view_proj_near: mat4x4<f32>,
+    light_view_proj_far: mat4x4<f32>,
+    spot_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     light_dir: vec4<f32>,       // xyz: unit vector toward light, w: intensity
     light_color: vec4<f32>,     // rgb: color, w: shadows_enabled (1.0 / 0.0)
-    mode_flags: vec4<f32>,      // x: 1.0 = 3D PBR, 0.0 = 2D unlit; y: active point light count
+    mode_flags: vec4<f32>,      // x: 1.0 = 3D PBR, y: active point light count, z: spot_shadow_idx (<0 = none), w: ibl_intensity
     fog_color: vec4<f32>,       // rgb: linear fog color, w: fog_enabled (1.0 / 0.0)
-    fog_params: vec4<f32>,      // x: fog_start, y: fog_end, z: hdr_mode (1.0 skips inline tonemap)
-    sky_top_col: vec4<f32>,     // rgb: linear zenith sky tint, w: enabled (1.0/0.0)
+    fog_params: vec4<f32>,      // x: fog_start, y: fog_end, z: hdr_mode (1.0 skips inline tonemap), w: csm_near_split
+    sky_top_col: vec4<f32>,     // rgb: linear zenith sky tint, w: env_ibl_enabled (1.0/0.0)
     sky_horizon_col: vec4<f32>, // rgb: linear horizon sky tint, w: unused
     point_lights: array<PointLight, 8>,
 };
 
 struct MaterialUniforms {
     emissive_and_normal_scale: vec4<f32>, // xyz: emissive RGB, w: normal_scale (0.0 disables normal map)
+    alpha_params: vec4<f32>,              // x: alpha_cutoff, y: alpha_mode (0=opaque, 1=mask, 2=blend), zw: unused
 };
 
 @group(0) @binding(0)
 var<uniform> uniforms: Uniforms;
 @group(0) @binding(1)
-var shadow_map: texture_depth_2d;
+var shadow_map: texture_depth_2d_array;
 @group(0) @binding(2)
 var shadow_sampler: sampler_comparison;
+@group(0) @binding(3)
+var env_tex: texture_2d<f32>;
+@group(0) @binding(4)
+var env_sampler: sampler;
 
 @group(1) @binding(0)
 var albedo_tex: texture_2d<f32>;
@@ -89,7 +97,6 @@ fn vs_main_instanced(input: VertexIn, inst: InstanceIn) -> VertexOut {
     let c0 = inst.model_0.xyz;
     let c1 = inst.model_1.xyz;
     let c2 = inst.model_2.xyz;
-    // Cofactor matrix preserves normals accurately under non-uniform scaling and mirroring.
     let det_sign = select(1.0, -1.0, dot(c0, cross(c1, c2)) < 0.0);
     let normal_mat = mat3x3<f32>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
     let world_n_raw = (normal_mat * input.normal) * det_sign;
@@ -110,18 +117,21 @@ fn vs_main_instanced(input: VertexIn, inst: InstanceIn) -> VertexOut {
 
 const PI: f32 = 3.14159265359;
 
-fn sample_shadow_pcf(world_pos: vec3<f32>, world_normal: vec3<f32>, l: vec3<f32>) -> f32 {
-    if (uniforms.light_color.w < 0.5) {
+fn sample_shadow_layer_pcf(
+    light_vp: mat4x4<f32>,
+    layer: i32,
+    offset_pos: vec3<f32>,
+    bias: f32,
+) -> f32 {
+    let light_clip = light_vp * vec4<f32>(offset_pos, 1.0);
+    if (light_clip.w <= 0.0001) {
         return 1.0;
     }
-    let ndotl = max(dot(world_normal, l), 0.0);
-    let offset_pos = world_pos + world_normal * (0.025 + 0.03 * (1.0 - ndotl));
-    let light_clip = uniforms.light_view_proj * vec4<f32>(offset_pos, 1.0);
     let ndc = light_clip.xyz / light_clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth = ndc.z;
 
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth <= 0.0 || depth >= 1.0) {
+    if (uv.x < 0.001 || uv.x > 0.999 || uv.y < 0.001 || uv.y > 0.999 || depth <= 0.0 || depth >= 1.0) {
         return 1.0;
     }
 
@@ -129,11 +139,44 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, world_normal: vec3<f32>, l: vec3<f32>
     var sum: f32 = 0.0;
     for (var y: i32 = -1; y <= 1; y = y + 1) {
         for (var x: i32 = -1; x <= 1; x = x + 1) {
-            let sample_uv = uv + vec2<f32>(f32(x), f32(y)) * texel * 1.5;
-            sum += textureSampleCompare(shadow_map, shadow_sampler, sample_uv, depth - 0.0008);
+            let sample_uv = clamp(uv + vec2<f32>(f32(x), f32(y)) * texel * 1.5, vec2<f32>(0.0), vec2<f32>(1.0));
+            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, sample_uv, layer, depth - bias);
         }
     }
     return sum / 9.0;
+}
+
+fn sample_csm_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, l: vec3<f32>) -> f32 {
+    if (uniforms.light_color.w < 0.5) {
+        return 1.0;
+    }
+    let ndotl = max(dot(world_normal, l), 0.0);
+    let offset_near = world_pos + world_normal * (0.022 + 0.028 * (1.0 - ndotl));
+    let near_clip = uniforms.light_view_proj_near * vec4<f32>(offset_near, 1.0);
+    let near_ndc = near_clip.xyz / max(near_clip.w, 0.0001);
+    let near_edge = max(abs(near_ndc.x), abs(near_ndc.y));
+    let cam_dist = length(world_pos - uniforms.camera_pos.xyz);
+    let split_dist = uniforms.fog_params.w;
+
+    if (near_edge < 0.85 && cam_dist < split_dist * 0.85) {
+        return sample_shadow_layer_pcf(uniforms.light_view_proj_near, 0, offset_near, 0.0008);
+    }
+    let offset_far = world_pos + world_normal * (0.055 + 0.06 * (1.0 - ndotl));
+    let s_far = sample_shadow_layer_pcf(uniforms.light_view_proj_far, 1, offset_far, 0.0014);
+    if (near_edge < 0.98 && cam_dist < split_dist) {
+        let s_near = sample_shadow_layer_pcf(uniforms.light_view_proj_near, 0, offset_near, 0.0008);
+        let blend_edge = smoothstep(0.85, 0.98, near_edge);
+        let blend_dist = smoothstep(split_dist * 0.85, split_dist, cam_dist);
+        return mix(s_near, s_far, max(blend_edge, blend_dist));
+    }
+    return s_far;
+}
+
+fn equirect_uv(dir: vec3<f32>) -> vec2<f32> {
+    let d = normalize(dir);
+    let u = atan2(d.z, d.x) / (2.0 * PI) + 0.5;
+    let v = acos(clamp(d.y, -1.0, 1.0)) / PI;
+    return vec2<f32>(u, v);
 }
 
 fn distribution_ggx(ndoth: f32, roughness: f32) -> f32 {
@@ -189,10 +232,18 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
+fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let tex_sample = textureSample(albedo_tex, albedo_sampler, input.uv);
     let base_color = tex_sample * input.color;
-    if (base_color.a < 0.02) {
+    let alpha_mode = material_u.alpha_params.y;
+    let alpha_cutoff = material_u.alpha_params.x;
+
+    // Mask mode enforces configured alpha cutoff; opaque/2D discards near-zero sprite transparency.
+    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
+        if (base_color.a < alpha_cutoff) {
+            discard;
+        }
+    } else if (base_color.a < 0.02) {
         discard;
     }
 
@@ -216,7 +267,9 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(out_rgb, base_color.a * glow);
     }
 
-    let geom_n = normalize(input.world_normal);
+    let is_double_sided = material_u.alpha_params.z > 0.5;
+    let face_sign = select(1.0, select(-1.0, 1.0, is_front), is_double_sided);
+    let geom_n = normalize(input.world_normal) * face_sign;
     var n = geom_n;
     let ns = material_u.emissive_and_normal_scale.w;
 
@@ -226,7 +279,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         let t_len = length(ortho_t);
         if (t_len > 0.0001) {
             let t = ortho_t / t_len;
-            let b = cross(geom_n, t) * input.world_tangent.w;
+            let b = cross(geom_n, t) * (input.world_tangent.w * face_sign);
             let map_n_raw = map_n_sample * 2.0 - vec3<f32>(1.0);
             let map_n = normalize(vec3<f32>(map_n_raw.xy * ns, max(map_n_raw.z, 0.001)));
             n = normalize(t * map_n.x + b * map_n.y + geom_n * map_n.z);
@@ -242,12 +295,13 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let ndotv = max(dot(n, v), 0.001);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
-    let shadow = sample_shadow_pcf(input.world_pos, geom_n, l);
+    let shadow = sample_csm_shadow(input.world_pos, geom_n, l);
     let radiance = uniforms.light_color.rgb * uniforms.light_dir.w;
     var direct = cook_torrance_brdf(n, v, l, albedo, metallic, roughness, f0, ndotv) * radiance * shadow;
 
-    // Accumulate up to 8 dynamic point lights or cone spotlights with smooth range falloff.
+    // Accumulate up to 8 dynamic point lights or cone spotlights (with perspective shadow map on primary shadow caster).
     let point_count = min(u32(uniforms.mode_flags.y + 0.5), 8u);
+    let spot_shadow_idx = i32(floor(uniforms.mode_flags.z + 0.5));
     for (var i: u32 = 0u; i < point_count; i = i + 1u) {
         let pl = uniforms.point_lights[i];
         let to_light = pl.pos_range.xyz - input.world_pos;
@@ -264,25 +318,41 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
                 atten *= smoothstep(outer_cos, inner_cos, spot_cos);
             }
             if (atten > 0.0001) {
-                let pl_rad = pl.color_intensity.rgb * pl.color_intensity.w * atten;
+                var spot_shadow: f32 = 1.0;
+                if (i32(i) == spot_shadow_idx) {
+                    let spot_offset = input.world_pos + geom_n * 0.035;
+                    spot_shadow = sample_shadow_layer_pcf(uniforms.spot_view_proj, 2, spot_offset, 0.0012);
+                }
+                let pl_rad = pl.color_intensity.rgb * pl.color_intensity.w * atten * spot_shadow;
                 direct += cook_torrance_brdf(n, v, pl_dir, albedo, metallic, roughness, f0, ndotv) * pl_rad;
             }
         }
     }
 
-    // Sky-tinted hemisphere ambient + specular IBL reflection, modulated by baked ORM occlusion (R).
+    // Prefiltered equirectangular IBL irradiance + roughness-mip specular reflections, modulated by ORM occlusion (R).
     let ao = clamp(mr_sample.r, 0.0, 1.0);
-    let hemi = n.y * 0.5 + 0.5;
-    let default_ground = vec3<f32>(0.15, 0.17, 0.22);
-    let default_zenith = vec3<f32>(0.42, 0.48, 0.58);
-    let sky_ground = mix(default_ground, max(uniforms.sky_horizon_col.rgb * 0.65, vec3<f32>(0.08, 0.09, 0.12)), uniforms.sky_top_col.w);
-    let sky_zenith = mix(default_zenith, max(uniforms.sky_top_col.rgb * 1.15 + uniforms.sky_horizon_col.rgb * 0.35, vec3<f32>(0.16, 0.18, 0.24)), uniforms.sky_top_col.w);
-    let hemi_color = mix(sky_ground, sky_zenith, hemi);
-    let ambient = hemi_color * albedo * (1.0 - metallic * 0.45) * ao;
+    let ibl_scale = uniforms.mode_flags.w;
     let refl = reflect(-v, n);
-    let refl_t = clamp(refl.y * 0.5 + 0.5, 0.0, 1.0);
-    let env_tint = mix(sky_ground * 1.1, sky_zenith * 1.35, refl_t);
-    let env_spec = fresnel_schlick(ndotv, f0) * env_tint * (1.0 - roughness) * 0.65 * ao;
+
+    var ambient: vec3<f32>;
+    var env_spec: vec3<f32>;
+    if (uniforms.sky_top_col.w > 0.5) {
+        let diff_env = textureSampleLevel(env_tex, env_sampler, equirect_uv(n), 4.0).rgb;
+        let spec_env = textureSampleLevel(env_tex, env_sampler, equirect_uv(refl), roughness * 4.0).rgb;
+        let floor_amb = vec3<f32>(0.08, 0.09, 0.12);
+        ambient = max(diff_env * 0.85, floor_amb) * albedo * (1.0 - metallic * 0.5) * ao * ibl_scale;
+        let spec_weight = mix(0.25, 1.05, 1.0 - roughness);
+        env_spec = fresnel_schlick(ndotv, f0) * spec_env * spec_weight * ao * ibl_scale;
+    } else {
+        let hemi = n.y * 0.5 + 0.5;
+        let default_ground = vec3<f32>(0.15, 0.17, 0.22);
+        let default_zenith = vec3<f32>(0.42, 0.48, 0.58);
+        let hemi_color = mix(default_ground, default_zenith, hemi);
+        ambient = hemi_color * albedo * (1.0 - metallic * 0.45) * ao * ibl_scale;
+        let refl_t = clamp(refl.y * 0.5 + 0.5, 0.0, 1.0);
+        let env_tint = mix(default_ground * 1.1, default_zenith * 1.35, refl_t);
+        env_spec = fresnel_schlick(ndotv, f0) * env_tint * (1.0 - roughness) * 0.65 * ao * ibl_scale;
+    }
 
     let fill_l = normalize(vec3<f32>(-0.65, 0.35, -0.55));
     let fill_ndotl = max(dot(n, fill_l), 0.0);
@@ -298,5 +368,6 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         linear_color = mix(linear_color, uniforms.fog_color.rgb, fog_t * fog_t);
     }
     let color = select(aces_tonemap(linear_color), linear_color, uniforms.fog_params.z > 0.5);
-    return vec4<f32>(color, base_color.a);
+    let out_alpha = select(1.0, base_color.a, alpha_mode > 1.5);
+    return vec4<f32>(color, out_alpha);
 }

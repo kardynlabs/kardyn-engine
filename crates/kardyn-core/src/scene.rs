@@ -188,6 +188,16 @@ pub struct LightingDesc {
     /// Optional 3D sky horizon RGB color for procedural sky gradient.
     #[serde(default)]
     pub sky_horizon: Option<[f32; 3]>,
+    /// Optional equirectangular PNG skybox asset path used for sky dome + prefiltered IBL.
+    #[serde(default)]
+    pub skybox: Option<String>,
+    /// Environment IBL intensity multiplier (defaults to `1.0`).
+    #[serde(default = "default_ibl_intensity")]
+    pub ibl_intensity: f32,
+}
+
+fn default_ibl_intensity() -> f32 {
+    1.0
 }
 
 /// Post-processing and atmospheric distance fog settings for 3D rendering.
@@ -215,6 +225,16 @@ pub struct PostProcessDesc {
     /// Camera distance where linear fog reaches full opacity.
     #[serde(default = "default_fog_end")]
     pub fog_end: f32,
+    /// Screen-Space Ambient Occlusion strength (0.0 disables SSAO; typical range 0.3..1.2).
+    #[serde(default)]
+    pub ssao_intensity: f32,
+    /// World-space hemisphere sampling radius for SSAO (defaults to `0.6`).
+    #[serde(default = "default_ssao_radius")]
+    pub ssao_radius: f32,
+}
+
+fn default_ssao_radius() -> f32 {
+    0.6
 }
 
 fn default_exposure() -> f32 {
@@ -243,6 +263,8 @@ impl Default for PostProcessDesc {
             fog_color: None,
             fog_start: default_fog_start(),
             fog_end: default_fog_end(),
+            ssao_intensity: 0.0,
+            ssao_radius: default_ssao_radius(),
         }
     }
 }
@@ -266,6 +288,9 @@ pub struct PointLightDesc {
     /// Spotlight outer half-cone angle in degrees (defaults to `35.0` when `direction` is set).
     #[serde(default)]
     pub cone_deg: Option<f32>,
+    /// When true on a spotlight (`direction` set), renders a dedicated perspective shadow map.
+    #[serde(default)]
+    pub shadow_caster: bool,
 }
 
 fn default_point_light_color() -> [f32; 3] {
@@ -348,6 +373,8 @@ impl Default for LightingDesc {
             shadows: default_shadows(),
             sky_top: None,
             sky_horizon: None,
+            skybox: None,
+            ibl_intensity: default_ibl_intensity(),
         }
     }
 }
@@ -678,6 +705,15 @@ impl SpriteAtlasDesc {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderDesc {
@@ -707,6 +743,19 @@ pub struct RenderDesc {
     pub roughness: f32,
     #[serde(default)]
     pub cast_shadow: Option<bool>,
+    /// Optional alpha rendering mode (`opaque`, `mask`, `blend`). For glTF meshes, `None` inherits the glTF material's alpha mode.
+    #[serde(default)]
+    pub alpha_mode: Option<AlphaMode>,
+    /// Alpha discard threshold when `alpha_mode = "mask"` (defaults to `0.5`).
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
+    /// Disable backface culling when true (useful for foliage cards, glass panes, or open thin shells).
+    #[serde(default)]
+    pub double_sided: bool,
+}
+
+fn default_alpha_cutoff() -> f32 {
+    0.5
 }
 
 fn default_normal_scale() -> f32 {
@@ -911,6 +960,20 @@ impl Scene {
                     message: "RGB components must be finite and >= 0.0".into(),
                 });
             }
+            if let Some(skybox) = &light.skybox
+                && skybox.trim().is_empty()
+            {
+                issues.push(ValidationIssue {
+                    path: "lighting.skybox".into(),
+                    message: "skybox asset path must not be empty".into(),
+                });
+            }
+            if !light.ibl_intensity.is_finite() || light.ibl_intensity < 0.0 {
+                issues.push(ValidationIssue {
+                    path: "lighting.ibl_intensity".into(),
+                    message: "must be finite and >= 0.0".into(),
+                });
+            }
         }
 
         if let Some(pp) = &self.post_process {
@@ -930,6 +993,18 @@ impl Scene {
                 issues.push(ValidationIssue {
                     path: "post_process.bloom_threshold".into(),
                     message: "must be finite and >= 0.0".into(),
+                });
+            }
+            if !pp.ssao_intensity.is_finite() || !(0.0..=3.0).contains(&pp.ssao_intensity) {
+                issues.push(ValidationIssue {
+                    path: "post_process.ssao_intensity".into(),
+                    message: "must be finite and in [0.0, 3.0]".into(),
+                });
+            }
+            if !pp.ssao_radius.is_finite() || pp.ssao_radius <= 0.0 {
+                issues.push(ValidationIssue {
+                    path: "post_process.ssao_radius".into(),
+                    message: "must be finite and > 0.0".into(),
                 });
             }
             if let Some(fc) = pp.fog_color {
@@ -1014,6 +1089,12 @@ impl Scene {
                 issues.push(ValidationIssue {
                     path: format!("{prefix}.cone_deg"),
                     message: "must be in (0.5, 179.0)".into(),
+                });
+            }
+            if pl.shadow_caster && pl.direction.is_none() {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.shadow_caster"),
+                    message: "shadow_caster requires a spotlight direction".into(),
                 });
             }
         }
@@ -1426,6 +1507,12 @@ impl Scene {
                     issues.push(ValidationIssue {
                         path: format!("{prefix}.render.normal_scale"),
                         message: "must be finite and >= 0.0".into(),
+                    });
+                }
+                if !render.alpha_cutoff.is_finite() || !(0.0..=1.0).contains(&render.alpha_cutoff) {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.render.alpha_cutoff"),
+                        message: "must be finite and in [0.0, 1.0]".into(),
                     });
                 }
                 if !all_finite(&render.emissive) || render.emissive.iter().any(|&c| c < 0.0) {
@@ -2301,5 +2388,83 @@ half_height = -1.0
         assert!(err.contains("parent hierarchy contains a cycle"));
         assert!(err.contains("parent_bone must not be empty"));
         assert!(err.contains("parented entities cannot use a dynamic physics body"));
+    }
+
+    #[test]
+    fn validates_milestone8_alpha_skybox_ssao_and_spot_shadows() {
+        let valid = r#"
+[scene]
+name = "m8-ok"
+mode = "3d"
+[lighting]
+skybox = "assets/twilight_sky.png"
+ibl_intensity = 1.25
+[post_process]
+tonemap = true
+ssao_intensity = 0.85
+ssao_radius = 0.65
+[[lights]]
+name = "spot"
+position = [0.0, 5.0, 2.0]
+direction = [0.0, -1.0, -0.2]
+cone_deg = 32.0
+shadow_caster = true
+[[entities]]
+name = "glass"
+[entities.render]
+primitive = "box"
+color = [0.2, 0.8, 1.0, 0.45]
+alpha_mode = "blend"
+double_sided = true
+[[entities]]
+name = "grate"
+[entities.render]
+primitive = "box"
+alpha_mode = "mask"
+alpha_cutoff = 0.4
+"#;
+        let scene = Scene::from_toml_str(valid).expect("valid milestone 8 scene");
+        assert_eq!(
+            scene.lighting.as_ref().unwrap().skybox.as_deref(),
+            Some("assets/twilight_sky.png")
+        );
+        assert!(scene.lights[0].shadow_caster);
+        assert_eq!(
+            scene.entities[0].render.as_ref().unwrap().alpha_mode,
+            Some(AlphaMode::Blend)
+        );
+        assert_eq!(
+            scene.entities[1].render.as_ref().unwrap().alpha_mode,
+            Some(AlphaMode::Mask)
+        );
+
+        let invalid = r#"
+[scene]
+name = "m8-bad"
+mode = "3d"
+[lighting]
+skybox = "   "
+ibl_intensity = -0.5
+[post_process]
+ssao_intensity = 5.0
+ssao_radius = 0.0
+[[lights]]
+name = "omni"
+position = [0.0, 4.0, 0.0]
+shadow_caster = true
+[[entities]]
+name = "bad_mask"
+[entities.render]
+primitive = "box"
+alpha_mode = "mask"
+alpha_cutoff = 1.5
+"#;
+        let err = Scene::from_toml_str(invalid).unwrap_err().to_string();
+        assert!(err.contains("lighting.skybox"));
+        assert!(err.contains("lighting.ibl_intensity"));
+        assert!(err.contains("post_process.ssao_intensity"));
+        assert!(err.contains("post_process.ssao_radius"));
+        assert!(err.contains("shadow_caster requires a spotlight direction"));
+        assert!(err.contains("render.alpha_cutoff"));
     }
 }

@@ -5,11 +5,11 @@ use anyhow::{Context, Result};
 use glam::{Quat, Vec3};
 use kardyn_audio::LiveAudioSink;
 use kardyn_core::{
-    AnimationState, AudioClipDesc, AudioEvent, BodyDesc, BodyType, CameraDesc, ColliderDesc,
-    ColliderShape, CollisionEvent, DebugLine, DeterministicRng, EntityAllocator, EntityDesc,
-    EntityId, EntitySnapshot, HudItem, InputLog, InputState, ParticleSnapshot, PhysicsMode,
-    PointLightDesc, PostProcessDesc, RaycastHit, RenderPrimitive, Scene, SimClock, SnapshotDiff,
-    TileVisualQuad, TransformDesc, WorldSnapshot, compute_spatial_pan_and_gain,
+    AlphaMode, AnimationState, AudioClipDesc, AudioEvent, BodyDesc, BodyType, CameraDesc,
+    ColliderDesc, ColliderShape, CollisionEvent, DebugLine, DeterministicRng, EntityAllocator,
+    EntityDesc, EntityId, EntitySnapshot, HudItem, InputLog, InputState, ParticleSnapshot,
+    PhysicsMode, PointLightDesc, PostProcessDesc, RaycastHit, RenderPrimitive, Scene, SimClock,
+    SnapshotDiff, TileVisualQuad, TransformDesc, WorldSnapshot, compute_spatial_pan_and_gain,
 };
 use kardyn_physics::{CharacterMoveOptions, PhysicsWorld};
 use kardyn_render::{AssetCache, WindowHost};
@@ -83,6 +83,9 @@ struct EntityRecord {
     metallic: f32,
     roughness: f32,
     cast_shadow: bool,
+    alpha_mode: Option<AlphaMode>,
+    alpha_cutoff: f32,
+    double_sided: bool,
     animation: Option<AnimationState>,
 }
 
@@ -630,6 +633,9 @@ impl SimCore {
             metallic: 0.05,
             roughness: 0.55,
             cast_shadow: mode == PhysicsMode::Mode3D,
+            alpha_mode: None,
+            alpha_cutoff: 0.5,
+            double_sided: false,
             animation: None,
         });
         if has_parent {
@@ -754,19 +760,26 @@ impl SimCore {
             if let Some(cd) = spec.cone_deg {
                 existing.cone_deg = cd;
             }
+            if let Some(sc) = spec.shadow_caster
+                && existing.direction.is_some()
+            {
+                existing.shadow_caster = sc;
+            }
             return true;
         }
         if self.point_lights.len() >= MAX_POINT_LIGHTS {
             return false;
         }
+        let direction = spec.direction.flatten();
         self.point_lights.push(PointLightDesc {
             name: name.to_string(),
             position: spec.position.unwrap_or([0.0, 2.0, 0.0]),
             color: spec.color.unwrap_or([1.0, 0.92, 0.80]),
             intensity: spec.intensity.unwrap_or(4.0),
             range: spec.range.unwrap_or(10.0),
-            direction: spec.direction.flatten(),
+            direction,
             cone_deg: spec.cone_deg.flatten(),
+            shadow_caster: direction.is_some() && spec.shadow_caster.unwrap_or(false),
         });
         true
     }
@@ -926,6 +939,9 @@ impl SimCore {
                     metallic: rec.metallic,
                     roughness: rec.roughness,
                     cast_shadow: rec.cast_shadow,
+                    alpha_mode: rec.alpha_mode,
+                    alpha_cutoff: rec.alpha_cutoff,
+                    double_sided: rec.double_sided,
                     animation: rec.animation.clone(),
                 }
             })
@@ -1152,6 +1168,18 @@ impl ScriptHost for SimCore {
             && bt >= 0.0
         {
             self.post_process.bloom_threshold = bt;
+        }
+        if let Some(si) = spec.ssao_intensity
+            && si.is_finite()
+            && (0.0..=3.0).contains(&si)
+        {
+            self.post_process.ssao_intensity = si;
+        }
+        if let Some(sr) = spec.ssao_radius
+            && sr.is_finite()
+            && sr > 0.0
+        {
+            self.post_process.ssao_radius = sr;
         }
         if let Some(fc) = spec.fog_color {
             match fc {
@@ -1818,6 +1846,9 @@ impl Simulation {
                 metallic: props.metallic,
                 roughness: props.roughness,
                 cast_shadow: props.cast_shadow,
+                alpha_mode: props.alpha_mode,
+                alpha_cutoff: props.alpha_cutoff,
+                double_sided: props.double_sided,
                 animation: ent.animation.as_ref().map(|a| AnimationState {
                     clip: a.clip.clone(),
                     playing: a.playing,
@@ -2515,6 +2546,9 @@ impl Simulation {
                 metallic: props.metallic,
                 roughness: props.roughness,
                 cast_shadow: props.cast_shadow,
+                alpha_mode: props.alpha_mode,
+                alpha_cutoff: props.alpha_cutoff,
+                double_sided: props.double_sided,
                 animation: ent.animation.as_ref().map(|a| AnimationState {
                     clip: a.clip.clone(),
                     playing: a.playing,
@@ -2935,6 +2969,9 @@ struct DerivedRenderProps {
     metallic: f32,
     roughness: f32,
     cast_shadow: bool,
+    alpha_mode: Option<AlphaMode>,
+    alpha_cutoff: f32,
+    double_sided: bool,
 }
 
 fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProps {
@@ -2987,6 +3024,9 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
             metallic: render.metallic,
             roughness: render.roughness,
             cast_shadow,
+            alpha_mode: render.alpha_mode,
+            alpha_cutoff: render.alpha_cutoff,
+            double_sided: render.double_sided,
         }
     } else {
         let cast_shadow =
@@ -3005,6 +3045,9 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
             metallic: 0.05,
             roughness: 0.55,
             cast_shadow,
+            alpha_mode: None,
+            alpha_cutoff: 0.5,
+            double_sided: false,
         }
     }
 }
