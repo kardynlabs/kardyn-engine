@@ -386,8 +386,8 @@ impl McpSession {
         Ok(())
     }
 
-    fn rollback(&mut self) {
-        let Ok(mut fresh) = Simulation::from_scene_with_config(
+    fn rollback(&mut self) -> Result<()> {
+        let mut fresh = Simulation::from_scene_with_config(
             self.initial_scene.clone(),
             &self.base_dir,
             SimulationConfig {
@@ -396,22 +396,21 @@ impl McpSession {
                 record_full_audio: false,
                 script_sources: Some(self.initial_sources.clone()),
             },
-        ) else {
-            return;
-        };
+        )?;
         for op in &self.ops {
-            if Self::apply_op(&mut fresh, op).is_err() {
-                return;
-            }
+            Self::apply_op(&mut fresh, op)?;
         }
         self.sim = fresh;
+        Ok(())
     }
 
     /// Execute a multi-tick step atomically: on mid-batch failure, reconstruct the exact
     /// pre-call state from in-memory scene and script source snapshots without touching disk.
     fn execute_step_atomic(&mut self, op: SessionOp) -> Result<()> {
         if let Err(err) = Self::apply_op(&mut self.sim, &op) {
-            self.rollback();
+            if let Err(rb_err) = self.rollback() {
+                return Err(anyhow::anyhow!("{err} (rollback also failed: {rb_err})"));
+            }
             return Err(err);
         }
         self.ops.push(op);

@@ -634,13 +634,14 @@ impl ScriptRuntime {
             let key = normalize_lexical_path(path);
             let resolved_key = if vs.contains_key(&key) {
                 key
+            } else if key.is_relative()
+                && let Ok(cwd) = std::env::current_dir()
+                && let abs = normalize_lexical_path(&cwd.join(&key))
+                && vs.contains_key(&abs)
+            {
+                abs
             } else {
-                let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                if vs.contains_key(&canon) {
-                    canon
-                } else {
-                    path.clone()
-                }
+                key
             };
             let src = vs.get(&resolved_key).ok_or_else(|| {
                 ScriptError::Runtime(format!(

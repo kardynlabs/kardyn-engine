@@ -649,14 +649,15 @@ impl Simulation {
         config: SimulationConfig,
     ) -> Result<Self> {
         let path = path.as_ref();
-        let scene = Scene::from_file(path)
-            .with_context(|| format!("failed to load scene {}", path.display()))?;
-        let base_dir = path
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let scene = Scene::from_file(&canonical)
+            .with_context(|| format!("failed to load scene {}", canonical.display()))?;
+        let base_dir = canonical
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let mut sim = Self::from_scene_with_config(scene, &base_dir, config)?;
-        sim.scene_path = Some(path.to_path_buf());
+        sim.scene_path = Some(canonical);
         sim.refresh_watched_mtimes();
         Ok(sim)
     }

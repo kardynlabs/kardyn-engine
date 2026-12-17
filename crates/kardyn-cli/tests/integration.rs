@@ -740,6 +740,7 @@ export function onFixedUpdate(world: any): void {
     .unwrap();
 
     let mut child = Command::new(kardyn_bin())
+        .current_dir(&dir)
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -747,7 +748,8 @@ export function onFixedUpdate(world: any): void {
         .expect("spawn kardyn mcp");
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-    let sp = scene_path.to_str().unwrap();
+    // Pass relative scene path to verify rollback works without disk even after script deletion.
+    let sp = "scene.toml";
 
     let mut rpc = |req: serde_json::Value| -> serde_json::Value {
         writeln!(stdin, "{req}").unwrap();
@@ -792,8 +794,8 @@ export function onFixedUpdate(world: any): void {
         serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!((snap4["entities"][0]["position"][0].as_f64().unwrap() - 2.0).abs() < 1e-4);
 
-    // 4. Corrupt script.ts on disk with broken syntax, then trigger mid-batch step failure at tick 4.
-    std::fs::write(&script_path, "export const BROKEN = @@@;\n").unwrap();
+    // 4. Delete script.ts completely from disk, then trigger mid-batch step failure at tick 4.
+    std::fs::remove_file(&script_path).unwrap();
     let r5 = rpc(
         serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"step","arguments":{"scene":sp,"ticks":4}}}),
     );

@@ -301,9 +301,23 @@ fn append_gltf_mesh(
         let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
             continue;
         };
-        let pos_count = validate_gltf_accessor(&pos_acc, buffers, label, "POSITION")?;
+        let pos_count = validate_gltf_accessor(
+            &pos_acc,
+            buffers,
+            label,
+            "POSITION",
+            gltf::accessor::Dimensions::Vec3,
+            &[gltf::accessor::DataType::F32],
+        )?;
         if let Some(norm_acc) = prim.get(&gltf::Semantic::Normals) {
-            let norm_count = validate_gltf_accessor(&norm_acc, buffers, label, "NORMAL")?;
+            let norm_count = validate_gltf_accessor(
+                &norm_acc,
+                buffers,
+                label,
+                "NORMAL",
+                gltf::accessor::Dimensions::Vec3,
+                &[gltf::accessor::DataType::F32],
+            )?;
             if norm_count != pos_count {
                 return Err(RenderError::AssetDecode(format!(
                     "{label}: glTF NORMAL count ({norm_count}) does not match POSITION count ({pos_count})"
@@ -312,7 +326,18 @@ fn append_gltf_mesh(
         }
         if let Some(uv_acc) = prim.get(&gltf::Semantic::TexCoords(uv_set)) {
             let uv_name = format!("TEXCOORD_{uv_set}");
-            let uv_count = validate_gltf_accessor(&uv_acc, buffers, label, &uv_name)?;
+            let uv_count = validate_gltf_accessor(
+                &uv_acc,
+                buffers,
+                label,
+                &uv_name,
+                gltf::accessor::Dimensions::Vec2,
+                &[
+                    gltf::accessor::DataType::F32,
+                    gltf::accessor::DataType::U8,
+                    gltf::accessor::DataType::U16,
+                ],
+            )?;
             if uv_count != pos_count {
                 return Err(RenderError::AssetDecode(format!(
                     "{label}: glTF {uv_name} count ({uv_count}) does not match POSITION count ({pos_count})"
@@ -320,7 +345,18 @@ fn append_gltf_mesh(
             }
         }
         if let Some(idx_acc) = prim.indices() {
-            let idx_count = validate_gltf_accessor(&idx_acc, buffers, label, "indices")?;
+            let idx_count = validate_gltf_accessor(
+                &idx_acc,
+                buffers,
+                label,
+                "indices",
+                gltf::accessor::Dimensions::Scalar,
+                &[
+                    gltf::accessor::DataType::U8,
+                    gltf::accessor::DataType::U16,
+                    gltf::accessor::DataType::U32,
+                ],
+            )?;
             if !idx_count.is_multiple_of(3) {
                 return Err(RenderError::AssetDecode(format!(
                     "{label}: glTF triangle index count ({idx_count}) is not a multiple of 3"
@@ -456,7 +492,21 @@ fn validate_gltf_accessor(
     buffers: &[gltf::buffer::Data],
     label: &str,
     name: &str,
+    expected_dim: gltf::accessor::Dimensions,
+    allowed_types: &[gltf::accessor::DataType],
 ) -> Result<usize, RenderError> {
+    if acc.dimensions() != expected_dim {
+        return Err(RenderError::AssetDecode(format!(
+            "{label}: glTF {name} accessor has dimension {:?}, expected {expected_dim:?}",
+            acc.dimensions()
+        )));
+    }
+    if !allowed_types.contains(&acc.data_type()) {
+        return Err(RenderError::AssetDecode(format!(
+            "{label}: glTF {name} accessor has unsupported component type {:?}",
+            acc.data_type()
+        )));
+    }
     let count = acc.count();
     if count == 0 {
         return Err(RenderError::AssetDecode(format!(
@@ -464,47 +514,95 @@ fn validate_gltf_accessor(
         )));
     }
     if let Some(view) = acc.view() {
-        let buf_idx = view.buffer().index();
-        let buf = buffers.get(buf_idx).ok_or_else(|| {
-            RenderError::AssetDecode(format!(
-                "{label}: glTF {name} buffer index {buf_idx} out of bounds"
-            ))
-        })?;
-        let elem_size = acc.size();
-        let stride = view.stride().unwrap_or(elem_size);
-        if stride < elem_size {
-            return Err(RenderError::AssetDecode(format!(
-                "{label}: glTF {name} stride ({stride}) smaller than element size ({elem_size})"
-            )));
-        }
-        let span = (count - 1)
-            .checked_mul(stride)
-            .and_then(|s| s.checked_add(elem_size))
-            .and_then(|s| s.checked_add(acc.offset()))
-            .ok_or_else(|| {
-                RenderError::AssetDecode(format!("{label}: glTF {name} accessor size overflow"))
-            })?;
-        if span > view.length() {
-            return Err(RenderError::AssetDecode(format!(
-                "{label}: glTF {name} accessor exceeds bufferView length ({span} > {})",
-                view.length()
-            )));
-        }
-        let buf_end = view.offset().checked_add(view.length()).ok_or_else(|| {
-            RenderError::AssetDecode(format!("{label}: glTF {name} bufferView offset overflow"))
-        })?;
-        if buf_end > buf.0.len() {
-            return Err(RenderError::AssetDecode(format!(
-                "{label}: glTF {name} bufferView exceeds buffer length ({buf_end} > {})",
-                buf.0.len()
-            )));
-        }
+        validate_buffer_view_span(&view, acc.offset(), count, acc.size(), buffers, label, name)?;
     } else if acc.sparse().is_none() {
         return Err(RenderError::AssetDecode(format!(
             "{label}: glTF {name} accessor has no bufferView"
         )));
     }
+
+    if let Some(sparse) = acc.sparse() {
+        let scount = sparse.count();
+        if scount == 0 {
+            return Err(RenderError::AssetDecode(format!(
+                "{label}: glTF {name} sparse accessor has zero count"
+            )));
+        }
+        if scount > count {
+            return Err(RenderError::AssetDecode(format!(
+                "{label}: glTF {name} sparse count ({scount}) exceeds accessor count ({count})"
+            )));
+        }
+        let s_idx = sparse.indices();
+        let idx_elem_size = s_idx.index_type().size();
+        validate_buffer_view_span(
+            &s_idx.view(),
+            s_idx.offset(),
+            scount,
+            idx_elem_size,
+            buffers,
+            label,
+            &format!("{name}.sparse.indices"),
+        )?;
+        let s_val = sparse.values();
+        validate_buffer_view_span(
+            &s_val.view(),
+            s_val.offset(),
+            scount,
+            acc.size(),
+            buffers,
+            label,
+            &format!("{name}.sparse.values"),
+        )?;
+    }
+
     Ok(count)
+}
+
+fn validate_buffer_view_span(
+    view: &gltf::buffer::View<'_>,
+    offset: usize,
+    count: usize,
+    elem_size: usize,
+    buffers: &[gltf::buffer::Data],
+    label: &str,
+    name: &str,
+) -> Result<(), RenderError> {
+    let buf_idx = view.buffer().index();
+    let buf = buffers.get(buf_idx).ok_or_else(|| {
+        RenderError::AssetDecode(format!(
+            "{label}: glTF {name} buffer index {buf_idx} out of bounds"
+        ))
+    })?;
+    let stride = view.stride().unwrap_or(elem_size);
+    if stride < elem_size {
+        return Err(RenderError::AssetDecode(format!(
+            "{label}: glTF {name} stride ({stride}) smaller than element size ({elem_size})"
+        )));
+    }
+    let span = (count - 1)
+        .checked_mul(stride)
+        .and_then(|s| s.checked_add(elem_size))
+        .and_then(|s| s.checked_add(offset))
+        .ok_or_else(|| {
+            RenderError::AssetDecode(format!("{label}: glTF {name} accessor size overflow"))
+        })?;
+    if span > view.length() {
+        return Err(RenderError::AssetDecode(format!(
+            "{label}: glTF {name} accessor exceeds bufferView length ({span} > {})",
+            view.length()
+        )));
+    }
+    let buf_end = view.offset().checked_add(view.length()).ok_or_else(|| {
+        RenderError::AssetDecode(format!("{label}: glTF {name} bufferView offset overflow"))
+    })?;
+    if buf_end > buf.0.len() {
+        return Err(RenderError::AssetDecode(format!(
+            "{label}: glTF {name} bufferView exceeds buffer length ({buf_end} > {})",
+            buf.0.len()
+        )));
+    }
+    Ok(())
 }
 
 fn percent_decode_uri(uri: &str) -> String {
@@ -810,6 +908,56 @@ mod tests {
         assert!(
             zero_err.to_string().contains("zero count"),
             "expected zero-count error, got: {zero_err}"
+        );
+
+        // 2b. Zero-count sparse accessor must return AssetDecode instead of panicking.
+        let zero_sparse_gltf = dir.join("zero_sparse.gltf");
+        std::fs::write(
+            &zero_sparse_gltf,
+            format!(
+                r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0] }}],
+  "nodes": [{{ "mesh": 0 }}],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0 }},
+      "mode": 4
+    }}]
+  }}],
+  "buffers": [{{ "uri": "bad_uv.bin", "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+    {{ "buffer": 0, "byteOffset": 0, "byteLength": 4 }},
+    {{ "buffer": 0, "byteOffset": 0, "byteLength": 12 }}
+  ],
+  "accessors": [
+    {{
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 3,
+      "type": "VEC3",
+      "min": [0, 0, 0],
+      "max": [1, 1, 0],
+      "sparse": {{
+        "count": 0,
+        "indices": {{ "bufferView": 1, "componentType": 5123 }},
+        "values": {{ "bufferView": 2 }}
+      }}
+    }}
+  ]
+}}"#,
+                bad_bin.len()
+            ),
+        )
+        .unwrap();
+        let sparse_err = cache.load_gltf(&zero_sparse_gltf).unwrap_err();
+        assert!(
+            sparse_err
+                .to_string()
+                .contains("sparse accessor has zero count"),
+            "expected sparse zero-count error, got: {sparse_err}"
         );
 
         // 3. Percent-encoded buffer URI (`my%20mesh.bin` resolves to `my mesh.bin`) must invalidate cache on edit.
