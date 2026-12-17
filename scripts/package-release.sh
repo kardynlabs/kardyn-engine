@@ -47,7 +47,9 @@ mkdir -p "${PKG_DIR}/sdk" "${OUT_DIR}"
 
 cp "${BIN_PATH}" "${PKG_DIR}/${BIN_NAME}"
 cp "${ROOT_DIR}/LICENSE" "${PKG_DIR}/"
-cp "${ROOT_DIR}/README.md" "${PKG_DIR}/"
+cp "${ROOT_DIR}"/{README,CLA,COMMERCIAL-USE,CONTRIBUTING}.md "${PKG_DIR}/"
+mkdir -p "${PKG_DIR}/docs"
+cp "${ROOT_DIR}/docs/architecture.md" "${PKG_DIR}/docs/"
 cp "${ROOT_DIR}/sdk/kardyn.d.ts" "${PKG_DIR}/sdk/"
 cp -R "${ROOT_DIR}/examples" "${PKG_DIR}/examples"
 

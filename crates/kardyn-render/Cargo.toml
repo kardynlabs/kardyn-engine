@@ -2,7 +2,7 @@
 name = "kardyn-render"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Headless and windowed wgpu renderer for Kardyn."

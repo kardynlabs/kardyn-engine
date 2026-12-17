@@ -2,7 +2,7 @@
 name = "kardyn-runtime"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Reusable deterministic simulation runtime, replay verifier, and interactive host for Kardyn."

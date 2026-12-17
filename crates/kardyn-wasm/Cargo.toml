@@ -2,7 +2,7 @@
 name = "kardyn-wasm"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "WebAssembly core ABI exposing Kardyn scene validation, deterministic RNG, tilemaps, and audio mixing"

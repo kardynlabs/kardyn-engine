@@ -2,7 +2,7 @@
 name = "kardyn-audio"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Real-time polyphonic software audio mixer and OS output sink for Kardyn."

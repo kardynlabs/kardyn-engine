@@ -7,14 +7,14 @@
 <h1 align="center">Kardyn</h1>
 
 <p align="center">
-  <strong>A lightweight, fast-compiling, headless-first 2D and 3D game engine in Rust and TypeScript.</strong><br />
+  <strong>A lightweight, fast, headless-first 2D and 3D game engine powered by Rust and TypeScript.</strong><br />
   Deterministic fixed-timestep core &middot; Box2D v3 + Jolt Physics 5.7 &middot; wgpu PBR &middot; QuickJS-ng scripting &middot; CLI, MCP, and WebAssembly
 </p>
 
 <p align="center">
   <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0%20early%20preview-38BDF8?style=flat-square" alt="Release v0.1.0" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22C55E?style=flat-square" alt="License" /></a>
-  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/rust-wgpu%20%7C%20Box2D%20%7C%20Jolt-F97316?style=flat-square" alt="Rust Core" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-KCL%20v1.0-22C55E?style=flat-square" alt="Kardyn Community License" /></a>
+  <a href="#core-capabilities"><img src="https://img.shields.io/badge/engine-wgpu%20%7C%20Box2D%20%7C%20Jolt-F97316?style=flat-square" alt="Engine Stack" /></a>
   <a href="web/index.html"><img src="https://img.shields.io/badge/target-native%20%2B%20wasm32-8B5CF6?style=flat-square" alt="Native and WASM" /></a>
 </p>
 
@@ -25,18 +25,50 @@
   &nbsp;&middot;&nbsp;
   <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0">Releases</a>
   &nbsp;&middot;&nbsp;
-  <a href="docs/architecture.md">Architecture</a>
+  <a href="#license">License</a>
 </p>
 
 ---
 
 Kardyn decouples simulation from rendering so every scene can run headlessly in CI, render offscreen PNGs or 60 fps stereo videos, expose live state over JSON/MCP, or launch directly in an interactive desktop window with live hot reload.
 
-> **Status (`v0.1.0` Early Preview):** Kardyn v0.1.0 ships a complete deterministic vertical engine across 8 crates and 8 verified examples (`71/71` workspace tests passing). It is not `1.0` yet; larger 3D features (triangle-mesh level colliders, capsules, transform hierarchies, GPU instancing, GPU skinning, CSM, and HDRI skyboxes) are tracked in the [post-v0.1.0 roadmap](#roadmap-post-v010).
+> **Status (`v0.1.0` Early Preview):** Kardyn v0.1.0 ships a complete deterministic vertical engine with 8 runnable examples. It is not `1.0` yet; deeper 3D features (triangle-mesh level colliders, capsules, transform hierarchies, GPU instancing, GPU skinning, CSM, and HDRI skyboxes) are tracked in the [post-v0.1.0 roadmap](#roadmap-post-v010).
+
+## Install
+
+Install the prebuilt `kardyn` binary in one command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/youhanasheriff/kardyn/main/install.sh | sh
+```
+
+Scaffold and run a 3D or 2D game right away:
+
+```bash
+kardyn init my-game --mode 3d
+kardyn test --headless my-game/scene.toml
+kardyn capture my-game/scene.toml --ticks 60 --out preview.png
+kardyn run my-game/scene.toml --window
+```
+
+Installer options:
+- `KARDYN_VERSION=latest` installs the newest published release tag (defaults to `v0.1.0`).
+- `KARDYN_INSTALL_DIR=/custom/bin` changes the install location (defaults to `~/.local/bin`).
+- Prebuilt binaries currently ship for **Linux x86_64** on the [v0.1.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0) with SHA-256 verification.
+
+## Build and contribute
+
+Install from source with Rust, CMake and a C++ compiler.
+
+```bash
+cargo install --locked --git https://github.com/youhanasheriff/kardyn kardyn-cli
+```
+
+See [Contributing](CONTRIBUTING.md) for local builds, tests and pull requests.
 
 ## Showcase
 
-All four previews below were rendered deterministically by `kardyn video` straight from plain-text TOML scenes and TypeScript scripts.
+All four previews below were rendered deterministically by `kardyn video` directly from plain-text TOML scenes and TypeScript scripts.
 
 | **Sentinel 3D** ([scene](examples/sentinel-3d/scene.toml) &middot; [60 fps MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-sentinel-3d.mp4)) | **Citadel 3D** ([scene](examples/citadel-3d/scene.toml) &middot; [60 fps MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-citadel-3d.mp4)) |
 | :---: | :---: |
@@ -46,16 +78,16 @@ All four previews below were rendered deterministically by `kardyn video` straig
 | ![Foundry 3D](docs/media/foundry-3d.gif) | ![Platformer 2D](docs/media/platformer-2d.gif) |
 | CAD convex hull anvil, Jolt revolute/fixed pendulum joints, trigger sensors, skeletal crossfade blending, sparks, and camera-ray picking. | Box2D v3 merged tilemap colliders, sprite atlas rendering, deep-merged prefabs, multi-file TypeScript imports, and deterministic input replay. |
 
-Additional minimal examples live in [`examples/bounce-2d`](examples/bounce-2d), [`examples/stack-3d`](examples/stack-3d), [`examples/gltf-3d`](examples/gltf-3d), and [`examples/animated-3d`](examples/animated-3d).
+Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`examples/stack-3d`](examples/stack-3d), [`examples/gltf-3d`](examples/gltf-3d), and [`examples/animated-3d`](examples/animated-3d).
 
 ## Core Capabilities
 
 - **Deterministic Fixed-Timestep Core**: Simulation runs without a window or GPU, driven by a fixed clock, seeded PRNG, and sparse JSON keyboard/mouse/scroll/gamepad input logs. Re-running any scene verifies bit-exact parity across every tick, including across `world.loadScene` transitions and `world.saveSlot` / `world.loadSlot` checkpoints.
 - **Unified 2D & 3D Physics**: Box2D v3 (2D) and Jolt Physics 5.7 (3D, cross-platform deterministic mode) share one API covering rigid bodies, trigger sensors (`is_sensor`), distance/revolute/fixed joints, 3D glTF/`UCX_*` convex hull colliders, collide-and-slide kinematic character movement (`world.moveCharacter` with slope projection and stair step-up), merged tilemap colliders, collision events, and raycasts.
 - **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 2048x2048 PCF directional shadows, 6-plane 3D frustum culling, up to 8 dynamic Cook-Torrance PBR point and cone spotlights, sky gradients with sky-tinted hemisphere PBR IBL, atmospheric distance fog, optional `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive textures, glTF 2.0 skeletal animation with crossfade blending, billboard particles, world-space 3D debug gizmos (`world.debug.*`), and unbloomed 8x8 bitmap HUD overlays.
-- **TypeScript Scripting on QuickJS-ng**: In-process SWC TypeScript transpilation with relative imports, transactional hot reload (failed reloads leave live state untouched), deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
+- **TypeScript Scripting on QuickJS-ng**: In-process TypeScript transpilation with relative imports, transactional hot reload (failed reloads leave live state untouched), deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
 - **Spatial Stereo Audio**: Equal-power 3D panning (`world.playSoundAt`), looping music channel (`world.playMusic`), offline stereo WAV export and video audio muxing, plus live PulseAudio/PipeWire and ALSA stereo output in `--window` mode.
-- **CLI, MCP, Packaging & WebAssembly**: Single `kardyn` binary with 9 subcommands, a 7-tool stdio MCP server, standalone project bundler (`kardyn package` with SHA-256 manifest), and a pure-Rust `wasm32-unknown-unknown` core module (`kardyn-wasm`) with a zero-dependency browser runner in [`web/`](web/).
+- **CLI, MCP, Packaging & WebAssembly**: Single `kardyn` binary with 9 subcommands, a 7-tool stdio MCP server, standalone project bundler (`kardyn package` with SHA-256 manifest), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.1.0-wasm32.tar.gz`).
 
 ## Scene & Script Example
 
@@ -99,7 +131,7 @@ primitive = "sphere"
 color = [0.32, 0.86, 1.0, 1.0]
 ```
 
-Gameplay scripts use strict TypeScript against `sdk/kardyn.d.ts`:
+Gameplay scripts use strict TypeScript against [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts):
 
 ```ts
 import type { WorldApi } from "../../sdk/kardyn";
@@ -118,72 +150,36 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
 }
 ```
 
-## Install
+## Running the Included Examples
 
-Install the prebuilt `kardyn` binary in one command (no Rust toolchain or source build required):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/youhanasheriff/kardyn/main/install.sh | sh
-```
-
-Then scaffold and run a 3D or 2D project right away:
+Clone this repository (or unpack the `v0.1.0` archive) and run any example directly with `kardyn`:
 
 ```bash
-kardyn init my-game --mode 3d
-kardyn test --headless my-game/scene.toml
-kardyn capture my-game/scene.toml --ticks 60 --out preview.png
-kardyn run my-game/scene.toml --window
-```
-
-Installer options:
-- `KARDYN_VERSION=latest` installs the newest published GitHub release tag (defaults to `v0.1.0`).
-- `KARDYN_INSTALL_DIR=/custom/bin` changes the install location (defaults to `~/.local/bin`).
-- Prebuilt binaries currently ship for **Linux x86_64** on the [v0.1.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0) (with SHA-256 verification).
-
-### Install via Cargo (macOS / ARM64 / Source)
-
-On platforms without a prebuilt release binary yet, you can install directly with Cargo (requires Rust, CMake, and a C++ compiler):
-
-```bash
-cargo install --git https://github.com/youhanasheriff/kardyn kardyn-cli
-```
-
-## Working with Examples and Source
-
-```bash
-git clone https://github.com/youhanasheriff/kardyn.git
-cd kardyn
-
-# Run the full test suite (71 tests across 8 crates)
-cargo test --workspace --locked
-
-# Run headless deterministic verification on the examples
+# Headless deterministic verification
 kardyn test --headless examples/sentinel-3d/scene.toml
 kardyn test --headless examples/citadel-3d/scene.toml
 kardyn test --headless examples/foundry-3d/scene.toml
 kardyn test --headless examples/platformer-2d/scene.toml --replay examples/platformer-2d/replay.json
 
-# Capture an offscreen PNG frame or render a 60 fps stereo MP4
-kardyn capture examples/sentinel-3d/scene.toml --ticks 108 --out captures/sentinel.png
-kardyn video examples/sentinel-3d/scene.toml --ticks 240 --width 960 --height 540 --fps 60 --out captures/sentinel.mp4
+# Capture an offscreen PNG or export a 60 fps stereo MP4
+kardyn capture examples/sentinel-3d/scene.toml --ticks 108 --out sentinel.png
+kardyn video examples/sentinel-3d/scene.toml --ticks 240 --width 960 --height 540 --fps 60 --out sentinel.mp4
 
-# Launch an interactive window with live input, stereo audio, and hot reload
-kardyn run examples/sentinel-3d/scene.toml --window --record captures/run.json
+# Launch an interactive desktop window with live input, stereo audio, and hot reload
+kardyn run examples/sentinel-3d/scene.toml --window --record run.json
 
-# Package a standalone multi-scene bundle
+# Package a standalone multi-scene project bundle
 kardyn package examples/citadel-3d/scene.toml --verify --out dist/citadel-3d
 ```
 
 ### WebAssembly Browser Runner
 
+Download `kardyn-v0.1.0-wasm32.tar.gz` from the [v0.1.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0), unpack it, and serve `web/`:
+
 ```bash
-./scripts/build-web.sh
-python3 -m http.server -d web 8080
+tar -xzf kardyn-v0.1.0-wasm32.tar.gz
+python3 -m http.server -d kardyn-v0.1.0-wasm32/web 8080
 ```
-
-Open `http://localhost:8080` to validate TOML scenes live inside `kardyn_wasm.wasm`, orbit 3D / inspect 2D scenes on Canvas, and play stereo tones mixed by `kardyn-audio`. You can also grab the prebuilt `kardyn-v0.1.0-wasm32.tar.gz` bundle from the [v0.1.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0).
-
-For faster local incremental links on Linux, you can configure `lld` or `mold` in your `~/.cargo/config.toml`.
 
 ## CLI & MCP Reference
 
@@ -220,12 +216,24 @@ See [docs/architecture.md](docs/architecture.md) for deep technical details and 
 
 ## Roadmap (Post-v0.1.0)
 
-Planned work toward `v0.2` / `v0.5` to handle large, complex 3D games cleanly:
+Planned work toward `v0.2` / `v0.5` for large, complex 3D games:
 
 - **3D Physics & Scene Graph**: Static glTF triangle-mesh (`trimesh`) level colliders, capsule colliders, collision layers/masks, continuous collision detection (CCD), and parent-child transform hierarchies with skeletal bone sockets.
 - **3D Rendering & Scale**: Retained GPU static mesh buffers and instancing, GPU skeletal skinning, Cascaded Shadow Maps (CSM) + spotlight shadows, HDRI/cubemap IBL skyboxes, sorted alpha transparency and `MASK` alpha cutoff, and SSAO.
-- **Audio & Tooling**: OGG/Vorbis streaming alongside WAV, plus an interactive free-fly debug camera and collider overlay in `--window` mode.
+- **Platforms, Audio & Tooling**: Prebuilt macOS and Windows release binaries, OGG/Vorbis streaming alongside WAV, and an interactive free-fly debug camera with collider overlays in `--window` mode.
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Kardyn is source-available under the [Kardyn Community License v1.0](LICENSE).
+It adapts [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) with
+different distribution and contribution terms.
+You can build and sell games for free. Your game code and assets stay yours.
+
+If you modify the engine for a commercial game, [submit your engine changes](COMMERCIAL-USE.md)
+and sign the [CLA](CLA.md) before commercial distribution or monetization.
+You can ship without waiting for a merge. Standalone engine redistribution
+and rebranding are restricted.
+
+The installer defaults to [v0.1.0](https://github.com/youhanasheriff/kardyn/tree/v0.1.0).
+That release and its video predate the community license. Its source remains
+available under MIT or Apache-2.0.
