@@ -4,27 +4,27 @@ Kardyn separates deterministic simulation from rendering and exposes the engine 
 
 ## Crate Layout
 
-- `crates/kardyn-core`: Core types and simulation primitives. Provides generational entity handles, `glam` math re-exports, a fixed-timestep simulation clock, deterministic seeded RNG, sparse keyframe input logs, offline deterministic WAV audio mixing (decoding 8/16-bit PCM WAV files or synthesizing fallback tones), deep-merged prefabs, 2D tilemaps with horizontal collider merging, and plain-text TOML/JSON scene parsing with schema validation.
+- `crates/kardyn-core`: Core types and simulation primitives. Provides generational entity handles, `glam` math re-exports, a fixed-timestep simulation clock, deterministic seeded RNG, sparse keyframe keyboard/mouse/scroll input logs, offline deterministic WAV audio mixing (decoding 8/16-bit PCM WAV files or synthesizing fallback tones), deep-merged prefabs, 2D tilemaps with horizontal collider merging, HUD/particle/point-light snapshot types, and plain-text TOML/JSON scene parsing with schema validation.
 - `crates/kardyn-audio`: Pure-Rust polyphonic real-time mixer (64-voice cap with FIFO stealing, WAV resampling, fractional pitch playback, tone synthesis fallback, soft limiting) and a background output sink that dynamically loads PulseAudio/PipeWire (`libpulse-simple.so.0`) or ALSA (`libasound.so.2`) on Linux and degrades cleanly to a silent null backend on headless or non-Linux hosts.
-- `crates/kardyn-physics`: Unified 2D and 3D physics layer. Wraps Box2D v3 (`boxdd`) for 2D worlds and Jolt Physics 5.7 (`oxijolt` with `cross-platform-deterministic`) for 3D worlds behind a common simulation interface covering rigid bodies, colliders (box, sphere, circle, plane), gravity, fixed rotation, runtime spawn/despawn, fixed stepping, collision events, and raycasts.
+- `crates/kardyn-physics`: Unified 2D and 3D physics layer. Wraps Box2D v3 (`boxdd`) for 2D worlds and Jolt Physics 5.7 (`oxijolt` with `cross-platform-deterministic`) for 3D worlds behind a common simulation interface covering rigid bodies, colliders (box, sphere, circle, plane, and 3D glTF/`UCX_*` convex hull), non-blocking trigger sensors (`is_sensor`), distance/revolute/fixed joints (with `collide_connected` filtering in both 2D and 3D), gravity, fixed rotation, runtime spawn/despawn, fixed stepping, collision events, and raycasts.
 - `crates/kardyn-script`: Embedded QuickJS-ng runtime via `rquickjs` and in-process SWC TypeScript transpilation. Supports relative `.ts`/`.js`/`.mjs` module imports, transactional hot reload with candidate host isolation, deterministic `Math.random`/`Date`/`performance.now` overrides, memory and execution timeout guards, strict `null` return semantics, and gameplay hooks.
-- `crates/kardyn-render`: Rendering built on `wgpu`. Shares a single `RenderCore` (4x MSAA, 2048x2048 3x3 PCF directional shadows, Cook-Torrance PBR shading with tangent-space normal maps, ORM/metallic-roughness maps, and emissive factors, persistent dynamic GPU batch buffers, textured sprites/atlases, frustum-culled 2D tilemaps, glTF 2.0 skeletal skinning and animation with `Step`/`Linear`/`CubicSpline` interpolation, and `UCX_*` collision-node filtering) across headless offscreen captures, video export, and an interactive `winit` swapchain window loop.
-- `crates/kardyn-runtime`: Reusable simulation runtime library coordinating `kardyn-core`, `kardyn-audio`, `kardyn-physics`, `kardyn-script`, and the `winit` `WindowHost` adapter. Owns entity lifecycle, deterministic animation playback, tag indexing, replay validation, per-tick bit-exact determinism verification, profiling, and dependency-aware hot reload across scenes, prefabs, and imported TypeScript modules.
+- `crates/kardyn-render`: Rendering built on `wgpu`. Shares a single `RenderCore` (4x MSAA, 2048x2048 3x3 PCF directional shadows, up to 8 dynamic Cook-Torrance PBR point lights, procedural 3D sky gradients, tangent-space normal maps, ORM/metallic-roughness maps, emissive factors, persistent dynamic GPU batch buffers, textured sprites/atlases, frustum-culled 2D tilemaps, glTF 2.0 skeletal skinning and crossfade animation blending with `Step`/`Linear`/`CubicSpline` interpolation, `UCX_*` visual filtering, glowing billboard particles, and a pixel-snapped 8x8 bitmap HUD pass) across headless offscreen captures, video export, and an interactive `winit` swapchain window loop with live mouse and scroll capture.
+- `crates/kardyn-runtime`: Reusable simulation runtime library coordinating `kardyn-core`, `kardyn-audio`, `kardyn-physics`, `kardyn-script`, and the `winit` `WindowHost` adapter. Owns entity lifecycle, deterministic animation playback and crossfade transitions, deterministic particle stepping, immediate-mode HUD state, dynamic point lights, tag indexing, camera follow and camera-ray picking, replay validation, per-tick bit-exact determinism verification, profiling, and dependency-aware hot reload across scenes, prefabs, and imported TypeScript modules.
 - `crates/kardyn-cli`: Binary entrypoint (`kardyn`) exposing headless and interactive commands (`run`, `test`, `capture`, `video`, `inspect`, `profile`, `init`, `package`, `mcp`) plus a 7-tool stdio MCP server.
 - `crates/kardyn-wasm`: Portable `wasm32-unknown-unknown` (`cdylib` + `rlib`) C-ABI module compiling `kardyn-core` and `kardyn-audio` to WebAssembly with Native == WASM parity for scene validation, deterministic RNG, tilemap collider span merging, and audio mixing.
 
 ## Deterministic Fixed-Timestep Simulation
 
-Simulation state has no dependency on windowing or GPU presentation. Time advances in discrete fixed ticks (for example 60 Hz) driven by a dedicated simulation clock, a seeded PRNG, and sparse keyframe input logs (`InputLog`). Replay files are validated against scene name, RNG seed, and `fixed_dt` at load time.
+Simulation state has no dependency on windowing or GPU presentation. Time advances in discrete fixed ticks (for example 60 Hz) driven by a dedicated simulation clock, a seeded PRNG, and sparse keyframe input logs (`InputLog`) recording keyboard keys, analog axes, normalized mouse position, mouse buttons, and scroll deltas. Replay files are validated against scene name, RNG seed, and `fixed_dt` at load time.
 
-Running the same scene, scripts, seed, and input replay log for N ticks produces bit-identical entity transforms, velocities, animation playback times, camera state, collision events, audio triggers, and logs at every tick. Rendering reads immutable `WorldSnapshot` values produced from simulation state, separating static tilemap visual quads from gameplay entities.
+Running the same scene, scripts, seed, and input replay log for N ticks produces bit-identical entity transforms, velocities, animation playback and crossfade state, point lights, particles, HUD draw items, camera state, collision/sensor events, audio triggers, and logs at every tick. Rendering reads immutable `WorldSnapshot` values produced from simulation state, separating static tilemap visual quads from gameplay entities.
 
 ## Unified 2D and 3D Physics
 
 Games select a 2D or 3D physics backend per scene:
 
-- **2D**: Box2D v3 handles 2D rigid bodies, circles, boxes, planes/segments, merged tilemap collider spans, contact manifolds/events, runtime body spawn/despawn, and raycasts.
-- **3D**: Jolt Physics 5.7 handles 3D rigid bodies, boxes, spheres, planes, contact events, runtime body spawn/despawn, and raycasts with cross-platform deterministic settings enabled.
+- **2D**: Box2D v3 handles 2D rigid bodies, circles, boxes, planes/segments, trigger sensors (`is_sensor = true`), distance/revolute/fixed joints, merged tilemap collider spans, contact manifolds/events, runtime body spawn/despawn, and raycasts.
+- **3D**: Jolt Physics 5.7 handles 3D rigid bodies, boxes, spheres, planes, glTF/`UCX_*` convex hull and compound convex colliders (`shape = "convex_hull"`), trigger sensors (`is_sensor = true`), distance/revolute/fixed constraints with connected-pair contact filtering, contact events, runtime body spawn/despawn, and raycasts with cross-platform deterministic settings enabled.
 
 Both backends expose a uniform command and query surface to `kardyn-runtime` and `kardyn-script`.
 
@@ -32,7 +32,7 @@ Both backends expose a uniform command and query surface to `kardyn-runtime` and
 
 Gameplay logic is written in TypeScript and executed inside an embedded QuickJS-ng (`rquickjs`) context.
 
-- **Coarse boundary**: Scripts do not call into Rust per vertex or per broadphase pair. Rust drives lifecycle hooks (`onInit`, `onFixedUpdate`, `onCollision`) and exposes entity, tag, input, physics, animation, camera, and audio APIs.
+- **Coarse boundary**: Scripts do not call into Rust per vertex or per broadphase pair. Rust drives lifecycle hooks (`onInit`, `onFixedUpdate`, `onCollision`) and exposes entity, tag, keyboard/mouse/scroll input, physics, skeletal animation crossfade, point light, particle burst, HUD drawing, camera-ray picking, and audio APIs.
 - **Strict typing**: `sdk/kardyn.d.ts` defines the exact runtime API so editors and `tsc --noEmit --strict` catch mismatches statically.
 - **Multi-file modules and transactional reload**: Relative TypeScript imports are resolved and transpiled in-process. Reloads compile and evaluate replacement modules in an isolated candidate VM before swapping active hooks, so syntax or evaluation errors leave the live simulation untouched.
 - **Sandboxed deterministic globals**: `Math.random()`, `Date`, and `performance.now()` route through the simulation PRNG and fixed UTC clock, backed by a 64 MiB runtime memory cap and a 2 second per-hook timeout interrupt.
@@ -42,28 +42,29 @@ Gameplay logic is written in TypeScript and executed inside an embedded QuickJS-
 Scenes, prefabs, and input replay logs live in plain-text TOML or JSON files designed for clean diffs and direct editing. Every scene file is validated against a strict schema at load time:
 
 - Scene metadata (name, physics mode `2d` or `3d`, fixed timestep, gravity, RNG seed, background color).
-- Camera definition (orthographic 2D or perspective 3D, plus optional entity follow with offset) and directional lighting/shadow settings.
+- Camera definition (orthographic 2D or perspective 3D, plus optional entity follow with offset), directional lighting/shadow settings with optional `sky_top`/`sky_horizon` gradient colors, and dynamic `[[lights]]` point lights.
+- Physics `[[joints]]` connecting named rigid-body entities (`distance`, `revolute`, `fixed`) with anchors, axes, limits, motors, and `collide_connected`.
 - Reusable prefab files (`prefab = "prefabs/item.toml"`) deep-merged field-by-field with per-instance overrides.
 - 2D grid tilemaps (`[[tilemaps]]`) supporting sprite atlases, separate visual rendering with camera frustum culling, and automatic horizontal run merging for static Box2D colliders.
-- Entities with explicit transforms, tags, rigid body settings, colliders, render primitives (box, sphere, circle, plane, sprite/atlas, glTF/GLB mesh, PBR albedo/normal/metallic-roughness textures, emissive factors), skeletal animation descriptors (`[entities.animation]`), and scripts.
+- Entities with explicit transforms, tags, rigid body settings, colliders (including `is_sensor` and 3D `convex_hull`), render primitives (box, sphere, circle, plane, sprite/atlas, glTF/GLB mesh, PBR albedo/normal/metallic-roughness textures, emissive factors), skeletal animation descriptors (`[entities.animation]`), and scripts.
 
 ## Headless and Interactive CLI
 
 - `kardyn run <scene> [--ticks N] [--replay input.json] [--audio-out mix.wav]`: Run headlessly and optionally export an offline deterministic WAV mixdown.
-- `kardyn run <scene> --window [--mute] [--replay input.json | --record input.json]`: Launch an interactive `winit` window with live input (or attached replay playback), real-time audio playback, brief key-press buffering between ticks, and automatic hot reload.
+- `kardyn run <scene> --window [--mute] [--replay input.json | --record input.json]`: Launch an interactive `winit` window with live keyboard/mouse/scroll input (or attached replay playback), real-time audio playback, brief key-press buffering between ticks, and automatic hot reload.
 - `kardyn test --headless <scene> [--replay input.json]`: Step a scene deterministically, run script assertions, verify bit-exact parity across two independent passes at every tick, and exit non-zero on failure.
 - `kardyn capture <scene> --ticks N [--replay input.json] --out frame.png`: Step the simulation and render a 4x MSAA offscreen PNG frame via `wgpu`.
 - `kardyn video <scene> --out clip.mp4 [--ticks N | --duration S] [--start-tick K] [--fps N] [--replay input.json] [--no-audio]`: Deterministically render a scene animation to `.mp4`, `.webm`, `.mov`, `.mkv`, or `.gif` via `ffmpeg` (with synchronized muxed audio for video containers), or to a numbered `.png` frame sequence without external dependencies.
-- `kardyn inspect <scene> --ticks N [--replay input.json]`: Dump structured JSON state (tick count, camera, entity transforms, animation state, velocities, contacts, audio events, logs).
+- `kardyn inspect <scene> --ticks N [--replay input.json]`: Dump structured JSON state (tick count, camera, lighting, point lights, entity transforms, animation state, particles, HUD items, velocities, contacts, audio events, logs).
 - `kardyn profile <scene> --ticks N [--replay input.json]`: Report per-subsystem timing breakdown (script ms, physics ms, ticks/sec).
 - `kardyn init <dir> --mode 2d|3d [--force]`: Scaffold a standalone project with `scene.toml`, `script.ts`, `tsconfig.json`, and `sdk/kardyn.d.ts` without overwriting existing files unless `--force` is passed.
-- `kardyn package <scene> --out <dir> [--replay input.json] [--verify] [--force]`: Bundle a scene and all its transitive prefabs, scripts, glTF meshes and external buffers/images, PBR textures, and WAV audio clips into a self-contained directory with a SHA-256 `kardyn-bundle.json` manifest.
+- `kardyn package <scene> --out <dir> [--replay input.json] [--verify] [--force]`: Bundle a scene and all its transitive prefabs, scripts, glTF meshes (visual and `convex_hull`) and external buffers/images, PBR textures, and WAV audio clips into a self-contained directory with a SHA-256 `kardyn-bundle.json` manifest.
 - `kardyn mcp`: Start a JSON-RPC stdio MCP server exposing `inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, and `determinism_diff`.
 
 ## Current Scope and Platform Notes
 
 - **Live audio sink**: `kardyn-audio` dynamically loads PulseAudio/PipeWire (`libpulse-simple.so.0`) with ALSA (`libasound.so.2`) fallback on Linux without requiring native C audio dev headers at compile time. Headless Linux hosts and non-Linux targets fall back cleanly to a silent null backend; offline WAV export and video audio muxing work identically on every platform.
-- **3D glTF assets**: `kardyn-render` loads glTF/GLB hierarchies, triangle meshes, skins (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`), TRS node and skeletal animations (`Step`, `Linear`, `CubicSpline`), base color, tangent-space normal maps, metallic-roughness/ORM occlusion maps, and emissive factors, while skipping `UCX_*` collision-hull helper nodes from visual rendering. Morph targets are currently skipped.
+- **3D glTF assets**: `kardyn-render` loads glTF/GLB hierarchies, triangle meshes, skins (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`), TRS node and skeletal animations (`Step`, `Linear`, `CubicSpline`) with smooth crossfade blending, base color, tangent-space normal maps, metallic-roughness/ORM occlusion maps, and emissive factors, while skipping `UCX_*` collision-hull helper nodes from visual rendering. `kardyn-physics` reads `UCX_*` nodes (or visual vertices as fallback) into Jolt convex/compound hull shapes. Morph targets are currently skipped.
 - **WebAssembly target**: `kardyn-core`, `kardyn-audio`, and `kardyn-wasm` build natively for `wasm32-unknown-unknown` with zero C/C++ dependencies. Native Box2D/Jolt C++ physics and embedded QuickJS-ng remain native-host crates.
 
 ## Roadmap
@@ -92,3 +93,10 @@ Scenes, prefabs, and input replay logs live in plain-text TOML or JSON files des
 - Deterministic offline video export (`kardyn video`) supporting MP4, WebM, MOV, MKV, GIF, and raw PNG sequences with synchronized audio muxing.
 - Standalone project bundler (`kardyn package`) with SHA-256 manifests and release packaging script (`scripts/package-release.sh`).
 - Portable WebAssembly core crate (`crates/kardyn-wasm`) verified on `wasm32-unknown-unknown`.
+
+### Milestone 4: Production Gameplay Foundations (Complete)
+
+- Non-blocking trigger sensors (`is_sensor = true` with `CollisionEvent.isSensor`) and distance/revolute/fixed joints (`[[joints]]`) across both Box2D (2D) and Jolt Physics (3D), plus 3D glTF/`UCX_*` convex hull colliders (`shape = "convex_hull"`).
+- Multi-light Cook-Torrance PBR shading (up to 8 dynamic `[[lights]]` point lights), procedural 3D sky gradients (`sky_top`, `sky_horizon`), skeletal animation crossfade blending (`blendDuration`), deterministic billboard particle bursts (`world.spawnParticles`), and an immediate-mode 8x8 bitmap HUD overlay (`world.ui.*`).
+- Full keyboard, mouse pointer, mouse button, and scroll wheel recording/replay plus `world.cameraRay` screen-to-world picking.
+- End-to-end showcase example `examples/foundry-3d` with a CAD `forge_anvil.glb` convex hull, Jolt revolute/fixed pendulum, sensor gate, dynamic lights, skeletal crossfade, sparks, and live HUD.

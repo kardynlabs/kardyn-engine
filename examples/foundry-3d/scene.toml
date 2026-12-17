@@ -1,0 +1,249 @@
+[scene]
+name = "foundry-3d"
+mode = "3d"
+fixed_dt = 0.016666668
+gravity = [0.0, -9.81, 0.0]
+seed = 4096
+background = [0.04, 0.06, 0.12, 1.0]
+default_ticks = 240
+
+[camera]
+position = [4.6, 3.5, 6.2]
+target = [0.0, 2.05, 0.0]
+up = [0.0, 1.0, 0.0]
+fov_deg = 45.0
+
+[lighting]
+direction = [0.52, 0.88, 0.44]
+color = [0.76, 0.85, 1.0]
+intensity = 0.78
+shadows = true
+sky_top = [0.02, 0.04, 0.14]
+sky_horizon = [0.44, 0.18, 0.13]
+
+[[lights]]
+name = "forge_glow"
+position = [0.0, 1.45, 0.0]
+color = [1.0, 0.42, 0.08]
+intensity = 8.5
+range = 11.5
+
+[[lights]]
+name = "gate_glow"
+position = [0.0, 2.40, 0.35]
+color = [0.10, 0.88, 1.0]
+intensity = 4.8
+range = 9.0
+
+[[lights]]
+name = "rig_rim"
+position = [-2.8, 2.5, 1.8]
+color = [0.82, 0.56, 1.0]
+intensity = 3.4
+range = 8.0
+
+[[scripts]]
+path = "script.ts"
+
+[[audio]]
+name = "chime"
+path = "assets/chime.wav"
+gain = 0.72
+
+[[entities]]
+name = "floor"
+tags = ["arena"]
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.70
+restitution = 0.25
+[entities.collider]
+shape = "plane"
+normal = [0.0, 1.0, 0.0]
+half_extent = 24.0
+[entities.render]
+primitive = "plane"
+color = [0.11, 0.13, 0.18, 1.0]
+metallic = 0.42
+roughness = 0.46
+cast_shadow = false
+
+[[entities]]
+name = "forge_anvil"
+tags = ["anvil", "cad"]
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.55
+restitution = 0.35
+[entities.collider]
+shape = "convex_hull"
+mesh = "assets/forge_anvil.glb"
+[entities.render]
+primitive = "mesh"
+mesh = "assets/forge_anvil.glb"
+color = [1.0, 1.0, 1.0, 1.0]
+cast_shadow = true
+
+[[entities]]
+name = "gantry_pivot"
+tags = ["gantry"]
+[entities.transform]
+position = [0.0, 4.35, 0.0]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.22, 0.16, 0.22]
+[entities.render]
+primitive = "box"
+color = [0.25, 0.28, 0.35, 1.0]
+metallic = 0.86
+roughness = 0.30
+cast_shadow = true
+
+[[entities]]
+name = "pendulum_arm"
+tags = ["pendulum"]
+[entities.transform]
+position = [0.95, 4.35, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 1.2
+friction = 0.3
+restitution = 0.2
+linear_damping = 0.01
+angular_damping = 0.01
+[entities.collider]
+shape = "box"
+half_extents = [0.85, 0.06, 0.06]
+[entities.render]
+primitive = "box"
+color = [0.64, 0.70, 0.78, 1.0]
+metallic = 0.90
+roughness = 0.24
+cast_shadow = true
+
+[[entities]]
+name = "pendulum_head"
+tags = ["pendulum"]
+[entities.transform]
+position = [1.95, 4.35, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 3.5
+friction = 0.3
+restitution = 0.4
+linear_damping = 0.01
+angular_damping = 0.01
+[entities.collider]
+shape = "sphere"
+radius = 0.28
+[entities.render]
+primitive = "sphere"
+color = [0.98, 0.64, 0.24, 1.0]
+emissive = [0.65, 0.24, 0.05]
+metallic = 0.92
+roughness = 0.18
+cast_shadow = true
+
+[[entities]]
+name = "sensor_gate"
+tags = ["sensor"]
+[entities.transform]
+position = [0.0, 2.40, 0.0]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.16, 0.45, 0.40]
+is_sensor = true
+[entities.render]
+primitive = "box"
+size = [0.04, 0.42, 0.04]
+color = [0.20, 0.92, 1.0, 1.0]
+emissive = [0.22, 1.35, 1.75]
+metallic = 0.15
+roughness = 0.20
+cast_shadow = false
+
+[[entities]]
+name = "forge_orb"
+tags = ["orb"]
+[entities.transform]
+position = [0.42, 2.75, 0.62]
+[entities.body]
+body_type = "dynamic"
+mass = 1.4
+friction = 0.32
+restitution = 0.68
+linear_velocity = [-0.24, 0.0, -0.18]
+[entities.collider]
+shape = "sphere"
+radius = 0.24
+[entities.render]
+primitive = "sphere"
+color = [0.96, 0.74, 0.28, 1.0]
+emissive = [0.28, 0.12, 0.02]
+metallic = 0.90
+roughness = 0.18
+cast_shadow = true
+
+[[entities]]
+name = "pbr_crate"
+tags = ["prop"]
+[entities.transform]
+position = [-2.35, 0.50, 0.65]
+rotation_deg = [0.0, 32.0, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.6
+restitution = 0.2
+[entities.collider]
+shape = "box"
+half_extents = [0.50, 0.50, 0.50]
+[entities.render]
+primitive = "box"
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/panel_albedo.png"
+normal_texture = "assets/panel_normal.png"
+metallic_roughness_texture = "assets/panel_mr.png"
+normal_scale = 1.25
+metallic = 1.0
+roughness = 1.0
+cast_shadow = true
+
+[[entities]]
+name = "robot_arm"
+tags = ["rig", "animated"]
+[entities.transform]
+position = [-2.35, 1.00, 0.65]
+rotation_deg = [0.0, 36.0, 0.0]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/robot_arm.gltf"
+color = [1.0, 1.0, 1.0, 1.0]
+cast_shadow = true
+[entities.animation]
+clip = "wave"
+playing = true
+looping = true
+speed = 1.0
+
+[[joints]]
+name = "pendulum_hinge"
+kind = "revolute"
+entity_a = "gantry_pivot"
+entity_b = "pendulum_arm"
+anchor_a = [0.0, 4.35, 0.0]
+axis = [0.0, 0.0, 1.0]
+
+[[joints]]
+name = "pendulum_weld"
+kind = "fixed"
+entity_a = "pendulum_arm"
+entity_b = "pendulum_head"
+anchor_a = [1.80, 4.35, 0.0]

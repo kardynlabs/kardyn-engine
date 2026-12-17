@@ -23,6 +23,7 @@ fn cli_headless_test_all_examples_pass() {
         ("examples/stack-3d/scene.toml", None),
         ("examples/gltf-3d/scene.toml", None),
         ("examples/animated-3d/scene.toml", None),
+        ("examples/foundry-3d/scene.toml", None),
         (
             "examples/platformer-2d/scene.toml",
             Some("examples/platformer-2d/replay.json"),
@@ -1196,6 +1197,202 @@ fn cli_package_bundles_standalone_project_and_enforces_safety() {
         .output()
         .expect("run package into ancestor dir");
     assert!(!ancestor_out.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_foundry_3d_packages_standalone_and_mouse_camera_ray_replay_is_deterministic() {
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join("kardyn_it_m4_foundry_mouse");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Inspect foundry-3d at tick 130 and verify Milestone 4 snapshot fields.
+    let inspect = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "inspect",
+            "examples/foundry-3d/scene.toml",
+            "--ticks",
+            "130",
+        ])
+        .output()
+        .expect("inspect foundry-3d");
+    assert!(
+        inspect.status.success(),
+        "inspect foundry-3d failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let snap: serde_json::Value =
+        serde_json::from_slice(&inspect.stdout).expect("parse foundry-3d inspect json");
+    assert_eq!(snap["point_lights"].as_array().unwrap().len(), 3);
+    assert!(!snap["particles"].as_array().unwrap().is_empty());
+    assert!(!snap["hud"].as_array().unwrap().is_empty());
+    assert!(snap["lighting"]["sky_top"].is_array());
+    assert!(snap["lighting"]["sky_horizon"].is_array());
+
+    // 2. Package foundry-3d (including convex_hull GLB + skinned glTF + PBR textures + WAV) and test standalone.
+    let bundle_dir = dir.join("foundry_bundle");
+    let pkg = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "package",
+            "examples/foundry-3d/scene.toml",
+            "--verify",
+            "--out",
+            bundle_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("package foundry-3d");
+    assert!(
+        pkg.status.success(),
+        "package foundry-3d failed: {}",
+        String::from_utf8_lossy(&pkg.stderr)
+    );
+    assert!(bundle_dir.join("assets/forge_anvil.glb").is_file());
+    assert!(bundle_dir.join("assets/robot_arm.gltf").is_file());
+    assert!(bundle_dir.join("kardyn-bundle.json").is_file());
+
+    let standalone = Command::new(kardyn_bin())
+        .current_dir(&bundle_dir)
+        .args(["test", "--headless", "scene.toml"])
+        .output()
+        .expect("test packaged foundry-3d");
+    assert!(
+        standalone.status.success(),
+        "standalone foundry-3d failed: {}",
+        String::from_utf8_lossy(&standalone.stderr)
+    );
+
+    // 3. Deterministic mouse + scroll replay and cameraRay + raycast picking in 3D.
+    let mouse_dir = dir.join("mouse_pick");
+    std::fs::create_dir_all(&mouse_dir).unwrap();
+    let scene_path = mouse_dir.join("scene.toml");
+    let script_path = mouse_dir.join("script.ts");
+    let replay_path = mouse_dir.join("replay.json");
+
+    std::fs::write(
+        &scene_path,
+        r#"
+[scene]
+name = "mouse-pick-3d"
+mode = "3d"
+fixed_dt = 0.016666668
+gravity = [0.0, 0.0, 0.0]
+seed = 99
+default_ticks = 12
+
+[camera]
+position = [0.0, 0.0, 6.0]
+target = [0.0, 0.0, 0.0]
+up = [0.0, 1.0, 0.0]
+fov_deg = 50.0
+
+[[lights]]
+name = "cursor_light"
+position = [0.0, 1.0, 3.0]
+color = [0.4, 0.9, 1.0]
+intensity = 4.0
+range = 10.0
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "target_cube"
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [1.0, 1.0, 1.0]
+[entities.render]
+primitive = "box"
+color = [0.3, 0.7, 0.95, 1.0]
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &script_path,
+        r#"
+let sawClickHit = false;
+let sawScroll = false;
+let sawDelta = false;
+
+export function onFixedUpdate(world: any): void {
+  const pos = world.input.mousePosition();
+  const delta = world.input.mouseDelta();
+  const scroll = world.input.scrollDelta();
+
+  if (Math.abs(delta.x) > 0.05) {
+    sawDelta = true;
+  }
+  if (scroll.y > 0.5) {
+    sawScroll = true;
+  }
+  if (world.input.wasMousePressed("left")) {
+    const ray = world.cameraRay(pos.x, pos.y, 16 / 9);
+    const hit = world.raycast(
+      ray.origin.x,
+      ray.origin.y,
+      ray.origin.z,
+      ray.direction.x,
+      ray.direction.y,
+      ray.direction.z,
+      20.0,
+    );
+    world.assert(hit !== null && hit.entity === "target_cube", "center mouse click must pick target_cube");
+    sawClickHit = true;
+    world.setLight("cursor_light", { position: [hit.point.x, hit.point.y, hit.point.z + 1.0], intensity: 9.0 });
+    world.spawnParticles({ position: [hit.point.x, hit.point.y, hit.point.z], count: 8 });
+  }
+  world.ui.clear();
+  world.ui.text(0.05, 0.05, sawClickHit ? "HIT" : "WAIT", 1.5);
+  if (world.tick === 12) {
+    world.assert(sawClickHit, "expected mouse press camera-ray hit");
+    world.assert(sawScroll, "expected scroll wheel delta in replay");
+    world.assert(sawDelta, "expected non-zero mouse delta between frames");
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &replay_path,
+        r#"{
+  "scene": "mouse-pick-3d",
+  "seed": 99,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    { "tick": 1, "keys_down": [], "axes": {}, "mouse_pos": [0.2, 0.5], "scroll_delta": [0.0, 0.0] },
+    { "tick": 4, "keys_down": ["MouseLeft"], "axes": {}, "mouse_pos": [0.5, 0.5], "scroll_delta": [0.0, 1.0] },
+    { "tick": 5, "keys_down": [], "axes": {}, "mouse_pos": [0.5, 0.5], "scroll_delta": [0.0, 0.0] }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    let mouse_test = Command::new(kardyn_bin())
+        .args([
+            "test",
+            "--headless",
+            scene_path.to_str().unwrap(),
+            "--replay",
+            replay_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run mouse pick replay test");
+    assert!(
+        mouse_test.status.success(),
+        "mouse pick replay test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&mouse_test.stdout),
+        String::from_utf8_lossy(&mouse_test.stderr)
+    );
+    assert!(String::from_utf8_lossy(&mouse_test.stdout).contains("deterministic=true"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
