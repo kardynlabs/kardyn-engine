@@ -1,9 +1,3 @@
-<p align="center">
-  <a href="https://github.com/youhanasheriff/kardyn/releases/download/v0.2.0/kardyn-v0.2.0-release.mp4">
-    <img src="docs/media/kardyn-hero.jpg" alt="Kardyn v0.2.0 Release" width="880" />
-  </a>
-</p>
-
 <h1 align="center">Kardyn</h1>
 
 <p align="center">
@@ -19,14 +13,16 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/youhanasheriff/kardyn/releases/download/v0.2.0/kardyn-v0.2.0-release.mp4">Watch v0.2.0 Release Video (1080p)</a>
-  &nbsp;&middot;&nbsp;
   <a href="#install">Install</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#showcase">Showcase</a>
   &nbsp;&middot;&nbsp;
   <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.2.0">Releases</a>
   &nbsp;&middot;&nbsp;
   <a href="#license">License</a>
 </p>
+
+https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 ---
 
@@ -82,16 +78,25 @@ See [Contributing](CONTRIBUTING.md) for local builds, tests and pull requests.
 
 All previews below were rendered deterministically by `kardyn video` directly from plain-text TOML scenes and TypeScript scripts.
 
-| **Sanctuary 3D** ([scene](examples/sanctuary-3d/scene.toml) &middot; [60 fps MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.2.0/kardyn-v0.2.0-sanctuary-3d.mp4)) | **Bastion 3D** ([scene](examples/bastion-3d/scene.toml) &middot; [60 fps MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.2.0/kardyn-v0.2.0-bastion-3d.mp4)) |
+| **Sanctuary 3D** ([scene](examples/sanctuary-3d/scene.toml) &middot; [60 fps video](#60-fps-showcase-video)) | **Bastion 3D** ([scene](examples/bastion-3d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.2.0/kardyn-v0.2.0-bastion-3d.mp4)) |
 | :---: | :---: |
 | ![Sanctuary 3D](docs/media/sanctuary-3d.gif) | ![Bastion 3D](docs/media/bastion-3d.gif) |
 | 2-cascade CSM shadows, shadow-casting spotlight, equirectangular twilight skybox + prefiltered IBL, sorted translucent glass, alpha-masked bronze lattices, GPU skinning, and SSAO. | Static Jolt `trimesh` courtyard and ramp, upright `capsule` hero with parented attachments, animated `parent_bone` socket, collision layers/masks + CCD, and 6 GPU-instanced CAD turrets. |
-| **Sentinel 3D** ([scene](examples/sentinel-3d/scene.toml) &middot; [60 fps MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-sentinel-3d.mp4)) | **Citadel 3D** ([scene](examples/citadel-3d/scene.toml) &middot; [60 fps MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-citadel-3d.mp4)) |
+| **Sentinel 3D** ([scene](examples/sentinel-3d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-sentinel-3d.mp4)) | **Citadel 3D** ([scene](examples/citadel-3d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-citadel-3d.mp4)) |
 | ![Sentinel 3D](docs/media/sentinel-3d.gif) | ![Citadel 3D](docs/media/citadel-3d.gif) |
 | Twin CAD `.glb` turrets, sweeping cone spotlights, sky-tinted PBR IBL, world-space debug gizmos, camera shake, EMP bloom, and save slots. | Live two-level transition (`world.loadScene`) carrying `world.state`, kinematic stair climbing, HDR bloom, distance fog, and spatial stereo audio. |
-| **Foundry 3D** ([scene](examples/foundry-3d/scene.toml) &middot; [60 fps MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-foundry-3d.mp4)) | **Platformer 2D** ([scene](examples/platformer-2d/scene.toml) &middot; [60 fps MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-platformer-2d.mp4)) |
+| **Foundry 3D** ([scene](examples/foundry-3d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-foundry-3d.mp4)) | **Platformer 2D** ([scene](examples/platformer-2d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-platformer-2d.mp4)) |
 | ![Foundry 3D](docs/media/foundry-3d.gif) | ![Platformer 2D](docs/media/platformer-2d.gif) |
 | CAD convex hull anvil, Jolt revolute/fixed pendulum joints, trigger sensors, skeletal crossfade blending, sparks, and camera-ray picking. | Box2D v3 merged tilemap colliders, sprite atlas rendering, deep-merged prefabs, multi-file TypeScript imports, and deterministic input replay. |
+
+### 60 fps showcase video
+
+<details>
+<summary>Sanctuary 3D (60 fps)</summary>
+
+https://github.com/user-attachments/assets/616bc484-7672-47db-8490-425e2b78a835
+
+</details>
 
 Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`examples/stack-3d`](examples/stack-3d), [`examples/gltf-3d`](examples/gltf-3d), and [`examples/animated-3d`](examples/animated-3d).
 
