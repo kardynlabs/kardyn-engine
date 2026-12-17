@@ -1,0 +1,455 @@
+{
+  "scene": "flappy-bird",
+  "seed": 42,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    {
+      "tick": 85,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 86,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 127,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 128,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 163,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 164,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 199,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 200,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 235,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 236,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 247,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 248,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 281,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 282,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 329,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 330,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 365,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 366,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 385,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 386,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 415,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 416,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 451,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 452,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 499,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 500,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 533,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 534,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 545,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 546,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 576,
+      "keys_down": [
+        "Space"
+      ],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "tick": 577,
+      "keys_down": [],
+      "axes": {},
+      "mouse_pos": [
+        0.5,
+        0.5
+      ],
+      "scroll_delta": [
+        0.0,
+        0.0
+      ]
+    }
+  ]
+}

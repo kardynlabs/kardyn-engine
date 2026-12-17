@@ -86,5 +86,12 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Run workspace tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --workspace --exclude kardyn-render --locked
+          cargo test -p kardyn-render --locked -- --test-threads=1
+
       - name: Run workspace tests
+        if: runner.os != 'Linux'
         run: cargo test --workspace --locked

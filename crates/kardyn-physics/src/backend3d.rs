@@ -456,6 +456,40 @@ impl Physics3D {
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))
     }
 
+    pub fn set_angular_velocity(
+        &mut self,
+        id: EntityId,
+        angular_velocity: Vec3,
+    ) -> Result<(), PhysicsError> {
+        let body_id = *self
+            .entity_to_body
+            .get(&id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        let mut body = self
+            .world
+            .body_mut(body_id)
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        body.set_angular_velocity(to_jvec3(angular_velocity))
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))
+    }
+
+    pub fn apply_angular_impulse(
+        &mut self,
+        id: EntityId,
+        impulse: Vec3,
+    ) -> Result<(), PhysicsError> {
+        let body_id = *self
+            .entity_to_body
+            .get(&id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        let mut body = self
+            .world
+            .body_mut(body_id)
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        body.add_angular_impulse(to_jvec3(impulse))
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))
+    }
+
     pub fn raycast(
         &self,
         origin: Vec3,

@@ -503,6 +503,40 @@ impl Physics2D {
         Ok(())
     }
 
+    pub fn set_angular_velocity(
+        &mut self,
+        id: EntityId,
+        angular_velocity: Vec3,
+    ) -> Result<(), PhysicsError> {
+        let body_id = *self
+            .entity_to_body
+            .get(&id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        let mut body = self
+            .world
+            .body_mut(body_id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        body.set_angular_velocity(angular_velocity.z);
+        Ok(())
+    }
+
+    pub fn apply_angular_impulse(
+        &mut self,
+        id: EntityId,
+        impulse: Vec3,
+    ) -> Result<(), PhysicsError> {
+        let body_id = *self
+            .entity_to_body
+            .get(&id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        let mut body = self
+            .world
+            .body_mut(body_id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        body.apply_angular_impulse(impulse.z, true);
+        Ok(())
+    }
+
     pub fn raycast(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<RaycastHit> {
         let dir2 = glam::Vec2::new(direction.x, direction.y);
         if dir2.length_squared() < 1e-8 || max_distance <= 0.0 {

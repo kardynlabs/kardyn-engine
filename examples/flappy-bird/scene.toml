@@ -1,0 +1,534 @@
+[scene]
+name = "flappy-bird"
+mode = "2d"
+fixed_dt = 0.016666668
+gravity = [0.0, -24.5, 0.0]
+seed = 42
+background = [0.13, 0.60, 0.91, 1.0]
+default_ticks = 900
+
+[camera]
+position = [0.0, 0.0, 10.0]
+target = [0.0, 0.0, 0.0]
+ortho_height = 10.0
+
+[[scripts]]
+path = "script.ts"
+
+[[audio]]
+name = "flap"
+path = "assets/flap.wav"
+gain = 0.80
+
+[[audio]]
+name = "score"
+path = "assets/score.wav"
+gain = 0.90
+
+[[audio]]
+name = "hit"
+path = "assets/hit.wav"
+gain = 0.95
+
+[[audio]]
+name = "music"
+path = "assets/music.wav"
+gain = 0.55
+
+# Layer 0: Sky gradient + sun backdrop
+[[entities]]
+name = "sky"
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [9.6, 5.4, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/sky.png"
+
+# Layer 1: Far parallax clouds (2 seamless tiles)
+[[entities]]
+name = "clouds_a"
+[entities.transform]
+position = [0.0, -0.35, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [9.6, 2.4, 0.1]
+color = [1.0, 1.0, 1.0, 0.95]
+texture = "assets/clouds.png"
+
+[[entities]]
+name = "clouds_b"
+[entities.transform]
+position = [19.2, -0.35, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [9.6, 2.4, 0.1]
+color = [1.0, 1.0, 1.0, 0.95]
+texture = "assets/clouds.png"
+
+# Layer 2: Mid-far city skyline (2 seamless tiles)
+[[entities]]
+name = "city_a"
+[entities.transform]
+position = [0.0, -1.25, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [9.6, 2.4, 0.1]
+color = [1.0, 1.0, 1.0, 0.94]
+texture = "assets/city.png"
+
+[[entities]]
+name = "city_b"
+[entities.transform]
+position = [19.2, -1.25, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [9.6, 2.4, 0.1]
+color = [1.0, 1.0, 1.0, 0.94]
+texture = "assets/city.png"
+
+# Layer 3: Mid-near rolling hills & bushes (2 seamless tiles)
+[[entities]]
+name = "hills_a"
+[entities.transform]
+position = [0.0, -2.10, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [9.6, 2.4, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/hills.png"
+
+[[entities]]
+name = "hills_b"
+[entities.transform]
+position = [19.2, -2.10, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [9.6, 2.4, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/hills.png"
+
+# Layer 4: 5 cycling emerald pipe pairs (Box2D kinematic colliders + glossy sprites)
+[[entities]]
+name = "pipe_0_top"
+tags = ["pipe"]
+[entities.transform]
+position = [14.0, 5.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "box"
+half_extents = [0.56, 3.6, 0.1]
+[entities.render]
+primitive = "sprite"
+size = [0.60, 3.6, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_body.png"
+
+[[entities]]
+name = "pipe_0_bot"
+tags = ["pipe"]
+[entities.transform]
+position = [14.0, -4.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "box"
+half_extents = [0.56, 3.6, 0.1]
+[entities.render]
+primitive = "sprite"
+size = [0.60, 3.6, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_body.png"
+
+[[entities]]
+name = "pipe_1_top"
+tags = ["pipe"]
+[entities.transform]
+position = [19.4, 5.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "box"
+half_extents = [0.56, 3.6, 0.1]
+[entities.render]
+primitive = "sprite"
+size = [0.60, 3.6, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_body.png"
+
+[[entities]]
+name = "pipe_1_bot"
+tags = ["pipe"]
+[entities.transform]
+position = [19.4, -4.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "box"
+half_extents = [0.56, 3.6, 0.1]
+[entities.render]
+primitive = "sprite"
+size = [0.60, 3.6, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_body.png"
+
+[[entities]]
+name = "pipe_2_top"
+tags = ["pipe"]
+[entities.transform]
+position = [24.8, 5.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "box"
+half_extents = [0.56, 3.6, 0.1]
+[entities.render]
+primitive = "sprite"
+size = [0.60, 3.6, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_body.png"
+
+[[entities]]
+name = "pipe_2_bot"
+tags = ["pipe"]
+[entities.transform]
+position = [24.8, -4.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "box"
+half_extents = [0.56, 3.6, 0.1]
+[entities.render]
+primitive = "sprite"
+size = [0.60, 3.6, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_body.png"
+
+[[entities]]
+name = "pipe_3_top"
+tags = ["pipe"]
+[entities.transform]
+position = [30.2, 5.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "box"
+half_extents = [0.56, 3.6, 0.1]
+[entities.render]
+primitive = "sprite"
+size = [0.60, 3.6, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_body.png"
+
+[[entities]]
+name = "pipe_3_bot"
+tags = ["pipe"]
+[entities.transform]
+position = [30.2, -4.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "box"
+half_extents = [0.56, 3.6, 0.1]
+[entities.render]
+primitive = "sprite"
+size = [0.60, 3.6, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_body.png"
+
+[[entities]]
+name = "pipe_4_top"
+tags = ["pipe"]
+[entities.transform]
+position = [35.6, 5.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "box"
+half_extents = [0.56, 3.6, 0.1]
+[entities.render]
+primitive = "sprite"
+size = [0.60, 3.6, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_body.png"
+
+[[entities]]
+name = "pipe_4_bot"
+tags = ["pipe"]
+[entities.transform]
+position = [35.6, -4.5, 0.0]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "box"
+half_extents = [0.56, 3.6, 0.1]
+[entities.render]
+primitive = "sprite"
+size = [0.60, 3.6, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_body.png"
+
+# Pipe beveled collar caps (rendered in front of shafts)
+[[entities]]
+name = "pipe_0_top_cap"
+[entities.transform]
+position = [14.0, 2.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.74, 0.30, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_cap.png"
+
+[[entities]]
+name = "pipe_0_bot_cap"
+[entities.transform]
+position = [14.0, -1.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.74, 0.30, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_cap.png"
+
+[[entities]]
+name = "pipe_1_top_cap"
+[entities.transform]
+position = [19.4, 2.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.74, 0.30, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_cap.png"
+
+[[entities]]
+name = "pipe_1_bot_cap"
+[entities.transform]
+position = [19.4, -1.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.74, 0.30, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_cap.png"
+
+[[entities]]
+name = "pipe_2_top_cap"
+[entities.transform]
+position = [24.8, 2.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.74, 0.30, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_cap.png"
+
+[[entities]]
+name = "pipe_2_bot_cap"
+[entities.transform]
+position = [24.8, -1.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.74, 0.30, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_cap.png"
+
+[[entities]]
+name = "pipe_3_top_cap"
+[entities.transform]
+position = [30.2, 2.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.74, 0.30, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_cap.png"
+
+[[entities]]
+name = "pipe_3_bot_cap"
+[entities.transform]
+position = [30.2, -1.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.74, 0.30, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_cap.png"
+
+[[entities]]
+name = "pipe_4_top_cap"
+[entities.transform]
+position = [35.6, 2.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.74, 0.30, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_cap.png"
+
+[[entities]]
+name = "pipe_4_bot_cap"
+[entities.transform]
+position = [35.6, -1.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.74, 0.30, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/pipe_cap.png"
+
+# Spinning golden collectible coins inside each pipe gap
+[[entities]]
+name = "coin_0"
+tags = ["coin"]
+[entities.transform]
+position = [14.0, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.46, 0.46, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/coin.png"
+
+[[entities]]
+name = "coin_1"
+tags = ["coin"]
+[entities.transform]
+position = [19.4, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.46, 0.46, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/coin.png"
+
+[[entities]]
+name = "coin_2"
+tags = ["coin"]
+[entities.transform]
+position = [24.8, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.46, 0.46, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/coin.png"
+
+[[entities]]
+name = "coin_3"
+tags = ["coin"]
+[entities.transform]
+position = [30.2, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.46, 0.46, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/coin.png"
+
+[[entities]]
+name = "coin_4"
+tags = ["coin"]
+[entities.transform]
+position = [35.6, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.46, 0.46, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/coin.png"
+
+# Layer 5: Foreground scrolling grass + soil strip (3 seamless tiles)
+[[entities]]
+name = "ground_a"
+[entities.transform]
+position = [-11.2, -4.85, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [5.6, 1.4, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/ground.png"
+
+[[entities]]
+name = "ground_b"
+[entities.transform]
+position = [0.0, -4.85, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [5.6, 1.4, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/ground.png"
+
+[[entities]]
+name = "ground_c"
+[entities.transform]
+position = [11.2, -4.85, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [5.6, 1.4, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/ground.png"
+
+# Invisible Box2D solid ground & sky ceiling colliders
+[[entities]]
+name = "ground_floor"
+tags = ["ground"]
+[entities.transform]
+position = [0.0, -3.45, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.8
+restitution = 0.15
+[entities.collider]
+shape = "plane"
+normal = [0.0, 1.0, 0.0]
+half_extent = 16.0
+
+[[entities]]
+name = "ceiling"
+tags = ["ceiling"]
+[entities.transform]
+position = [0.0, 4.95, 0.0]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "plane"
+normal = [0.0, -1.0, 0.0]
+half_extent = 16.0
+
+# Layer 6: Hero Bird (Box2D dynamic body + 3-frame animated wing sprites)
+[[entities]]
+name = "bird"
+tags = ["player"]
+[entities.transform]
+position = [-3.0, 0.65, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 1.0
+friction = 0.2
+restitution = 0.15
+linear_damping = 0.0
+fixed_rotation = true
+ccd = true
+[entities.collider]
+shape = "circle"
+radius = 0.34
+
+[[entities]]
+name = "bird_up"
+[entities.transform]
+position = [-3.0, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.62, 0.62, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/bird_up.png"
+
+[[entities]]
+name = "bird_mid"
+[entities.transform]
+position = [-3.0, 0.65, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.62, 0.62, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/bird_mid.png"
+
+[[entities]]
+name = "bird_down"
+[entities.transform]
+position = [-3.0, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.62, 0.62, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/bird_down.png"

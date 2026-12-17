@@ -195,6 +195,28 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn set_angular_velocity(
+        &mut self,
+        id: EntityId,
+        angular_velocity: Vec3,
+    ) -> Result<(), PhysicsError> {
+        match &mut self.backend {
+            Backend::Mode2D(w) => w.set_angular_velocity(id, angular_velocity),
+            Backend::Mode3D(w) => w.set_angular_velocity(id, angular_velocity),
+        }
+    }
+
+    pub fn apply_angular_impulse(
+        &mut self,
+        id: EntityId,
+        impulse: Vec3,
+    ) -> Result<(), PhysicsError> {
+        match &mut self.backend {
+            Backend::Mode2D(w) => w.apply_angular_impulse(id, impulse),
+            Backend::Mode3D(w) => w.apply_angular_impulse(id, impulse),
+        }
+    }
+
     pub fn raycast(
         &self,
         origin: Vec3,

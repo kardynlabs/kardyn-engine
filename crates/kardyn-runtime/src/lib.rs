@@ -463,6 +463,56 @@ impl SimCore {
         }
     }
 
+    fn set_angular_velocity_checked(
+        &mut self,
+        name: &str,
+        angular_velocity: [f32; 3],
+    ) -> Result<(), RuntimeError> {
+        if !angular_velocity.iter().all(|v| v.is_finite()) {
+            return Err(RuntimeError::InvalidVector("set_angular_velocity"));
+        }
+        let &idx = self
+            .name_to_idx
+            .get(name)
+            .ok_or_else(|| RuntimeError::UnknownEntity(name.to_string()))?;
+        let rec = &self.entities[idx];
+        match rec.body_type {
+            Some(BodyType::Dynamic | BodyType::Kinematic) => self
+                .physics
+                .set_angular_velocity(rec.id, Vec3::from_array(angular_velocity))
+                .map_err(|e| RuntimeError::Physics(name.to_string(), e.to_string())),
+            _ => Err(RuntimeError::ImmovableEntity(
+                name.to_string(),
+                "set_angular_velocity",
+            )),
+        }
+    }
+
+    fn apply_angular_impulse_checked(
+        &mut self,
+        name: &str,
+        impulse: [f32; 3],
+    ) -> Result<(), RuntimeError> {
+        if !impulse.iter().all(|v| v.is_finite()) {
+            return Err(RuntimeError::InvalidVector("apply_angular_impulse"));
+        }
+        let &idx = self
+            .name_to_idx
+            .get(name)
+            .ok_or_else(|| RuntimeError::UnknownEntity(name.to_string()))?;
+        let rec = &self.entities[idx];
+        match rec.body_type {
+            Some(BodyType::Dynamic) => self
+                .physics
+                .apply_angular_impulse(rec.id, Vec3::from_array(impulse))
+                .map_err(|e| RuntimeError::Physics(name.to_string(), e.to_string())),
+            _ => Err(RuntimeError::ImmovableEntity(
+                name.to_string(),
+                "apply_angular_impulse",
+            )),
+        }
+    }
+
     fn spawn_dynamic_spec(&mut self, spec: SpawnEntitySpec) -> bool {
         if spec.name.trim().is_empty()
             || spec.name.contains("__col_")
@@ -1112,6 +1162,15 @@ impl ScriptHost for SimCore {
 
     fn apply_impulse(&mut self, name: &str, impulse: [f32; 3]) -> bool {
         self.apply_impulse_checked(name, impulse).is_ok()
+    }
+
+    fn set_angular_velocity(&mut self, name: &str, angular_velocity: [f32; 3]) -> bool {
+        self.set_angular_velocity_checked(name, angular_velocity)
+            .is_ok()
+    }
+
+    fn apply_angular_impulse(&mut self, name: &str, impulse: [f32; 3]) -> bool {
+        self.apply_angular_impulse_checked(name, impulse).is_ok()
     }
 
     fn spawn_entity(&mut self, spec: SpawnEntitySpec) -> bool {
