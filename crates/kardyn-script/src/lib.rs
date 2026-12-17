@@ -4,7 +4,7 @@
 
 pub mod transpile;
 
-use kardyn_core::{CollisionEvent, RaycastHit};
+use kardyn_core::{CollisionEvent, DeterministicRng, RaycastHit};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Runtime, Value};
@@ -236,15 +236,165 @@ fn resolve_ts_or_js_path(base: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Proxy host allowing candidate reload VMs to evaluate completely detached from the
+/// live simulation host (preventing top-level module code from mutating entities, logs,
+/// audio, or RNG state before throwing), then attaching to the live host atomically on commit.
+struct SwitchableHost {
+    live: Option<Rc<RefCell<dyn ScriptHost>>>,
+    staged_rng: DeterministicRng,
+    staged_logs: Vec<String>,
+}
+
+impl SwitchableHost {
+    fn attached(host: Rc<RefCell<dyn ScriptHost>>) -> Self {
+        Self {
+            live: Some(host),
+            staged_rng: DeterministicRng::from_seed(0x9e37_79b9),
+            staged_logs: Vec::new(),
+        }
+    }
+
+    fn detached() -> Self {
+        Self {
+            live: None,
+            staged_rng: DeterministicRng::from_seed(0x9e37_79b9),
+            staged_logs: Vec::new(),
+        }
+    }
+
+    fn attach(&mut self, host: Rc<RefCell<dyn ScriptHost>>) {
+        for msg in self.staged_logs.drain(..) {
+            host.borrow_mut().log(msg);
+        }
+        self.live = Some(host);
+    }
+}
+
+impl ScriptHost for SwitchableHost {
+    fn tick(&self) -> u64 {
+        self.live.as_ref().map_or(0, |h| h.borrow().tick())
+    }
+    fn dt(&self) -> f32 {
+        self.live.as_ref().map_or(0.0, |h| h.borrow().dt())
+    }
+    fn elapsed_secs(&self) -> f64 {
+        self.live
+            .as_ref()
+            .map_or(0.0, |h| h.borrow().elapsed_secs())
+    }
+    fn has_replay(&self) -> bool {
+        self.live.as_ref().is_some_and(|h| h.borrow().has_replay())
+    }
+    fn is_test(&self) -> bool {
+        self.live.as_ref().is_some_and(|h| h.borrow().is_test())
+    }
+    fn get_entity(&self, name: &str) -> Option<ScriptEntityView> {
+        self.live.as_ref().and_then(|h| h.borrow().get_entity(name))
+    }
+    fn list_entities(&self) -> Vec<ScriptEntityView> {
+        self.live
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.borrow().list_entities())
+    }
+    fn find_by_tag(&self, tag: &str) -> Vec<ScriptEntityView> {
+        self.live
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.borrow().find_by_tag(tag))
+    }
+    fn set_position(&mut self, name: &str, pos: [f32; 3]) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_position(name, pos))
+    }
+    fn set_velocity(&mut self, name: &str, vel: [f32; 3]) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_velocity(name, vel))
+    }
+    fn apply_impulse(&mut self, name: &str, impulse: [f32; 3]) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().apply_impulse(name, impulse))
+    }
+    fn spawn_entity(&mut self, spec: SpawnEntitySpec) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().spawn_entity(spec))
+    }
+    fn despawn_entity(&mut self, name: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().despawn_entity(name))
+    }
+    fn set_camera(&mut self, pos: [f32; 3], target: [f32; 3], ortho_height: Option<f32>) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().set_camera(pos, target, ortho_height);
+        }
+    }
+    fn play_sound(&mut self, clip: String, volume: f32, pitch: f32) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().play_sound(clip, volume, pitch);
+        }
+    }
+    fn is_key_down(&self, key: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow().is_key_down(key))
+    }
+    fn was_key_pressed(&self, key: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow().was_key_pressed(key))
+    }
+    fn was_key_released(&self, key: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow().was_key_released(key))
+    }
+    fn input_axis(&self, name: &str) -> f32 {
+        self.live
+            .as_ref()
+            .map_or(0.0, |h| h.borrow().input_axis(name))
+    }
+    fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_distance: f32) -> Option<RaycastHit> {
+        self.live
+            .as_ref()
+            .and_then(|h| h.borrow().raycast(origin, dir, max_distance))
+    }
+    fn next_rand(&mut self) -> f32 {
+        match &self.live {
+            Some(h) => h.borrow_mut().next_rand(),
+            None => self.staged_rng.next_f32(),
+        }
+    }
+    fn log(&mut self, message: String) {
+        match &self.live {
+            Some(h) => h.borrow_mut().log(message),
+            None => self.staged_logs.push(message),
+        }
+    }
+    fn record_assertion_failure(&mut self, message: String) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().record_assertion_failure(message);
+        }
+    }
+    fn take_assertion_failure(&mut self) -> Option<String> {
+        self.live
+            .as_ref()
+            .and_then(|h| h.borrow_mut().take_assertion_failure())
+    }
+}
+
 /// Self-contained QuickJS-ng VM instance.
 ///
-/// Building a fresh VM for every reload guarantees true transactional isolation:
-/// a candidate script that mutates globals or throws during module evaluation
-/// can never poison the active context, module cache, or dependency set, and
-/// all entry scripts in a generation share one consistent module graph.
+/// Building a fresh detached VM for every reload guarantees true transactional isolation:
+/// a candidate script that mutates globals, touches host APIs, consumes randomness, or throws
+/// during module evaluation can never poison the active context, live host, module cache,
+/// or dependency set, and all entry scripts in a generation share one consistent module graph.
 struct JsVm {
     _runtime: Runtime,
     context: Context,
+    host_proxy: Rc<RefCell<SwitchableHost>>,
     tracked_deps: Arc<Mutex<BTreeSet<PathBuf>>>,
     epoch: Instant,
     deadline_ms: Arc<AtomicU64>,
@@ -252,6 +402,14 @@ struct JsVm {
 
 impl JsVm {
     fn new(host: Rc<RefCell<dyn ScriptHost>>) -> Result<Self, ScriptError> {
+        Self::build(Rc::new(RefCell::new(SwitchableHost::attached(host))))
+    }
+
+    fn new_detached() -> Result<Self, ScriptError> {
+        Self::build(Rc::new(RefCell::new(SwitchableHost::detached())))
+    }
+
+    fn build(host_proxy: Rc<RefCell<SwitchableHost>>) -> Result<Self, ScriptError> {
         let runtime = Runtime::new().map_err(|e| ScriptError::Runtime(e.to_string()))?;
         runtime.set_memory_limit(DEFAULT_MEMORY_LIMIT_BYTES);
         runtime.set_max_stack_size(DEFAULT_STACK_LIMIT_BYTES);
@@ -277,15 +435,21 @@ impl JsVm {
         })));
 
         let context = Context::full(&runtime).map_err(|e| ScriptError::Runtime(e.to_string()))?;
-        context.with(|ctx| install_in_ctx(ctx, host))?;
+        let host_dyn: Rc<RefCell<dyn ScriptHost>> = host_proxy.clone();
+        context.with(|ctx| install_in_ctx(ctx, host_dyn))?;
 
         Ok(Self {
             _runtime: runtime,
             context,
+            host_proxy,
             tracked_deps,
             epoch,
             deadline_ms,
         })
+    }
+
+    fn attach_live_host(&self, host: Rc<RefCell<dyn ScriptHost>>) {
+        self.host_proxy.borrow_mut().attach(host);
     }
 
     fn arm_timeout(&self, timeout_ms: u64) {
@@ -383,14 +547,15 @@ impl ScriptRuntime {
         } else {
             transpile_typescript(filename, source)?
         };
-        let candidate = JsVm::new(self.host.clone())?;
+        let candidate = JsVm::new_detached()?;
         candidate.append_module(filename, &js_source, self.hook_timeout_ms)?;
+        candidate.attach_live_host(self.host.clone());
         self.vm = candidate;
         Ok(())
     }
 
     /// Transactionally reload a list of script files in an isolated VM.
-    /// Existing hooks, globals, and dependency tracking stay untouched if any file fails
+    /// Existing hooks, globals, live host state, and dependency tracking stay untouched if any file fails
     /// to read, transpile, resolve imports, or evaluate.
     pub fn reload_files(&mut self, paths: &[impl AsRef<Path>]) -> Result<(), ScriptError> {
         let mut prepared = Vec::with_capacity(paths.len());
@@ -410,13 +575,14 @@ impl ScriptRuntime {
             prepared.push((canonical, fname, js_source));
         }
 
-        let candidate = JsVm::new(self.host.clone())?;
+        let candidate = JsVm::new_detached()?;
         for (canonical, fname, js_source) in prepared {
             candidate.append_module(&fname, &js_source, self.hook_timeout_ms)?;
             if let Ok(mut deps) = candidate.tracked_deps.lock() {
                 deps.insert(canonical);
             }
         }
+        candidate.attach_live_host(self.host.clone());
         self.vm = candidate;
         Ok(())
     }
@@ -824,7 +990,7 @@ fn install_in_ctx<'js>(
                 }
                 return Reflect.construct(_NativeDate, args, new.target);
             }
-            return new _NativeDate(_simNowMs()).toString();
+            return new _NativeDate(_simNowMs()).toUTCString();
         }
         Object.setPrototypeOf(DeterministicDate, _NativeDate);
         DeterministicDate.prototype = _NativeDate.prototype;
@@ -926,6 +1092,8 @@ mod tests {
         tick: u64,
         dt: f32,
         ray_misses: bool,
+        rand_calls: usize,
+        positions_set: Vec<(String, [f32; 3])>,
         impulses: Vec<(String, [f32; 3])>,
         spawned: Vec<SpawnEntitySpec>,
         despawned: Vec<String>,
@@ -957,8 +1125,13 @@ mod tests {
         fn list_entities(&self) -> Vec<ScriptEntityView> {
             self.get_entity("ball").into_iter().collect()
         }
-        fn set_position(&mut self, name: &str, _pos: [f32; 3]) -> bool {
-            name == "ball"
+        fn set_position(&mut self, name: &str, pos: [f32; 3]) -> bool {
+            if name == "ball" {
+                self.positions_set.push((name.to_string(), pos));
+                true
+            } else {
+                false
+            }
         }
         fn set_velocity(&mut self, name: &str, _vel: [f32; 3]) -> bool {
             name == "ball"
@@ -1001,6 +1174,7 @@ mod tests {
             })
         }
         fn next_rand(&mut self) -> f32 {
+            self.rand_calls += 1;
             0.25
         }
         fn log(&mut self, message: String) {
@@ -1075,11 +1249,14 @@ mod tests {
         rt.call_fixed_update(1.0 / 60.0).unwrap();
         assert_eq!(host.borrow().logs, vec!["val=1 flag=clean"]);
 
-        // Candidate mutates globalThis and throws during module evaluation.
+        // Candidate mutates globalThis, calls Math.random(), console.log, and host setPosition, then throws.
         std::fs::write(
             &dep,
             r#"
             (globalThis as any).__leaked_flag = "poisoned";
+            Math.random();
+            console.log("leaked_candidate_log");
+            (globalThis as any).__kardyn_world.setPosition("ball", 9, 2, 0);
             throw new Error("boom during module eval");
             export const VAL = 2;
             "#,
@@ -1087,7 +1264,10 @@ mod tests {
         .unwrap();
         assert!(rt.reload_files(&[&entry]).is_err());
 
-        // Active context must remain completely untouched (no leaked global, old hook intact).
+        // Active context AND live simulation host must remain completely untouched.
+        assert_eq!(host.borrow().rand_calls, 0);
+        assert!(host.borrow().positions_set.is_empty());
+        assert_eq!(host.borrow().logs, vec!["val=1 flag=clean"]);
         rt.call_fixed_update(1.0 / 60.0).unwrap();
         assert_eq!(
             host.borrow().logs,

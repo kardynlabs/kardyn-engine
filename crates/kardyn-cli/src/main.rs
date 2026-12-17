@@ -167,9 +167,13 @@ fn main() -> Result<()> {
             }
             let replay_log = load_replay(replay.as_ref())?;
             let mut sim = load_sim(&scene, false, replay_log)?;
+            if audio_out.is_some() {
+                sim.enable_audio_recording();
+            }
             let n = ticks.unwrap_or_else(|| sim.default_ticks());
             sim.step_ticks(n)?;
             let snap = sim.snapshot();
+            let full_audio = sim.recorded_audio_events();
             println!(
                 "scene={} mode={:?} ticks={} elapsed={:.3}s entities={} collisions={} audio={}",
                 snap.scene_name,
@@ -178,7 +182,7 @@ fn main() -> Result<()> {
                 snap.elapsed_secs,
                 snap.entities.len(),
                 sim.total_collisions(),
-                snap.audio_events.len()
+                full_audio.len()
             );
             for line in &snap.logs {
                 println!("  [script] {line}");
@@ -189,7 +193,7 @@ fn main() -> Result<()> {
                     sim.fixed_dt(),
                     snap.tick,
                     &sim.audio_clips(),
-                    &snap.audio_events,
+                    &full_audio,
                     Some(sim.base_dir()),
                 )?;
                 write_wav_mono_i16(&wav_path, 22050, &pcm)?;

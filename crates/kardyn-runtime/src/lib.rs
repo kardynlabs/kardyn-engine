@@ -74,6 +74,8 @@ struct SimCore {
     last_collisions: Vec<CollisionEvent>,
     total_collisions: usize,
     audio_events: Vec<AudioEvent>,
+    record_full_audio: bool,
+    recorded_audio_events: Vec<AudioEvent>,
     logs: Vec<String>,
     assertion_failure: Option<String>,
 }
@@ -505,15 +507,19 @@ impl ScriptHost for SimCore {
     }
 
     fn play_sound(&mut self, clip: String, volume: f32, pitch: f32) {
-        if self.audio_events.len() >= MAX_AUDIO_EVENT_HISTORY {
-            self.audio_events.remove(0);
-        }
-        self.audio_events.push(AudioEvent {
+        let ev = AudioEvent {
             tick: self.clock.tick(),
             clip,
             volume,
             pitch,
-        });
+        };
+        if self.record_full_audio {
+            self.recorded_audio_events.push(ev.clone());
+        }
+        if self.audio_events.len() >= MAX_AUDIO_EVENT_HISTORY {
+            self.audio_events.remove(0);
+        }
+        self.audio_events.push(ev);
     }
 
     fn is_key_down(&self, key: &str) -> bool {
@@ -761,6 +767,8 @@ impl Simulation {
             last_collisions: Vec::new(),
             total_collisions: 0,
             audio_events: Vec::new(),
+            record_full_audio: false,
+            recorded_audio_events: Vec::new(),
             logs: Vec::new(),
             assertion_failure: None,
         }));
@@ -871,6 +879,25 @@ impl Simulation {
 
     pub fn audio_clips(&self) -> Vec<AudioClipDesc> {
         self.core.borrow().scene.audio.clone()
+    }
+
+    /// Record the complete, unbounded stream of audio events for offline WAV mixdown.
+    pub fn enable_audio_recording(&mut self) {
+        let mut core = self.core.borrow_mut();
+        if !core.record_full_audio {
+            core.record_full_audio = true;
+            core.recorded_audio_events = core.audio_events.clone();
+        }
+    }
+
+    /// Return the full recorded audio event stream (or bounded history if full recording was not enabled).
+    pub fn recorded_audio_events(&self) -> Vec<AudioEvent> {
+        let core = self.core.borrow();
+        if core.record_full_audio {
+            core.recorded_audio_events.clone()
+        } else {
+            core.audio_events.clone()
+        }
     }
 
     pub fn camera(&self) -> CameraDesc {
@@ -1573,5 +1600,58 @@ mode = "2d"
         );
         assert!(host.on_exit().is_err());
         let _ = std::fs::remove_dir_all(&unwritable_dir);
+    }
+
+    #[test]
+    fn full_audio_recording_preserves_all_events_while_snapshot_stays_bounded() {
+        let dir = std::env::temp_dir().join("kardyn_rt_audio_full_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let scene_path = dir.join("scene.toml");
+        let script_path = dir.join("script.ts");
+        std::fs::write(
+            &scene_path,
+            r#"
+[scene]
+name = "audio-full"
+mode = "2d"
+
+[[scripts]]
+path = "script.ts"
+
+[[audio]]
+name = "ping"
+frequency_hz = 440.0
+duration_secs = 0.02
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &script_path,
+            r#"
+export function onFixedUpdate(world: any): void {
+  for (let i = 0; i < 42; i++) {
+    world.playSound("ping", 0.5, 1.0);
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut sim = Simulation::from_scene_file(&scene_path).unwrap();
+        sim.enable_audio_recording();
+        sim.step_ticks(100).unwrap();
+
+        // Snapshot audio history stays capped at MAX_AUDIO_EVENT_HISTORY (4096),
+        // while full offline recording preserves all 4,200 events starting from tick 1.
+        let snap = sim.snapshot();
+        assert_eq!(snap.audio_events.len(), MAX_AUDIO_EVENT_HISTORY);
+        let full = sim.recorded_audio_events();
+        assert_eq!(full.len(), 4200);
+        assert_eq!(full.first().unwrap().tick, 1);
+        assert_eq!(full.last().unwrap().tick, 100);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

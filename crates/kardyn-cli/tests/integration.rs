@@ -617,3 +617,85 @@ fn cli_platformer_arbitrary_user_replay_and_mid_replay_reload_succeed() {
         "expected coin_3 collection to report total=3 after mid-replay reload, logs={logs:?}"
     );
 }
+
+#[test]
+fn cli_mcp_rolls_back_existing_session_on_mid_batch_step_failure() {
+    let dir = std::env::temp_dir().join("kardyn_it_mcp_rollback");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let scene_path = dir.join("scene.toml");
+    let script_path = dir.join("script.ts");
+    std::fs::write(
+        &scene_path,
+        r#"
+[scene]
+name = "rollback-test"
+mode = "2d"
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "mover"
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &script_path,
+        r#"
+export function onFixedUpdate(world: any): void {
+  const m = world.getEntity("mover");
+  if (m !== null) {
+    world.setPosition("mover", m.position.x + 1.0, 0, 0);
+  }
+  world.assert(world.tick < 4, "intentional failure at tick 4");
+}
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(kardyn_bin())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn kardyn mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let sp = scene_path.to_str().unwrap();
+        let reqs = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"step","arguments":{"scene":sp,"ticks":2}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"step","arguments":{"scene":sp,"ticks":4}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect","arguments":{"scene":sp}}}),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().expect("wait mcp");
+    assert!(output.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0]["result"].get("isError").is_none());
+    assert_eq!(lines[1]["result"]["isError"], true);
+    assert!(lines[2]["result"].get("isError").is_none());
+
+    // Active session must have rolled back cleanly to tick 2 with mover at x = 2.0.
+    let snap: serde_json::Value =
+        serde_json::from_str(lines[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap["tick"], 2);
+    let mover_x = snap["entities"][0]["position"][0].as_f64().unwrap();
+    assert!(
+        (mover_x - 2.0).abs() < 1e-4,
+        "expected rolled-back mover x=2.0, got {mover_x}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -41,7 +41,7 @@ pub fn run_mcp_stdio() -> Result<()> {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
-    let mut sessions: HashMap<String, Simulation> = HashMap::new();
+    let mut sessions: HashMap<String, McpSession> = HashMap::new();
     let mut renderer: Option<HeadlessRenderer> = None;
 
     for line in stdin.lock().lines() {
@@ -297,13 +297,118 @@ fn parse_vec3(val: Option<&Value>, field: &str) -> Result<[f32; 3]> {
     Ok([x, y, z])
 }
 
+#[derive(Clone)]
+enum SessionOp {
+    StepTicks(u64),
+    StepWithInput {
+        ticks: u64,
+        keys: BTreeSet<String>,
+        axes: BTreeMap<String, f32>,
+    },
+    SetPosition {
+        entity: String,
+        pos: [f32; 3],
+    },
+    SetVelocity {
+        entity: String,
+        vel: [f32; 3],
+    },
+    ApplyImpulse {
+        entity: String,
+        impulse: [f32; 3],
+    },
+    SpawnEntity(SpawnEntitySpec),
+    DespawnEntity(String),
+    ReloadScripts,
+}
+
+struct McpSession {
+    scene_path: String,
+    replay: Option<InputLog>,
+    sim: Simulation,
+    ops: Vec<SessionOp>,
+}
+
+impl McpSession {
+    fn new(scene_path: &str, replay: Option<InputLog>) -> Result<Self> {
+        let sim = Simulation::from_scene_file_with_options(scene_path, false, replay.clone())?;
+        Ok(Self {
+            scene_path: scene_path.to_string(),
+            replay,
+            sim,
+            ops: Vec::new(),
+        })
+    }
+
+    fn apply_op(sim: &mut Simulation, op: &SessionOp) -> Result<()> {
+        match op {
+            SessionOp::StepTicks(ticks) => {
+                sim.step_ticks(*ticks)?;
+            }
+            SessionOp::StepWithInput { ticks, keys, axes } => {
+                for _ in 0..*ticks {
+                    sim.step_once_with_input(keys.clone(), axes.clone())?;
+                }
+            }
+            SessionOp::SetPosition { entity, pos } => {
+                sim.set_position(entity, *pos)?;
+            }
+            SessionOp::SetVelocity { entity, vel } => {
+                sim.set_velocity(entity, *vel)?;
+            }
+            SessionOp::ApplyImpulse { entity, impulse } => {
+                sim.apply_impulse(entity, *impulse)?;
+            }
+            SessionOp::SpawnEntity(spec) => {
+                if !sim.spawn_entity(spec.clone()) {
+                    anyhow::bail!(
+                        "failed to spawn entity (duplicate/invalid name, shape, or parameters)"
+                    );
+                }
+            }
+            SessionOp::DespawnEntity(entity) => {
+                if !sim.despawn_entity(entity) {
+                    anyhow::bail!("unknown entity '{entity}'");
+                }
+            }
+            SessionOp::ReloadScripts => {
+                sim.reload_scripts()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self) {
+        let Ok(mut fresh) =
+            Simulation::from_scene_file_with_options(&self.scene_path, false, self.replay.clone())
+        else {
+            return;
+        };
+        for op in &self.ops {
+            if Self::apply_op(&mut fresh, op).is_err() {
+                return;
+            }
+        }
+        self.sim = fresh;
+    }
+
+    fn execute_atomic(&mut self, op: SessionOp) -> Result<()> {
+        if let Err(err) = Self::apply_op(&mut self.sim, &op) {
+            self.rollback();
+            return Err(err);
+        }
+        self.ops.push(op);
+        Ok(())
+    }
+}
+
 fn ensure_session<'a>(
-    sessions: &'a mut HashMap<String, Simulation>,
+    sessions: &'a mut HashMap<String, McpSession>,
     scene_path: &str,
-) -> Result<&'a mut Simulation> {
+) -> Result<&'a mut McpSession> {
     if !sessions.contains_key(scene_path) {
-        let sim = Simulation::from_scene_file(scene_path)?;
-        sessions.insert(scene_path.to_string(), sim);
+        let session = McpSession::new(scene_path, None)?;
+        sessions.insert(scene_path.to_string(), session);
     }
     Ok(sessions.get_mut(scene_path).unwrap())
 }
@@ -311,7 +416,7 @@ fn ensure_session<'a>(
 fn handle_tool_call(
     name: &str,
     args: &Value,
-    sessions: &mut HashMap<String, Simulation>,
+    sessions: &mut HashMap<String, McpSession>,
     renderer: &mut Option<HeadlessRenderer>,
 ) -> Result<Value> {
     let scene_path = args
@@ -325,12 +430,14 @@ fn handle_tool_call(
             let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
 
             if reset {
-                let mut sim = Simulation::from_scene_file(scene_path)?;
-                if let Some(t) = ticks {
-                    sim.step_ticks(t)?;
+                let mut session = McpSession::new(scene_path, None)?;
+                if let Some(t) = ticks
+                    && t > 0
+                {
+                    session.execute_atomic(SessionOp::StepTicks(t))?;
                 }
-                let snap = sim.snapshot();
-                sessions.insert(scene_path.to_string(), sim);
+                let snap = session.sim.snapshot();
+                sessions.insert(scene_path.to_string(), session);
                 return Ok(serde_json::to_value(snap)?);
             }
 
@@ -341,8 +448,8 @@ fn handle_tool_call(
                 return Ok(serde_json::to_value(ephemeral.snapshot())?);
             }
 
-            let sim = ensure_session(sessions, scene_path)?;
-            Ok(serde_json::to_value(sim.snapshot())?)
+            let session = ensure_session(sessions, scene_path)?;
+            Ok(serde_json::to_value(session.sim.snapshot())?)
         }
         "step" => {
             let ticks = args.get("ticks").and_then(|v| v.as_u64()).unwrap_or(1);
@@ -359,14 +466,14 @@ fn handle_tool_call(
                 && has_input
                 && sessions
                     .get(scene_path)
-                    .is_some_and(|existing| existing.has_replay())
+                    .is_some_and(|existing| existing.sim.has_replay())
             {
                 anyhow::bail!(
                     "cannot mix keys_down/axes injection on a session with an attached replay log"
                 );
             }
 
-            let (keys, axes) = if has_input {
+            let step_op = if has_input {
                 let keys: BTreeSet<String> = match args.get("keys_down") {
                     None => BTreeSet::new(),
                     Some(v) => {
@@ -399,36 +506,27 @@ fn handle_tool_call(
                         out
                     }
                 };
-                (keys, axes)
+                SessionOp::StepWithInput { ticks, keys, axes }
             } else {
-                (BTreeSet::new(), BTreeMap::new())
+                SessionOp::StepTicks(ticks)
             };
 
             let replay = replay_arg.map(InputLog::from_file).transpose()?;
             if reset || replay.is_some() || !sessions.contains_key(scene_path) {
-                let mut candidate =
-                    Simulation::from_scene_file_with_options(scene_path, false, replay)?;
-                if has_input {
-                    for _ in 0..ticks {
-                        candidate.step_once_with_input(keys.clone(), axes.clone())?;
-                    }
-                } else {
-                    candidate.step_ticks(ticks)?;
+                let mut candidate = McpSession::new(scene_path, replay)?;
+                if ticks > 0 {
+                    candidate.execute_atomic(step_op)?;
                 }
-                let snap = candidate.snapshot();
+                let snap = candidate.sim.snapshot();
                 sessions.insert(scene_path.to_string(), candidate);
                 return Ok(serde_json::to_value(snap)?);
             }
 
-            let sim = sessions.get_mut(scene_path).unwrap();
-            if has_input {
-                for _ in 0..ticks {
-                    sim.step_once_with_input(keys.clone(), axes.clone())?;
-                }
-            } else {
-                sim.step_ticks(ticks)?;
+            let session = sessions.get_mut(scene_path).unwrap();
+            if ticks > 0 {
+                session.execute_atomic(step_op)?;
             }
-            Ok(serde_json::to_value(sim.snapshot())?)
+            Ok(serde_json::to_value(session.sim.snapshot())?)
         }
         "capture" => {
             let out_path = args
@@ -441,12 +539,18 @@ fn handle_tool_call(
             let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
 
             let (snap, cam, asset_root) = if reset {
-                let mut sim = Simulation::from_scene_file(scene_path)?;
-                if let Some(t) = ticks {
-                    sim.step_ticks(t)?;
+                let mut session = McpSession::new(scene_path, None)?;
+                if let Some(t) = ticks
+                    && t > 0
+                {
+                    session.execute_atomic(SessionOp::StepTicks(t))?;
                 }
-                let res = (sim.snapshot(), sim.camera(), sim.base_dir().to_path_buf());
-                sessions.insert(scene_path.to_string(), sim);
+                let res = (
+                    session.sim.snapshot(),
+                    session.sim.camera(),
+                    session.sim.base_dir().to_path_buf(),
+                );
+                sessions.insert(scene_path.to_string(), session);
                 res
             } else if let Some(t) = ticks {
                 let mut ephemeral = Simulation::from_scene_file(scene_path)?;
@@ -457,8 +561,12 @@ fn handle_tool_call(
                     ephemeral.base_dir().to_path_buf(),
                 )
             } else {
-                let sim = ensure_session(sessions, scene_path)?;
-                (sim.snapshot(), sim.camera(), sim.base_dir().to_path_buf())
+                let session = ensure_session(sessions, scene_path)?;
+                (
+                    session.sim.snapshot(),
+                    session.sim.camera(),
+                    session.sim.base_dir().to_path_buf(),
+                )
             };
 
             if renderer.is_none() {
@@ -486,15 +594,17 @@ fn handle_tool_call(
                 .get("op")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing required string argument 'op'"))?;
-            let sim = ensure_session(sessions, scene_path)?;
-            match op {
+            let session_op = match op {
                 "set_position" => {
                     let ent = args
                         .get("entity")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| anyhow::anyhow!("missing 'entity'"))?;
                     let v = parse_vec3(args.get("value"), "value")?;
-                    sim.set_position(ent, v)?;
+                    SessionOp::SetPosition {
+                        entity: ent.to_string(),
+                        pos: v,
+                    }
                 }
                 "set_velocity" => {
                     let ent = args
@@ -502,7 +612,10 @@ fn handle_tool_call(
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| anyhow::anyhow!("missing 'entity'"))?;
                     let v = parse_vec3(args.get("value"), "value")?;
-                    sim.set_velocity(ent, v)?;
+                    SessionOp::SetVelocity {
+                        entity: ent.to_string(),
+                        vel: v,
+                    }
                 }
                 "apply_impulse" => {
                     let ent = args
@@ -510,34 +623,31 @@ fn handle_tool_call(
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| anyhow::anyhow!("missing 'entity'"))?;
                     let v = parse_vec3(args.get("value"), "value")?;
-                    sim.apply_impulse(ent, v)?;
+                    SessionOp::ApplyImpulse {
+                        entity: ent.to_string(),
+                        impulse: v,
+                    }
                 }
                 "spawn_entity" => {
                     let spec_val = args
                         .get("spec")
                         .ok_or_else(|| anyhow::anyhow!("missing 'spec' object"))?;
                     let spec: SpawnEntitySpec = serde_json::from_value(spec_val.clone())?;
-                    if !sim.spawn_entity(spec) {
-                        anyhow::bail!(
-                            "failed to spawn entity (duplicate/invalid name, shape, or parameters)"
-                        );
-                    }
+                    SessionOp::SpawnEntity(spec)
                 }
                 "despawn_entity" => {
                     let ent = args
                         .get("entity")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| anyhow::anyhow!("missing 'entity'"))?;
-                    if !sim.despawn_entity(ent) {
-                        anyhow::bail!("unknown entity '{ent}'");
-                    }
+                    SessionOp::DespawnEntity(ent.to_string())
                 }
-                "reload_scripts" => {
-                    sim.reload_scripts()?;
-                }
+                "reload_scripts" => SessionOp::ReloadScripts,
                 other => anyhow::bail!("unknown mutate op: {other}"),
-            }
-            let snap = sim.snapshot();
+            };
+            let session = ensure_session(sessions, scene_path)?;
+            session.execute_atomic(session_op)?;
+            let snap = session.sim.snapshot();
             Ok(json!({
                 "ok": true,
                 "op": op,
@@ -546,14 +656,14 @@ fn handle_tool_call(
             }))
         }
         "raycast" => {
-            let sim = ensure_session(sessions, scene_path)?;
+            let session = ensure_session(sessions, scene_path)?;
             let origin = parse_vec3(args.get("origin"), "origin")?;
             let dir = parse_vec3(args.get("direction"), "direction")?;
             let max_dist = args
                 .get("max_distance")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(50.0) as f32;
-            let hit = sim.raycast(origin, dir, max_dist);
+            let hit = session.sim.raycast(origin, dir, max_dist);
             Ok(json!({ "hit": hit }))
         }
         "profile" => {

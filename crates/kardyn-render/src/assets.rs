@@ -186,7 +186,8 @@ fn decode_gltf_file_with_deps(path: &Path) -> Result<(LoadedMesh, Vec<PathBuf>),
         if let gltf::buffer::Source::Uri(uri) = buf.source()
             && !uri.starts_with("data:")
         {
-            let p = base_dir.join(uri);
+            let decoded = percent_decode_uri(uri);
+            let p = base_dir.join(decoded);
             external_deps.push(std::fs::canonicalize(&p).unwrap_or(p));
         }
     }
@@ -194,7 +195,8 @@ fn decode_gltf_file_with_deps(path: &Path) -> Result<(LoadedMesh, Vec<PathBuf>),
         if let gltf::image::Source::Uri { uri, .. } = img.source()
             && !uri.starts_with("data:")
         {
-            let p = base_dir.join(uri);
+            let decoded = percent_decode_uri(uri);
+            let p = base_dir.join(decoded);
             external_deps.push(std::fs::canonicalize(&p).unwrap_or(p));
         }
     }
@@ -300,15 +302,49 @@ fn append_gltf_mesh(
 
         let positions: Vec<[f32; 3]> = pos_iter.collect();
         let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(|it| it.collect());
-        let uvs: Vec<[f32; 2]> = reader
-            .read_tex_coords(uv_set)
-            .map(|it| it.into_f32().collect())
-            .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+        if let Some(ref norms) = normals
+            && norms.len() != positions.len()
+        {
+            return Err(RenderError::AssetDecode(format!(
+                "{label}: glTF NORMAL count ({}) does not match POSITION count ({})",
+                norms.len(),
+                positions.len()
+            )));
+        }
+        let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(uv_set) {
+            Some(it) => {
+                let collected: Vec<[f32; 2]> = it.into_f32().collect();
+                if collected.len() != positions.len() {
+                    return Err(RenderError::AssetDecode(format!(
+                        "{label}: glTF TEXCOORD_{uv_set} count ({}) does not match POSITION count ({})",
+                        collected.len(),
+                        positions.len()
+                    )));
+                }
+                collected
+            }
+            None => vec![[0.0, 0.0]; positions.len()],
+        };
 
         let prim_indices: Vec<u32> = match reader.read_indices() {
             Some(it) => it.into_u32().collect(),
             None => (0..positions.len() as u32).collect(),
         };
+        if !prim_indices.len().is_multiple_of(3) {
+            return Err(RenderError::AssetDecode(format!(
+                "{label}: glTF triangle index count ({}) is not a multiple of 3",
+                prim_indices.len()
+            )));
+        }
+        if let Some(&oob) = prim_indices
+            .iter()
+            .find(|&&idx| (idx as usize) >= positions.len())
+        {
+            return Err(RenderError::AssetDecode(format!(
+                "{label}: glTF vertex index {oob} out of bounds for {} positions",
+                positions.len()
+            )));
+        }
 
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
@@ -381,6 +417,34 @@ fn append_gltf_mesh(
         }
     }
     Ok(())
+}
+
+fn percent_decode_uri(uri: &str) -> String {
+    let bytes = uri.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| uri.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub(crate) fn normal_matrix_from_mat4(m: Mat4) -> Mat3 {
@@ -560,6 +624,114 @@ mod tests {
         assert!(
             n.y > n.x,
             "inverse-transpose should tilt normal toward Y: {n:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gltf_rejects_mismatched_uv_count_and_invalidates_percent_encoded_uri() {
+        let dir = std::env::temp_dir().join("kardyn_render_gltf_edge_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Malformed glTF with 3 positions but only 2 TEXCOORD_0 entries must return Err (never panic).
+        let mut bad_bin = Vec::new();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in v {
+                bad_bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let uv_offset = bad_bin.len();
+        for uv in [[0.0f32, 0.0], [1.0, 0.0]] {
+            for f in uv {
+                bad_bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        std::fs::write(dir.join("bad_uv.bin"), &bad_bin).unwrap();
+        let bad_gltf = dir.join("bad_uv.gltf");
+        std::fs::write(
+            &bad_gltf,
+            format!(
+                r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0] }}],
+  "nodes": [{{ "mesh": 0 }}],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0, "TEXCOORD_0": 1 }},
+      "mode": 4
+    }}]
+  }}],
+  "buffers": [{{ "uri": "bad_uv.bin", "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+    {{ "buffer": 0, "byteOffset": {}, "byteLength": 16 }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }},
+    {{ "bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC2" }}
+  ]
+}}"#,
+                bad_bin.len(),
+                uv_offset
+            ),
+        )
+        .unwrap();
+
+        let mut cache = AssetCache::new();
+        let err = cache.load_gltf(&bad_gltf).unwrap_err();
+        assert!(
+            err.to_string().contains("TEXCOORD_0 count"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Percent-encoded buffer URI (`my%20mesh.bin` -> `my mesh.bin`) must invalidate cache on edit.
+        let mut sp_bin = Vec::new();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in v {
+                sp_bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let sp_bin_path = dir.join("my mesh.bin");
+        std::fs::write(&sp_bin_path, &sp_bin).unwrap();
+        let sp_gltf = dir.join("spaced.gltf");
+        std::fs::write(
+            &sp_gltf,
+            format!(
+                r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0] }}],
+  "nodes": [{{ "mesh": 0 }}],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0 }},
+      "mode": 4
+    }}]
+  }}],
+  "buffers": [{{ "uri": "my%20mesh.bin", "byteLength": {} }}],
+  "bufferViews": [{{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }}],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }}
+  ]
+}}"#,
+                sp_bin.len()
+            ),
+        )
+        .unwrap();
+
+        let (_, m1) = cache.load_gltf(&sp_gltf).unwrap();
+        assert!((m1.sections[0].vertices[0].position[0] - 0.0).abs() < 1e-4);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sp_bin[0..4].copy_from_slice(&3.5f32.to_le_bytes());
+        std::fs::write(&sp_bin_path, &sp_bin).unwrap();
+        let (_, m2) = cache.load_gltf(&sp_gltf).unwrap();
+        assert!(
+            (m2.sections[0].vertices[0].position[0] - 3.5).abs() < 1e-4,
+            "percent-encoded external buffer change must invalidate glTF cache"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

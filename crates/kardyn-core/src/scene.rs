@@ -753,6 +753,21 @@ impl Scene {
                     path: format!("{prefix}.atlas"),
                     message: "atlas_cols and atlas_rows must both be set and > 0".into(),
                 });
+            } else if let (Some(cols), Some(rows)) = (tm.atlas_cols, tm.atlas_rows) {
+                let capacity = cols.saturating_mul(rows);
+                if let Some(&bad_tile) = tm
+                    .tiles
+                    .iter()
+                    .find(|&&tid| tid > 0 && tid.saturating_sub(1) >= capacity)
+                {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.tiles"),
+                        message: format!(
+                            "tile id {bad_tile} exceeds {}x{} atlas capacity ({capacity})",
+                            cols, rows
+                        ),
+                    });
+                }
             }
             for (k, color) in &tm.palette {
                 if !all_finite(color) {
@@ -1409,5 +1424,21 @@ index = 4
         let msg = err.to_string();
         assert!(msg.contains("duplicate audio clip name"));
         assert!(msg.contains("render.atlas"));
+
+        let bad_tilemap_atlas = r#"
+[scene]
+name = "bad-tm-atlas"
+mode = "2d"
+[[tilemaps]]
+name = "lvl"
+width = 2
+height = 1
+tile_size = 1.0
+atlas_cols = 1
+atlas_rows = 1
+tiles = [1, 2]
+"#;
+        let tm_err = Scene::from_toml_str(bad_tilemap_atlas).unwrap_err();
+        assert!(tm_err.to_string().contains("atlas capacity"));
     }
 }
