@@ -276,16 +276,24 @@ fn parse_vec3(val: Option<&Value>, field: &str) -> Result<[f32; 3]> {
     let arr = val
         .and_then(|v| v.as_array())
         .ok_or_else(|| anyhow::anyhow!("missing array argument '{field}'"))?;
-    if arr.len() < 2 {
-        anyhow::bail!("'{field}' must have at least 2 numbers");
+    if arr.len() < 2 || arr.len() > 3 {
+        anyhow::bail!("'{field}' must have 2 or 3 numbers");
     }
     let x = arr[0]
         .as_f64()
-        .ok_or_else(|| anyhow::anyhow!("'{field}[0]' must be a number"))? as f32;
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| anyhow::anyhow!("'{field}[0]' must be a finite number"))? as f32;
     let y = arr[1]
         .as_f64()
-        .ok_or_else(|| anyhow::anyhow!("'{field}[1]' must be a number"))? as f32;
-    let z = arr.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| anyhow::anyhow!("'{field}[1]' must be a finite number"))? as f32;
+    let z = if let Some(v) = arr.get(2) {
+        v.as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| anyhow::anyhow!("'{field}[2]' must be a finite number"))? as f32
+    } else {
+        0.0
+    };
     Ok([x, y, z])
 }
 
@@ -328,11 +336,6 @@ fn handle_tool_call(
 
             // Never clobber an existing active session when inspecting with explicit `ticks`.
             if let Some(t) = ticks {
-                if let Some(existing) = sessions.get(scene_path)
-                    && existing.snapshot().tick == t
-                {
-                    return Ok(serde_json::to_value(existing.snapshot())?);
-                }
                 let mut ephemeral = Simulation::from_scene_file(scene_path)?;
                 ephemeral.step_ticks(t)?;
                 return Ok(serde_json::to_value(ephemeral.snapshot())?);
@@ -344,41 +347,81 @@ fn handle_tool_call(
         "step" => {
             let ticks = args.get("ticks").and_then(|v| v.as_u64()).unwrap_or(1);
             let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
-            let replay = args
-                .get("replay")
-                .and_then(|v| v.as_str())
-                .map(InputLog::from_file)
-                .transpose()?;
-            if reset || replay.is_some() || !sessions.contains_key(scene_path) {
-                let sim = Simulation::from_scene_file_with_options(scene_path, false, replay)?;
-                sessions.insert(scene_path.to_string(), sim);
-            }
-            let sim = sessions.get_mut(scene_path).unwrap();
             let has_input = args.get("keys_down").is_some() || args.get("axes").is_some();
-            if has_input {
-                if sim.has_replay() {
-                    anyhow::bail!(
-                        "cannot mix keys_down/axes injection on a session with an attached replay log"
-                    );
+            let replay_arg = args.get("replay").and_then(|v| v.as_str());
+
+            // Validate incompatible arguments BEFORE touching or replacing any active session.
+            if replay_arg.is_some() && has_input {
+                anyhow::bail!("cannot mix keys_down/axes injection with an attached replay log");
+            }
+            if !reset
+                && replay_arg.is_none()
+                && has_input
+                && sessions
+                    .get(scene_path)
+                    .is_some_and(|existing| existing.has_replay())
+            {
+                anyhow::bail!(
+                    "cannot mix keys_down/axes injection on a session with an attached replay log"
+                );
+            }
+
+            let (keys, axes) = if has_input {
+                let keys: BTreeSet<String> = match args.get("keys_down") {
+                    None => BTreeSet::new(),
+                    Some(v) => {
+                        let arr = v.as_array().ok_or_else(|| {
+                            anyhow::anyhow!("'keys_down' must be an array of strings")
+                        })?;
+                        let mut set = BTreeSet::new();
+                        for (i, item) in arr.iter().enumerate() {
+                            let s = item.as_str().ok_or_else(|| {
+                                anyhow::anyhow!("'keys_down[{i}]' must be a string")
+                            })?;
+                            set.insert(s.to_owned());
+                        }
+                        set
+                    }
+                };
+                let axes: BTreeMap<String, f32> = match args.get("axes") {
+                    None => BTreeMap::new(),
+                    Some(v) => {
+                        let map = v.as_object().ok_or_else(|| {
+                            anyhow::anyhow!("'axes' must be an object of numbers")
+                        })?;
+                        let mut out = BTreeMap::new();
+                        for (k, val) in map {
+                            let n = val.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                                anyhow::anyhow!("'axes.{k}' must be a finite number")
+                            })?;
+                            out.insert(k.clone(), n as f32);
+                        }
+                        out
+                    }
+                };
+                (keys, axes)
+            } else {
+                (BTreeSet::new(), BTreeMap::new())
+            };
+
+            let replay = replay_arg.map(InputLog::from_file).transpose()?;
+            if reset || replay.is_some() || !sessions.contains_key(scene_path) {
+                let mut candidate =
+                    Simulation::from_scene_file_with_options(scene_path, false, replay)?;
+                if has_input {
+                    for _ in 0..ticks {
+                        candidate.step_once_with_input(keys.clone(), axes.clone())?;
+                    }
+                } else {
+                    candidate.step_ticks(ticks)?;
                 }
-                let keys: BTreeSet<String> = args
-                    .get("keys_down")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let axes: BTreeMap<String, f32> = args
-                    .get("axes")
-                    .and_then(|v| v.as_object())
-                    .map(|map| {
-                        map.iter()
-                            .filter_map(|(k, v)| v.as_f64().map(|n| (k.clone(), n as f32)))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let snap = candidate.snapshot();
+                sessions.insert(scene_path.to_string(), candidate);
+                return Ok(serde_json::to_value(snap)?);
+            }
+
+            let sim = sessions.get_mut(scene_path).unwrap();
+            if has_input {
                 for _ in 0..ticks {
                     sim.step_once_with_input(keys.clone(), axes.clone())?;
                 }

@@ -461,3 +461,159 @@ fn cli_mcp_non_destructive_inspect_and_error_reporting() {
     assert_eq!(lines[5]["result"]["isError"], true);
     assert_eq!(lines[6]["result"]["isError"], true);
 }
+
+#[test]
+fn cli_mcp_preserves_session_on_rejected_step_and_validates_vec3_and_ephemeral_parity() {
+    let root = workspace_root();
+    let out_png = std::env::temp_dir().join("kardyn_it_ephemeral_parity.png");
+    let _ = std::fs::remove_file(&out_png);
+
+    let mut child = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn kardyn mcp");
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let reqs = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"step","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":10}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mutate","arguments":{"scene":"examples/platformer-2d/scene.toml","op":"spawn_entity","spec":{"name":"kept_box","position":[0,3,0],"bodyType":"dynamic","shape":"box","halfExtents":[0.4,0.4,0.1]}}}}),
+            // Invalid step mixing replay + keys_down must error WITHOUT discarding the active session.
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"step","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":5,"replay":"examples/platformer-2d/replay.json","keys_down":["KeyD"]}}}),
+            // Active session must still be at tick 10 with 5 entities including kept_box.
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inspect","arguments":{"scene":"examples/platformer-2d/scene.toml"}}}),
+            // Malformed 3rd vector element must fail explicitly instead of defaulting to 0.
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mutate","arguments":{"scene":"examples/platformer-2d/scene.toml","op":"set_position","entity":"player","value":[1,2,"bad"]}}}),
+            // Ephemeral inspect(ticks=10) and capture(ticks=10) must agree on entity count (4).
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inspect","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":10}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"capture","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":10,"out":out_png.to_str().unwrap(),"width":160,"height":120}}}),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().expect("wait mcp");
+    assert!(output.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 7);
+
+    assert_eq!(lines[2]["result"]["isError"], true);
+
+    // Active session preserved at tick 10 with kept_box after rejected step.
+    assert!(lines[3]["result"].get("isError").is_none());
+    let active: serde_json::Value =
+        serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(active["tick"], 10);
+    assert_eq!(active["entities"].as_array().unwrap().len(), 5);
+    assert!(
+        active["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "kept_box")
+    );
+
+    // Malformed 3rd vector element rejected.
+    assert_eq!(lines[4]["result"]["isError"], true);
+
+    // Ephemeral inspect(ticks=10) and capture(ticks=10) agree on 4 entities.
+    let eph_inspect: serde_json::Value =
+        serde_json::from_str(lines[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let eph_capture: serde_json::Value =
+        serde_json::from_str(lines[6]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(eph_inspect["entities"].as_array().unwrap().len(), 4);
+    assert_eq!(eph_capture["entities"], 4);
+
+    let _ = std::fs::remove_file(&out_png);
+}
+
+#[test]
+fn cli_platformer_arbitrary_user_replay_and_mid_replay_reload_succeed() {
+    let root = workspace_root();
+    let idle_replay = std::env::temp_dir().join("kardyn_it_platformer_idle_replay.json");
+    std::fs::write(
+        &idle_replay,
+        r#"{
+  "scene": "platformer-2d",
+  "seed": 7,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    { "tick": 10, "keys_down": ["Space"], "axes": {} },
+    { "tick": 14, "keys_down": [], "axes": {} }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    // Replaying an ordinary user recording that collects 0 coins must succeed through tick 210.
+    let run = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "run",
+            "examples/platformer-2d/scene.toml",
+            "--replay",
+            idle_replay.to_str().unwrap(),
+            "--ticks",
+            "210",
+        ])
+        .output()
+        .expect("run platformer-2d with user recording");
+    assert!(
+        run.status.success(),
+        "ordinary user replay failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = std::fs::remove_file(&idle_replay);
+
+    // Reloading platformer script mid-replay at tick 105 must preserve coin progress through tick 210.
+    let mut child = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn kardyn mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let reqs = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"step","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":105,"replay":"examples/platformer-2d/replay.json"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mutate","arguments":{"scene":"examples/platformer-2d/scene.toml","op":"reload_scripts"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"step","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":105}}}),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().expect("wait mcp");
+    assert!(output.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for (idx, resp) in lines.iter().enumerate() {
+        assert!(
+            resp["result"].get("isError").is_none(),
+            "mid-replay reload step {} failed: {resp}",
+            idx + 1
+        );
+    }
+    let final_snap: serde_json::Value =
+        serde_json::from_str(lines[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(final_snap["tick"], 210);
+    // All 3 coins collected -> only player remains (1 entity), and collected log shows total=3!
+    assert_eq!(final_snap["entities"].as_array().unwrap().len(), 1);
+    let logs = final_snap["logs"].as_array().unwrap();
+    assert!(
+        logs.iter()
+            .any(|l| l.as_str().unwrap_or("").contains("total=3")),
+        "expected coin_3 collection to report total=3 after mid-replay reload, logs={logs:?}"
+    );
+}

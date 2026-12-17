@@ -7,7 +7,7 @@ import {
   MOVE_SPEED,
 } from "./constants";
 
-let collected: number = 0;
+const TOTAL_COINS = 3;
 
 function isGrounded(world: WorldApi, x: number, y: number): boolean {
   const offsets = [0, -0.3, 0.3];
@@ -32,7 +32,7 @@ export function onInit(world: WorldApi): void {
   const player = world.getEntity("player");
   world.assert(player !== null, "player must exist");
   const coins = world.findByTag("coin");
-  world.assert(coins.length === 3, `expected 3 prefab coins, got ${coins.length}`);
+  world.assert(coins.length === TOTAL_COINS, `expected ${TOTAL_COINS} prefab coins, got ${coins.length}`);
   world.log(`platformer-2d init coins=${coins.length}`);
 }
 
@@ -56,13 +56,16 @@ export function onFixedUpdate(world: WorldApi, _dt: number): void {
 
   world.setVelocity("player", vx, vy, 0);
 
-  // Collect nearby prefab coins and despawn them cleanly.
-  for (const coin of world.findByTag("coin")) {
+  // Collect nearby prefab coins and derive total collected from world state so script hot-reloads preserve progress.
+  const remainingCoins = world.findByTag("coin");
+  let remainingCount = remainingCoins.length;
+  for (const coin of remainingCoins) {
     const dx = coin.position.x - player.position.x;
     const dy = coin.position.y - player.position.y;
     if (dx * dx + dy * dy < COIN_COLLECT_RADIUS * COIN_COLLECT_RADIUS) {
       if (world.despawnEntity(coin.name)) {
-        collected += 1;
+        remainingCount -= 1;
+        const collected = TOTAL_COINS - remainingCount;
         world.playSound("coin", 0.9, 1.0 + collected * 0.12);
         world.log(`collected ${coin.name} total=${collected} at tick=${world.tick}`);
       }
@@ -71,11 +74,15 @@ export function onFixedUpdate(world: WorldApi, _dt: number): void {
 
   world.assert(player.position.y > -4.0, `player fell into pit at tick=${world.tick}`);
 
-  if (world.hasReplay && world.tick === 210) {
+  if (world.isTest && world.hasReplay && world.tick === 210) {
+    const collected = TOTAL_COINS - remainingCount;
     world.log(
       `finish x=${player.position.x.toFixed(2)} y=${player.position.y.toFixed(2)} coins=${collected}`,
     );
-    world.assert(collected === 3, `expected all 3 collected coins during replay, got ${collected}`);
+    world.assert(
+      collected === TOTAL_COINS,
+      `expected all ${TOTAL_COINS} collected coins during replay test, got ${collected}`,
+    );
     world.assert(
       player.position.x > 5.0,
       `expected player on goal platform, x=${player.position.x.toFixed(2)}`,
