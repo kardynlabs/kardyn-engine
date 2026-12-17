@@ -6,7 +6,10 @@
 //! CoreAudio on macOS, or WASAPI on Windows, degrading cleanly to a silent no-op sink on
 //! headless/CI hosts without an audio output device.
 
-use kardyn_core::{AudioClipDesc, AudioError, AudioEvent, decode_wav_file, stereo_pan_gains};
+use kardyn_core::{
+    AudioBus, AudioBusVolumes, AudioClipDesc, AudioError, AudioEvent, decode_audio_file,
+    stereo_pan_gains,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +57,7 @@ pub struct LiveAudioMixer {
     clips: HashMap<String, Arc<Vec<f32>>>,
     voices: Vec<Voice>,
     master_gain: f32,
+    bus_volumes: AudioBusVolumes,
 }
 
 impl LiveAudioMixer {
@@ -64,7 +68,16 @@ impl LiveAudioMixer {
             clips: HashMap::new(),
             voices: Vec::new(),
             master_gain: 0.85,
+            bus_volumes: AudioBusVolumes::default(),
         }
+    }
+
+    pub fn set_bus_volume(&mut self, bus: AudioBus, volume: f32) -> bool {
+        self.bus_volumes.set(bus, volume)
+    }
+
+    pub fn bus_volume(&self, bus: AudioBus) -> f32 {
+        self.bus_volumes.get(bus)
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -97,7 +110,7 @@ impl LiveAudioMixer {
                     Some(root) => root.join(rel),
                     None => Path::new(rel).to_path_buf(),
                 };
-                let decoded = decode_wav_file(&full)?;
+                let decoded = decode_audio_file(&full)?;
                 let mut resampled =
                     resample_linear(&decoded.samples, decoded.sample_rate, self.sample_rate);
                 let gain = clip.gain.clamp(0.0, 4.0);
@@ -123,6 +136,10 @@ impl LiveAudioMixer {
     /// Trigger a declared audio clip (one-shot spatial/centered SFX or looping music channel).
     /// Unknown clip names and non-positive volumes are ignored; `is_music` with an empty clip stops music.
     pub fn trigger(&mut self, event: &AudioEvent) {
+        if let Some((bus, volume)) = event.bus_change {
+            self.bus_volumes.set(bus, volume);
+            return;
+        }
         if event.is_music {
             self.voices.retain(|v| !v.is_music);
             if event.clip.is_empty() {
@@ -171,6 +188,7 @@ impl LiveAudioMixer {
         let mut i = 0;
         while i < self.voices.len() {
             let v = &mut self.voices[i];
+            let bus_gain = self.bus_volumes.effective_gain(v.is_music);
             let len = v.samples.len();
             let mut finished = false;
 
@@ -192,7 +210,7 @@ impl LiveAudioMixer {
                 } else {
                     0.0
                 };
-                let sample = s0 + (s1 - s0) * frac;
+                let sample = (s0 + (s1 - s0) * frac) * bus_gain;
                 out[f * 2] += sample * v.gain_l;
                 out[f * 2 + 1] += sample * v.gain_r;
                 v.pos += v.step;
@@ -355,6 +373,13 @@ impl LiveAudioSink {
         if let Ok(mut mixer) = self.mixer.lock() {
             mixer.clear_voices();
         }
+    }
+
+    pub fn active_voice_count(&self) -> usize {
+        self.mixer
+            .lock()
+            .map(|m| m.active_voice_count())
+            .unwrap_or(0)
     }
 }
 
@@ -984,5 +1009,20 @@ mod tests {
         let mut mono = [0.0f32; 512];
         write_interleaved_from_mixer(&mixer, &mut scratch, &mut mono, 1, 0.0, |s| s);
         assert!(mono.iter().any(|&s| s.abs() > 0.05));
+
+        // Bus volume control attenuates active voices immediately.
+        let mut live = LiveAudioMixer::new(44_100);
+        live.load_clips(&clips, None).unwrap();
+        let mut music = AudioEvent::one_shot(0, "beep".into(), 1.0, 1.0);
+        music.is_music = true;
+        music.looping = true;
+        live.trigger(&music);
+        let mut loud = [0.0f32; 1024];
+        live.render_stereo_f32(&mut loud);
+        live.trigger(&AudioEvent::bus_volume(1, AudioBus::Music, 0.0));
+        let mut silent = [0.0f32; 1024];
+        live.render_stereo_f32(&mut silent);
+        assert!(loud.iter().any(|&s| s.abs() > 0.1));
+        assert!(silent.iter().all(|&s| s.abs() < 1e-6));
     }
 }

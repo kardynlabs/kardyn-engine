@@ -347,6 +347,12 @@ pub trait ScriptHost {
     }
     fn play_music(&mut self, _clip: String, _volume: f32, _looping: bool, _pitch: f32) {}
     fn stop_music(&mut self) {}
+    fn set_audio_bus_volume(&mut self, _bus: &str, _volume: f32) -> bool {
+        false
+    }
+    fn get_audio_bus_volume(&self, _bus: &str) -> f32 {
+        1.0
+    }
     fn load_scene(&mut self, _relative_path: String) -> bool {
         false
     }
@@ -373,6 +379,18 @@ pub trait ScriptHost {
     fn hud_clear(&mut self) {}
     fn hud_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _color: [f32; 4]) {}
     #[allow(clippy::too_many_arguments)]
+    fn hud_panel(
+        &mut self,
+        _x: f32,
+        _y: f32,
+        _w: f32,
+        _h: f32,
+        _fill: [f32; 4],
+        _border: [f32; 4],
+        _border_px: f32,
+    ) {
+    }
+    #[allow(clippy::too_many_arguments)]
     fn hud_bar(
         &mut self,
         _x: f32,
@@ -384,7 +402,16 @@ pub trait ScriptHost {
         _fill: [f32; 4],
     ) {
     }
-    fn hud_text(&mut self, _x: f32, _y: f32, _text: String, _scale: f32, _color: [f32; 4]) {}
+    fn hud_text(
+        &mut self,
+        _x: f32,
+        _y: f32,
+        _text: String,
+        _scale: f32,
+        _color: [f32; 4],
+        _align: &str,
+    ) {
+    }
     fn is_key_down(&self, _key: &str) -> bool {
         false
     }
@@ -810,6 +837,17 @@ impl ScriptHost for SwitchableHost {
             h.borrow_mut().stop_music();
         }
     }
+    fn set_audio_bus_volume(&mut self, bus: &str, volume: f32) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_audio_bus_volume(bus, volume))
+    }
+    fn get_audio_bus_volume(&self, bus: &str) -> f32 {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().get_audio_bus_volume(bus))
+            .unwrap_or(1.0)
+    }
     fn load_scene(&mut self, relative_path: String) -> bool {
         self.live
             .as_ref()
@@ -863,6 +901,21 @@ impl ScriptHost for SwitchableHost {
             host.borrow_mut().hud_rect(x, y, w, h_sz, color);
         }
     }
+    fn hud_panel(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h_sz: f32,
+        fill: [f32; 4],
+        border: [f32; 4],
+        border_px: f32,
+    ) {
+        if let Some(host) = &self.live {
+            host.borrow_mut()
+                .hud_panel(x, y, w, h_sz, fill, border, border_px);
+        }
+    }
     fn hud_bar(
         &mut self,
         x: f32,
@@ -877,9 +930,9 @@ impl ScriptHost for SwitchableHost {
             host.borrow_mut().hud_bar(x, y, w, h_sz, value, bg, fill);
         }
     }
-    fn hud_text(&mut self, x: f32, y: f32, text: String, scale: f32, color: [f32; 4]) {
+    fn hud_text(&mut self, x: f32, y: f32, text: String, scale: f32, color: [f32; 4], align: &str) {
         if let Some(host) = &self.live {
-            host.borrow_mut().hud_text(x, y, text, scale, color);
+            host.borrow_mut().hud_text(x, y, text, scale, color, align);
         }
     }
     fn is_key_down(&self, key: &str) -> bool {
@@ -1495,6 +1548,27 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(ctx.clone(), move |json: String| {
             #[derive(Deserialize)]
+            struct PanelArgs {
+                x: f32,
+                y: f32,
+                w: f32,
+                h: f32,
+                fill: [f32; 4],
+                border: [f32; 4],
+                border_px: f32,
+            }
+            if let Ok(a) = serde_json::from_str::<PanelArgs>(&json) {
+                h.borrow_mut()
+                    .hud_panel(a.x, a.y, a.w, a.h, a.fill, a.border, a.border_px);
+            }
+        })
+        .map_err(js_err)?;
+        ui_obj.set("_panelJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| {
+            #[derive(Deserialize)]
             struct BarArgs {
                 x: f32,
                 y: f32,
@@ -1522,9 +1596,12 @@ fn install_in_ctx<'js>(
                 text: String,
                 scale: f32,
                 color: [f32; 4],
+                #[serde(default)]
+                align: String,
             }
             if let Ok(a) = serde_json::from_str::<TextArgs>(&json) {
-                h.borrow_mut().hud_text(a.x, a.y, a.text, a.scale, a.color);
+                h.borrow_mut()
+                    .hud_text(a.x, a.y, a.text, a.scale, a.color, &a.align);
             }
         })
         .map_err(js_err)?;
@@ -1910,6 +1987,22 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
+        let f = Function::new(ctx.clone(), move |bus: String, volume: f64| -> bool {
+            h.borrow_mut().set_audio_bus_volume(&bus, volume as f32)
+        })
+        .map_err(js_err)?;
+        bridge.set("setAudioBusVolume", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |bus: String| -> f64 {
+            h.borrow().get_audio_bus_volume(&bus) as f64
+        })
+        .map_err(js_err)?;
+        bridge.set("getAudioBusVolume", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
         let f = Function::new(ctx.clone(), move |rel: String| -> bool {
             h.borrow_mut().load_scene(rel)
         })
@@ -2204,6 +2297,14 @@ fn install_in_ctx<'js>(
         globalThis.__kardyn_bridge.ui.rect = function(x, y, w, h, color) {
             globalThis.__kardyn_bridge.ui._rectJson(JSON.stringify({ x, y, w, h, color: color || [0.1, 0.12, 0.16, 0.8] }));
         };
+        globalThis.__kardyn_bridge.ui.panel = function(x, y, w, h, fillColor, borderColor, borderPx) {
+            globalThis.__kardyn_bridge.ui._panelJson(JSON.stringify({
+                x, y, w, h,
+                fill: fillColor || [0.06, 0.09, 0.14, 0.82],
+                border: borderColor || [0.35, 0.72, 1.0, 0.9],
+                border_px: borderPx === undefined ? 2.0 : borderPx,
+            }));
+        };
         globalThis.__kardyn_bridge.ui.bar = function(x, y, w, h, value, bg, fill) {
             globalThis.__kardyn_bridge.ui._barJson(JSON.stringify({
                 x, y, w, h, value,
@@ -2211,12 +2312,13 @@ fn install_in_ctx<'js>(
                 fill: fill || [0.22, 0.85, 0.55, 1.0],
             }));
         };
-        globalThis.__kardyn_bridge.ui.text = function(x, y, text, scale, color) {
+        globalThis.__kardyn_bridge.ui.text = function(x, y, text, scale, color, align) {
             globalThis.__kardyn_bridge.ui._textJson(JSON.stringify({
                 x, y,
                 text: String(text),
                 scale: scale === undefined ? 1.2 : scale,
                 color: color || [0.95, 0.97, 1.0, 1.0],
+                align: align || "left",
             }));
         };
         globalThis.__kardyn_world.setCamera = function(pos, target, orthoHeight) {

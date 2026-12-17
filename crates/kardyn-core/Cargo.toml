@@ -9,6 +9,7 @@ description = "Core simulation types, entity handles, clock, RNG, and scene sche
 
 [dependencies]
 glam.workspace = true
+lewton.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

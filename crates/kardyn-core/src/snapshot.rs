@@ -125,6 +125,26 @@ impl DebugLine {
     }
 }
 
+/// Horizontal text alignment for [`HudItem::Text`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "center" | "middle" => Self::Center,
+            "right" | "end" => Self::Right,
+            _ => Self::Left,
+        }
+    }
+}
+
 /// Screen-space HUD element rendered on top of 2D and 3D scenes in normalized `[0..1, 0..1]` coords.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -135,6 +155,16 @@ pub enum HudItem {
         w: f32,
         h: f32,
         color: [f32; 4],
+    },
+    Panel {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill_color: [f32; 4],
+        border_color: [f32; 4],
+        #[serde(default = "default_border_px")]
+        border_px: f32,
     },
     Bar {
         x: f32,
@@ -151,7 +181,13 @@ pub enum HudItem {
         text: String,
         scale: f32,
         color: [f32; 4],
+        #[serde(default)]
+        align: TextAlign,
     },
+}
+
+fn default_border_px() -> f32 {
+    2.0
 }
 
 impl HudItem {
@@ -178,6 +214,34 @@ impl HudItem {
                     && aw.to_bits() == bw.to_bits()
                     && ah.to_bits() == bh.to_bits()
                     && f32_slice_bit_eq(ac, bc)
+            }
+            (
+                Self::Panel {
+                    x: ax,
+                    y: ay,
+                    w: aw,
+                    h: ah,
+                    fill_color: af,
+                    border_color: ab,
+                    border_px: ap,
+                },
+                Self::Panel {
+                    x: bx,
+                    y: by,
+                    w: bw,
+                    h: bh,
+                    fill_color: bf,
+                    border_color: bb,
+                    border_px: bp,
+                },
+            ) => {
+                ax.to_bits() == bx.to_bits()
+                    && ay.to_bits() == by.to_bits()
+                    && aw.to_bits() == bw.to_bits()
+                    && ah.to_bits() == bh.to_bits()
+                    && f32_slice_bit_eq(af, bf)
+                    && f32_slice_bit_eq(ab, bb)
+                    && ap.to_bits() == bp.to_bits()
             }
             (
                 Self::Bar {
@@ -214,6 +278,7 @@ impl HudItem {
                     text: at,
                     scale: asc,
                     color: ac,
+                    align: aa,
                 },
                 Self::Text {
                     x: bx,
@@ -221,6 +286,7 @@ impl HudItem {
                     text: bt,
                     scale: bsc,
                     color: bc,
+                    align: ba,
                 },
             ) => {
                 ax.to_bits() == bx.to_bits()
@@ -228,6 +294,7 @@ impl HudItem {
                     && at == bt
                     && asc.to_bits() == bsc.to_bits()
                     && f32_slice_bit_eq(ac, bc)
+                    && aa == ba
             }
             _ => false,
         }

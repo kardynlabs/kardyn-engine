@@ -60,7 +60,7 @@ if [[ -n "${KARDYN_SIGNING_KEY_FILE:-}" ]]; then
   cp "${PKG_DIR}/${BIN_NAME}.sig" "${OUT_DIR}/${ARCHIVE_BASE}.sig"
 fi
 cp "${ROOT_DIR}/LICENSE" "${PKG_DIR}/"
-cp "${ROOT_DIR}"/{README,CLA,COMMERCIAL-USE,CONTRIBUTING}.md "${PKG_DIR}/"
+cp "${ROOT_DIR}"/{README,CLA,COMMERCIAL-USE,CONTRIBUTING,THIRD-PARTY-LICENSES}.md "${PKG_DIR}/"
 mkdir -p "${PKG_DIR}/docs"
 cp "${ROOT_DIR}"/docs/{architecture,fingerprints-and-telemetry}.md "${PKG_DIR}/docs/"
 cp "${ROOT_DIR}/sdk/kardyn.d.ts" "${PKG_DIR}/sdk/"

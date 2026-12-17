@@ -9,7 +9,8 @@ pub mod scene;
 pub mod snapshot;
 
 pub use audio::{
-    AudioClipDesc, AudioError, AudioEvent, DecodedAudio, compute_spatial_pan_and_gain,
+    AudioBus, AudioBusVolumes, AudioClipDesc, AudioError, AudioEvent, DecodedAudio,
+    compute_spatial_pan_and_gain, decode_audio_bytes, decode_audio_file, decode_ogg_bytes,
     decode_wav_bytes, decode_wav_file, mix_events_pcm, mix_events_stereo_pcm, stereo_pan_gains,
     write_wav_mono_i16, write_wav_stereo_i16,
 };
@@ -27,7 +28,7 @@ pub use scene::{
 };
 pub use snapshot::{
     AnimationState, CollisionEvent, DebugLine, EntitySnapshot, HudItem, ParticleSnapshot,
-    RaycastHit, SnapshotDiff, TileVisualQuad, WorldSnapshot,
+    RaycastHit, SnapshotDiff, TextAlign, TileVisualQuad, WorldSnapshot,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -10,6 +10,7 @@ description = "Headless and windowed wgpu renderer for Kardyn."
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
+fontdue.workspace = true
 glam.workspace = true
 gltf.workspace = true
 kardyn-core = { path = "../kardyn-core" }

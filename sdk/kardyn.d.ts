@@ -117,9 +117,21 @@ export interface InputApi {
   scrollDelta(): Vec2;
 }
 
+export type TextAlign = "left" | "center" | "right";
+export type AudioBus = "master" | "sfx" | "music";
+
 export interface HudApi {
   clear(): void;
   rect(x: number, y: number, w: number, h: number, color?: [number, number, number, number]): void;
+  panel(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    fillColor?: [number, number, number, number],
+    borderColor?: [number, number, number, number],
+    borderPx?: number,
+  ): void;
   bar(
     x: number,
     y: number,
@@ -135,6 +147,7 @@ export interface HudApi {
     text: string,
     scale?: number,
     color?: [number, number, number, number],
+    align?: TextAlign,
   ): void;
 }
 
@@ -244,6 +257,8 @@ export interface WorldApi {
   ): void;
   playMusic(clip: string, volume?: number, looping?: boolean, pitch?: number): void;
   stopMusic(): void;
+  setAudioBusVolume(bus: AudioBus, volume: number): boolean;
+  getAudioBusVolume(bus: AudioBus): number;
   loadScene(relativePath: string): boolean;
   saveSlot(slot: string): boolean;
   loadSlot(slot: string): boolean;

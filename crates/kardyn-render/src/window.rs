@@ -3,7 +3,10 @@
 
 use crate::gamepad::GamepadPoller;
 use crate::{RenderCore, RenderError, request_best_adapter};
-use kardyn_core::{SimClock, WorldSnapshot};
+use glam::Vec3;
+use kardyn_core::{
+    CameraDesc, DebugLine, HudItem, PhysicsMode, SimClock, TextAlign, WorldSnapshot,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,8 +50,142 @@ pub trait WindowHost {
     }
     fn check_hot_reload(&mut self) -> anyhow::Result<bool>;
     fn snapshot(&self) -> WorldSnapshot;
+    /// Optional live collider and joint wireframe debug lines rendered when F2 is active.
+    fn collider_debug_lines(&self) -> Vec<DebugLine> {
+        Vec::new()
+    }
+    /// Optional extra status text (e.g. live audio backend and voice count) shown in the F3 stats HUD.
+    fn debug_stats_summary(&self) -> Option<String> {
+        None
+    }
     fn on_reset(&mut self) -> anyhow::Result<()>;
     fn on_exit(&mut self) -> anyhow::Result<()>;
+}
+
+/// Interactive free-fly debug camera toggled with `F1` in `--window` mode.
+#[derive(Debug, Clone)]
+pub struct FreeFlyCamera {
+    pub position: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fov_deg: f32,
+    pub ortho_height: f32,
+    pub speed: f32,
+}
+
+impl FreeFlyCamera {
+    pub fn from_camera_desc(cam: &CameraDesc) -> Self {
+        let position = Vec3::from_array(cam.position);
+        let target = Vec3::from_array(cam.target);
+        let forward = (target - position).normalize_or(Vec3::NEG_Z);
+        let pitch = forward.y.clamp(-0.999, 0.999).asin();
+        let yaw = forward.z.atan2(forward.x);
+        Self {
+            position,
+            yaw,
+            pitch,
+            fov_deg: cam.fov_deg,
+            ortho_height: cam.ortho_height,
+            speed: 8.0,
+        }
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        let cp = self.pitch.cos();
+        Vec3::new(self.yaw.cos() * cp, self.pitch.sin(), self.yaw.sin() * cp)
+            .normalize_or(Vec3::NEG_Z)
+    }
+
+    pub fn update(
+        &mut self,
+        mode: PhysicsMode,
+        dt: f32,
+        keys_down: &BTreeSet<String>,
+        look_delta_norm: [f32; 2],
+        scroll_y: f32,
+    ) {
+        let dt = dt.clamp(0.0, 0.1);
+        let sprint = if keys_down.contains("Shift") {
+            3.0
+        } else {
+            1.0
+        };
+        let move_speed = self.speed * sprint;
+
+        match mode {
+            PhysicsMode::Mode3D => {
+                if scroll_y.abs() > 1e-4 {
+                    self.speed = (self.speed * (1.0 + scroll_y * 0.12)).clamp(1.0, 120.0);
+                }
+                if keys_down.contains("MouseRight") {
+                    self.yaw += look_delta_norm[0] * 3.2;
+                    self.pitch = (self.pitch - look_delta_norm[1] * 2.4).clamp(-1.52, 1.52);
+                }
+                let fwd = self.forward();
+                let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+                let mut vel = Vec3::ZERO;
+                if keys_down.contains("KeyW") || keys_down.contains("ArrowUp") {
+                    vel += fwd;
+                }
+                if keys_down.contains("KeyS") || keys_down.contains("ArrowDown") {
+                    vel -= fwd;
+                }
+                if keys_down.contains("KeyD") || keys_down.contains("ArrowRight") {
+                    vel += right;
+                }
+                if keys_down.contains("KeyA") || keys_down.contains("ArrowLeft") {
+                    vel -= right;
+                }
+                if keys_down.contains("KeyE") || keys_down.contains("Space") {
+                    vel += Vec3::Y;
+                }
+                if keys_down.contains("KeyQ") {
+                    vel -= Vec3::Y;
+                }
+                if vel.length_squared() > 1e-6 {
+                    self.position += vel.normalize() * (move_speed * dt);
+                }
+            }
+            PhysicsMode::Mode2D => {
+                if scroll_y.abs() > 1e-4 {
+                    self.ortho_height =
+                        (self.ortho_height * (1.0 - scroll_y * 0.1)).clamp(1.0, 120.0);
+                }
+                let mut delta = Vec3::ZERO;
+                if keys_down.contains("KeyD") || keys_down.contains("ArrowRight") {
+                    delta.x += 1.0;
+                }
+                if keys_down.contains("KeyA") || keys_down.contains("ArrowLeft") {
+                    delta.x -= 1.0;
+                }
+                if keys_down.contains("KeyW") || keys_down.contains("ArrowUp") {
+                    delta.y += 1.0;
+                }
+                if keys_down.contains("KeyS") || keys_down.contains("ArrowDown") {
+                    delta.y -= 1.0;
+                }
+                if delta.length_squared() > 1e-6 {
+                    self.position += delta.normalize() * (move_speed * dt);
+                }
+            }
+        }
+    }
+
+    pub fn to_camera_desc(&self, mode: PhysicsMode) -> CameraDesc {
+        let target = match mode {
+            PhysicsMode::Mode3D => self.position + self.forward(),
+            PhysicsMode::Mode2D => Vec3::new(self.position.x, self.position.y, 0.0),
+        };
+        CameraDesc {
+            position: self.position.to_array(),
+            target: target.to_array(),
+            up: [0.0, 1.0, 0.0],
+            fov_deg: self.fov_deg,
+            ortho_height: self.ortho_height,
+            follow: None,
+            follow_offset: None,
+        }
+    }
 }
 
 struct GpuSurfaceState {
@@ -66,9 +203,16 @@ struct WindowRunner<H: WindowHost> {
     /// Keys and mouse buttons pressed between fixed ticks so brief taps are never missed.
     buffered_presses: BTreeSet<String>,
     mouse_pos: [f32; 2],
+    prev_mouse_pos: [f32; 2],
     scroll_accum: [f32; 2],
     gamepad: GamepadPoller,
     paused_on_error: bool,
+    user_paused: bool,
+    pending_single_steps: u32,
+    free_cam: Option<FreeFlyCamera>,
+    show_colliders: bool,
+    show_stats: bool,
+    ema_frame_ms: f32,
     last_frame: Instant,
     last_reload_poll: Instant,
     gpu: Option<GpuSurfaceState>,
@@ -147,6 +291,12 @@ impl<H: WindowHost> WindowRunner<H> {
         let now = Instant::now();
         let frame_dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
+        let frame_ms = (frame_dt * 1000.0).clamp(0.1, 250.0);
+        self.ema_frame_ms = if self.ema_frame_ms <= 0.0 {
+            frame_ms
+        } else {
+            self.ema_frame_ms * 0.9 + frame_ms * 0.1
+        };
 
         if now.duration_since(self.last_reload_poll) >= Duration::from_millis(150) {
             self.last_reload_poll = now;
@@ -165,17 +315,36 @@ impl<H: WindowHost> WindowRunner<H> {
             }
         }
 
+        let mouse_delta = [
+            self.mouse_pos[0] - self.prev_mouse_pos[0],
+            self.mouse_pos[1] - self.prev_mouse_pos[1],
+        ];
+        self.prev_mouse_pos = self.mouse_pos;
+
+        let free_cam_active = self.free_cam.is_some();
         if !self.paused_on_error {
             self.gamepad.poll();
-            let steps = self.clock.accumulate(frame_dt);
+            let steps = if self.user_paused {
+                let s = self.pending_single_steps;
+                self.pending_single_steps = 0;
+                s
+            } else {
+                self.clock.accumulate(frame_dt)
+            };
             for step_idx in 0..steps {
-                let mut effective_keys = self.keys_down.clone();
+                let mut effective_keys = if free_cam_active {
+                    BTreeSet::new()
+                } else {
+                    self.keys_down.clone()
+                };
                 effective_keys.extend(self.gamepad.buttons_down().iter().cloned());
                 if step_idx == 0 && !self.buffered_presses.is_empty() {
-                    effective_keys.extend(self.buffered_presses.iter().cloned());
+                    if !free_cam_active {
+                        effective_keys.extend(self.buffered_presses.iter().cloned());
+                    }
                     self.buffered_presses.clear();
                 }
-                let scroll = if step_idx == 0 {
+                let scroll = if step_idx == 0 && !free_cam_active {
                     std::mem::take(&mut self.scroll_accum)
                 } else {
                     [0.0, 0.0]
@@ -210,8 +379,78 @@ impl<H: WindowHost> WindowRunner<H> {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let snapshot = self.host.snapshot();
-        let cam = snapshot.camera.clone();
+        let mut snapshot = self.host.snapshot();
+        if let Some(fc) = self.free_cam.as_mut() {
+            let scroll_y = std::mem::take(&mut self.scroll_accum)[1];
+            fc.update(
+                snapshot.mode,
+                frame_dt,
+                &self.keys_down,
+                mouse_delta,
+                scroll_y,
+            );
+        }
+        let cam = self
+            .free_cam
+            .as_ref()
+            .map(|fc| fc.to_camera_desc(snapshot.mode))
+            .unwrap_or_else(|| snapshot.camera.clone());
+
+        if self.show_colliders {
+            snapshot
+                .debug_lines
+                .extend(self.host.collider_debug_lines());
+        }
+
+        if self.show_stats || self.free_cam.is_some() || self.show_colliders || self.user_paused {
+            let fps = (1000.0 / self.ema_frame_ms.max(0.1)).round() as u32;
+            let mut lines = Vec::new();
+            if self.show_stats {
+                lines.push(format!(
+                    "{fps} FPS ({:.1} ms)  tick {}  entities {}",
+                    self.ema_frame_ms,
+                    snapshot.tick,
+                    snapshot.entities.len()
+                ));
+                if let Some(extra) = self.host.debug_stats_summary() {
+                    lines.push(extra);
+                }
+            }
+            let mut badges = Vec::new();
+            if self.user_paused {
+                badges.push("PAUSED [F5/F6]");
+            }
+            if self.free_cam.is_some() {
+                badges.push("FREECAM [F1]");
+            }
+            if self.show_colliders {
+                badges.push("COLLIDERS [F2]");
+            }
+            if self.show_stats {
+                badges.push("STATS [F3]");
+            }
+            if !badges.is_empty() {
+                lines.push(badges.join("  |  "));
+            }
+            let panel_h = 0.032 + lines.len() as f32 * 0.034;
+            snapshot.hud.push(HudItem::Panel {
+                x: 0.56,
+                y: 0.015,
+                w: 0.425,
+                h: panel_h,
+                fill_color: [0.05, 0.07, 0.11, 0.82],
+                border_color: [0.28, 0.72, 0.98, 0.9],
+                border_px: 1.5,
+            });
+            snapshot.hud.push(HudItem::Text {
+                x: 0.972,
+                y: 0.025,
+                text: lines.join("\n"),
+                scale: 0.78,
+                color: [0.92, 0.96, 1.0, 1.0],
+                align: TextAlign::Right,
+            });
+        }
         let asset_root: Option<&Path> = self.cfg.asset_root.as_deref();
 
         let mut encoder = gpu
@@ -333,12 +572,63 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                         Ok(()) => {
                             self.clock = SimClock::new(self.host.fixed_dt());
                             self.paused_on_error = false;
+                            self.user_paused = false;
+                            self.pending_single_steps = 0;
                             self.keys_down.clear();
                             self.buffered_presses.clear();
                         }
                         Err(err) => eprintln!("[reset] error: {err}"),
                     }
                     return;
+                }
+                if state == ElementState::Pressed {
+                    match code {
+                        KeyCode::F1 => {
+                            if self.free_cam.is_some() {
+                                self.free_cam = None;
+                                println!("[debug] free-fly camera OFF");
+                            } else {
+                                let snap = self.host.snapshot();
+                                self.free_cam = Some(FreeFlyCamera::from_camera_desc(&snap.camera));
+                                println!(
+                                    "[debug] free-fly camera ON (WASD/QE move, Shift sprint, right-drag look, scroll speed)"
+                                );
+                            }
+                            return;
+                        }
+                        KeyCode::F2 => {
+                            self.show_colliders = !self.show_colliders;
+                            println!(
+                                "[debug] collider wireframes {}",
+                                if self.show_colliders { "ON" } else { "OFF" }
+                            );
+                            return;
+                        }
+                        KeyCode::F3 => {
+                            self.show_stats = !self.show_stats;
+                            return;
+                        }
+                        KeyCode::F5 => {
+                            self.user_paused = !self.user_paused;
+                            println!(
+                                "[debug] simulation {}",
+                                if self.user_paused {
+                                    "PAUSED (press F6 to step 1 tick)"
+                                } else {
+                                    "RESUMED"
+                                }
+                            );
+                            return;
+                        }
+                        KeyCode::F6 => {
+                            if !self.user_paused {
+                                self.user_paused = true;
+                            }
+                            self.pending_single_steps = self.pending_single_steps.saturating_add(1);
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
                 if let Some(name) = keycode_name(code) {
                     match state {
@@ -379,9 +669,16 @@ pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), Ren
         keys_down: BTreeSet::new(),
         buffered_presses: BTreeSet::new(),
         mouse_pos: [0.5, 0.5],
+        prev_mouse_pos: [0.5, 0.5],
         scroll_accum: [0.0, 0.0],
         gamepad: GamepadPoller::new(),
         paused_on_error: false,
+        user_paused: false,
+        pending_single_steps: 0,
+        free_cam: None,
+        show_colliders: false,
+        show_stats: false,
+        ema_frame_ms: 16.6,
         last_frame: Instant::now(),
         last_reload_poll: Instant::now(),
         gpu: None,
@@ -437,4 +734,35 @@ fn keycode_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::Digit3 => "Digit3",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_fly_camera_moves_looks_and_builds_valid_camera_desc() {
+        let base = CameraDesc {
+            position: [0.0, 2.0, 8.0],
+            target: [0.0, 2.0, 0.0],
+            ..Default::default()
+        };
+        let mut fc = FreeFlyCamera::from_camera_desc(&base);
+        let initial_fwd = fc.forward();
+        assert!(
+            initial_fwd.z < -0.99,
+            "expected camera looking along -Z, got {initial_fwd:?}"
+        );
+
+        let mut keys = BTreeSet::new();
+        keys.insert("KeyW".to_string());
+        keys.insert("Shift".to_string());
+        keys.insert("MouseRight".to_string());
+        fc.update(PhysicsMode::Mode3D, 0.05, &keys, [0.1, -0.05], 1.0);
+        assert!(fc.position.z < base.position[2]);
+        assert!(fc.speed > 8.0);
+        let desc = fc.to_camera_desc(PhysicsMode::Mode3D);
+        assert!(desc.position.iter().all(|v| v.is_finite()));
+        assert!(desc.target.iter().all(|v| v.is_finite()));
+    }
 }

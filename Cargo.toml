@@ -23,8 +23,10 @@ anyhow = "1.0.105"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
+fontdue = "0.9.5"
 glam = { version = "0.34.3", features = ["serde"] }
 gltf = "1.4.1"
+lewton = "0.10.2"
 libloading = "0.8.9"
 png = "0.18.1"
 pollster = "1.0.3"

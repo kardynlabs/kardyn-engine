@@ -5,11 +5,12 @@ use anyhow::{Context, Result};
 use glam::{Quat, Vec3};
 use kardyn_audio::LiveAudioSink;
 use kardyn_core::{
-    AlphaMode, AnimationState, AudioClipDesc, AudioEvent, BodyDesc, BodyType, CameraDesc,
-    ColliderDesc, ColliderShape, CollisionEvent, DebugLine, DeterministicRng, EntityAllocator,
-    EntityDesc, EntityId, EntitySnapshot, HudItem, InputLog, InputState, ParticleSnapshot,
-    PhysicsMode, PointLightDesc, PostProcessDesc, RaycastHit, RenderPrimitive, Scene, SimClock,
-    SnapshotDiff, TileVisualQuad, TransformDesc, WorldSnapshot, compute_spatial_pan_and_gain,
+    AlphaMode, AnimationState, AudioBus, AudioBusVolumes, AudioClipDesc, AudioEvent, BodyDesc,
+    BodyType, CameraDesc, ColliderDesc, ColliderShape, CollisionEvent, DebugLine, DeterministicRng,
+    EntityAllocator, EntityDesc, EntityId, EntitySnapshot, HudItem, InputLog, InputState,
+    ParticleSnapshot, PhysicsMode, PointLightDesc, PostProcessDesc, RaycastHit, RenderPrimitive,
+    Scene, SimClock, SnapshotDiff, TextAlign, TileVisualQuad, TransformDesc, WorldSnapshot,
+    compute_spatial_pan_and_gain,
 };
 use kardyn_physics::{CharacterMoveOptions, PhysicsWorld};
 use kardyn_render::{AssetCache, WindowHost};
@@ -70,6 +71,7 @@ struct EntityRecord {
     static_rot: Quat,
     scale: Vec3,
     body_type: Option<BodyType>,
+    collider: Option<ColliderDesc>,
     primitive: Option<RenderPrimitive>,
     color: [f32; 4],
     render_size: [f32; 3],
@@ -119,6 +121,7 @@ struct SimCore {
     total_collisions: usize,
     audio_events: Vec<AudioEvent>,
     pending_live_audio: Vec<AudioEvent>,
+    audio_buses: AudioBusVolumes,
     record_full_audio: bool,
     recorded_audio_events: Vec<AudioEvent>,
     persistent_state: BTreeMap<String, String>,
@@ -558,6 +561,7 @@ impl SimCore {
         };
 
         let id = self.allocator.spawn();
+        let mut spawned_collider: Option<ColliderDesc> = None;
         let body_type = if let Some(bt_str) = &spec.body_type {
             let bt = match bt_str.as_str() {
                 "static" => BodyType::Static,
@@ -595,6 +599,7 @@ impl SimCore {
                 self.allocator.despawn(id);
                 return false;
             }
+            spawned_collider = Some(collider);
             Some(bt)
         } else {
             None
@@ -620,6 +625,7 @@ impl SimCore {
             static_rot: transform.rotation_quat(),
             scale: Vec3::ONE,
             body_type,
+            collider: spawned_collider,
             primitive: Some(render_prim),
             color: spec.color,
             render_size,
@@ -1393,6 +1399,7 @@ impl ScriptHost for SimCore {
             position: Some(position),
             looping: false,
             is_music: false,
+            bus_change: None,
         });
     }
 
@@ -1409,6 +1416,7 @@ impl ScriptHost for SimCore {
             position: None,
             looping,
             is_music: true,
+            bus_change: None,
         });
     }
 
@@ -1422,7 +1430,29 @@ impl ScriptHost for SimCore {
             position: None,
             looping: false,
             is_music: true,
+            bus_change: None,
         });
+    }
+
+    fn set_audio_bus_volume(&mut self, bus: &str, volume: f32) -> bool {
+        let Some(bus) = AudioBus::parse(bus) else {
+            return false;
+        };
+        if !self.audio_buses.set(bus, volume) {
+            return false;
+        }
+        self.push_audio_event(AudioEvent::bus_volume(
+            self.clock.tick(),
+            bus,
+            self.audio_buses.get(bus),
+        ));
+        true
+    }
+
+    fn get_audio_bus_volume(&self, bus: &str) -> f32 {
+        AudioBus::parse(bus)
+            .map(|b| self.audio_buses.get(b))
+            .unwrap_or(1.0)
     }
 
     fn load_scene(&mut self, relative_path: String) -> bool {
@@ -1487,6 +1517,37 @@ impl ScriptHost for SimCore {
         }
     }
 
+    fn hud_panel(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill_color: [f32; 4],
+        border_color: [f32; 4],
+        border_px: f32,
+    ) {
+        if self.hud.len() < MAX_HUD_ITEMS
+            && x.is_finite()
+            && y.is_finite()
+            && w.is_finite()
+            && h.is_finite()
+            && border_px.is_finite()
+            && fill_color.iter().all(|v| v.is_finite())
+            && border_color.iter().all(|v| v.is_finite())
+        {
+            self.hud.push(HudItem::Panel {
+                x,
+                y,
+                w,
+                h,
+                fill_color,
+                border_color,
+                border_px: border_px.clamp(0.0, 24.0),
+            });
+        }
+    }
+
     fn hud_bar(
         &mut self,
         x: f32,
@@ -1518,7 +1579,7 @@ impl ScriptHost for SimCore {
         }
     }
 
-    fn hud_text(&mut self, x: f32, y: f32, text: String, scale: f32, color: [f32; 4]) {
+    fn hud_text(&mut self, x: f32, y: f32, text: String, scale: f32, color: [f32; 4], align: &str) {
         if self.hud.len() < MAX_HUD_ITEMS
             && x.is_finite()
             && y.is_finite()
@@ -1532,6 +1593,7 @@ impl ScriptHost for SimCore {
                 text,
                 scale,
                 color,
+                align: TextAlign::parse(align),
             });
         }
     }
@@ -1833,6 +1895,7 @@ impl Simulation {
                 static_rot: ent.transform.rotation_quat(),
                 scale: ent.transform.scale_vec(),
                 body_type,
+                collider: ent.collider.clone(),
                 primitive: props.primitive,
                 color: props.color,
                 render_size: props.render_size,
@@ -1928,6 +1991,7 @@ impl Simulation {
             total_collisions: 0,
             audio_events: Vec::new(),
             pending_live_audio: Vec::new(),
+            audio_buses: AudioBusVolumes::default(),
             record_full_audio,
             recorded_audio_events: Vec::new(),
             persistent_state: BTreeMap::new(),
@@ -2533,6 +2597,7 @@ impl Simulation {
                 static_rot: ent.transform.rotation_quat(),
                 scale: ent.transform.scale_vec(),
                 body_type,
+                collider: ent.collider.clone(),
                 primitive: props.primitive,
                 color: props.color,
                 render_size: props.render_size,
@@ -2612,6 +2677,7 @@ impl Simulation {
             total_collisions: prev_total_collisions,
             audio_events: prev_audio_events,
             pending_live_audio: Vec::new(),
+            audio_buses: AudioBusVolumes::default(),
             record_full_audio,
             recorded_audio_events: prev_recorded_audio,
             persistent_state,
@@ -2778,6 +2844,192 @@ impl Simulation {
     pub fn snapshot(&self) -> WorldSnapshot {
         self.core.borrow().snapshot()
     }
+
+    /// Generate world-space wireframe [`DebugLine`] segments for every active physics collider
+    /// and joint anchor (used by the interactive `--window` F2 debug overlay).
+    pub fn collider_debug_lines(&self) -> Vec<DebugLine> {
+        let core = self.core.borrow();
+        let mode = core.scene.scene.mode;
+        let mut lines = Vec::new();
+        let push = |lines: &mut Vec<DebugLine>, a: Vec3, b: Vec3, color: [f32; 4]| {
+            lines.push(DebugLine {
+                start: a.to_array(),
+                end: b.to_array(),
+                color,
+            });
+        };
+
+        let push_oriented_box =
+            |lines: &mut Vec<DebugLine>, pos: Vec3, rot: Quat, he: Vec3, color: [f32; 4]| {
+                let corners = [
+                    Vec3::new(-he.x, -he.y, -he.z),
+                    Vec3::new(he.x, -he.y, -he.z),
+                    Vec3::new(he.x, he.y, -he.z),
+                    Vec3::new(-he.x, he.y, -he.z),
+                    Vec3::new(-he.x, -he.y, he.z),
+                    Vec3::new(he.x, -he.y, he.z),
+                    Vec3::new(he.x, he.y, he.z),
+                    Vec3::new(-he.x, he.y, he.z),
+                ]
+                .map(|c| pos + rot * c);
+                const EDGES: [(usize, usize); 12] = [
+                    (0, 1),
+                    (1, 2),
+                    (2, 3),
+                    (3, 0),
+                    (4, 5),
+                    (5, 6),
+                    (6, 7),
+                    (7, 4),
+                    (0, 4),
+                    (1, 5),
+                    (2, 6),
+                    (3, 7),
+                ];
+                for (i, j) in EDGES {
+                    push(lines, corners[i], corners[j], color);
+                }
+            };
+
+        let push_ring = |lines: &mut Vec<DebugLine>,
+                         center: Vec3,
+                         axis_u: Vec3,
+                         axis_v: Vec3,
+                         radius: f32,
+                         segs: usize,
+                         color: [f32; 4]| {
+            let mut prev = center + axis_u * radius;
+            for i in 1..=segs {
+                let theta = std::f32::consts::TAU * (i as f32 / segs as f32);
+                let next = center + (axis_u * theta.cos() + axis_v * theta.sin()) * radius;
+                push(lines, prev, next, color);
+                prev = next;
+            }
+        };
+
+        for rec in &core.entities {
+            let Some(col) = &rec.collider else {
+                continue;
+            };
+            let (pos, rot) = if let Some(state) = core.physics.body_state(rec.id) {
+                (state.position, state.rotation)
+            } else {
+                (rec.static_pos, rec.static_rot)
+            };
+            let color = if col.is_sensor {
+                [1.0, 0.28, 0.92, 1.0]
+            } else {
+                match rec.body_type {
+                    Some(BodyType::Dynamic) => [0.22, 0.96, 0.48, 1.0],
+                    Some(BodyType::Kinematic) => [1.0, 0.84, 0.20, 1.0],
+                    Some(BodyType::Static) | None => [0.20, 0.86, 0.98, 1.0],
+                }
+            };
+            let ax = rot * Vec3::X;
+            let ay = rot * Vec3::Y;
+            let az = rot * Vec3::Z;
+
+            match &col.shape {
+                ColliderShape::Box { half_extents } => {
+                    let he = Vec3::from_array(*half_extents);
+                    push_oriented_box(&mut lines, pos, rot, he, color);
+                }
+                ColliderShape::Circle { radius } => {
+                    push_ring(&mut lines, pos, ax, ay, *radius, 20, color);
+                }
+                ColliderShape::Sphere { radius } => {
+                    push_ring(&mut lines, pos, ax, ay, *radius, 18, color);
+                    if mode == PhysicsMode::Mode3D {
+                        push_ring(&mut lines, pos, ax, az, *radius, 18, color);
+                        push_ring(&mut lines, pos, ay, az, *radius, 18, color);
+                    }
+                }
+                ColliderShape::Capsule {
+                    half_height,
+                    radius,
+                } => {
+                    let top = pos + ay * *half_height;
+                    let bot = pos - ay * *half_height;
+                    if mode == PhysicsMode::Mode2D {
+                        push_ring(&mut lines, top, ax, ay, *radius, 14, color);
+                        push_ring(&mut lines, bot, ax, ay, *radius, 14, color);
+                        push(&mut lines, bot + ax * *radius, top + ax * *radius, color);
+                        push(&mut lines, bot - ax * *radius, top - ax * *radius, color);
+                    } else {
+                        push_ring(&mut lines, top, ax, az, *radius, 16, color);
+                        push_ring(&mut lines, bot, ax, az, *radius, 16, color);
+                        push_ring(&mut lines, top, ax, ay, *radius, 12, color);
+                        push_ring(&mut lines, bot, ax, ay, *radius, 12, color);
+                        for dir in [ax, -ax, az, -az] {
+                            push(&mut lines, bot + dir * *radius, top + dir * *radius, color);
+                        }
+                    }
+                }
+                ColliderShape::Plane {
+                    normal,
+                    half_extent,
+                } => {
+                    let n = Vec3::from_array(*normal).normalize_or(Vec3::Y);
+                    let ref_up = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                    let u = n.cross(ref_up).normalize_or(Vec3::X);
+                    let v = n.cross(u).normalize_or(Vec3::Z);
+                    let e = half_extent.clamp(1.0, 24.0);
+                    push(&mut lines, pos - u * e - v * e, pos + u * e - v * e, color);
+                    push(&mut lines, pos + u * e - v * e, pos + u * e + v * e, color);
+                    push(&mut lines, pos + u * e + v * e, pos - u * e + v * e, color);
+                    push(&mut lines, pos - u * e + v * e, pos - u * e - v * e, color);
+                    push(&mut lines, pos - u * e, pos + u * e, color);
+                    push(&mut lines, pos - v * e, pos + v * e, color);
+                }
+                ColliderShape::ConvexHull { .. } | ColliderShape::TriMesh { .. } => {
+                    let he = Vec3::new(
+                        (rec.render_size[0] * 0.5).max(0.25),
+                        (rec.render_size[1] * 0.5).max(0.25),
+                        (rec.render_size[2] * 0.5).max(0.25),
+                    );
+                    push_oriented_box(&mut lines, pos, rot, he, color);
+                    let m = 0.35;
+                    push(&mut lines, pos - ax * m, pos + ax * m, color);
+                    push(&mut lines, pos - ay * m, pos + ay * m, color);
+                    push(&mut lines, pos - az * m, pos + az * m, color);
+                }
+            }
+        }
+
+        // Draw declared physics joint anchor links in warm orange.
+        let joint_color = [1.0, 0.52, 0.14, 1.0];
+        for joint in &core.scene.joints {
+            let Some(&idx_a) = core.name_to_idx.get(&joint.entity_a) else {
+                continue;
+            };
+            let Some(&idx_b) = core.name_to_idx.get(&joint.entity_b) else {
+                continue;
+            };
+            let (pa, ra) = core
+                .physics
+                .body_state(core.entities[idx_a].id)
+                .map(|s| (s.position, s.rotation))
+                .unwrap_or((
+                    core.entities[idx_a].static_pos,
+                    core.entities[idx_a].static_rot,
+                ));
+            let (pb, rb) = core
+                .physics
+                .body_state(core.entities[idx_b].id)
+                .map(|s| (s.position, s.rotation))
+                .unwrap_or((
+                    core.entities[idx_b].static_pos,
+                    core.entities[idx_b].static_rot,
+                ));
+            let world_a = pa + ra * Vec3::from_array(joint.anchor_a);
+            let world_b = pb + rb * Vec3::from_array(joint.anchor_b.unwrap_or([0.0; 3]));
+            push(&mut lines, world_a, world_b, joint_color);
+            push(&mut lines, pa, world_a, joint_color);
+            push(&mut lines, pb, world_b, joint_color);
+        }
+
+        lines
+    }
 }
 
 /// Adapter exposing [`Simulation`] to the `winit` interactive window loop with live audio output.
@@ -2877,6 +3129,18 @@ impl WindowHost for InteractiveHost {
 
     fn snapshot(&self) -> WorldSnapshot {
         self.sim.snapshot()
+    }
+
+    fn collider_debug_lines(&self) -> Vec<DebugLine> {
+        self.sim.collider_debug_lines()
+    }
+
+    fn debug_stats_summary(&self) -> Option<String> {
+        Some(format!(
+            "audio {:?}  voices {}",
+            self.audio.backend(),
+            self.audio.active_voice_count()
+        ))
     }
 
     fn on_reset(&mut self) -> Result<()> {
@@ -3469,5 +3733,97 @@ render = { primitive = "sphere", size = [0.15, 0.15, 0.15] }
             moved > 0.15,
             "bone-socket child beacon should follow animated Tip joint (moved={moved:.3}, p0={beacon0:?}, p30={beacon30:?})"
         );
+    }
+
+    #[test]
+    fn milestone9_collider_wireframes_bus_volumes_and_hud_panels_work() {
+        let dir = std::env::temp_dir().join("kardyn_m9_runtime_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("script.ts"),
+            r#"
+export function onInit(world: any): void {
+  world.assert(world.setAudioBusVolume("music", 0.35), "set music bus");
+  world.assert(Math.abs(world.getAudioBusVolume("music") - 0.35) < 1e-4, "read music bus");
+  world.assert(!world.setAudioBusVolume("unknown", 0.5), "reject invalid bus");
+}
+export function onFixedUpdate(world: any): void {
+  world.ui.panel(0.05, 0.05, 0.35, 0.14, [0.05, 0.08, 0.12, 0.85], [0.3, 0.8, 1.0, 1.0], 2);
+  world.ui.text(0.225, 0.08, "Kardyn v0.3", 1.2, [1, 1, 1, 1], "center");
+}
+"#,
+        )
+        .unwrap();
+        let toml = r#"
+[scene]
+name = "m9-test"
+mode = "3d"
+fixed_dt = 0.016666668
+gravity = [0.0, -9.81, 0.0]
+seed = 1
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "floor"
+transform = { position = [0.0, 0.0, 0.0] }
+body = { body_type = "static" }
+collider = { shape = "plane", normal = [0.0, 1.0, 0.0], half_extent = 10.0 }
+
+[[entities]]
+name = "hero"
+transform = { position = [0.0, 2.0, 0.0] }
+body = { body_type = "kinematic" }
+collider = { shape = "capsule", half_height = 0.6, radius = 0.35 }
+
+[[entities]]
+name = "zone"
+transform = { position = [3.0, 1.0, 0.0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [1.0, 1.0, 1.0], is_sensor = true }
+"#;
+        let scene = Scene::from_toml_str(toml).unwrap();
+        let mut sim = Simulation::from_scene(scene, &dir).unwrap();
+        sim.step_ticks(2).unwrap();
+
+        let snap = sim.snapshot();
+        assert!(
+            snap.hud.iter().any(|h| matches!(h, HudItem::Panel { .. })),
+            "expected HudItem::Panel in snapshot"
+        );
+        assert!(
+            snap.hud.iter().any(|h| matches!(
+                h,
+                HudItem::Text {
+                    align: TextAlign::Center,
+                    ..
+                }
+            )),
+            "expected centered HudItem::Text in snapshot"
+        );
+        assert!(
+            snap.audio_events
+                .iter()
+                .any(|e| e.bus_change == Some((AudioBus::Music, 0.35))),
+            "expected music bus volume event"
+        );
+
+        let wireframes = sim.collider_debug_lines();
+        // Plane (6) + 3D Capsule (60) + Box sensor (12) = 78 lines.
+        assert!(
+            wireframes.len() >= 70,
+            "expected rich collider wireframes, got {} lines",
+            wireframes.len()
+        );
+        assert!(
+            wireframes
+                .iter()
+                .any(|l| l.color[0] > 0.9 && l.color[2] > 0.8),
+            "expected magenta sensor wireframe color"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
