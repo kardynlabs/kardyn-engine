@@ -30,7 +30,7 @@ pub trait WindowHost {
     fn check_hot_reload(&mut self) -> anyhow::Result<bool>;
     fn snapshot(&self) -> WorldSnapshot;
     fn on_reset(&mut self) -> anyhow::Result<()>;
-    fn on_exit(&mut self);
+    fn on_exit(&mut self) -> anyhow::Result<()>;
 }
 
 struct GpuSurfaceState {
@@ -132,7 +132,7 @@ impl<H: WindowHost> WindowRunner<H> {
             match self.host.check_hot_reload() {
                 Ok(true) => {
                     let new_dt = self.host.fixed_dt();
-                    if (new_dt - self.clock.fixed_dt()).abs() > 1e-6 {
+                    if new_dt.to_bits() != self.clock.fixed_dt().to_bits() {
                         self.clock = SimClock::new(new_dt);
                     }
                     self.paused_on_error = false;
@@ -222,7 +222,9 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                self.host.on_exit();
+                if let Err(err) = self.host.on_exit() {
+                    self.error = Some(err.to_string());
+                }
                 event_loop.exit();
             }
             WindowEvent::Focused(false) => {
@@ -250,7 +252,9 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 ..
             } => {
                 if state == ElementState::Pressed && code == KeyCode::Escape {
-                    self.host.on_exit();
+                    if let Err(err) = self.host.on_exit() {
+                        self.error = Some(err.to_string());
+                    }
                     event_loop.exit();
                     return;
                 }

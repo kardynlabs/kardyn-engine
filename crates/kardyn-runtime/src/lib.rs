@@ -21,6 +21,7 @@ use std::time::{Instant, SystemTime};
 use thiserror::Error;
 
 const MAX_LOG_HISTORY: usize = 2048;
+const MAX_AUDIO_EVENT_HISTORY: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -58,6 +59,7 @@ struct EntityRecord {
 struct SimCore {
     scene: Scene,
     camera: CameraDesc,
+    default_follow_offset_3d: [f32; 3],
     clock: SimClock,
     rng: DeterministicRng,
     allocator: EntityAllocator,
@@ -117,13 +119,18 @@ impl SimCore {
                 rec.static_pos
             }
         };
-        let off = Vec3::from_array(self.camera.follow_offset);
         match self.scene.scene.mode {
             PhysicsMode::Mode2D => {
+                let off = Vec3::from_array(self.camera.follow_offset.unwrap_or([0.0, 0.0, 0.0]));
                 self.camera.target = [pos.x + off.x, pos.y + off.y, 0.0];
                 self.camera.position = [pos.x + off.x, pos.y + off.y, self.camera.position[2]];
             }
             PhysicsMode::Mode3D => {
+                let off = Vec3::from_array(
+                    self.camera
+                        .follow_offset
+                        .unwrap_or(self.default_follow_offset_3d),
+                );
                 self.camera.target = [pos.x, pos.y, pos.z];
                 self.camera.position = [pos.x + off.x, pos.y + off.y, pos.z + off.z];
             }
@@ -316,15 +323,16 @@ impl SimCore {
             None
         };
 
+        let tags = dedup_tags(&spec.tags);
         let idx = self.entities.len();
         self.name_to_idx.insert(spec.name.clone(), idx);
-        for tag in &spec.tags {
+        for tag in &tags {
             self.tag_index.entry(tag.clone()).or_default().push(idx);
         }
         self.entities.push(EntityRecord {
             id,
             name: spec.name,
-            tags: spec.tags,
+            tags,
             static_pos: transform.position_vec(),
             static_rot: transform.rotation_quat(),
             scale: Vec3::ONE,
@@ -478,11 +486,15 @@ impl ScriptHost for SimCore {
     }
 
     fn set_camera(&mut self, pos: [f32; 3], target: [f32; 3], ortho_height: Option<f32>) {
-        if pos.iter().all(|v| v.is_finite()) {
-            self.camera.position = pos;
-        }
-        if target.iter().all(|v| v.is_finite()) {
-            self.camera.target = target;
+        let pos_ok = pos.iter().all(|v| v.is_finite());
+        let target_ok = target.iter().all(|v| v.is_finite());
+        if pos_ok && target_ok {
+            let valid_3d = self.scene.scene.mode != PhysicsMode::Mode3D
+                || (Vec3::from_array(pos) - Vec3::from_array(target)).length_squared() >= 1e-6;
+            if valid_3d {
+                self.camera.position = pos;
+                self.camera.target = target;
+            }
         }
         if let Some(h) = ortho_height
             && h.is_finite()
@@ -493,6 +505,9 @@ impl ScriptHost for SimCore {
     }
 
     fn play_sound(&mut self, clip: String, volume: f32, pitch: f32) {
+        if self.audio_events.len() >= MAX_AUDIO_EVENT_HISTORY {
+            self.audio_events.remove(0);
+        }
         self.audio_events.push(AudioEvent {
             tick: self.clock.tick(),
             clip,
@@ -688,15 +703,16 @@ impl Simulation {
             };
 
             let props = derive_render_props(ent, scene.scene.mode);
+            let tags = dedup_tags(&ent.tags);
             let idx = entities.len();
             name_to_idx.insert(ent.name.clone(), idx);
-            for tag in &ent.tags {
+            for tag in &tags {
                 tag_index.entry(tag.clone()).or_default().push(idx);
             }
             entities.push(EntityRecord {
                 id,
                 name: ent.name.clone(),
-                tags: ent.tags.clone(),
+                tags,
                 static_pos: ent.transform.position_vec(),
                 static_rot: ent.transform.rotation_quat(),
                 scale: ent.transform.scale_vec(),
@@ -720,10 +736,17 @@ impl Simulation {
             .collect();
         let prefab_paths = scene.referenced_prefabs(base_dir);
         let camera = scene.camera.clone().unwrap_or_default();
+        let raw_3d_offset = Vec3::from_array(camera.position) - Vec3::from_array(camera.target);
+        let default_follow_offset_3d = if raw_3d_offset.length_squared() >= 1e-6 {
+            raw_3d_offset.to_array()
+        } else {
+            [0.0, 4.0, 10.0]
+        };
 
         let core = Rc::new(RefCell::new(SimCore {
             scene,
             camera,
+            default_follow_offset_3d,
             clock,
             rng,
             allocator,
@@ -1149,18 +1172,28 @@ impl WindowHost for InteractiveHost {
         Ok(())
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self) -> Result<()> {
         if let (Some(path), Some(log)) = (&self.record_out, self.sim.take_recorded_log()) {
-            match log.to_file(path) {
-                Ok(()) => println!(
-                    "Saved input recording ({} keyframes) to {}",
-                    log.frames.len(),
-                    path.display()
-                ),
-                Err(e) => eprintln!("Failed to save input recording: {e}"),
-            }
+            log.to_file(path)
+                .with_context(|| format!("failed to save input recording to {}", path.display()))?;
+            println!(
+                "Saved input recording ({} keyframes) to {}",
+                log.frames.len(),
+                path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+fn dedup_tags(tags: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(tags.len());
+    for tag in tags {
+        if !out.contains(tag) {
+            out.push(tag.clone());
         }
     }
+    out
 }
 
 fn validate_replay_metadata(scene: &Scene, log: &InputLog) -> Result<(), RuntimeError> {
@@ -1176,7 +1209,7 @@ fn validate_replay_metadata(scene: &Scene, log: &InputLog) -> Result<(), Runtime
             log.seed, scene.scene.seed
         )));
     }
-    if (log.fixed_dt - scene.scene.fixed_dt).abs() > 1e-6 {
+    if (log.fixed_dt - scene.scene.fixed_dt).abs() > 1e-7 {
         return Err(RuntimeError::ReplayMismatch(format!(
             "replay fixed_dt {} does not match scene fixed_dt {}",
             log.fixed_dt, scene.scene.fixed_dt
@@ -1450,5 +1483,95 @@ export function onFixedUpdate(world: any, _dt: number): void {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn camera_follow_3d_default_offset_renders_non_blank_and_dedups_tags() {
+        let scene = Scene::from_toml_str(
+            r#"
+[scene]
+name = "follow-3d"
+mode = "3d"
+seed = 1
+fixed_dt = 0.016666668
+
+[camera]
+position = [4.0, 3.0, 6.0]
+target = [0.0, 0.0, 0.0]
+follow = "hero"
+
+[[entities]]
+name = "hero"
+tags = ["player", "player", "actor"]
+[entities.transform]
+position = [1.0, 2.0, 0.0]
+[entities.render]
+primitive = "box"
+color = [0.9, 0.3, 0.2, 1.0]
+size = [0.8, 0.8, 0.8]
+"#,
+        )
+        .unwrap();
+
+        // Tight fixed_dt check must reject 0.0166675 against 0.016666668.
+        let near_dt_replay = InputLog::new("follow-3d", 1, 0.0166675);
+        assert!(
+            Simulation::from_scene_with_options(
+                scene.clone(),
+                Path::new("."),
+                false,
+                Some(near_dt_replay)
+            )
+            .is_err()
+        );
+
+        let sim = Simulation::from_scene(scene, Path::new(".")).unwrap();
+        let cam = sim.camera();
+        // Position must preserve initial [4,3,6] offset relative to hero at [1,2,0].
+        assert_eq!(cam.target, [1.0, 2.0, 0.0]);
+        assert_eq!(cam.position, [5.0, 5.0, 6.0]);
+
+        // Duplicate tags must be deduplicated in find_by_tag.
+        let found = sim.core.borrow().find_by_tag("player");
+        assert_eq!(found.len(), 1);
+
+        // Rendering the 3D follow scene must produce multiple distinct colors (not blank).
+        let snap = sim.snapshot();
+        let mut renderer = kardyn_render::HeadlessRenderer::new().unwrap();
+        let rgba = renderer
+            .render_to_rgba(&snap, &cam, 160, 120, None)
+            .unwrap();
+        let distinct: std::collections::HashSet<[u8; 4]> =
+            rgba.as_chunks::<4>().0.iter().copied().collect();
+        assert!(
+            distinct.len() > 2,
+            "3d camera follow render must not be blank, got {} distinct colors",
+            distinct.len()
+        );
+    }
+
+    #[test]
+    fn interactive_host_exit_returns_error_on_unwritable_recording_path() {
+        let scene = Scene::from_toml_str(
+            r#"
+[scene]
+name = "rec-err"
+mode = "2d"
+"#,
+        )
+        .unwrap();
+        let mut sim = Simulation::from_scene(scene, Path::new(".")).unwrap();
+        sim.enable_recording();
+        // Passing a directory path as file output guarantees write failure on Linux.
+        let unwritable_dir = std::env::temp_dir().join("kardyn_unwritable_rec_dir");
+        std::fs::create_dir_all(&unwritable_dir).unwrap();
+        let mut host = InteractiveHost::new(
+            PathBuf::from("scene.toml"),
+            sim,
+            None,
+            Some(unwritable_dir.clone()),
+        );
+        assert!(host.on_exit().is_err());
+        let _ = std::fs::remove_dir_all(&unwritable_dir);
     }
 }

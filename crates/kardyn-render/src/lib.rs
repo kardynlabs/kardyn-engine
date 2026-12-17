@@ -141,7 +141,7 @@ pub(crate) struct RenderCore {
     material_bgl: wgpu::BindGroupLayout,
     albedo_sampler: wgpu::Sampler,
     white_material_bg: wgpu::BindGroup,
-    gpu_textures: HashMap<String, wgpu::BindGroup>,
+    gpu_textures: HashMap<String, (u64, wgpu::BindGroup)>,
     batch_pool: Vec<DynamicBatchBuffer>,
     assets: AssetCache,
     pub color_format: wgpu::TextureFormat,
@@ -533,8 +533,12 @@ impl RenderCore {
         self.cached_size = (width, height);
     }
 
-    fn ensure_gpu_texture(&mut self, key: &str, img: &RgbaImage) {
-        if !self.gpu_textures.contains_key(key) {
+    fn ensure_gpu_texture(&mut self, key: &str, stamp: u64, img: &RgbaImage) {
+        let up_to_date = self
+            .gpu_textures
+            .get(key)
+            .is_some_and(|(cached_stamp, _)| *cached_stamp == stamp);
+        if !up_to_date {
             let bg = upload_texture_bg(
                 &self.device,
                 &self.queue,
@@ -543,7 +547,7 @@ impl RenderCore {
                 key,
                 img,
             );
-            self.gpu_textures.insert(key.to_string(), bg);
+            self.gpu_textures.insert(key.to_string(), (stamp, bg));
         }
     }
 
@@ -565,8 +569,8 @@ impl RenderCore {
             batches,
             pending_textures,
         } = build_scene_batches(snapshot, camera, aspect, asset_root, &mut self.assets)?;
-        for (key, img) in pending_textures {
-            self.ensure_gpu_texture(&key, &img);
+        for (key, stamp, img) in pending_textures {
+            self.ensure_gpu_texture(&key, stamp, &img);
         }
 
         let view_proj = build_view_proj(snapshot.mode, camera, aspect);
@@ -703,7 +707,7 @@ impl RenderCore {
                 let mat_bg = slot
                     .texture_key
                     .as_deref()
-                    .and_then(|k| self.gpu_textures.get(k))
+                    .and_then(|k| self.gpu_textures.get(k).map(|(_, bg)| bg))
                     .unwrap_or(&self.white_material_bg);
                 let bufs = &self.batch_pool[slot.pool_idx];
                 rpass.set_bind_group(1, mat_bg, &[]);
@@ -717,9 +721,19 @@ impl RenderCore {
     }
 }
 
-/// Headless offscreen `wgpu` renderer.
+struct HeadlessTarget {
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    resolve_tex: wgpu::Texture,
+    resolve_view: wgpu::TextureView,
+    staging_buf: wgpu::Buffer,
+}
+
+/// Headless offscreen `wgpu` renderer with reusable readback targets.
 pub struct HeadlessRenderer {
     core: RenderCore,
+    target: Option<HeadlessTarget>,
 }
 
 impl HeadlessRenderer {
@@ -739,22 +753,17 @@ impl HeadlessRenderer {
             .map_err(|e| RenderError::Device(e.to_string()))?;
 
         let core = RenderCore::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
-        Ok(Self { core })
+        Ok(Self { core, target: None })
     }
 
-    /// Render a [`WorldSnapshot`] offscreen to tight RGBA8 pixels (`width * height * 4`).
-    pub fn render_to_rgba(
-        &mut self,
-        snapshot: &WorldSnapshot,
-        camera: &CameraDesc,
-        width: u32,
-        height: u32,
-        asset_root: Option<&Path>,
-    ) -> Result<Vec<u8>, RenderError> {
-        if width == 0 || height == 0 || width > 4096 || height > 4096 {
-            return Err(RenderError::InvalidDimensions(width, height));
+    fn ensure_target(&mut self, width: u32, height: u32) {
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|t| t.width == width && t.height == height)
+        {
+            return;
         }
-
         let resolve_tex = self.core.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("kardyn-resolve-target"),
             size: wgpu::Extent3d {
@@ -772,8 +781,7 @@ impl HeadlessRenderer {
         });
         let resolve_view = resolve_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let bytes_per_pixel = 4u32;
-        let unpadded_bytes_per_row = width * bytes_per_pixel;
+        let unpadded_bytes_per_row = width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
 
@@ -784,6 +792,34 @@ impl HeadlessRenderer {
             mapped_at_creation: false,
         });
 
+        self.target = Some(HeadlessTarget {
+            width,
+            height,
+            padded_bytes_per_row,
+            resolve_tex,
+            resolve_view,
+            staging_buf,
+        });
+    }
+
+    /// Render a [`WorldSnapshot`] offscreen to tight RGBA8 pixels (`width * height * 4`).
+    pub fn render_to_rgba(
+        &mut self,
+        snapshot: &WorldSnapshot,
+        camera: &CameraDesc,
+        width: u32,
+        height: u32,
+        asset_root: Option<&Path>,
+    ) -> Result<Vec<u8>, RenderError> {
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return Err(RenderError::InvalidDimensions(width, height));
+        }
+
+        self.ensure_target(width, height);
+        let unpadded_bytes_per_row = width * 4;
+        let target = self.target.as_ref().unwrap();
+        let padded_bytes_per_row = target.padded_bytes_per_row;
+
         let mut encoder =
             self.core
                 .device
@@ -793,7 +829,7 @@ impl HeadlessRenderer {
 
         self.core.render_into_view(
             &mut encoder,
-            &resolve_view,
+            &target.resolve_view,
             width,
             height,
             snapshot,
@@ -803,13 +839,13 @@ impl HeadlessRenderer {
 
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &resolve_tex,
+                texture: &target.resolve_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &staging_buf,
+                buffer: &target.staging_buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_bytes_per_row),
@@ -825,7 +861,7 @@ impl HeadlessRenderer {
 
         self.core.queue.submit(Some(encoder.finish()));
 
-        let slice = staging_buf.slice(..);
+        let slice = target.staging_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -848,7 +884,7 @@ impl HeadlessRenderer {
             pixels.extend_from_slice(&mapped[start..end]);
         }
         drop(mapped);
-        staging_buf.unmap();
+        target.staging_buf.unmap();
         Ok(pixels)
     }
 
@@ -968,17 +1004,9 @@ fn resolve_asset_path(rel: &str, asset_root: Option<&Path>) -> PathBuf {
     }
 }
 
-fn format_tex_cache_key(path: &Path, mtime: Option<std::time::SystemTime>) -> String {
-    let stamp = mtime
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{}@{stamp}", path.display())
-}
-
 struct BuiltScene {
     batches: Vec<MeshBatch>,
-    pending_textures: Vec<(String, Arc<RgbaImage>)>,
+    pending_textures: Vec<(String, u64, Arc<RgbaImage>)>,
 }
 
 fn build_scene_batches(
@@ -990,16 +1018,16 @@ fn build_scene_batches(
 ) -> Result<BuiltScene, RenderError> {
     let mut batches: Vec<MeshBatch> = Vec::new();
     let mut batch_index: HashMap<(Option<String>, bool), usize> = HashMap::new();
-    let mut pending_textures: Vec<(String, Arc<RgbaImage>)> = Vec::new();
+    let mut pending_textures: Vec<(String, u64, Arc<RgbaImage>)> = Vec::new();
 
     let resolve_png_key = |tex_rel: &str,
                            assets: &mut AssetCache,
-                           pending: &mut Vec<(String, Arc<RgbaImage>)>|
+                           pending: &mut Vec<(String, u64, Arc<RgbaImage>)>|
      -> Result<String, RenderError> {
         let full = resolve_asset_path(tex_rel, asset_root);
-        let ((canon, mtime), img) = assets.load_png(&full)?;
-        let key = format_tex_cache_key(&canon, mtime);
-        pending.push((key.clone(), img));
+        let ((canon, stamp), img) = assets.load_png(&full)?;
+        let key = canon.display().to_string();
+        pending.push((key.clone(), stamp, img));
         Ok(key)
     };
 
@@ -1089,7 +1117,7 @@ fn build_scene_batches(
                 RenderPrimitive::Mesh => {
                     if let Some(mesh_rel) = &ent.mesh_path {
                         let full = resolve_asset_path(mesh_rel, asset_root);
-                        let ((canon, mtime), loaded) = assets.load_gltf(&full)?;
+                        let ((canon, stamp), loaded) = assets.load_gltf(&full)?;
                         let explicit_tex = match &ent.texture_path {
                             Some(rel) => Some(resolve_png_key(rel, assets, &mut pending_textures)?),
                             None => None,
@@ -1100,11 +1128,8 @@ fn build_scene_batches(
                             let tex_key = if let Some(et) = &explicit_tex {
                                 Some(et.clone())
                             } else if let Some(emb) = &section.embedded_texture {
-                                let k = format!(
-                                    "__gltf_emb::{}#sec{sec_idx}",
-                                    format_tex_cache_key(&canon, mtime)
-                                );
-                                pending_textures.push((k.clone(), emb.clone()));
+                                let k = format!("__gltf_emb::{}#sec{sec_idx}", canon.display());
+                                pending_textures.push((k.clone(), stamp, emb.clone()));
                                 Some(k)
                             } else {
                                 None
@@ -1216,8 +1241,24 @@ fn orthographic_rh(left: f32, right: f32, bottom: f32, top: f32, near: f32, far:
 }
 
 fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
-    let f = (target - eye).normalize();
-    let s = f.cross(up).normalize();
+    let delta = target - eye;
+    let f = if delta.length_squared() > 1e-8 {
+        delta.normalize()
+    } else {
+        -Vec3::Z
+    };
+    let up_n = if up.length_squared() > 1e-8 {
+        up.normalize()
+    } else {
+        Vec3::Y
+    };
+    let cross = f.cross(up_n);
+    let s = if cross.length_squared() > 1e-8 {
+        cross.normalize()
+    } else {
+        let fallback_up = if f.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+        f.cross(fallback_up).normalize_or(Vec3::X)
+    };
     let u = s.cross(f);
     Mat4::from_cols_array_2d(&[
         [s.x, u.x, -f.x, 0.0],

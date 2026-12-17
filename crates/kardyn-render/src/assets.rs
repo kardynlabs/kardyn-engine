@@ -32,13 +32,16 @@ pub struct LoadedMesh {
     pub sections: Vec<MeshSection>,
 }
 
-type AssetKey = (PathBuf, Option<SystemTime>);
+/// Stable asset fingerprint combining canonical path and modification timestamps
+/// (including external glTF buffer/image URIs).
+pub type AssetStamp = (PathBuf, u64);
 
-/// In-memory cache of loaded textures and glTF meshes keyed by canonical path and mtime.
+/// In-memory cache of loaded textures and glTF meshes keyed by canonical path.
+/// Updated files replace their previous cached generation in place.
 #[derive(Debug, Default)]
 pub struct AssetCache {
-    textures: HashMap<AssetKey, Arc<RgbaImage>>,
-    meshes: HashMap<AssetKey, Arc<LoadedMesh>>,
+    textures: HashMap<PathBuf, (u64, Arc<RgbaImage>)>,
+    meshes: HashMap<PathBuf, (u64, Vec<PathBuf>, Arc<LoadedMesh>)>,
 }
 
 impl AssetCache {
@@ -46,33 +49,73 @@ impl AssetCache {
         Self::default()
     }
 
-    pub fn load_png(&mut self, path: &Path) -> Result<(AssetKey, Arc<RgbaImage>), RenderError> {
-        let key = canonical_key(path);
-        if let Some(cached) = self.textures.get(&key) {
-            return Ok((key, cached.clone()));
+    pub fn load_png(&mut self, path: &Path) -> Result<(AssetStamp, Arc<RgbaImage>), RenderError> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let stamp = mtime_fingerprint(&[canonical.as_path()]);
+        if let Some((cached_stamp, cached_img)) = self.textures.get(&canonical)
+            && *cached_stamp == stamp
+        {
+            return Ok(((canonical, stamp), cached_img.clone()));
         }
-        let img = Arc::new(decode_png_file(&key.0)?);
-        self.textures.insert(key.clone(), img.clone());
-        Ok((key, img))
+        let img = Arc::new(decode_png_file(&canonical)?);
+        self.textures
+            .insert(canonical.clone(), (stamp, img.clone()));
+        Ok(((canonical, stamp), img))
     }
 
-    pub fn load_gltf(&mut self, path: &Path) -> Result<(AssetKey, Arc<LoadedMesh>), RenderError> {
-        let key = canonical_key(path);
-        if let Some(cached) = self.meshes.get(&key) {
-            return Ok((key, cached.clone()));
+    pub fn load_gltf(&mut self, path: &Path) -> Result<(AssetStamp, Arc<LoadedMesh>), RenderError> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some((cached_stamp, deps, cached_mesh)) = self.meshes.get(&canonical) {
+            let mut dep_refs: Vec<&Path> = Vec::with_capacity(deps.len() + 1);
+            dep_refs.push(canonical.as_path());
+            for d in deps {
+                dep_refs.push(d.as_path());
+            }
+            let cur_stamp = mtime_fingerprint(&dep_refs);
+            if *cached_stamp == cur_stamp {
+                return Ok(((canonical, cur_stamp), cached_mesh.clone()));
+            }
         }
-        let mesh = Arc::new(decode_gltf_file(&key.0)?);
-        self.meshes.insert(key.clone(), mesh.clone());
-        Ok((key, mesh))
+        let (mesh, deps) = decode_gltf_file_with_deps(&canonical)?;
+        let mut dep_refs: Vec<&Path> = Vec::with_capacity(deps.len() + 1);
+        dep_refs.push(canonical.as_path());
+        for d in &deps {
+            dep_refs.push(d.as_path());
+        }
+        let stamp = mtime_fingerprint(&dep_refs);
+        let mesh = Arc::new(mesh);
+        self.meshes
+            .insert(canonical.clone(), (stamp, deps, mesh.clone()));
+        Ok(((canonical, stamp), mesh))
     }
 }
 
-pub fn canonical_key(path: &Path) -> AssetKey {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mtime = std::fs::metadata(&canonical)
-        .ok()
-        .and_then(|m| m.modified().ok());
-    (canonical, mtime)
+fn mtime_fingerprint(paths: &[&Path]) -> u64 {
+    // FNV-1a 64-bit hash over each file's modified nanosecond timestamp + byte length.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for path in paths {
+        let (nanos, len) = std::fs::metadata(path)
+            .ok()
+            .map(|m| {
+                let n = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                (n, m.len())
+            })
+            .unwrap_or((0, 0));
+        for b in nanos.to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for b in len.to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 pub fn decode_png_file(path: &Path) -> Result<RgbaImage, RenderError> {
@@ -130,16 +173,39 @@ pub fn decode_png_file(path: &Path) -> Result<RgbaImage, RenderError> {
 }
 
 pub fn decode_gltf_file(path: &Path) -> Result<LoadedMesh, RenderError> {
+    decode_gltf_file_with_deps(path).map(|(m, _)| m)
+}
+
+fn decode_gltf_file_with_deps(path: &Path) -> Result<(LoadedMesh, Vec<PathBuf>), RenderError> {
     let (doc, buffers, images) = gltf::import(path)
         .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", path.display())))?;
 
-    let decoded_images: Vec<Arc<RgbaImage>> = images
-        .iter()
-        .map(|img| Arc::new(gltf_image_to_rgba(img)))
-        .collect();
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut external_deps = Vec::new();
+    for buf in doc.buffers() {
+        if let gltf::buffer::Source::Uri(uri) = buf.source()
+            && !uri.starts_with("data:")
+        {
+            let p = base_dir.join(uri);
+            external_deps.push(std::fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    for img in doc.images() {
+        if let gltf::image::Source::Uri { uri, .. } = img.source()
+            && !uri.starts_with("data:")
+        {
+            let p = base_dir.join(uri);
+            external_deps.push(std::fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+
+    let label = path.display().to_string();
+    let mut decoded_images = Vec::with_capacity(images.len());
+    for img in &images {
+        decoded_images.push(Arc::new(gltf_image_to_rgba(img, &label)?));
+    }
 
     let mut sections = Vec::new();
-    let label = path.display().to_string();
 
     let mut visited_any_node = false;
     if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
@@ -175,7 +241,7 @@ pub fn decode_gltf_file(path: &Path) -> Result<LoadedMesh, RenderError> {
         )));
     }
 
-    Ok(LoadedMesh { sections })
+    Ok((LoadedMesh { sections }, external_deps))
 }
 
 fn collect_gltf_node(
@@ -220,20 +286,24 @@ fn append_gltf_mesh(
         let Some(pos_iter) = reader.read_positions() else {
             continue;
         };
-        let positions: Vec<[f32; 3]> = pos_iter.collect();
-        let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(|it| it.collect());
-        let uvs: Vec<[f32; 2]> = reader
-            .read_tex_coords(0)
-            .map(|it| it.into_f32().collect())
-            .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
-
         let pbr = prim.material().pbr_metallic_roughness();
         let base_color = pbr.base_color_factor();
         let metallic = pbr.metallic_factor();
         let roughness = pbr.roughness_factor().clamp(0.04, 1.0);
-        let embedded_texture = pbr
-            .base_color_texture()
-            .and_then(|ti| images.get(ti.texture().source().index()).cloned());
+        let base_color_tex_info = pbr.base_color_texture();
+        let uv_set = base_color_tex_info
+            .as_ref()
+            .map(|ti| ti.tex_coord())
+            .unwrap_or(0);
+        let embedded_texture =
+            base_color_tex_info.and_then(|ti| images.get(ti.texture().source().index()).cloned());
+
+        let positions: Vec<[f32; 3]> = pos_iter.collect();
+        let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(|it| it.collect());
+        let uvs: Vec<[f32; 2]> = reader
+            .read_tex_coords(uv_set)
+            .map(|it| it.into_f32().collect())
+            .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
 
         let prim_indices: Vec<u32> = match reader.read_indices() {
             Some(it) => it.into_u32().collect(),
@@ -322,7 +392,7 @@ pub(crate) fn normal_matrix_from_mat4(m: Mat4) -> Mat3 {
     }
 }
 
-fn gltf_image_to_rgba(img: &gltf::image::Data) -> RgbaImage {
+fn gltf_image_to_rgba(img: &gltf::image::Data, label: &str) -> Result<RgbaImage, RenderError> {
     let pixels = match img.format {
         gltf::image::Format::R8G8B8A8 => img.pixels.clone(),
         gltf::image::Format::R8G8B8 => {
@@ -346,13 +416,17 @@ fn gltf_image_to_rgba(img: &gltf::image::Data) -> RgbaImage {
             }
             out
         }
-        _ => vec![255u8; (img.width * img.height * 4) as usize],
+        other => {
+            return Err(RenderError::AssetDecode(format!(
+                "{label}: unsupported glTF image format {other:?}"
+            )));
+        }
     };
-    RgbaImage {
+    Ok(RgbaImage {
         width: img.width,
         height: img.height,
         pixels,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -455,6 +529,25 @@ mod tests {
         assert!(
             geo_n.z > 0.5,
             "expected flipped winding +Z normal, got {geo_n:?}"
+        );
+
+        // Modifying the external .bin buffer must invalidate the glTF mesh cache and replace in place.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let bin_path = dir.join("mirrored.bin");
+        let mut bin = std::fs::read(&bin_path).unwrap();
+        // Change first vertex X from 0.0 to 2.0 -> mirrored world X becomes 10 - 2 = 8.0.
+        bin[0..4].copy_from_slice(&2.0f32.to_le_bytes());
+        std::fs::write(&bin_path, &bin).unwrap();
+        let (_, mesh_updated) = cache.load_gltf(&mirrored).unwrap();
+        assert_eq!(cache.meshes.len(), 1);
+        let p0_new = Vec3::from_array(
+            mesh_updated.sections[0].vertices[mesh_updated.sections[0].indices[0] as usize]
+                .position,
+        );
+        assert!(
+            (p0_new.x - 8.0).abs() < 1e-4,
+            "expected updated x=8.0, got {}",
+            p0_new.x
         );
 
         // Non-Triangles mode (LINES = 1) must be rejected explicitly.
