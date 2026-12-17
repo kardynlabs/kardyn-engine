@@ -1320,6 +1320,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kardyn-audio"
+version = "0.1.0"
+dependencies = [
+ "kardyn-core",
+ "libloading",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kardyn-cli"
 version = "0.1.0"
 dependencies = [
@@ -1377,6 +1386,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "glam",
+ "kardyn-audio",
  "kardyn-core",
  "kardyn-physics",
  "kardyn-render",
@@ -1397,6 +1407,14 @@ dependencies = [
  "swc_common",
  "swc_ts_fast_strip",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kardyn-wasm"
+version = "0.1.0"
+dependencies = [
+ "kardyn-audio",
+ "kardyn-core",
 ]
 
 [[package]]

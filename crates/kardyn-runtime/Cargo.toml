@@ -10,6 +10,7 @@ description = "Reusable deterministic simulation runtime, replay verifier, and i
 [dependencies]
 anyhow.workspace = true
 glam.workspace = true
+kardyn-audio = { path = "../kardyn-audio" }
 kardyn-core = { path = "../kardyn-core" }
 kardyn-physics = { path = "../kardyn-physics" }
 kardyn-render = { path = "../kardyn-render" }

@@ -61,6 +61,14 @@ export interface SpawnEntitySpec {
   linearVelocity?: [number, number, number];
 }
 
+export interface AnimationControlSpec {
+  clip?: string;
+  playing?: boolean;
+  looping?: boolean;
+  speed?: number;
+  resetTime?: boolean;
+}
+
 export interface WorldApi {
   readonly tick: number;
   readonly dt: number;
@@ -87,6 +95,7 @@ export interface WorldApi {
   ): void;
 
   playSound(clip: string, volume?: number, pitch?: number): void;
+  setAnimation(name: string, spec: AnimationControlSpec): boolean;
 
   raycast(
     ox: number,

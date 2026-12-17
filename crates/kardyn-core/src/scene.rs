@@ -227,6 +227,8 @@ pub struct PrefabTemplate {
     #[serde(default)]
     pub render: Option<RenderDesc>,
     #[serde(default)]
+    pub animation: Option<AnimationDesc>,
+    #[serde(default)]
     pub tags: Vec<String>,
 }
 
@@ -279,6 +281,44 @@ pub struct EntityDesc {
     pub collider: Option<ColliderDesc>,
     #[serde(default)]
     pub render: Option<RenderDesc>,
+    #[serde(default)]
+    pub animation: Option<AnimationDesc>,
+}
+
+/// Skeletal or node animation playback descriptor for glTF/GLB entities.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnimationDesc {
+    #[serde(default)]
+    pub clip: Option<String>,
+    #[serde(default = "default_anim_true")]
+    pub playing: bool,
+    #[serde(default = "default_anim_true")]
+    pub looping: bool,
+    #[serde(default = "default_anim_speed")]
+    pub speed: f32,
+    #[serde(default)]
+    pub time: f32,
+}
+
+fn default_anim_true() -> bool {
+    true
+}
+
+fn default_anim_speed() -> f32 {
+    1.0
+}
+
+impl Default for AnimationDesc {
+    fn default() -> Self {
+        Self {
+            clip: None,
+            playing: true,
+            looping: true,
+            speed: 1.0,
+            time: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -460,6 +500,14 @@ pub struct RenderDesc {
     #[serde(default)]
     pub texture: Option<String>,
     #[serde(default)]
+    pub normal_texture: Option<String>,
+    #[serde(default)]
+    pub metallic_roughness_texture: Option<String>,
+    #[serde(default = "default_normal_scale")]
+    pub normal_scale: f32,
+    #[serde(default)]
+    pub emissive: [f32; 3],
+    #[serde(default)]
     pub atlas: Option<SpriteAtlasDesc>,
     #[serde(default = "default_metallic")]
     pub metallic: f32,
@@ -467,6 +515,10 @@ pub struct RenderDesc {
     pub roughness: f32,
     #[serde(default)]
     pub cast_shadow: Option<bool>,
+}
+
+fn default_normal_scale() -> f32 {
+    1.0
 }
 
 fn default_color() -> [f32; 4] {
@@ -989,6 +1041,33 @@ impl Scene {
                     issues.push(ValidationIssue {
                         path: format!("{prefix}.render.roughness"),
                         message: "must be in [0.04, 1.0]".into(),
+                    });
+                }
+                if !render.normal_scale.is_finite() || render.normal_scale < 0.0 {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.render.normal_scale"),
+                        message: "must be finite and >= 0.0".into(),
+                    });
+                }
+                if !all_finite(&render.emissive) || render.emissive.iter().any(|&c| c < 0.0) {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.render.emissive"),
+                        message: "RGB components must be finite and >= 0.0".into(),
+                    });
+                }
+            }
+
+            if let Some(anim) = &entity.animation {
+                if !anim.speed.is_finite() || anim.speed < 0.0 {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.animation.speed"),
+                        message: "must be finite and >= 0.0".into(),
+                    });
+                }
+                if !anim.time.is_finite() || anim.time < 0.0 {
+                    issues.push(ValidationIssue {
+                        path: format!("{prefix}.animation.time"),
+                        message: "must be finite and >= 0.0".into(),
                     });
                 }
             }

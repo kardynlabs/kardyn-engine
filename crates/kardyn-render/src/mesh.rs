@@ -2,7 +2,7 @@
 
 use crate::assets::{MeshSection, normal_matrix_from_mat4};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -12,20 +12,83 @@ pub struct Vertex {
     pub uv: [f32; 2],
     pub color: [f32; 4],
     pub material: [f32; 2], // [metallic, roughness]
+    pub tangent: [f32; 4],  // [tx, ty, tz, handedness]
+}
+
+/// Canonical material key for batching draw calls with identical PBR bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MaterialKey {
+    pub albedo_key: Option<String>,
+    pub normal_key: Option<String>,
+    pub mr_key: Option<String>,
+    pub normal_scale_bits: u32,
+    pub emissive_bits: [u32; 3],
+}
+
+impl Default for MaterialKey {
+    fn default() -> Self {
+        Self::new(None, None, None, 0.0, [0.0; 3])
+    }
+}
+
+impl MaterialKey {
+    pub fn new(
+        albedo_key: Option<String>,
+        normal_key: Option<String>,
+        mr_key: Option<String>,
+        normal_scale: f32,
+        emissive: [f32; 3],
+    ) -> Self {
+        let norm_bits = |v: f32| -> u32 {
+            if v == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        Self {
+            albedo_key,
+            normal_key,
+            mr_key,
+            normal_scale_bits: norm_bits(normal_scale),
+            emissive_bits: [
+                norm_bits(emissive[0]),
+                norm_bits(emissive[1]),
+                norm_bits(emissive[2]),
+            ],
+        }
+    }
+
+    pub fn normal_scale(&self) -> f32 {
+        f32::from_bits(self.normal_scale_bits)
+    }
+
+    pub fn emissive(&self) -> [f32; 3] {
+        [
+            f32::from_bits(self.emissive_bits[0]),
+            f32::from_bits(self.emissive_bits[1]),
+            f32::from_bits(self.emissive_bits[2]),
+        ]
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct MeshBatch {
-    pub texture_key: Option<String>,
+    pub material_key: MaterialKey,
     pub cast_shadow: bool,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
 }
 
+pub(crate) fn fallback_tangent(n: Vec3) -> Vec3 {
+    let ref_axis = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    ref_axis.cross(n).normalize_or(Vec3::X)
+}
+
 impl MeshBatch {
-    pub fn new(texture_key: Option<String>, cast_shadow: bool) -> Self {
+    pub fn new(material_key: MaterialKey, cast_shadow: bool) -> Self {
         Self {
-            texture_key,
+            material_key,
             cast_shadow,
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -56,12 +119,22 @@ impl MeshBatch {
         tint: [f32; 4],
     ) {
         let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+        let linear = Mat3::from_mat4(model);
         let normal_mat = normal_matrix_from_mat4(model);
         let flip_winding = model.determinant() < 0.0;
         let base = self.vertices.len() as u32;
         for v in &section.vertices {
             let p = model.transform_point3(Vec3::from_array(v.position));
             let n = (normal_mat * Vec3::from_array(v.normal)).normalize_or(Vec3::Y);
+            let t_raw = linear * Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+            let t_ortho = t_raw - n * n.dot(t_raw);
+            let t = if t_ortho.length_squared() > 1e-8 {
+                t_ortho.normalize()
+            } else {
+                fallback_tangent(n)
+            };
+            let sign = if v.tangent[3] < 0.0 { -1.0 } else { 1.0 };
+            let handedness = if flip_winding { -sign } else { sign };
             self.vertices.push(Vertex {
                 position: p.to_array(),
                 normal: n.to_array(),
@@ -73,6 +146,7 @@ impl MeshBatch {
                     v.color[3] * tint[3],
                 ],
                 material: v.material,
+                tangent: [t.x, t.y, t.z, handedness],
             });
         }
         for tri in section.indices.as_chunks::<3>().0 {
@@ -100,7 +174,8 @@ impl MeshBatch {
         let hz = half_extents.z;
 
         let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-        let faces: [([Vec3; 4], Vec3); 6] = [
+        // Each tuple: (corners, local_normal, local_tangent along +u; cross(N, T) aligns with +Y image up).
+        let faces: [([Vec3; 4], Vec3, Vec3); 6] = [
             (
                 [
                     Vec3::new(-hx, -hy, hz),
@@ -109,6 +184,7 @@ impl MeshBatch {
                     Vec3::new(-hx, hy, hz),
                 ],
                 Vec3::Z,
+                Vec3::X,
             ),
             (
                 [
@@ -118,6 +194,7 @@ impl MeshBatch {
                     Vec3::new(hx, hy, -hz),
                 ],
                 Vec3::NEG_Z,
+                Vec3::NEG_X,
             ),
             (
                 [
@@ -127,6 +204,7 @@ impl MeshBatch {
                     Vec3::new(hx, hy, hz),
                 ],
                 Vec3::X,
+                Vec3::NEG_Z,
             ),
             (
                 [
@@ -136,6 +214,7 @@ impl MeshBatch {
                     Vec3::new(-hx, hy, -hz),
                 ],
                 Vec3::NEG_X,
+                Vec3::Z,
             ),
             (
                 [
@@ -145,6 +224,7 @@ impl MeshBatch {
                     Vec3::new(-hx, hy, -hz),
                 ],
                 Vec3::Y,
+                Vec3::X,
             ),
             (
                 [
@@ -154,19 +234,23 @@ impl MeshBatch {
                     Vec3::new(-hx, -hy, hz),
                 ],
                 Vec3::NEG_Y,
+                Vec3::X,
             ),
         ];
 
-        for (corners, local_n) in faces {
-            let n = (rot * local_n).normalize_or(Vec3::Y).to_array();
+        for (corners, local_n, local_t) in faces {
+            let n = (rot * local_n).normalize_or(Vec3::Y);
+            let t = (rot * local_t).normalize_or(Vec3::X);
+            let tangent = [t.x, t.y, t.z, 1.0];
             let vs: [Vertex; 4] = std::array::from_fn(|i| {
                 let p = model.transform_point3(corners[i]);
                 Vertex {
                     position: p.to_array(),
-                    normal: n,
+                    normal: n.to_array(),
                     uv: uvs[i],
                     color,
                     material,
+                    tangent,
                 }
             });
             self.push_quad(vs[0], vs[1], vs[2], vs[3]);
@@ -194,7 +278,9 @@ impl MeshBatch {
                 let u = j as f32 / slices as f32;
                 let theta = u * std::f32::consts::TAU;
                 let local_n = Vec3::new(sin_phi * theta.cos(), cos_phi, sin_phi * theta.sin());
+                let local_t = Vec3::new(-theta.sin(), 0.0, theta.cos());
                 let world_n = (rot * local_n).normalize_or(Vec3::Y);
+                let world_t = (rot * local_t).normalize_or(Vec3::X);
                 let world_p = pos + world_n * radius;
                 self.vertices.push(Vertex {
                     position: world_p.to_array(),
@@ -202,6 +288,7 @@ impl MeshBatch {
                     uv: [u, v],
                     color,
                     material,
+                    tangent: [world_t.x, world_t.y, world_t.z, -1.0],
                 });
             }
         }
@@ -229,6 +316,7 @@ impl MeshBatch {
         let tiles = 16i32;
         let tile_size = (vis_extent * 2.0) / tiles as f32;
         let n = [0.0, 1.0, 0.0];
+        let tangent = [1.0, 0.0, 0.0, 1.0];
         for ix in 0..tiles {
             for iz in 0..tiles {
                 let x0 = pos.x - vis_extent + ix as f32 * tile_size;
@@ -250,6 +338,7 @@ impl MeshBatch {
                         uv: [0.0, 1.0],
                         color,
                         material,
+                        tangent,
                     },
                     Vertex {
                         position: [x1, y, z1],
@@ -257,6 +346,7 @@ impl MeshBatch {
                         uv: [1.0, 1.0],
                         color,
                         material,
+                        tangent,
                     },
                     Vertex {
                         position: [x1, y, z0],
@@ -264,6 +354,7 @@ impl MeshBatch {
                         uv: [1.0, 0.0],
                         color,
                         material,
+                        tangent,
                     },
                     Vertex {
                         position: [x0, y, z0],
@@ -271,6 +362,7 @@ impl MeshBatch {
                         uv: [0.0, 0.0],
                         color,
                         material,
+                        tangent,
                     },
                 );
             }
@@ -290,6 +382,7 @@ impl MeshBatch {
         let model = Mat4::from_rotation_translation(rot, Vec3::new(pos.x, pos.y, z));
         let n = [0.0, 0.0, 1.0];
         let material = [0.0, 1.0];
+        let tangent = [1.0, 0.0, 0.0, 1.0];
         let corners = [
             Vec3::new(-half_w, -half_h, 0.0),
             Vec3::new(half_w, -half_h, 0.0),
@@ -304,6 +397,7 @@ impl MeshBatch {
             uv: uvs[i],
             color,
             material,
+            tangent,
         });
         self.push_quad(vs[0], vs[1], vs[2], vs[3]);
     }
@@ -320,12 +414,14 @@ impl MeshBatch {
         let model = Mat4::from_rotation_translation(rot, Vec3::new(pos.x, pos.y, z));
         let n = [0.0, 0.0, 1.0];
         let material = [0.0, 1.0];
+        let tangent = [1.0, 0.0, 0.0, 1.0];
         let center = Vertex {
             position: model.transform_point3(Vec3::ZERO).to_array(),
             normal: n,
             uv: [0.5, 0.5],
             color,
             material,
+            tangent,
         };
         for i in 0..segments {
             let a0 = (i as f32 / segments as f32) * std::f32::consts::TAU;
@@ -340,6 +436,7 @@ impl MeshBatch {
                     uv: [0.5 + 0.5 * a0.cos(), 0.5 - 0.5 * a0.sin()],
                     color,
                     material,
+                    tangent,
                 },
                 Vertex {
                     position: p1.to_array(),
@@ -347,6 +444,7 @@ impl MeshBatch {
                     uv: [0.5 + 0.5 * a1.cos(), 0.5 - 0.5 * a1.sin()],
                     color,
                     material,
+                    tangent,
                 },
             );
         }
@@ -370,6 +468,7 @@ impl MeshBatch {
             uv: [0.5, 0.5],
             color: marker_color,
             material,
+            tangent,
         });
         self.push_quad(vs[0], vs[1], vs[2], vs[3]);
     }

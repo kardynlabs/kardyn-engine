@@ -33,6 +33,39 @@ pub struct TileVisualQuad {
     pub uv_rect: [f32; 4],
 }
 
+/// Deterministic runtime animation playback state captured in [`EntitySnapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnimationState {
+    #[serde(default)]
+    pub clip: Option<String>,
+    pub playing: bool,
+    pub looping: bool,
+    pub speed: f32,
+    pub time: f32,
+}
+
+impl Default for AnimationState {
+    fn default() -> Self {
+        Self {
+            clip: None,
+            playing: true,
+            looping: true,
+            speed: 1.0,
+            time: 0.0,
+        }
+    }
+}
+
+impl AnimationState {
+    pub fn bit_eq(&self, other: &Self) -> bool {
+        self.clip == other.clip
+            && self.playing == other.playing
+            && self.looping == other.looping
+            && self.speed.to_bits() == other.speed.to_bits()
+            && self.time.to_bits() == other.time.to_bits()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntitySnapshot {
     pub id: EntityId,
@@ -51,6 +84,14 @@ pub struct EntitySnapshot {
     pub mesh_path: Option<String>,
     #[serde(default)]
     pub texture_path: Option<String>,
+    #[serde(default)]
+    pub normal_texture_path: Option<String>,
+    #[serde(default)]
+    pub metallic_roughness_texture_path: Option<String>,
+    #[serde(default = "default_normal_scale")]
+    pub normal_scale: f32,
+    #[serde(default)]
+    pub emissive: [f32; 3],
     #[serde(default = "default_uv_rect")]
     pub uv_rect: [f32; 4],
     #[serde(default = "default_metallic")]
@@ -59,6 +100,12 @@ pub struct EntitySnapshot {
     pub roughness: f32,
     #[serde(default = "default_cast_shadow")]
     pub cast_shadow: bool,
+    #[serde(default)]
+    pub animation: Option<AnimationState>,
+}
+
+fn default_normal_scale() -> f32 {
+    1.0
 }
 
 fn default_uv_rect() -> [f32; 4] {
@@ -127,10 +174,19 @@ impl EntitySnapshot {
             && f32_slice_bit_eq(&self.render_size, &other.render_size)
             && self.mesh_path == other.mesh_path
             && self.texture_path == other.texture_path
+            && self.normal_texture_path == other.normal_texture_path
+            && self.metallic_roughness_texture_path == other.metallic_roughness_texture_path
+            && self.normal_scale.to_bits() == other.normal_scale.to_bits()
+            && f32_slice_bit_eq(&self.emissive, &other.emissive)
             && f32_slice_bit_eq(&self.uv_rect, &other.uv_rect)
             && self.metallic.to_bits() == other.metallic.to_bits()
             && self.roughness.to_bits() == other.roughness.to_bits()
             && self.cast_shadow == other.cast_shadow
+            && match (&self.animation, &other.animation) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.bit_eq(b),
+                _ => false,
+            }
     }
 }
 

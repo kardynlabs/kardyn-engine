@@ -3,15 +3,19 @@
 
 use anyhow::{Context, Result};
 use glam::{Quat, Vec3};
+use kardyn_audio::LiveAudioSink;
 use kardyn_core::{
-    AudioClipDesc, AudioEvent, BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape,
-    CollisionEvent, DeterministicRng, EntityAllocator, EntityDesc, EntityId, EntitySnapshot,
-    InputLog, InputState, PhysicsMode, RaycastHit, RenderPrimitive, Scene, SimClock, SnapshotDiff,
-    TileVisualQuad, TransformDesc, WorldSnapshot,
+    AnimationState, AudioClipDesc, AudioEvent, BodyDesc, BodyType, CameraDesc, ColliderDesc,
+    ColliderShape, CollisionEvent, DeterministicRng, EntityAllocator, EntityDesc, EntityId,
+    EntitySnapshot, InputLog, InputState, PhysicsMode, RaycastHit, RenderPrimitive, Scene,
+    SimClock, SnapshotDiff, TileVisualQuad, TransformDesc, WorldSnapshot,
 };
 use kardyn_physics::PhysicsWorld;
 use kardyn_render::WindowHost;
-use kardyn_script::{ScriptEntityView, ScriptHost, ScriptRuntime, ScriptSnapshot, SpawnEntitySpec};
+use kardyn_script::{
+    AnimationControlSpec, ScriptEntityView, ScriptHost, ScriptRuntime, ScriptSnapshot,
+    SpawnEntitySpec,
+};
 use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,10 +54,15 @@ struct EntityRecord {
     render_size: [f32; 3],
     mesh_path: Option<String>,
     texture_path: Option<String>,
+    normal_texture_path: Option<String>,
+    metallic_roughness_texture_path: Option<String>,
+    normal_scale: f32,
+    emissive: [f32; 3],
     uv_rect: [f32; 4],
     metallic: f32,
     roughness: f32,
     cast_shadow: bool,
+    animation: Option<AnimationState>,
 }
 
 struct SimCore {
@@ -74,6 +83,7 @@ struct SimCore {
     last_collisions: Vec<CollisionEvent>,
     total_collisions: usize,
     audio_events: Vec<AudioEvent>,
+    pending_live_audio: Vec<AudioEvent>,
     record_full_audio: bool,
     recorded_audio_events: Vec<AudioEvent>,
     logs: Vec<String>,
@@ -344,11 +354,51 @@ impl SimCore {
             render_size,
             mesh_path: None,
             texture_path: None,
+            normal_texture_path: None,
+            metallic_roughness_texture_path: None,
+            normal_scale: 1.0,
+            emissive: [0.0; 3],
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             metallic: 0.05,
             roughness: 0.55,
             cast_shadow: mode == PhysicsMode::Mode3D,
+            animation: None,
         });
+        true
+    }
+
+    fn set_animation_control(&mut self, name: &str, spec: AnimationControlSpec) -> bool {
+        if let Some(speed) = spec.speed
+            && (!speed.is_finite() || speed < 0.0)
+        {
+            return false;
+        }
+        let Some(&idx) = self.name_to_idx.get(name) else {
+            return false;
+        };
+        let anim = self.entities[idx]
+            .animation
+            .get_or_insert_with(AnimationState::default);
+        if let Some(clip) = spec.clip {
+            let trimmed = clip.trim();
+            anim.clip = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(playing) = spec.playing {
+            anim.playing = playing;
+        }
+        if let Some(looping) = spec.looping {
+            anim.looping = looping;
+        }
+        if let Some(speed) = spec.speed {
+            anim.speed = speed;
+        }
+        if spec.reset_time {
+            anim.time = 0.0;
+        }
         true
     }
 
@@ -401,10 +451,15 @@ impl SimCore {
                     render_size: rec.render_size,
                     mesh_path: rec.mesh_path.clone(),
                     texture_path: rec.texture_path.clone(),
+                    normal_texture_path: rec.normal_texture_path.clone(),
+                    metallic_roughness_texture_path: rec.metallic_roughness_texture_path.clone(),
+                    normal_scale: rec.normal_scale,
+                    emissive: rec.emissive,
                     uv_rect: rec.uv_rect,
                     metallic: rec.metallic,
                     roughness: rec.roughness,
                     cast_shadow: rec.cast_shadow,
+                    animation: rec.animation.clone(),
                 }
             })
             .collect();
@@ -516,10 +571,17 @@ impl ScriptHost for SimCore {
         if self.record_full_audio {
             self.recorded_audio_events.push(ev.clone());
         }
+        if self.pending_live_audio.len() < MAX_AUDIO_EVENT_HISTORY {
+            self.pending_live_audio.push(ev.clone());
+        }
         if self.audio_events.len() >= MAX_AUDIO_EVENT_HISTORY {
             self.audio_events.remove(0);
         }
         self.audio_events.push(ev);
+    }
+
+    fn set_animation(&mut self, name: &str, spec: AnimationControlSpec) -> bool {
+        self.set_animation_control(name, spec)
     }
 
     fn is_key_down(&self, key: &str) -> bool {
@@ -778,10 +840,21 @@ impl Simulation {
                 render_size: props.render_size,
                 mesh_path: props.mesh_path,
                 texture_path: props.texture_path,
+                normal_texture_path: props.normal_texture_path,
+                metallic_roughness_texture_path: props.metallic_roughness_texture_path,
+                normal_scale: props.normal_scale,
+                emissive: props.emissive,
                 uv_rect: props.uv_rect,
                 metallic: props.metallic,
                 roughness: props.roughness,
                 cast_shadow: props.cast_shadow,
+                animation: ent.animation.as_ref().map(|a| AnimationState {
+                    clip: a.clip.clone(),
+                    playing: a.playing,
+                    looping: a.looping,
+                    speed: a.speed,
+                    time: a.time,
+                }),
             });
         }
 
@@ -817,6 +890,7 @@ impl Simulation {
             last_collisions: Vec::new(),
             total_collisions: 0,
             audio_events: Vec::new(),
+            pending_live_audio: Vec::new(),
             record_full_audio,
             recorded_audio_events: Vec::new(),
             logs: Vec::new(),
@@ -964,6 +1038,11 @@ impl Simulation {
         }
     }
 
+    /// Drain audio events emitted since the previous drain (for live playback sinks).
+    pub fn drain_live_audio(&mut self) -> Vec<AudioEvent> {
+        std::mem::take(&mut self.core.borrow_mut().pending_live_audio)
+    }
+
     /// Return the full recorded audio event stream (or bounded history if full recording was not enabled).
     pub fn recorded_audio_events(&self) -> Vec<AudioEvent> {
         let core = self.core.borrow();
@@ -1078,6 +1157,7 @@ impl Simulation {
             let mut core = self.core.borrow_mut();
             let tick = core.clock.advance_tick();
             core.input.advance(keys_down.clone(), axes.clone());
+            core.pending_live_audio.clear();
             (tick, core.clock.fixed_dt())
         };
 
@@ -1097,6 +1177,13 @@ impl Simulation {
             let events = core.physics.step(dt, tick)?;
             core.total_collisions += events.len();
             core.last_collisions = events.clone();
+            for rec in &mut core.entities {
+                if let Some(anim) = &mut rec.animation
+                    && anim.playing
+                {
+                    anim.time += dt * anim.speed;
+                }
+            }
             core.update_camera_follow();
             events
         };
@@ -1211,12 +1298,13 @@ impl Simulation {
     }
 }
 
-/// Adapter exposing [`Simulation`] to the `winit` interactive window loop.
+/// Adapter exposing [`Simulation`] to the `winit` interactive window loop with live audio output.
 pub struct InteractiveHost {
     scene_path: PathBuf,
     sim: Simulation,
     replay: Option<InputLog>,
     record_out: Option<PathBuf>,
+    audio: LiveAudioSink,
 }
 
 impl InteractiveHost {
@@ -1226,11 +1314,25 @@ impl InteractiveHost {
         replay: Option<InputLog>,
         record_out: Option<PathBuf>,
     ) -> Self {
+        Self::new_with_audio(scene_path, sim, replay, record_out, true)
+    }
+
+    pub fn new_with_audio(
+        scene_path: PathBuf,
+        mut sim: Simulation,
+        replay: Option<InputLog>,
+        record_out: Option<PathBuf>,
+        muted: bool,
+    ) -> Self {
+        let audio = LiveAudioSink::start(&sim.audio_clips(), Some(sim.base_dir()), muted);
+        let init_events = sim.drain_live_audio();
+        audio.push_events(&init_events);
         Self {
             scene_path,
             sim,
             replay,
             record_out,
+            audio,
         }
     }
 }
@@ -1247,12 +1349,18 @@ impl WindowHost for InteractiveHost {
             self.sim
                 .step_once_with_input(keys_down.clone(), BTreeMap::new())?;
         }
+        let events = self.sim.drain_live_audio();
+        self.audio.push_events(&events);
         Ok(())
     }
 
     fn check_hot_reload(&mut self) -> Result<bool> {
         let changed = self.sim.check_hot_reload()?;
         if changed {
+            self.audio
+                .reload_clips(&self.sim.audio_clips(), Some(self.sim.base_dir()));
+            let init_events = self.sim.drain_live_audio();
+            self.audio.push_events(&init_events);
             println!("[hot-reload] reloaded {}", self.scene_path.display());
         }
         Ok(changed)
@@ -1268,6 +1376,10 @@ impl WindowHost for InteractiveHost {
         if self.record_out.is_some() {
             fresh.enable_recording();
         }
+        self.audio
+            .reload_clips(&fresh.audio_clips(), Some(fresh.base_dir()));
+        let init_events = fresh.drain_live_audio();
+        self.audio.push_events(&init_events);
         self.sim = fresh;
         println!("[reset] restarted {}", self.scene_path.display());
         Ok(())
@@ -1325,6 +1437,10 @@ struct DerivedRenderProps {
     render_size: [f32; 3],
     mesh_path: Option<String>,
     texture_path: Option<String>,
+    normal_texture_path: Option<String>,
+    metallic_roughness_texture_path: Option<String>,
+    normal_scale: f32,
+    emissive: [f32; 3],
     uv_rect: [f32; 4],
     metallic: f32,
     roughness: f32,
@@ -1366,6 +1482,10 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
             render_size: size,
             mesh_path: render.mesh.clone(),
             texture_path: render.texture.clone(),
+            normal_texture_path: render.normal_texture.clone(),
+            metallic_roughness_texture_path: render.metallic_roughness_texture.clone(),
+            normal_scale: render.normal_scale,
+            emissive: render.emissive,
             uv_rect,
             metallic: render.metallic,
             roughness: render.roughness,
@@ -1380,6 +1500,10 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
             render_size: collider_size.unwrap_or([0.5, 0.5, 0.5]),
             mesh_path: None,
             texture_path: None,
+            normal_texture_path: None,
+            metallic_roughness_texture_path: None,
+            normal_scale: 1.0,
+            emissive: [0.0; 3],
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             metallic: 0.05,
             roughness: 0.55,

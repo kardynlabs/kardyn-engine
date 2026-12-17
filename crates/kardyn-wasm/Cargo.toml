@@ -1,0 +1,15 @@
+[package]
+name = "kardyn-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "WebAssembly core ABI exposing Kardyn scene validation, deterministic RNG, tilemaps, and audio mixing"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kardyn-core = { path = "../kardyn-core" }
+kardyn-audio = { path = "../kardyn-audio" }

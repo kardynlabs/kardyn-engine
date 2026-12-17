@@ -1,0 +1,15 @@
+[package]
+name = "kardyn-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Real-time polyphonic software audio mixer and OS output sink for Kardyn."
+
+[dependencies]
+kardyn-core = { path = "../kardyn-core" }
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading.workspace = true

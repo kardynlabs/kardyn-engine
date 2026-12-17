@@ -7,6 +7,10 @@ struct Uniforms {
     mode_flags: vec4<f32>,   // x: 1.0 = 3D PBR, 0.0 = 2D unlit
 };
 
+struct MaterialUniforms {
+    emissive_and_normal_scale: vec4<f32>, // xyz: emissive RGB, w: normal_scale (0.0 disables normal map)
+};
+
 @group(0) @binding(0)
 var<uniform> uniforms: Uniforms;
 @group(0) @binding(1)
@@ -18,6 +22,14 @@ var shadow_sampler: sampler_comparison;
 var albedo_tex: texture_2d<f32>;
 @group(1) @binding(1)
 var albedo_sampler: sampler;
+@group(1) @binding(2)
+var normal_tex: texture_2d<f32>;
+@group(1) @binding(3)
+var mr_tex: texture_2d<f32>;
+@group(1) @binding(4)
+var pbr_sampler: sampler;
+@group(1) @binding(5)
+var<uniform> material_u: MaterialUniforms;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -25,6 +37,7 @@ struct VertexIn {
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) material: vec2<f32>, // [metallic, roughness]
+    @location(5) tangent: vec4<f32>,  // [tx, ty, tz, handedness]
 };
 
 struct VertexOut {
@@ -34,6 +47,7 @@ struct VertexOut {
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) material: vec2<f32>,
+    @location(5) world_tangent: vec4<f32>,
 };
 
 @vertex
@@ -45,6 +59,7 @@ fn vs_main(input: VertexIn) -> VertexOut {
     out.uv = input.uv;
     out.color = input.color;
     out.material = input.material;
+    out.world_tangent = input.tangent;
     return out;
 }
 
@@ -114,14 +129,32 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         return base_color;
     }
 
-    let n = normalize(input.world_normal);
+    let geom_n = normalize(input.world_normal);
+    var n = geom_n;
+    let ns = material_u.emissive_and_normal_scale.w;
+    let map_n_sample = textureSample(normal_tex, pbr_sampler, input.uv).xyz;
+    let mr_sample = textureSample(mr_tex, pbr_sampler, input.uv);
+
+    if (ns > 0.0) {
+        let raw_t = input.world_tangent.xyz;
+        let ortho_t = raw_t - geom_n * dot(geom_n, raw_t);
+        let t_len = length(ortho_t);
+        if (t_len > 0.0001) {
+            let t = ortho_t / t_len;
+            let b = cross(geom_n, t) * input.world_tangent.w;
+            let map_n_raw = map_n_sample * 2.0 - vec3<f32>(1.0);
+            let map_n = normalize(vec3<f32>(map_n_raw.xy * ns, max(map_n_raw.z, 0.001)));
+            n = normalize(t * map_n.x + b * map_n.y + geom_n * map_n.z);
+        }
+    }
+
     let v = normalize(uniforms.camera_pos.xyz - input.world_pos);
     let l = normalize(uniforms.light_dir.xyz);
     let h = normalize(v + l);
 
     let albedo = base_color.rgb;
-    let metallic = clamp(input.material.x, 0.0, 1.0);
-    let roughness = clamp(input.material.y, 0.04, 1.0);
+    let metallic = clamp(input.material.x * mr_sample.b, 0.0, 1.0);
+    let roughness = clamp(input.material.y * mr_sample.g, 0.04, 1.0);
 
     let ndotl = max(dot(n, l), 0.0);
     let ndotv = max(dot(n, v), 0.001);
@@ -137,20 +170,22 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     let diffuse = kd * albedo / PI;
 
-    let shadow = sample_shadow_pcf(input.world_pos, n, l);
+    let shadow = sample_shadow_pcf(input.world_pos, geom_n, l);
     let radiance = uniforms.light_color.rgb * uniforms.light_dir.w;
     let direct = (diffuse + spec) * radiance * ndotl * shadow;
 
-    // Sky/ground hemisphere ambient + cool secondary fill light.
+    // Sky/ground hemisphere ambient + cool secondary fill light, modulated by baked ORM occlusion (R).
+    let ao = clamp(mr_sample.r, 0.0, 1.0);
     let hemi = n.y * 0.5 + 0.5;
     let hemi_color = mix(vec3<f32>(0.15, 0.17, 0.22), vec3<f32>(0.42, 0.48, 0.58), hemi);
-    let ambient = hemi_color * albedo * (1.0 - metallic * 0.45);
-    let env_spec = fresnel_schlick(ndotv, f0) * hemi_color * (1.0 - roughness) * 0.55;
+    let ambient = hemi_color * albedo * (1.0 - metallic * 0.45) * ao;
+    let env_spec = fresnel_schlick(ndotv, f0) * hemi_color * (1.0 - roughness) * 0.55 * ao;
 
     let fill_l = normalize(vec3<f32>(-0.65, 0.35, -0.55));
     let fill_ndotl = max(dot(n, fill_l), 0.0);
     let fill = diffuse * vec3<f32>(0.30, 0.38, 0.52) * fill_ndotl;
 
-    let color = aces_tonemap(ambient + env_spec + direct + fill);
+    let emissive = material_u.emissive_and_normal_scale.xyz;
+    let color = aces_tonemap(ambient + env_spec + direct + fill + emissive);
     return vec4<f32>(color, base_color.a);
 }

@@ -18,13 +18,14 @@ pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 pub use input::{InputError, InputFrame, InputLog, InputState};
 pub use rng::DeterministicRng;
 pub use scene::{
-    BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape, EntityDesc, LightingDesc,
-    PhysicsMode, PrefabFile, PrefabTemplate, RenderDesc, RenderPrimitive, Scene, SceneError,
-    SceneMeta, ScriptDesc, SpriteAtlasDesc, TileColliderSpan, TileRenderCell, TilemapDesc,
-    TransformDesc, ValidationIssue,
+    AnimationDesc, BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape, EntityDesc,
+    LightingDesc, PhysicsMode, PrefabFile, PrefabTemplate, RenderDesc, RenderPrimitive, Scene,
+    SceneError, SceneMeta, ScriptDesc, SpriteAtlasDesc, TileColliderSpan, TileRenderCell,
+    TilemapDesc, TransformDesc, ValidationIssue,
 };
 pub use snapshot::{
-    CollisionEvent, EntitySnapshot, RaycastHit, SnapshotDiff, TileVisualQuad, WorldSnapshot,
+    AnimationState, CollisionEvent, EntitySnapshot, RaycastHit, SnapshotDiff, TileVisualQuad,
+    WorldSnapshot,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

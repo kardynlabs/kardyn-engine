@@ -9,7 +9,7 @@ use assets::{AssetCache, RgbaImage};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 use kardyn_core::{CameraDesc, PhysicsMode, RenderPrimitive, WorldSnapshot};
-use mesh::{MeshBatch, Vertex};
+use mesh::{MaterialKey, MeshBatch, Vertex};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufWriter;
@@ -68,6 +68,12 @@ struct MainUniforms {
     light_dir: [f32; 4],
     light_color: [f32; 4],
     mode_flags: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct MaterialUniforms {
+    emissive_and_normal_scale: [f32; 4],
 }
 
 /// Grow-only persistent GPU vertex/index buffer slot reused across frames.
@@ -140,8 +146,13 @@ pub(crate) struct RenderCore {
     main_frame_bg: wgpu::BindGroup,
     material_bgl: wgpu::BindGroupLayout,
     albedo_sampler: wgpu::Sampler,
-    white_material_bg: wgpu::BindGroup,
-    gpu_textures: HashMap<String, (u64, wgpu::BindGroup)>,
+    pbr_sampler: wgpu::Sampler,
+    white_albedo_view: wgpu::TextureView,
+    flat_normal_view: wgpu::TextureView,
+    white_mr_view: wgpu::TextureView,
+    default_material_bg: wgpu::BindGroup,
+    gpu_textures: HashMap<(String, bool), (u64, wgpu::TextureView)>,
+    material_bgs: HashMap<MaterialKey, (u64, wgpu::BindGroup)>,
     batch_pool: Vec<DynamicBatchBuffer>,
     assets: AssetCache,
     pub color_format: wgpu::TextureFormat,
@@ -195,6 +206,17 @@ impl RenderCore {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let pbr_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kardyn-pbr-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
@@ -264,6 +286,42 @@ impl RenderCore {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -295,6 +353,11 @@ impl RenderCore {
                     offset: 48,
                     shader_location: 4,
                     format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 56,
+                    shader_location: 5,
+                    format: wgpu::VertexFormat::Float32x4,
                 },
             ],
         };
@@ -456,13 +519,43 @@ impl RenderCore {
             height: 1,
             pixels: vec![255, 255, 255, 255],
         };
-        let white_material_bg = upload_texture_bg(
+        let flat_normal_img = RgbaImage {
+            width: 1,
+            height: 1,
+            pixels: vec![128, 128, 255, 255],
+        };
+        let white_albedo_view = upload_texture_view(
             &device,
             &queue,
-            &material_bgl,
-            &albedo_sampler,
-            "kardyn-white-1x1",
+            "kardyn-white-albedo-1x1",
             &white_img,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let flat_normal_view = upload_texture_view(
+            &device,
+            &queue,
+            "kardyn-flat-normal-1x1",
+            &flat_normal_img,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let white_mr_view = upload_texture_view(
+            &device,
+            &queue,
+            "kardyn-white-mr-1x1",
+            &white_img,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let default_material_bg = create_material_bg(
+            &device,
+            &material_bgl,
+            &white_albedo_view,
+            &albedo_sampler,
+            &flat_normal_view,
+            &white_mr_view,
+            &pbr_sampler,
+            0.0,
+            [0.0; 3],
+            "kardyn-default-material",
         );
 
         Self {
@@ -477,8 +570,13 @@ impl RenderCore {
             main_frame_bg,
             material_bgl,
             albedo_sampler,
-            white_material_bg,
+            pbr_sampler,
+            white_albedo_view,
+            flat_normal_view,
+            white_mr_view,
+            default_material_bg,
             gpu_textures: HashMap::new(),
+            material_bgs: HashMap::new(),
             batch_pool: Vec::new(),
             assets: AssetCache::new(),
             color_format,
@@ -533,22 +631,79 @@ impl RenderCore {
         self.cached_size = (width, height);
     }
 
-    fn ensure_gpu_texture(&mut self, key: &str, stamp: u64, img: &RgbaImage) {
+    fn ensure_gpu_texture(&mut self, key: &str, is_srgb: bool, stamp: u64, img: &RgbaImage) {
+        let map_key = (key.to_string(), is_srgb);
         let up_to_date = self
             .gpu_textures
-            .get(key)
+            .get(&map_key)
             .is_some_and(|(cached_stamp, _)| *cached_stamp == stamp);
         if !up_to_date {
-            let bg = upload_texture_bg(
-                &self.device,
-                &self.queue,
-                &self.material_bgl,
-                &self.albedo_sampler,
-                key,
-                img,
-            );
-            self.gpu_textures.insert(key.to_string(), (stamp, bg));
+            let format = if is_srgb {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            };
+            let view = upload_texture_view(&self.device, &self.queue, key, img, format);
+            self.gpu_textures.insert(map_key, (stamp, view));
         }
+    }
+
+    fn ensure_material_bg(&mut self, key: &MaterialKey) {
+        if *key == MaterialKey::default() {
+            return;
+        }
+        let lookup_stamp = |tex_key: &Option<String>, is_srgb: bool| -> u64 {
+            tex_key
+                .as_ref()
+                .and_then(|k| {
+                    self.gpu_textures
+                        .get(&(k.clone(), is_srgb))
+                        .map(|(s, _)| *s)
+                })
+                .unwrap_or(0)
+        };
+        let combined_stamp = lookup_stamp(&key.albedo_key, true)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ lookup_stamp(&key.normal_key, false).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ lookup_stamp(&key.mr_key, false).wrapping_mul(0x94d0_49bb_1331_11eb);
+
+        let up_to_date = self
+            .material_bgs
+            .get(key)
+            .is_some_and(|(s, _)| *s == combined_stamp);
+        if up_to_date {
+            return;
+        }
+
+        let albedo_view = key
+            .albedo_key
+            .as_ref()
+            .and_then(|k| self.gpu_textures.get(&(k.clone(), true)).map(|(_, v)| v))
+            .unwrap_or(&self.white_albedo_view);
+        let normal_view = key
+            .normal_key
+            .as_ref()
+            .and_then(|k| self.gpu_textures.get(&(k.clone(), false)).map(|(_, v)| v))
+            .unwrap_or(&self.flat_normal_view);
+        let mr_view = key
+            .mr_key
+            .as_ref()
+            .and_then(|k| self.gpu_textures.get(&(k.clone(), false)).map(|(_, v)| v))
+            .unwrap_or(&self.white_mr_view);
+
+        let bg = create_material_bg(
+            &self.device,
+            &self.material_bgl,
+            albedo_view,
+            &self.albedo_sampler,
+            normal_view,
+            mr_view,
+            &self.pbr_sampler,
+            key.normal_scale(),
+            key.emissive(),
+            "kardyn-material-bg",
+        );
+        self.material_bgs.insert(key.clone(), (combined_stamp, bg));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -569,8 +724,8 @@ impl RenderCore {
             batches,
             pending_textures,
         } = build_scene_batches(snapshot, camera, aspect, asset_root, &mut self.assets)?;
-        for (key, stamp, img) in pending_textures {
-            self.ensure_gpu_texture(&key, stamp, &img);
+        for (key, is_srgb, stamp, img) in pending_textures {
+            self.ensure_gpu_texture(&key, is_srgb, stamp, &img);
         }
 
         let view_proj = build_view_proj(snapshot.mode, camera, aspect);
@@ -609,13 +764,14 @@ impl RenderCore {
 
         struct DrawSlot {
             pool_idx: usize,
-            texture_key: Option<String>,
+            material_key: MaterialKey,
             cast_shadow: bool,
             index_count: u32,
         }
 
         let mut draw_slots = Vec::new();
         for b in batches.into_iter().filter(|b| !b.indices.is_empty()) {
+            self.ensure_material_bg(&b.material_key);
             let pool_idx = draw_slots.len();
             let vbytes = bytemuck::cast_slice(&b.vertices);
             let ibytes = bytemuck::cast_slice(&b.indices);
@@ -629,7 +785,7 @@ impl RenderCore {
             self.batch_pool[pool_idx].upload(&self.device, &self.queue, vbytes, ibytes);
             draw_slots.push(DrawSlot {
                 pool_idx,
-                texture_key: b.texture_key,
+                material_key: b.material_key,
                 cast_shadow: b.cast_shadow,
                 index_count: b.indices.len() as u32,
             });
@@ -704,11 +860,11 @@ impl RenderCore {
             rpass.set_pipeline(&self.main_pipeline);
             rpass.set_bind_group(0, &self.main_frame_bg, &[]);
             for slot in &draw_slots {
-                let mat_bg = slot
-                    .texture_key
-                    .as_deref()
-                    .and_then(|k| self.gpu_textures.get(k).map(|(_, bg)| bg))
-                    .unwrap_or(&self.white_material_bg);
+                let mat_bg = self
+                    .material_bgs
+                    .get(&slot.material_key)
+                    .map(|(_, bg)| bg)
+                    .unwrap_or(&self.default_material_bg);
                 let bufs = &self.batch_pool[slot.pool_idx];
                 rpass.set_bind_group(1, mat_bg, &[]);
                 rpass.set_vertex_buffer(0, bufs.vb.slice(..));
@@ -948,14 +1104,13 @@ pub(crate) async fn request_best_adapter(
     }
 }
 
-fn upload_texture_bg(
+fn upload_texture_view(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    layout: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
     label: &str,
     img: &RgbaImage,
-) -> wgpu::BindGroup {
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
     let tex = device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
@@ -968,7 +1123,7 @@ fn upload_texture_bg(
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -976,18 +1131,57 @@ fn upload_texture_bg(
         wgpu::util::TextureDataOrder::LayerMajor,
         &img.pixels,
     );
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_material_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    albedo_view: &wgpu::TextureView,
+    albedo_sampler: &wgpu::Sampler,
+    normal_view: &wgpu::TextureView,
+    mr_view: &wgpu::TextureView,
+    pbr_sampler: &wgpu::Sampler,
+    normal_scale: f32,
+    emissive: [f32; 3],
+    label: &str,
+) -> wgpu::BindGroup {
+    let uniforms = MaterialUniforms {
+        emissive_and_normal_scale: [emissive[0], emissive[1], emissive[2], normal_scale],
+    };
+    let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("kardyn-material-ubuf"),
+        contents: bytemuck::bytes_of(&uniforms),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
+                resource: wgpu::BindingResource::TextureView(albedo_view),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
+                resource: wgpu::BindingResource::Sampler(albedo_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(normal_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(mr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(pbr_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: ubuf.as_entire_binding(),
             },
         ],
     })
@@ -1006,7 +1200,7 @@ fn resolve_asset_path(rel: &str, asset_root: Option<&Path>) -> PathBuf {
 
 struct BuiltScene {
     batches: Vec<MeshBatch>,
-    pending_textures: Vec<(String, u64, Arc<RgbaImage>)>,
+    pending_textures: Vec<(String, bool, u64, Arc<RgbaImage>)>,
 }
 
 fn build_scene_batches(
@@ -1017,31 +1211,32 @@ fn build_scene_batches(
     assets: &mut AssetCache,
 ) -> Result<BuiltScene, RenderError> {
     let mut batches: Vec<MeshBatch> = Vec::new();
-    let mut batch_index: HashMap<(Option<String>, bool), usize> = HashMap::new();
-    let mut pending_textures: Vec<(String, u64, Arc<RgbaImage>)> = Vec::new();
+    let mut batch_index: HashMap<(MaterialKey, bool), usize> = HashMap::new();
+    let mut pending_textures: Vec<(String, bool, u64, Arc<RgbaImage>)> = Vec::new();
 
     let resolve_png_key = |tex_rel: &str,
+                           is_srgb: bool,
                            assets: &mut AssetCache,
-                           pending: &mut Vec<(String, u64, Arc<RgbaImage>)>|
+                           pending: &mut Vec<(String, bool, u64, Arc<RgbaImage>)>|
      -> Result<String, RenderError> {
         let full = resolve_asset_path(tex_rel, asset_root);
         let ((canon, stamp), img) = assets.load_png(&full)?;
         let key = canon.display().to_string();
-        pending.push((key.clone(), stamp, img));
+        pending.push((key.clone(), is_srgb, stamp, img));
         Ok(key)
     };
 
     let get_batch = |batches: &mut Vec<MeshBatch>,
-                     index: &mut HashMap<(Option<String>, bool), usize>,
-                     tex: Option<String>,
+                     index: &mut HashMap<(MaterialKey, bool), usize>,
+                     mat_key: MaterialKey,
                      cast_shadow: bool|
      -> usize {
-        let key = (tex.clone(), cast_shadow);
+        let key = (mat_key.clone(), cast_shadow);
         if let Some(&i) = index.get(&key) {
             i
         } else {
             let i = batches.len();
-            batches.push(MeshBatch::new(tex, cast_shadow));
+            batches.push(MeshBatch::new(mat_key, cast_shadow));
             index.insert(key, i);
             i
         }
@@ -1064,10 +1259,11 @@ fn build_scene_batches(
                 continue;
             }
             let tex_key = match &tile.texture_path {
-                Some(rel) => Some(resolve_png_key(rel, assets, &mut pending_textures)?),
+                Some(rel) => Some(resolve_png_key(rel, true, assets, &mut pending_textures)?),
                 None => None,
             };
-            let bi = get_batch(&mut batches, &mut batch_index, tex_key, false);
+            let mat_key = MaterialKey::new(tex_key, None, None, 0.0, [0.0; 3]);
+            let bi = get_batch(&mut batches, &mut batch_index, mat_key, false);
             batches[bi].append_rect_2d(
                 Vec3::new(tx, ty, 0.0),
                 Quat::IDENTITY,
@@ -1096,10 +1292,11 @@ fn build_scene_batches(
                 // Bounded painter's order in [-0.30, +0.50] so arbitrary entity counts never clip.
                 let z = -0.30 + 0.80 * (idx as f32 / entity_count);
                 let tex_key = match &ent.texture_path {
-                    Some(rel) => Some(resolve_png_key(rel, assets, &mut pending_textures)?),
+                    Some(rel) => Some(resolve_png_key(rel, true, assets, &mut pending_textures)?),
                     None => None,
                 };
-                let bi = get_batch(&mut batches, &mut batch_index, tex_key, false);
+                let mat_key = MaterialKey::new(tex_key, None, None, 0.0, [0.0; 3]);
+                let bi = get_batch(&mut batches, &mut batch_index, mat_key, false);
                 let batch = &mut batches[bi];
                 match prim {
                     RenderPrimitive::Box | RenderPrimitive::Sprite | RenderPrimitive::Mesh => {
@@ -1113,71 +1310,145 @@ fn build_scene_batches(
                     }
                 }
             }
-            PhysicsMode::Mode3D => match prim {
-                RenderPrimitive::Mesh => {
-                    if let Some(mesh_rel) = &ent.mesh_path {
-                        let full = resolve_asset_path(mesh_rel, asset_root);
-                        let ((canon, stamp), loaded) = assets.load_gltf(&full)?;
-                        let explicit_tex = match &ent.texture_path {
-                            Some(rel) => Some(resolve_png_key(rel, assets, &mut pending_textures)?),
-                            None => None,
-                        };
-                        let effective_scale =
-                            Vec3::new(scale.x * size.x, scale.y * size.y, scale.z * size.z);
-                        for (sec_idx, section) in loaded.sections.iter().enumerate() {
-                            let tex_key = if let Some(et) = &explicit_tex {
-                                Some(et.clone())
-                            } else if let Some(emb) = &section.embedded_texture {
-                                let k = format!("__gltf_emb::{}#sec{sec_idx}", canon.display());
-                                pending_textures.push((k.clone(), stamp, emb.clone()));
-                                Some(k)
-                            } else {
-                                None
-                            };
-                            let bi =
-                                get_batch(&mut batches, &mut batch_index, tex_key, ent.cast_shadow);
-                            batches[bi].append_mesh_section(
-                                section,
-                                pos,
-                                rot,
-                                effective_scale,
-                                color,
-                            );
+            PhysicsMode::Mode3D => {
+                let explicit_albedo = match &ent.texture_path {
+                    Some(rel) => Some(resolve_png_key(rel, true, assets, &mut pending_textures)?),
+                    None => None,
+                };
+                let explicit_normal = match &ent.normal_texture_path {
+                    Some(rel) => Some(resolve_png_key(rel, false, assets, &mut pending_textures)?),
+                    None => None,
+                };
+                let explicit_mr = match &ent.metallic_roughness_texture_path {
+                    Some(rel) => Some(resolve_png_key(rel, false, assets, &mut pending_textures)?),
+                    None => None,
+                };
+
+                match prim {
+                    RenderPrimitive::Mesh => {
+                        if let Some(mesh_rel) = &ent.mesh_path {
+                            let full = resolve_asset_path(mesh_rel, asset_root);
+                            let ((canon, stamp), loaded) = assets.load_gltf(&full)?;
+                            let effective_scale =
+                                Vec3::new(scale.x * size.x, scale.y * size.y, scale.z * size.z);
+                            let evaluated = loaded.evaluate(ent.animation.as_ref());
+                            for (sec_idx, section) in evaluated.iter().enumerate() {
+                                let albedo_key = if let Some(et) = &explicit_albedo {
+                                    Some(et.clone())
+                                } else if let Some(emb) = &section.embedded_texture {
+                                    let k = format!("__gltf_emb::{}#sec{sec_idx}", canon.display());
+                                    pending_textures.push((k.clone(), true, stamp, emb.clone()));
+                                    Some(k)
+                                } else {
+                                    None
+                                };
+                                let (normal_key, eff_normal_scale) = if let Some(en) =
+                                    &explicit_normal
+                                {
+                                    (Some(en.clone()), ent.normal_scale)
+                                } else if let Some(emb) = &section.embedded_normal_texture {
+                                    let k = format!("__gltf_nrm::{}#sec{sec_idx}", canon.display());
+                                    pending_textures.push((k.clone(), false, stamp, emb.clone()));
+                                    (Some(k), section.normal_scale * ent.normal_scale)
+                                } else {
+                                    (None, 0.0)
+                                };
+                                let mr_key = if let Some(emr) = &explicit_mr {
+                                    Some(emr.clone())
+                                } else if let Some(emb) = &section.embedded_mr_texture {
+                                    let k = format!("__gltf_mr::{}#sec{sec_idx}", canon.display());
+                                    pending_textures.push((k.clone(), false, stamp, emb.clone()));
+                                    Some(k)
+                                } else {
+                                    None
+                                };
+                                let emissive = [
+                                    section.emissive_factor[0] + ent.emissive[0],
+                                    section.emissive_factor[1] + ent.emissive[1],
+                                    section.emissive_factor[2] + ent.emissive[2],
+                                ];
+                                let mat_key = MaterialKey::new(
+                                    albedo_key,
+                                    normal_key,
+                                    mr_key,
+                                    eff_normal_scale,
+                                    emissive,
+                                );
+                                let bi = get_batch(
+                                    &mut batches,
+                                    &mut batch_index,
+                                    mat_key,
+                                    ent.cast_shadow,
+                                );
+                                batches[bi].append_mesh_section(
+                                    section,
+                                    pos,
+                                    rot,
+                                    effective_scale,
+                                    color,
+                                );
+                            }
                         }
                     }
+                    RenderPrimitive::Box | RenderPrimitive::Sprite => {
+                        let eff_ns = if explicit_normal.is_some() {
+                            ent.normal_scale
+                        } else {
+                            0.0
+                        };
+                        let mat_key = MaterialKey::new(
+                            explicit_albedo,
+                            explicit_normal,
+                            explicit_mr,
+                            eff_ns,
+                            ent.emissive,
+                        );
+                        let bi =
+                            get_batch(&mut batches, &mut batch_index, mat_key, ent.cast_shadow);
+                        batches[bi].append_box_3d(pos, rot, size, color, material);
+                    }
+                    RenderPrimitive::Sphere | RenderPrimitive::Circle => {
+                        let eff_ns = if explicit_normal.is_some() {
+                            ent.normal_scale
+                        } else {
+                            0.0
+                        };
+                        let mat_key = MaterialKey::new(
+                            explicit_albedo,
+                            explicit_normal,
+                            explicit_mr,
+                            eff_ns,
+                            ent.emissive,
+                        );
+                        let bi =
+                            get_batch(&mut batches, &mut batch_index, mat_key, ent.cast_shadow);
+                        batches[bi].append_sphere_3d(
+                            pos,
+                            rot,
+                            size.x.max(0.05),
+                            color,
+                            material,
+                            (24, 36),
+                        );
+                    }
+                    RenderPrimitive::Plane => {
+                        let eff_ns = if explicit_normal.is_some() {
+                            ent.normal_scale
+                        } else {
+                            0.0
+                        };
+                        let mat_key = MaterialKey::new(
+                            explicit_albedo,
+                            explicit_normal,
+                            explicit_mr,
+                            eff_ns,
+                            ent.emissive,
+                        );
+                        let bi = get_batch(&mut batches, &mut batch_index, mat_key, false);
+                        batches[bi].append_plane_3d(pos, size.x.max(10.0), color, material);
+                    }
                 }
-                RenderPrimitive::Box | RenderPrimitive::Sprite => {
-                    let tex_key = match &ent.texture_path {
-                        Some(rel) => Some(resolve_png_key(rel, assets, &mut pending_textures)?),
-                        None => None,
-                    };
-                    let bi = get_batch(&mut batches, &mut batch_index, tex_key, ent.cast_shadow);
-                    batches[bi].append_box_3d(pos, rot, size, color, material);
-                }
-                RenderPrimitive::Sphere | RenderPrimitive::Circle => {
-                    let tex_key = match &ent.texture_path {
-                        Some(rel) => Some(resolve_png_key(rel, assets, &mut pending_textures)?),
-                        None => None,
-                    };
-                    let bi = get_batch(&mut batches, &mut batch_index, tex_key, ent.cast_shadow);
-                    batches[bi].append_sphere_3d(
-                        pos,
-                        rot,
-                        size.x.max(0.05),
-                        color,
-                        material,
-                        (24, 36),
-                    );
-                }
-                RenderPrimitive::Plane => {
-                    let tex_key = match &ent.texture_path {
-                        Some(rel) => Some(resolve_png_key(rel, assets, &mut pending_textures)?),
-                        None => None,
-                    };
-                    let bi = get_batch(&mut batches, &mut batch_index, tex_key, false);
-                    batches[bi].append_plane_3d(pos, size.x.max(10.0), color, material);
-                }
-            },
+            }
         }
     }
 
@@ -1283,11 +1554,76 @@ fn perspective_rh(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kardyn_core::{EntityId, EntitySnapshot, LightingDesc, TileVisualQuad};
+    use kardyn_core::{AnimationState, EntityId, EntitySnapshot, LightingDesc, TileVisualQuad};
+
+    fn make_entity(
+        id: EntityId,
+        name: &str,
+        position: [f32; 3],
+        primitive: RenderPrimitive,
+        color: [f32; 4],
+        render_size: [f32; 3],
+    ) -> EntitySnapshot {
+        EntitySnapshot {
+            id,
+            name: name.into(),
+            tags: vec![],
+            position,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            primitive: Some(primitive),
+            color,
+            render_size,
+            mesh_path: None,
+            texture_path: None,
+            normal_texture_path: None,
+            metallic_roughness_texture_path: None,
+            normal_scale: 1.0,
+            emissive: [0.0; 3],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 0.5,
+            cast_shadow: false,
+            animation: None,
+        }
+    }
+
+    fn write_solid_png(path: &Path, width: u32, height: u32, rgba: [u8; 4]) {
+        let file = File::create(path).unwrap();
+        let mut enc = png::Encoder::new(BufWriter::new(file), width, height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        let mut buf = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            buf.extend_from_slice(&rgba);
+        }
+        w.write_image_data(&buf).unwrap();
+    }
 
     #[test]
     fn renders_2d_and_3d_snapshots_with_shadows_and_msaa() {
         let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+
+        let mut floor_2d = make_entity(
+            EntityId::new(0, 1),
+            "floor",
+            [0.0, -2.0, 0.0],
+            RenderPrimitive::Plane,
+            [0.3, 0.35, 0.42, 1.0],
+            [15.0, 0.1, 0.1],
+        );
+        floor_2d.roughness = 0.8;
+        let ball_2d = make_entity(
+            EntityId::new(1, 1),
+            "ball",
+            [0.0, 1.0, 0.0],
+            RenderPrimitive::Circle,
+            [0.95, 0.4, 0.25, 1.0],
+            [0.8, 0.8, 0.8],
+        );
 
         let snap_2d = WorldSnapshot {
             scene_name: "test-2d".into(),
@@ -1297,46 +1633,7 @@ mod tests {
             background: [0.05, 0.07, 0.12, 1.0],
             camera: CameraDesc::default(),
             lighting: LightingDesc::default(),
-            entities: vec![
-                EntitySnapshot {
-                    id: EntityId::new(0, 1),
-                    name: "floor".into(),
-                    tags: vec![],
-                    position: [0.0, -2.0, 0.0],
-                    rotation: [0.0, 0.0, 0.0, 1.0],
-                    scale: [1.0; 3],
-                    linear_velocity: [0.0; 3],
-                    angular_velocity: [0.0; 3],
-                    primitive: Some(RenderPrimitive::Plane),
-                    color: [0.3, 0.35, 0.42, 1.0],
-                    render_size: [15.0, 0.1, 0.1],
-                    mesh_path: None,
-                    texture_path: None,
-                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                    metallic: 0.0,
-                    roughness: 0.8,
-                    cast_shadow: false,
-                },
-                EntitySnapshot {
-                    id: EntityId::new(1, 1),
-                    name: "ball".into(),
-                    tags: vec![],
-                    position: [0.0, 1.0, 0.0],
-                    rotation: [0.0, 0.0, 0.0, 1.0],
-                    scale: [1.0; 3],
-                    linear_velocity: [0.0; 3],
-                    angular_velocity: [0.0; 3],
-                    primitive: Some(RenderPrimitive::Circle),
-                    color: [0.95, 0.4, 0.25, 1.0],
-                    render_size: [0.8, 0.8, 0.8],
-                    mesh_path: None,
-                    texture_path: None,
-                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                    metallic: 0.0,
-                    roughness: 0.5,
-                    cast_shadow: false,
-                },
-            ],
+            entities: vec![floor_2d, ball_2d],
             tile_visuals: vec![],
             collisions: vec![],
             audio_events: vec![],
@@ -1355,6 +1652,28 @@ mod tests {
             "expected warm coral ball pixels in 2D render"
         );
 
+        let mut floor_3d = make_entity(
+            EntityId::new(0, 1),
+            "floor",
+            [0.0, 0.0, 0.0],
+            RenderPrimitive::Plane,
+            [0.35, 0.38, 0.42, 1.0],
+            [12.0, 0.1, 12.0],
+        );
+        floor_3d.metallic = 0.05;
+        floor_3d.roughness = 0.85;
+        let mut crate_3d = make_entity(
+            EntityId::new(1, 1),
+            "crate",
+            [0.0, 1.0, 0.0],
+            RenderPrimitive::Box,
+            [0.9, 0.65, 0.2, 1.0],
+            [0.8, 0.8, 0.8],
+        );
+        crate_3d.metallic = 0.2;
+        crate_3d.roughness = 0.4;
+        crate_3d.cast_shadow = true;
+
         let snap_3d = WorldSnapshot {
             scene_name: "test-3d".into(),
             mode: PhysicsMode::Mode3D,
@@ -1363,46 +1682,7 @@ mod tests {
             background: [0.08, 0.12, 0.18, 1.0],
             camera: CameraDesc::default(),
             lighting: LightingDesc::default(),
-            entities: vec![
-                EntitySnapshot {
-                    id: EntityId::new(0, 1),
-                    name: "floor".into(),
-                    tags: vec![],
-                    position: [0.0, 0.0, 0.0],
-                    rotation: [0.0, 0.0, 0.0, 1.0],
-                    scale: [1.0; 3],
-                    linear_velocity: [0.0; 3],
-                    angular_velocity: [0.0; 3],
-                    primitive: Some(RenderPrimitive::Plane),
-                    color: [0.35, 0.38, 0.42, 1.0],
-                    render_size: [12.0, 0.1, 12.0],
-                    mesh_path: None,
-                    texture_path: None,
-                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                    metallic: 0.05,
-                    roughness: 0.85,
-                    cast_shadow: false,
-                },
-                EntitySnapshot {
-                    id: EntityId::new(1, 1),
-                    name: "crate".into(),
-                    tags: vec![],
-                    position: [0.0, 1.0, 0.0],
-                    rotation: [0.0, 0.0, 0.0, 1.0],
-                    scale: [1.0; 3],
-                    linear_velocity: [0.0; 3],
-                    angular_velocity: [0.0; 3],
-                    primitive: Some(RenderPrimitive::Box),
-                    color: [0.9, 0.65, 0.2, 1.0],
-                    render_size: [0.8, 0.8, 0.8],
-                    mesh_path: None,
-                    texture_path: None,
-                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                    metallic: 0.2,
-                    roughness: 0.4,
-                    cast_shadow: true,
-                },
-            ],
+            entities: vec![floor_3d, crate_3d],
             tile_visuals: vec![],
             collisions: vec![],
             audio_events: vec![],
@@ -1419,6 +1699,208 @@ mod tests {
                 .iter()
                 .any(|p| p[0] > 140 && p[1] > 90)
         );
+    }
+
+    #[test]
+    fn normal_map_and_skinned_animation_visibly_change_rendered_frames() {
+        let dir = std::env::temp_dir().join("kardyn_render_pbr_skin_gpu_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Compare flat box vs strongly tilted normal-mapped box.
+        let tilted_nrm = dir.join("tilted_nrm.png");
+        // Tangent-space normal tilted strongly away from light: (-0.85, -0.45, 0.27) -> RGB (19, 70, 162).
+        write_solid_png(&tilted_nrm, 4, 4, [19, 70, 162, 255]);
+
+        let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+        let cam = CameraDesc {
+            position: [0.0, 1.2, 4.5],
+            target: [0.0, 1.0, 0.0],
+            ..Default::default()
+        };
+
+        let base_box = make_entity(
+            EntityId::new(0, 1),
+            "panel",
+            [0.0, 1.0, 0.0],
+            RenderPrimitive::Box,
+            [0.85, 0.85, 0.88, 1.0],
+            [1.0, 1.0, 0.2],
+        );
+        let mut mapped_box = base_box.clone();
+        mapped_box.normal_texture_path = Some("tilted_nrm.png".into());
+        mapped_box.normal_scale = 1.5;
+
+        let make_snap = |ent: EntitySnapshot| WorldSnapshot {
+            scene_name: "pbr-test".into(),
+            mode: PhysicsMode::Mode3D,
+            tick: 1,
+            elapsed_secs: 0.016,
+            background: [0.05, 0.06, 0.09, 1.0],
+            camera: cam.clone(),
+            lighting: LightingDesc::default(),
+            entities: vec![ent],
+            tile_visuals: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            logs: vec![],
+        };
+
+        let px_flat = renderer
+            .render_to_rgba(&make_snap(base_box), &cam, 128, 96, Some(&dir))
+            .unwrap();
+        let px_nrm = renderer
+            .render_to_rgba(&make_snap(mapped_box), &cam, 128, 96, Some(&dir))
+            .unwrap();
+        let diff_pixels: usize = px_flat
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(px_nrm.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| {
+                a[0].abs_diff(b[0]) > 10 || a[1].abs_diff(b[1]) > 10 || a[2].abs_diff(b[2]) > 10
+            })
+            .count();
+        assert!(
+            diff_pixels > 500,
+            "normal map should significantly alter lit surface shading (changed {diff_pixels} px)"
+        );
+
+        // 2. Render a 2-bone skinned triangle at t=0.0 vs t=1.0 and verify pixel movement.
+        let mut bin = Vec::new();
+        let push_f32s = |bin: &mut Vec<u8>, data: &[f32]| -> (usize, usize) {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let off = bin.len();
+            for &f in data {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+            (off, bin.len() - off)
+        };
+        let (pos_off, pos_len) =
+            push_f32s(&mut bin, &[-0.4, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 2.2, 0.0]);
+        let (nrm_off, nrm_len) =
+            push_f32s(&mut bin, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        let j_off = bin.len();
+        bin.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        let j_len = bin.len() - j_off;
+        let (w_off, w_len) = push_f32s(
+            &mut bin,
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        );
+        let ibms: Vec<f32> = [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, -0.8, 0.0)),
+        ]
+        .iter()
+        .flat_map(|m| m.to_cols_array())
+        .collect();
+        let (ibm_off, ibm_len) = push_f32s(&mut bin, &ibms);
+        let (t_off, t_len) = push_f32s(&mut bin, &[0.0, 1.0]);
+        let q0 = Quat::IDENTITY.to_array();
+        let q1 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array();
+        let (r_off, r_len) = push_f32s(
+            &mut bin,
+            &[q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]],
+        );
+        std::fs::write(dir.join("arm.bin"), &bin).unwrap();
+        std::fs::write(
+            dir.join("arm.gltf"),
+            format!(
+                r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0, 1] }}],
+  "nodes": [
+    {{ "mesh": 0, "skin": 0 }},
+    {{ "translation": [0, 0, 0], "children": [2] }},
+    {{ "translation": [0, 0.8, 0] }}
+  ],
+  "skins": [{{ "joints": [1, 2], "inverseBindMatrices": 4 }}],
+  "animations": [{{
+    "name": "swing",
+    "channels": [{{ "sampler": 0, "target": {{ "node": 2, "path": "rotation" }} }}],
+    "samplers": [{{ "input": 5, "interpolation": "LINEAR", "output": 6 }}]
+  }}],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3 }},
+      "mode": 4
+    }}]
+  }}],
+  "buffers": [{{ "uri": "arm.bin", "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": {pos_off}, "byteLength": {pos_len} }},
+    {{ "buffer": 0, "byteOffset": {nrm_off}, "byteLength": {nrm_len} }},
+    {{ "buffer": 0, "byteOffset": {j_off}, "byteLength": {j_len} }},
+    {{ "buffer": 0, "byteOffset": {w_off}, "byteLength": {w_len} }},
+    {{ "buffer": 0, "byteOffset": {ibm_off}, "byteLength": {ibm_len} }},
+    {{ "buffer": 0, "byteOffset": {t_off}, "byteLength": {t_len} }},
+    {{ "buffer": 0, "byteOffset": {r_off}, "byteLength": {r_len} }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.4, 0, 0], "max": [0.4, 2.2, 0] }},
+    {{ "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" }},
+    {{ "bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4" }},
+    {{ "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" }},
+    {{ "bufferView": 4, "componentType": 5126, "count": 2, "type": "MAT4" }},
+    {{ "bufferView": 5, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1] }},
+    {{ "bufferView": 6, "componentType": 5126, "count": 2, "type": "VEC4" }}
+  ]
+}}"#,
+                bin.len()
+            ),
+        )
+        .unwrap();
+
+        let mut arm_t0 = make_entity(
+            EntityId::new(2, 1),
+            "arm",
+            [0.0, 0.0, 0.0],
+            RenderPrimitive::Mesh,
+            [0.95, 0.45, 0.2, 1.0],
+            [1.0, 1.0, 1.0],
+        );
+        arm_t0.mesh_path = Some("arm.gltf".into());
+        arm_t0.animation = Some(AnimationState {
+            clip: Some("swing".into()),
+            playing: true,
+            looping: true,
+            speed: 1.0,
+            time: 0.0,
+        });
+        let mut arm_t1 = arm_t0.clone();
+        arm_t1.animation.as_mut().unwrap().time = 0.5;
+        let mut arm_t2 = arm_t0.clone();
+        arm_t2.animation.as_mut().unwrap().looping = false;
+        arm_t2.animation.as_mut().unwrap().time = 1.0;
+
+        let px_t0 = renderer
+            .render_to_rgba(&make_snap(arm_t0), &cam, 128, 96, Some(&dir))
+            .unwrap();
+        let px_t1 = renderer
+            .render_to_rgba(&make_snap(arm_t1), &cam, 128, 96, Some(&dir))
+            .unwrap();
+        let px_t2 = renderer
+            .render_to_rgba(&make_snap(arm_t2), &cam, 128, 96, Some(&dir))
+            .unwrap();
+        let diff_count = |a: &[u8], b: &[u8]| -> usize {
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<4>().0.iter())
+                .filter(|(p, q)| p[0].abs_diff(q[0]) > 20 || p[1].abs_diff(q[1]) > 20)
+                .count()
+        };
+        let moved_mid = diff_count(&px_t0, &px_t1);
+        let moved_end = diff_count(&px_t0, &px_t2);
+        assert!(
+            moved_mid > 200 && moved_end > 200,
+            "skinned animation pose change must visibly move rendered pixels (mid={moved_mid}, end={moved_end})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1441,45 +1923,27 @@ mod tests {
         // Also place 1,500 off-center background entities BEFORE the player to verify bounded Z.
         let mut entities = Vec::with_capacity(1501);
         for i in 0..1500u32 {
-            entities.push(EntitySnapshot {
-                id: EntityId::new(i, 1),
-                name: format!("bg_{i}"),
-                tags: vec![],
-                position: [100.0 + i as f32, 100.0, 0.0],
-                rotation: [0.0, 0.0, 0.0, 1.0],
-                scale: [1.0; 3],
-                linear_velocity: [0.0; 3],
-                angular_velocity: [0.0; 3],
-                primitive: Some(RenderPrimitive::Box),
-                color: [0.3, 0.3, 0.3, 1.0],
-                render_size: [0.2, 0.2, 0.1],
-                mesh_path: None,
-                texture_path: None,
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                metallic: 0.0,
-                roughness: 1.0,
-                cast_shadow: false,
-            });
+            let mut bg = make_entity(
+                EntityId::new(i, 1),
+                &format!("bg_{i}"),
+                [100.0 + i as f32, 100.0, 0.0],
+                RenderPrimitive::Box,
+                [0.3, 0.3, 0.3, 1.0],
+                [0.2, 0.2, 0.1],
+            );
+            bg.roughness = 1.0;
+            entities.push(bg);
         }
-        entities.push(EntitySnapshot {
-            id: EntityId::new(1500, 1),
-            name: "player".into(),
-            tags: vec!["player".into()],
-            position: [0.0, 0.0, 0.0],
-            rotation: [0.0, 0.0, 0.0, 1.0],
-            scale: [1.0; 3],
-            linear_velocity: [0.0; 3],
-            angular_velocity: [0.0; 3],
-            primitive: Some(RenderPrimitive::Circle),
-            color: [0.98, 0.18, 0.18, 1.0],
-            render_size: [1.2, 1.2, 1.2],
-            mesh_path: None,
-            texture_path: None,
-            uv_rect: [0.0, 0.0, 1.0, 1.0],
-            metallic: 0.0,
-            roughness: 0.5,
-            cast_shadow: false,
-        });
+        let mut player = make_entity(
+            EntityId::new(1500, 1),
+            "player",
+            [0.0, 0.0, 0.0],
+            RenderPrimitive::Circle,
+            [0.98, 0.18, 0.18, 1.0],
+            [1.2, 1.2, 1.2],
+        );
+        player.tags = vec!["player".into()];
+        entities.push(player);
 
         let snap = WorldSnapshot {
             scene_name: "stress-2d".into(),

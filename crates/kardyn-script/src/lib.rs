@@ -100,6 +100,22 @@ fn default_color() -> [f32; 4] {
     [0.85, 0.85, 0.9, 1.0]
 }
 
+/// Runtime animation playback command sent from TypeScript.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimationControlSpec {
+    #[serde(default)]
+    pub clip: Option<String>,
+    #[serde(default)]
+    pub playing: Option<bool>,
+    #[serde(default)]
+    pub looping: Option<bool>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub reset_time: bool,
+}
+
 /// Host interface implemented by the simulation runtime and called by JS scripts.
 pub trait ScriptHost {
     fn tick(&self) -> u64;
@@ -130,6 +146,9 @@ pub trait ScriptHost {
     }
     fn set_camera(&mut self, _pos: [f32; 3], _target: [f32; 3], _ortho_height: Option<f32>) {}
     fn play_sound(&mut self, _clip: String, _volume: f32, _pitch: f32) {}
+    fn set_animation(&mut self, _name: &str, _spec: AnimationControlSpec) -> bool {
+        false
+    }
     fn is_key_down(&self, _key: &str) -> bool {
         false
     }
@@ -435,6 +454,11 @@ impl ScriptHost for SwitchableHost {
         if let Some(h) = &self.live {
             h.borrow_mut().play_sound(clip, volume, pitch);
         }
+    }
+    fn set_animation(&mut self, name: &str, spec: AnimationControlSpec) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_animation(name, spec))
     }
     fn is_key_down(&self, key: &str) -> bool {
         self.live
@@ -1115,6 +1139,17 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String, json: String| -> bool {
+            let Ok(spec) = serde_json::from_str::<AnimationControlSpec>(&json) else {
+                return false;
+            };
+            h.borrow_mut().set_animation(&name, spec)
+        })
+        .map_err(js_err)?;
+        bridge.set("_setAnimationJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
         let f = Function::new(ctx.clone(), move || h.borrow_mut().next_rand() as f64)
             .map_err(js_err)?;
         bridge.set("rand", f).map_err(js_err)?;
@@ -1156,6 +1191,9 @@ fn install_in_ctx<'js>(
         });
         globalThis.__kardyn_world.spawnEntity = function(spec) {
             return globalThis.__kardyn_bridge._spawnEntityJson(JSON.stringify(spec));
+        };
+        globalThis.__kardyn_world.setAnimation = function(name, spec) {
+            return globalThis.__kardyn_bridge._setAnimationJson(name, JSON.stringify(spec || {}));
         };
         globalThis.__kardyn_world.setCamera = function(pos, target, orthoHeight) {
             if (orthoHeight === undefined) {

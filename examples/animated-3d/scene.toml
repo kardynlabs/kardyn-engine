@@ -1,0 +1,140 @@
+[scene]
+name = "animated-3d"
+mode = "3d"
+fixed_dt = 0.016666668
+gravity = [0.0, -9.81, 0.0]
+seed = 2026
+background = [0.05, 0.07, 0.12, 1.0]
+default_ticks = 180
+
+[camera]
+position = [4.8, 3.6, 5.8]
+target = [0.0, 1.75, 0.0]
+up = [0.0, 1.0, 0.0]
+fov_deg = 44.0
+
+[lighting]
+direction = [0.60, 0.85, 0.42]
+color = [1.0, 0.96, 0.90]
+intensity = 1.55
+shadows = true
+
+[[scripts]]
+path = "script.ts"
+
+[[audio]]
+name = "chime"
+path = "assets/chime.wav"
+gain = 0.75
+
+[[entities]]
+name = "floor"
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.75
+restitution = 0.25
+[entities.collider]
+shape = "plane"
+normal = [0.0, 1.0, 0.0]
+half_extent = 24.0
+[entities.render]
+primitive = "plane"
+color = [0.28, 0.32, 0.39, 1.0]
+metallic = 0.08
+roughness = 0.82
+cast_shadow = false
+
+[[entities]]
+name = "cad_pedestal"
+tags = ["prop", "cad"]
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.6
+restitution = 0.1
+[entities.collider]
+shape = "box"
+half_extents = [0.90, 0.21, 0.90]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/cad_pedestal.glb"
+color = [1.0, 1.0, 1.0, 1.0]
+cast_shadow = true
+
+[[entities]]
+name = "robot_arm"
+tags = ["rig", "animated"]
+[entities.transform]
+position = [0.0, 0.28, 0.0]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/robot_arm.gltf"
+color = [1.0, 1.0, 1.0, 1.0]
+cast_shadow = true
+[entities.animation]
+clip = "wave"
+playing = true
+looping = true
+speed = 1.0
+
+[[entities]]
+name = "pbr_crate"
+tags = ["prop"]
+[entities.transform]
+position = [-2.25, 0.62, 0.85]
+rotation_deg = [0.0, 26.0, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.6
+restitution = 0.2
+[entities.collider]
+shape = "box"
+half_extents = [0.62, 0.62, 0.62]
+[entities.render]
+primitive = "box"
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/panel_albedo.png"
+normal_texture = "assets/panel_normal.png"
+metallic_roughness_texture = "assets/panel_mr.png"
+normal_scale = 1.25
+metallic = 1.0
+roughness = 1.0
+cast_shadow = true
+
+[[entities]]
+name = "beacon_orb"
+tags = ["beacon"]
+[entities.transform]
+position = [-2.25, 1.65, 0.85]
+[entities.render]
+primitive = "sphere"
+size = [0.22, 0.22, 0.22]
+color = [0.25, 0.88, 1.0, 1.0]
+emissive = [0.35, 1.15, 1.45]
+metallic = 0.1
+roughness = 0.2
+cast_shadow = false
+
+[[entities]]
+name = "bounce_orb"
+tags = ["orb"]
+[entities.transform]
+position = [2.15, 3.2, 0.55]
+[entities.body]
+body_type = "dynamic"
+mass = 1.5
+friction = 0.35
+restitution = 0.68
+linear_velocity = [-0.35, 0.0, -0.20]
+[entities.collider]
+shape = "sphere"
+radius = 0.45
+[entities.render]
+primitive = "sphere"
+color = [0.96, 0.72, 0.26, 1.0]
+metallic = 0.88
+roughness = 0.18
+cast_shadow = true

@@ -2,11 +2,13 @@
 resolver = "2"
 members = [
     "crates/kardyn-core",
+    "crates/kardyn-audio",
     "crates/kardyn-physics",
     "crates/kardyn-script",
     "crates/kardyn-render",
     "crates/kardyn-runtime",
     "crates/kardyn-cli",
+    "crates/kardyn-wasm",
 ]
 
 [workspace.package]
@@ -22,6 +24,7 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.6.10", features = ["derive"] }
 glam = { version = "0.34.3", features = ["serde"] }
 gltf = "1.4.1"
+libloading = "0.8.9"
 png = "0.18.1"
 pollster = "1.0.3"
 serde = { version = "1.0.230", features = ["derive"] }
