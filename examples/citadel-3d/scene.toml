@@ -1,0 +1,220 @@
+[scene]
+name = "citadel-courtyard"
+mode = "3d"
+fixed_dt = 0.016666668
+gravity = [0.0, -18.0, 0.0]
+seed = 5050
+background = [0.02, 0.04, 0.09, 1.0]
+default_ticks = 240
+scenes = ["level2.toml"]
+
+[camera]
+position = [-4.2, 3.8, 7.6]
+target = [0.0, 1.5, 0.0]
+up = [0.0, 1.0, 0.0]
+fov_deg = 46.0
+
+[lighting]
+direction = [0.42, 0.88, 0.45]
+color = [0.76, 0.86, 1.0]
+intensity = 0.72
+shadows = true
+sky_top = [0.01, 0.03, 0.11]
+sky_horizon = [0.10, 0.18, 0.30]
+
+[post_process]
+tonemap = true
+exposure = 1.08
+bloom_intensity = 0.65
+bloom_threshold = 0.85
+fog_color = [0.07, 0.13, 0.24]
+fog_start = 9.0
+fog_end = 28.0
+
+[[lights]]
+name = "portal_glow"
+position = [0.0, 2.0, -3.2]
+color = [0.14, 0.88, 1.0]
+intensity = 10.5
+range = 12.0
+
+[[lights]]
+name = "relic_glow"
+position = [-1.4, 1.35, 1.4]
+color = [1.0, 0.64, 0.14]
+intensity = 7.0
+range = 9.0
+
+[[lights]]
+name = "hero_aura"
+position = [-3.2, 1.2, 3.4]
+color = [0.55, 0.82, 1.0]
+intensity = 3.2
+range = 6.5
+
+[[scripts]]
+path = "script.ts"
+
+[[audio]]
+name = "chime"
+path = "assets/chime.wav"
+gain = 0.85
+
+[[audio]]
+name = "ambience"
+frequency_hz = 110.0
+duration_secs = 0.5
+gain = 0.12
+
+[[entities]]
+name = "floor"
+tags = ["ground"]
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.8
+restitution = 0.0
+[entities.collider]
+shape = "plane"
+normal = [0.0, 1.0, 0.0]
+half_extent = 32.0
+[entities.render]
+primitive = "plane"
+color = [0.12, 0.15, 0.21, 1.0]
+metallic = 0.35
+roughness = 0.55
+cast_shadow = false
+
+[[entities]]
+name = "courtyard_step_1"
+tags = ["stair"]
+[entities.transform]
+position = [0.0, 0.11, -1.35]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [2.6, 0.11, 2.3]
+[entities.render]
+primitive = "box"
+color = [0.18, 0.22, 0.29, 1.0]
+metallic = 0.45
+roughness = 0.42
+cast_shadow = true
+
+[[entities]]
+name = "courtyard_step_2"
+tags = ["stair"]
+[entities.transform]
+position = [0.0, 0.22, -2.55]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [2.1, 0.22, 1.35]
+[entities.render]
+primitive = "box"
+color = [0.22, 0.27, 0.35, 1.0]
+metallic = 0.55
+roughness = 0.36
+cast_shadow = true
+
+[[entities]]
+name = "citadel_gate"
+tags = ["archway", "cad"]
+[entities.transform]
+position = [0.0, 0.44, -3.2]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/citadel_gate.glb"
+color = [1.0, 1.0, 1.0, 1.0]
+cast_shadow = true
+
+[[entities]]
+name = "portal_core"
+tags = ["portal"]
+[entities.transform]
+position = [0.0, 1.72, -3.2]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.85, 1.1, 0.35]
+is_sensor = true
+[entities.render]
+primitive = "box"
+size = [0.82, 1.05, 0.05]
+color = [0.20, 0.92, 1.0, 1.0]
+emissive = [0.35, 2.5, 3.6]
+metallic = 0.1
+roughness = 0.18
+cast_shadow = false
+
+[[entities]]
+name = "relic_crystal"
+tags = ["relic"]
+[entities.transform]
+position = [-1.4, 1.15, 1.4]
+[entities.render]
+primitive = "sphere"
+size = [0.26, 0.26, 0.26]
+color = [1.0, 0.72, 0.20, 1.0]
+emissive = [3.6, 1.85, 0.28]
+metallic = 0.2
+roughness = 0.18
+cast_shadow = false
+
+[[entities]]
+name = "side_pillar_l"
+tags = ["wall"]
+[entities.transform]
+position = [-3.6, 1.4, -0.6]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.42, 1.4, 0.42]
+[entities.render]
+primitive = "box"
+color = [0.16, 0.20, 0.27, 1.0]
+metallic = 0.60
+roughness = 0.38
+cast_shadow = true
+
+[[entities]]
+name = "side_pillar_r"
+tags = ["wall"]
+[entities.transform]
+position = [3.6, 1.4, -0.6]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.42, 1.4, 0.42]
+[entities.render]
+primitive = "box"
+color = [0.16, 0.20, 0.27, 1.0]
+metallic = 0.60
+roughness = 0.38
+cast_shadow = true
+
+[[entities]]
+name = "hero"
+tags = ["player"]
+[entities.transform]
+position = [-3.0, 0.56, 3.3]
+[entities.body]
+body_type = "kinematic"
+fixed_rotation = true
+[entities.collider]
+shape = "box"
+half_extents = [0.32, 0.52, 0.32]
+[entities.render]
+primitive = "box"
+size = [0.32, 0.52, 0.32]
+color = [0.85, 0.90, 0.98, 1.0]
+emissive = [0.15, 0.45, 0.85]
+metallic = 0.75
+roughness = 0.25
+cast_shadow = true

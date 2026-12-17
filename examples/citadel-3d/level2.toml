@@ -1,0 +1,158 @@
+[scene]
+name = "citadel-sanctum"
+mode = "3d"
+fixed_dt = 0.016666668
+gravity = [0.0, -18.0, 0.0]
+seed = 5051
+background = [0.05, 0.02, 0.06, 1.0]
+default_ticks = 240
+
+[camera]
+position = [4.6, 3.6, 6.2]
+target = [0.0, 1.7, 0.0]
+up = [0.0, 1.0, 0.0]
+fov_deg = 46.0
+
+[lighting]
+direction = [0.55, 0.85, 0.35]
+color = [1.0, 0.84, 0.68]
+intensity = 0.68
+shadows = true
+sky_top = [0.06, 0.02, 0.11]
+sky_horizon = [0.42, 0.16, 0.09]
+
+[post_process]
+tonemap = true
+exposure = 1.08
+bloom_intensity = 0.72
+bloom_threshold = 0.82
+fog_color = [0.22, 0.09, 0.07]
+fog_start = 9.0
+fog_end = 26.0
+
+[[lights]]
+name = "solar_core_light"
+position = [0.0, 3.1, 0.0]
+color = [1.0, 0.56, 0.14]
+intensity = 12.0
+range = 14.0
+
+[[lights]]
+name = "sanctum_rim_l"
+position = [-3.2, 2.0, 1.8]
+color = [0.18, 0.86, 1.0]
+intensity = 5.5
+range = 10.0
+
+[[lights]]
+name = "sanctum_rim_r"
+position = [3.2, 2.0, -1.5]
+color = [1.0, 0.36, 0.62]
+intensity = 5.0
+range = 10.0
+
+[[scripts]]
+path = "level2.ts"
+
+[[audio]]
+name = "chime"
+path = "assets/chime.wav"
+gain = 0.88
+
+[[audio]]
+name = "sanctum_drone"
+frequency_hz = 164.81
+duration_secs = 0.5
+gain = 0.12
+
+[[entities]]
+name = "floor"
+tags = ["ground"]
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.body]
+body_type = "static"
+friction = 0.8
+restitution = 0.0
+[entities.collider]
+shape = "plane"
+normal = [0.0, 1.0, 0.0]
+half_extent = 32.0
+[entities.render]
+primitive = "plane"
+color = [0.14, 0.12, 0.17, 1.0]
+metallic = 0.42
+roughness = 0.48
+cast_shadow = false
+
+[[entities]]
+name = "sanctum_obelisk"
+tags = ["obelisk", "cad"]
+[entities.transform]
+position = [0.0, 0.0, 0.0]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "convex_hull"
+mesh = "assets/sanctum_obelisk.glb"
+[entities.render]
+primitive = "mesh"
+mesh = "assets/sanctum_obelisk.glb"
+color = [1.0, 1.0, 1.0, 1.0]
+cast_shadow = true
+
+[[entities]]
+name = "beacon_l"
+tags = ["beacon"]
+[entities.transform]
+position = [-3.0, 1.2, 1.5]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.28, 1.2, 0.28]
+[entities.render]
+primitive = "box"
+color = [0.18, 0.88, 1.0, 1.0]
+emissive = [0.35, 2.4, 3.2]
+metallic = 0.2
+roughness = 0.22
+cast_shadow = true
+
+[[entities]]
+name = "beacon_r"
+tags = ["beacon"]
+[entities.transform]
+position = [3.0, 1.2, -1.5]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.28, 1.2, 0.28]
+[entities.render]
+primitive = "box"
+color = [1.0, 0.38, 0.65, 1.0]
+emissive = [2.8, 0.65, 1.4]
+metallic = 0.2
+roughness = 0.22
+cast_shadow = true
+
+[[entities]]
+name = "hero"
+tags = ["player"]
+[entities.transform]
+position = [0.0, 0.56, 3.6]
+[entities.body]
+body_type = "kinematic"
+fixed_rotation = true
+[entities.collider]
+shape = "box"
+half_extents = [0.32, 0.52, 0.32]
+[entities.render]
+primitive = "box"
+size = [0.32, 0.52, 0.32]
+color = [0.95, 0.92, 0.84, 1.0]
+emissive = [0.75, 0.42, 0.14]
+metallic = 0.78
+roughness = 0.22
+cast_shadow = true

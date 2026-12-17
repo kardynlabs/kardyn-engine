@@ -24,6 +24,7 @@ fn cli_headless_test_all_examples_pass() {
         ("examples/gltf-3d/scene.toml", None),
         ("examples/animated-3d/scene.toml", None),
         ("examples/foundry-3d/scene.toml", None),
+        ("examples/citadel-3d/scene.toml", None),
         (
             "examples/platformer-2d/scene.toml",
             Some("examples/platformer-2d/replay.json"),
@@ -1393,6 +1394,119 @@ export function onFixedUpdate(world: any): void {
         String::from_utf8_lossy(&mouse_test.stderr)
     );
     assert!(String::from_utf8_lossy(&mouse_test.stdout).contains("deterministic=true"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_citadel_3d_transitions_packages_both_levels_and_exports_stereo_audio() {
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join("kardyn_it_m5_citadel");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Inspect after transition into Level 2 and verify carried state, post-process, and spatial audio pan.
+    let inspect = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "inspect",
+            "examples/citadel-3d/scene.toml",
+            "--ticks",
+            "190",
+        ])
+        .output()
+        .expect("inspect citadel-3d");
+    assert!(
+        inspect.status.success(),
+        "inspect citadel-3d failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let snap: serde_json::Value =
+        serde_json::from_slice(&inspect.stdout).expect("parse citadel-3d inspect json");
+    assert_eq!(snap["scene_name"], "citadel-sanctum");
+    assert_eq!(snap["state"]["relics"], "1");
+    assert_eq!(snap["state"]["portalEntered"], "true");
+    assert!(snap["post_process"]["bloom_intensity"].as_f64().unwrap() > 0.5);
+    assert!(
+        snap["audio_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["pan"].as_f64().unwrap_or(0.0).abs() > 0.05),
+        "expected spatial audio events with non-zero stereo pan"
+    );
+
+    // 2. Run headless and export stereo WAV mixdown across both levels.
+    let wav_path = dir.join("citadel_stereo.wav");
+    let run_out = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "run",
+            "examples/citadel-3d/scene.toml",
+            "--ticks",
+            "240",
+            "--audio-out",
+            wav_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run citadel-3d stereo audio");
+    assert!(
+        run_out.status.success(),
+        "citadel-3d stereo audio run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let wav = std::fs::read(&wav_path).expect("read stereo wav");
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    let channels = u16::from_le_bytes([wav[22], wav[23]]);
+    assert_eq!(channels, 2, "expected 2-channel stereo WAV output");
+    assert!(wav.len() > 20_000);
+
+    // 3. Package two-level citadel-3d and confirm both levels + CAD assets run standalone.
+    let bundle_dir = dir.join("citadel_bundle");
+    let pkg = Command::new(kardyn_bin())
+        .current_dir(&root)
+        .args([
+            "package",
+            "examples/citadel-3d/scene.toml",
+            "--verify",
+            "--out",
+            bundle_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("package citadel-3d");
+    assert!(
+        pkg.status.success(),
+        "package citadel-3d failed: {}",
+        String::from_utf8_lossy(&pkg.stderr)
+    );
+    for rel in [
+        "scene.toml",
+        "script.ts",
+        "level2.toml",
+        "level2.ts",
+        "assets/citadel_gate.glb",
+        "assets/sanctum_obelisk.glb",
+        "assets/chime.wav",
+        "kardyn-bundle.json",
+    ] {
+        assert!(
+            bundle_dir.join(rel).is_file(),
+            "expected multi-scene packaged file {rel}"
+        );
+    }
+
+    let standalone = Command::new(kardyn_bin())
+        .current_dir(&bundle_dir)
+        .args(["test", "--headless", "scene.toml"])
+        .output()
+        .expect("test packaged citadel-3d");
+    assert!(
+        standalone.status.success(),
+        "standalone citadel-3d failed: {}",
+        String::from_utf8_lossy(&standalone.stderr)
+    );
+    assert!(String::from_utf8_lossy(&standalone.stdout).contains("citadel-sanctum"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
