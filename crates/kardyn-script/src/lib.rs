@@ -1789,10 +1789,8 @@ fn install_in_ctx<'js>(
         let f = Function::new(
             ctx.clone(),
             move |name: String, x: f64, y: f64, z: rquickjs::function::Opt<f64>| -> bool {
-                h.borrow_mut().set_angular_velocity(
-                    &name,
-                    [x as f32, y as f32, z.0.unwrap_or(0.0) as f32],
-                )
+                h.borrow_mut()
+                    .set_angular_velocity(&name, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
             },
         )
         .map_err(js_err)?;
@@ -1803,10 +1801,8 @@ fn install_in_ctx<'js>(
         let f = Function::new(
             ctx.clone(),
             move |name: String, x: f64, y: f64, z: rquickjs::function::Opt<f64>| -> bool {
-                h.borrow_mut().apply_angular_impulse(
-                    &name,
-                    [x as f32, y as f32, z.0.unwrap_or(0.0) as f32],
-                )
+                h.borrow_mut()
+                    .apply_angular_impulse(&name, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
             },
         )
         .map_err(js_err)?;
