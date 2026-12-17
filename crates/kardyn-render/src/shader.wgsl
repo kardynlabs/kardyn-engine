@@ -117,6 +117,25 @@ fn vs_main_instanced(input: VertexIn, inst: InstanceIn) -> VertexOut {
 
 const PI: f32 = 3.14159265359;
 
+const POISSON_DISK_16: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
+    vec2<f32>(-0.94201624, -0.39906216),
+    vec2<f32>(0.94558609, -0.76890725),
+    vec2<f32>(-0.09418410, -0.92938870),
+    vec2<f32>(0.34495938, 0.29387760),
+    vec2<f32>(-0.91588581, 0.45771432),
+    vec2<f32>(-0.81544232, -0.87912464),
+    vec2<f32>(-0.38277543, 0.27676845),
+    vec2<f32>(0.97484398, 0.75648379),
+    vec2<f32>(0.44323325, -0.97511554),
+    vec2<f32>(0.53742981, -0.47373420),
+    vec2<f32>(-0.26496911, -0.41893023),
+    vec2<f32>(0.79197514, 0.19090188),
+    vec2<f32>(-0.24188840, 0.99706507),
+    vec2<f32>(-0.81409955, 0.91437590),
+    vec2<f32>(0.19984126, 0.78641367),
+    vec2<f32>(0.14383161, -0.14100790),
+);
+
 fn sample_shadow_layer_pcf(
     light_vp: mat4x4<f32>,
     layer: i32,
@@ -136,14 +155,14 @@ fn sample_shadow_layer_pcf(
     }
 
     let texel = vec2<f32>(1.0 / 2048.0, 1.0 / 2048.0);
+    // Deterministic 16-tap Poisson-disk PCF filter for soft penumbras without stair-stepping.
+    let spread = select(2.15, 2.55, layer == 1);
     var sum: f32 = 0.0;
-    for (var y: i32 = -1; y <= 1; y = y + 1) {
-        for (var x: i32 = -1; x <= 1; x = x + 1) {
-            let sample_uv = clamp(uv + vec2<f32>(f32(x), f32(y)) * texel * 1.5, vec2<f32>(0.0), vec2<f32>(1.0));
-            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, sample_uv, layer, depth - bias);
-        }
+    for (var i: i32 = 0; i < 16; i = i + 1) {
+        let sample_uv = clamp(uv + POISSON_DISK_16[i] * texel * spread, vec2<f32>(0.0), vec2<f32>(1.0));
+        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, sample_uv, layer, depth - bias);
     }
-    return sum / 9.0;
+    return sum / 16.0;
 }
 
 fn sample_csm_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, l: vec3<f32>) -> f32 {
@@ -336,18 +355,20 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
 
     var ambient: vec3<f32>;
     var env_spec: vec3<f32>;
+    let hemi_up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
     if (uniforms.sky_top_col.w > 0.5) {
         let diff_env = textureSampleLevel(env_tex, env_sampler, equirect_uv(n), 4.0).rgb;
         let spec_env = textureSampleLevel(env_tex, env_sampler, equirect_uv(refl), roughness * 4.0).rgb;
-        let floor_amb = vec3<f32>(0.08, 0.09, 0.12);
-        ambient = max(diff_env * 0.85, floor_amb) * albedo * (1.0 - metallic * 0.5) * ao * ibl_scale;
+        // Grounded hemisphere ambient attenuation so shadowed undersides & ground contacts read with natural depth.
+        let hemi_grounding = mix(0.68, 1.06, hemi_up);
+        let floor_amb = mix(vec3<f32>(0.05, 0.06, 0.07), vec3<f32>(0.10, 0.12, 0.16), hemi_up);
+        ambient = max(diff_env * 0.85 * hemi_grounding, floor_amb) * albedo * (1.0 - metallic * 0.5) * ao * ibl_scale;
         let spec_weight = mix(0.25, 1.05, 1.0 - roughness);
         env_spec = fresnel_schlick(ndotv, f0) * spec_env * spec_weight * ao * ibl_scale;
     } else {
-        let hemi = n.y * 0.5 + 0.5;
         let default_ground = vec3<f32>(0.15, 0.17, 0.22);
         let default_zenith = vec3<f32>(0.42, 0.48, 0.58);
-        let hemi_color = mix(default_ground, default_zenith, hemi);
+        let hemi_color = mix(default_ground, default_zenith, hemi_up);
         ambient = hemi_color * albedo * (1.0 - metallic * 0.45) * ao * ibl_scale;
         let refl_t = clamp(refl.y * 0.5 + 0.5, 0.0, 1.0);
         let env_tint = mix(default_ground * 1.1, default_zenith * 1.35, refl_t);
@@ -365,7 +386,9 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
         let cam_dist = length(uniforms.camera_pos.xyz - input.world_pos);
         let fog_range = max(uniforms.fog_params.y - uniforms.fog_params.x, 0.001);
         let fog_t = clamp((cam_dist - uniforms.fog_params.x) / fog_range, 0.0, 1.0);
-        linear_color = mix(linear_color, uniforms.fog_color.rgb, fog_t * fog_t);
+        let sun_scatter = pow(max(dot(-v, l), 0.0), 6.0);
+        let aerial_fog = mix(uniforms.fog_color.rgb, uniforms.light_color.rgb * 1.05, sun_scatter * 0.32);
+        linear_color = mix(linear_color, aerial_fog, fog_t * fog_t);
     }
     let color = select(aces_tonemap(linear_color), linear_color, uniforms.fog_params.z > 0.5);
     let out_alpha = select(1.0, base_color.a, alpha_mode > 1.5);

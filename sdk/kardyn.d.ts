@@ -226,6 +226,8 @@ export interface WorldApi {
   setEmissive(name: string, r: number, g: number, b: number): boolean;
   setVelocity(name: string, x: number, y: number, z?: number): boolean;
   applyImpulse(name: string, x: number, y: number, z?: number): boolean;
+  setAngularVelocity(name: string, wx: number, wy: number, wz?: number): boolean;
+  applyAngularImpulse(name: string, tx: number, ty: number, tz?: number): boolean;
   moveCharacter(
     name: string,
     dx: number,

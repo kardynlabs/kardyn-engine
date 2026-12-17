@@ -305,6 +305,12 @@ pub trait ScriptHost {
     }
     fn set_velocity(&mut self, name: &str, vel: [f32; 3]) -> bool;
     fn apply_impulse(&mut self, name: &str, impulse: [f32; 3]) -> bool;
+    fn set_angular_velocity(&mut self, _name: &str, _angular_velocity: [f32; 3]) -> bool {
+        false
+    }
+    fn apply_angular_impulse(&mut self, _name: &str, _impulse: [f32; 3]) -> bool {
+        false
+    }
     fn spawn_entity(&mut self, _spec: SpawnEntitySpec) -> bool {
         false
     }
@@ -738,6 +744,16 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .is_some_and(|h| h.borrow_mut().apply_impulse(name, impulse))
+    }
+    fn set_angular_velocity(&mut self, name: &str, angular_velocity: [f32; 3]) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_angular_velocity(name, angular_velocity))
+    }
+    fn apply_angular_impulse(&mut self, name: &str, impulse: [f32; 3]) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().apply_angular_impulse(name, impulse))
     }
     fn spawn_entity(&mut self, spec: SpawnEntitySpec) -> bool {
         self.live
@@ -1767,6 +1783,34 @@ fn install_in_ctx<'js>(
         )
         .map_err(js_err)?;
         bridge.set("applyImpulse", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |name: String, x: f64, y: f64, z: rquickjs::function::Opt<f64>| -> bool {
+                h.borrow_mut().set_angular_velocity(
+                    &name,
+                    [x as f32, y as f32, z.0.unwrap_or(0.0) as f32],
+                )
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("setAngularVelocity", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |name: String, x: f64, y: f64, z: rquickjs::function::Opt<f64>| -> bool {
+                h.borrow_mut().apply_angular_impulse(
+                    &name,
+                    [x as f32, y as f32, z.0.unwrap_or(0.0) as f32],
+                )
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("applyAngularImpulse", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
