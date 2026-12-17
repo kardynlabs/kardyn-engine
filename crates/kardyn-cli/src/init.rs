@@ -44,6 +44,7 @@ pub fn scaffold_project(
     std::fs::create_dir_all(dir.join("sdk"))
         .with_context(|| format!("failed to create {}", dir.display()))?;
 
+    crate::fingerprint::initialize(dir)?;
     std::fs::write(dir.join("sdk/kardyn.d.ts"), SDK_DTS)?;
     std::fs::write(
         dir.join("tsconfig.json"),

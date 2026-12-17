@@ -1,8 +1,10 @@
 //! Kardyn headless and interactive CLI + MCP server entrypoint.
 
+mod fingerprint;
 mod init;
 mod mcp;
 mod package;
+mod telemetry;
 mod video;
 
 use anyhow::{Result, bail};
@@ -29,6 +31,20 @@ enum InitMode {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check a packaged game's files and compare its packaging executable.
+    Verify(fingerprint::Verify),
+    /// Add a persistent UUID to an existing project, or print its current ID.
+    ProjectId {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Manage development analytics and inspect pending events.
+    Telemetry {
+        #[command(subcommand)]
+        action: telemetry::Action,
+    },
+    #[command(hide = true)]
+    SendTelemetry,
     /// Run a scene headlessly or in an interactive window (with hot reload and optional recording/replay).
     Run {
         scene: PathBuf,
@@ -176,7 +192,20 @@ fn load_sim(scene: &Path, is_test: bool, replay: Option<InputLog>) -> Result<Sim
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    match cli.command {
+    let activity = telemetry::activity(&cli.command);
+    execute(cli.command)?;
+    if let Some(activity) = activity {
+        let _ = telemetry::record(activity);
+    }
+    Ok(())
+}
+
+fn execute(command: Command) -> Result<()> {
+    match command {
+        Command::Verify(opts) => opts.check()?,
+        Command::ProjectId { dir } => println!("{}", fingerprint::initialize(&dir)?),
+        Command::Telemetry { action } => telemetry::manage(action)?,
+        Command::SendTelemetry => telemetry::send()?,
         Command::Run {
             scene,
             ticks,

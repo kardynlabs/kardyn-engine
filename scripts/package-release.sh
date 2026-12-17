@@ -29,6 +29,11 @@ if [[ "${TRIPLE}" == *"windows"* ]]; then
   BIN_NAME="kardyn.exe"
 fi
 
+# Embed only the public ingestion token when configured by the distributor.
+token_file="${XDG_CONFIG_HOME:-$HOME/.config}/kardyn/posthog-token"
+if [[ -z "${KARDYN_POSTHOG_TOKEN_FILE+x}" && -f "$token_file" ]]; then
+  export KARDYN_POSTHOG_TOKEN_FILE="$token_file"
+fi
 echo "Building kardyn v${VERSION} (${TRIPLE})..."
 (cd "${ROOT_DIR}" && cargo build "${BUILD_ARGS[@]}")
 
@@ -46,10 +51,13 @@ PKG_DIR="${STAGE_DIR}/${ARCHIVE_BASE}"
 mkdir -p "${PKG_DIR}/sdk" "${OUT_DIR}"
 
 cp "${BIN_PATH}" "${PKG_DIR}/${BIN_NAME}"
+if [[ -n "${KARDYN_SIGNING_KEY_FILE:-}" ]]; then
+  "${ROOT_DIR}/scripts/sign-engine.sh" "${PKG_DIR}/${BIN_NAME}" "$KARDYN_SIGNING_KEY_FILE"
+fi
 cp "${ROOT_DIR}/LICENSE" "${PKG_DIR}/"
 cp "${ROOT_DIR}"/{README,CLA,COMMERCIAL-USE,CONTRIBUTING}.md "${PKG_DIR}/"
 mkdir -p "${PKG_DIR}/docs"
-cp "${ROOT_DIR}/docs/architecture.md" "${PKG_DIR}/docs/"
+cp "${ROOT_DIR}"/docs/{architecture,fingerprints-and-telemetry}.md "${PKG_DIR}/docs/"
 cp "${ROOT_DIR}/sdk/kardyn.d.ts" "${PKG_DIR}/sdk/"
 cp -R "${ROOT_DIR}/examples" "${PKG_DIR}/examples"
 

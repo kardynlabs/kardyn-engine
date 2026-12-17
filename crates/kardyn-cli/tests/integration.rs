@@ -11,6 +11,12 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn test_cli() -> Command {
+    let mut cmd = Command::new(kardyn_bin());
+    cmd.env("KARDYN_TELEMETRY", "0");
+    cmd
+}
+
 fn kardyn_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_kardyn"))
 }
@@ -33,7 +39,7 @@ fn cli_headless_test_all_examples_pass() {
     ];
 
     for (scene, replay) in cases {
-        let mut cmd = Command::new(kardyn_bin());
+        let mut cmd = test_cli();
         cmd.current_dir(&root).args(["test", "--headless", scene]);
         if let Some(rp) = replay {
             cmd.args(["--replay", rp]);
@@ -54,7 +60,7 @@ fn cli_headless_test_all_examples_pass() {
 #[test]
 fn cli_inspect_capture_profile_and_audio_wav() {
     let root = workspace_root();
-    let inspect = Command::new(kardyn_bin())
+    let inspect = test_cli()
         .current_dir(&root)
         .args(["inspect", "examples/gltf-3d/scene.toml", "--ticks", "30"])
         .output()
@@ -69,7 +75,7 @@ fn cli_inspect_capture_profile_and_audio_wav() {
 
     let out_png = std::env::temp_dir().join("kardyn_it_capture_gltf.png");
     let _ = std::fs::remove_file(&out_png);
-    let capture = Command::new(kardyn_bin())
+    let capture = test_cli()
         .current_dir(&root)
         .args([
             "capture",
@@ -95,7 +101,7 @@ fn cli_inspect_capture_profile_and_audio_wav() {
     assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
     let _ = std::fs::remove_file(&out_png);
 
-    let prof = Command::new(kardyn_bin())
+    let prof = test_cli()
         .current_dir(&root)
         .args(["profile", "examples/stack-3d/scene.toml", "--ticks", "60"])
         .output()
@@ -108,7 +114,7 @@ fn cli_inspect_capture_profile_and_audio_wav() {
 
     let out_wav = std::env::temp_dir().join("kardyn_it_audio.wav");
     let _ = std::fs::remove_file(&out_wav);
-    let audio_run = Command::new(kardyn_bin())
+    let audio_run = test_cli()
         .current_dir(&root)
         .args([
             "run",
@@ -134,7 +140,7 @@ fn cli_init_scaffolds_passing_2d_and_3d_projects() {
         let dir = std::env::temp_dir().join(format!("kardyn_it_init_{mode}"));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let init_out = Command::new(kardyn_bin())
+        let init_out = test_cli()
             .args(["init", dir.to_str().unwrap(), "--mode", mode])
             .output()
             .expect("run kardyn init");
@@ -148,7 +154,7 @@ fn cli_init_scaffolds_passing_2d_and_3d_projects() {
         assert!(dir.join("tsconfig.json").exists());
         assert!(dir.join("sdk/kardyn.d.ts").exists());
 
-        let test_out = Command::new(kardyn_bin())
+        let test_out = test_cli()
             .args([
                 "test",
                 "--headless",
@@ -172,7 +178,7 @@ fn cli_mcp_stdio_handles_all_seven_tools() {
     let out_png = std::env::temp_dir().join("kardyn_it_mcp_full.png");
     let _ = std::fs::remove_file(&out_png);
 
-    let mut child = Command::new(kardyn_bin())
+    let mut child = test_cli()
         .current_dir(&root)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -275,7 +281,7 @@ fn cli_rejects_invalid_flag_combinations_and_mismatched_replay() {
     ];
 
     for args in bad_invocations {
-        let out = Command::new(kardyn_bin())
+        let out = test_cli()
             .current_dir(&root)
             .args(*args)
             .output()
@@ -299,7 +305,7 @@ fn cli_init_refuses_overwrite_without_force_and_allows_force() {
     std::fs::write(&existing_script, "// custom user script\n").unwrap();
 
     // Must fail before touching any other file.
-    let fail = Command::new(kardyn_bin())
+    let fail = test_cli()
         .args(["init", dir.to_str().unwrap(), "--mode", "2d"])
         .output()
         .expect("run kardyn init without force");
@@ -314,7 +320,7 @@ fn cli_init_refuses_overwrite_without_force_and_allows_force() {
     );
 
     // Must succeed with --force and overwrite cleanly.
-    let ok = Command::new(kardyn_bin())
+    let ok = test_cli()
         .args(["init", dir.to_str().unwrap(), "--mode", "2d", "--force"])
         .output()
         .expect("run kardyn init with force");
@@ -338,7 +344,7 @@ fn cli_platformer_runs_without_replay_and_rejects_midair_jump() {
     let root = workspace_root();
 
     // Running platformer-2d without a replay for 210 ticks must not fail replay-only assertions.
-    let run = Command::new(kardyn_bin())
+    let run = test_cli()
         .current_dir(&root)
         .args(["run", "examples/platformer-2d/scene.toml", "--ticks", "210"])
         .output()
@@ -351,7 +357,7 @@ fn cli_platformer_runs_without_replay_and_rejects_midair_jump() {
     );
 
     // Verify via MCP that pressing Space on tick 2 (while airborne) does NOT trigger a jump.
-    let mut child = Command::new(kardyn_bin())
+    let mut child = test_cli()
         .current_dir(&root)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -396,7 +402,7 @@ fn cli_platformer_runs_without_replay_and_rejects_midair_jump() {
 #[test]
 fn cli_mcp_non_destructive_inspect_and_error_reporting() {
     let root = workspace_root();
-    let mut child = Command::new(kardyn_bin())
+    let mut child = test_cli()
         .current_dir(&root)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -472,7 +478,7 @@ fn cli_mcp_preserves_session_on_rejected_step_and_validates_vec3_and_ephemeral_p
     let out_png = std::env::temp_dir().join("kardyn_it_ephemeral_parity.png");
     let _ = std::fs::remove_file(&out_png);
 
-    let mut child = Command::new(kardyn_bin())
+    let mut child = test_cli()
         .current_dir(&root)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -557,7 +563,7 @@ fn cli_platformer_arbitrary_user_replay_and_mid_replay_reload_succeed() {
     .unwrap();
 
     // Replaying an ordinary user recording that collects 0 coins must succeed through tick 210.
-    let run = Command::new(kardyn_bin())
+    let run = test_cli()
         .current_dir(&root)
         .args([
             "run",
@@ -578,7 +584,7 @@ fn cli_platformer_arbitrary_user_replay_and_mid_replay_reload_succeed() {
     let _ = std::fs::remove_file(&idle_replay);
 
     // Reloading platformer script mid-replay at tick 105 must preserve coin progress through tick 210.
-    let mut child = Command::new(kardyn_bin())
+    let mut child = test_cli()
         .current_dir(&root)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -661,7 +667,7 @@ export function onFixedUpdate(world: any): void {
     )
     .unwrap();
 
-    let mut child = Command::new(kardyn_bin())
+    let mut child = test_cli()
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -743,7 +749,7 @@ export function onFixedUpdate(world: any): void {
     )
     .unwrap();
 
-    let mut child = Command::new(kardyn_bin())
+    let mut child = test_cli()
         .current_dir(&dir)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -874,7 +880,7 @@ position = [0.0, 0.0, 0.0]
     )
     .unwrap();
 
-    let mut child = Command::new(kardyn_bin())
+    let mut child = test_cli()
         .current_dir(&proj)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -960,7 +966,7 @@ fn cli_video_exports_png_sequence_and_mp4_with_audio() {
 
     // 1. PNG frame sequence requires no external encoder and produces moving frames.
     let seq_target = dir.join("clip.png");
-    let seq = Command::new(kardyn_bin())
+    let seq = test_cli()
         .current_dir(&root)
         .args([
             "video",
@@ -990,7 +996,7 @@ fn cli_video_exports_png_sequence_and_mp4_with_audio() {
     assert_ne!(f0, f5, "animated-3d frames must change over time");
 
     // 2. Reject invalid flag combinations and odd YUV420 dimensions.
-    let bad_odd = Command::new(kardyn_bin())
+    let bad_odd = test_cli()
         .current_dir(&root)
         .args([
             "video",
@@ -1008,7 +1014,7 @@ fn cli_video_exports_png_sequence_and_mp4_with_audio() {
         .expect("run kardyn video odd width");
     assert!(!bad_odd.status.success());
 
-    let bad_both = Command::new(kardyn_bin())
+    let bad_both = test_cli()
         .current_dir(&root)
         .args([
             "video",
@@ -1033,7 +1039,7 @@ fn cli_video_exports_png_sequence_and_mp4_with_audio() {
         .is_ok_and(|s| s.success());
     if has_ffmpeg {
         let mp4_path = dir.join("showcase.mp4");
-        let mp4 = Command::new(kardyn_bin())
+        let mp4 = test_cli()
             .current_dir(&root)
             .args([
                 "video",
@@ -1072,7 +1078,7 @@ fn cli_package_bundles_standalone_project_and_enforces_safety() {
 
     // 1. Package animated-3d with --verify and verify every transitive glTF/PBR/WAV dependency is bundled.
     let anim_bundle = dir.join("animated_bundle");
-    let pkg1 = Command::new(kardyn_bin())
+    let pkg1 = test_cli()
         .current_dir(&root)
         .args([
             "package",
@@ -1108,12 +1114,12 @@ fn cli_package_bundles_standalone_project_and_enforces_safety() {
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(anim_bundle.join("kardyn-bundle.json")).unwrap())
             .unwrap();
-    assert_eq!(manifest["format"], "kardyn-bundle-v1");
+    assert_eq!(manifest["format"], "kardyn-bundle-v2");
     assert_eq!(manifest["verified"], true);
     assert_eq!(manifest["scene_name"], "animated-3d");
 
     // Packaged bundle must pass `kardyn test --headless` completely standalone from its isolated directory.
-    let standalone_anim = Command::new(kardyn_bin())
+    let standalone_anim = test_cli()
         .current_dir(&anim_bundle)
         .args(["test", "--headless", "scene.toml"])
         .output()
@@ -1126,7 +1132,7 @@ fn cli_package_bundles_standalone_project_and_enforces_safety() {
 
     // 2. Package platformer-2d with replay + prefabs + tilemap spritesheet + imported TS modules.
     let plat_bundle = dir.join("platformer_bundle");
-    let pkg2 = Command::new(kardyn_bin())
+    let pkg2 = test_cli()
         .current_dir(&root)
         .args([
             "package",
@@ -1144,7 +1150,7 @@ fn cli_package_bundles_standalone_project_and_enforces_safety() {
         "package platformer-2d stderr: {}",
         String::from_utf8_lossy(&pkg2.stderr)
     );
-    let standalone_plat = Command::new(kardyn_bin())
+    let standalone_plat = test_cli()
         .current_dir(&plat_bundle)
         .args([
             "test",
@@ -1162,7 +1168,7 @@ fn cli_package_bundles_standalone_project_and_enforces_safety() {
     );
 
     // 3. Refuses overwrite without --force, allows overwrite with --force, and rejects ancestor --out.
-    let no_force = Command::new(kardyn_bin())
+    let no_force = test_cli()
         .current_dir(&root)
         .args([
             "package",
@@ -1174,7 +1180,7 @@ fn cli_package_bundles_standalone_project_and_enforces_safety() {
         .expect("run package without force");
     assert!(!no_force.status.success());
 
-    let with_force = Command::new(kardyn_bin())
+    let with_force = test_cli()
         .current_dir(&root)
         .args([
             "package",
@@ -1187,7 +1193,7 @@ fn cli_package_bundles_standalone_project_and_enforces_safety() {
         .expect("run package with force");
     assert!(with_force.status.success());
 
-    let ancestor_out = Command::new(kardyn_bin())
+    let ancestor_out = test_cli()
         .current_dir(&root)
         .args([
             "package",
@@ -1211,7 +1217,7 @@ fn cli_foundry_3d_packages_standalone_and_mouse_camera_ray_replay_is_determinist
     std::fs::create_dir_all(&dir).unwrap();
 
     // 1. Inspect foundry-3d at tick 130 and verify Milestone 4 snapshot fields.
-    let inspect = Command::new(kardyn_bin())
+    let inspect = test_cli()
         .current_dir(&root)
         .args([
             "inspect",
@@ -1236,7 +1242,7 @@ fn cli_foundry_3d_packages_standalone_and_mouse_camera_ray_replay_is_determinist
 
     // 2. Package foundry-3d (including convex_hull GLB + skinned glTF + PBR textures + WAV) and test standalone.
     let bundle_dir = dir.join("foundry_bundle");
-    let pkg = Command::new(kardyn_bin())
+    let pkg = test_cli()
         .current_dir(&root)
         .args([
             "package",
@@ -1256,7 +1262,7 @@ fn cli_foundry_3d_packages_standalone_and_mouse_camera_ray_replay_is_determinist
     assert!(bundle_dir.join("assets/robot_arm.gltf").is_file());
     assert!(bundle_dir.join("kardyn-bundle.json").is_file());
 
-    let standalone = Command::new(kardyn_bin())
+    let standalone = test_cli()
         .current_dir(&bundle_dir)
         .args(["test", "--headless", "scene.toml"])
         .output()
@@ -1378,7 +1384,7 @@ export function onFixedUpdate(world: any): void {
     )
     .unwrap();
 
-    let mouse_test = Command::new(kardyn_bin())
+    let mouse_test = test_cli()
         .args([
             "test",
             "--headless",
@@ -1407,7 +1413,7 @@ fn cli_citadel_3d_transitions_packages_both_levels_and_exports_stereo_audio() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // 1. Inspect after transition into Level 2 and verify carried state, post-process, and spatial audio pan.
-    let inspect = Command::new(kardyn_bin())
+    let inspect = test_cli()
         .current_dir(&root)
         .args([
             "inspect",
@@ -1439,7 +1445,7 @@ fn cli_citadel_3d_transitions_packages_both_levels_and_exports_stereo_audio() {
 
     // 2. Run headless and export stereo WAV mixdown across both levels.
     let wav_path = dir.join("citadel_stereo.wav");
-    let run_out = Command::new(kardyn_bin())
+    let run_out = test_cli()
         .current_dir(&root)
         .args([
             "run",
@@ -1465,7 +1471,7 @@ fn cli_citadel_3d_transitions_packages_both_levels_and_exports_stereo_audio() {
 
     // 3. Package two-level citadel-3d and confirm both levels + CAD assets run standalone.
     let bundle_dir = dir.join("citadel_bundle");
-    let pkg = Command::new(kardyn_bin())
+    let pkg = test_cli()
         .current_dir(&root)
         .args([
             "package",
@@ -1497,7 +1503,7 @@ fn cli_citadel_3d_transitions_packages_both_levels_and_exports_stereo_audio() {
         );
     }
 
-    let standalone = Command::new(kardyn_bin())
+    let standalone = test_cli()
         .current_dir(&bundle_dir)
         .args(["test", "--headless", "scene.toml"])
         .output()
@@ -1520,7 +1526,7 @@ fn cli_sentinel_3d_spotlights_debug_gizmos_shake_save_slots_and_package() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // 1. Inspect mid-EMP burst (tick 108): verify spotlights, debug gizmos, dynamic scale/color/post-process.
-    let inspect_mid = Command::new(kardyn_bin())
+    let inspect_mid = test_cli()
         .current_dir(&root)
         .args([
             "inspect",
@@ -1570,7 +1576,7 @@ fn cli_sentinel_3d_spotlights_debug_gizmos_shake_save_slots_and_package() {
     assert_eq!(snap["state"]["checkpoint"], "\"emp_triggered\"");
 
     // 2. Inspect after save-slot verification (tick 200).
-    let inspect_late = Command::new(kardyn_bin())
+    let inspect_late = test_cli()
         .current_dir(&root)
         .args([
             "inspect",
@@ -1587,7 +1593,7 @@ fn cli_sentinel_3d_spotlights_debug_gizmos_shake_save_slots_and_package() {
 
     // 3. Package sentinel-3d standalone and verify deterministic execution.
     let bundle_dir = dir.join("sentinel_bundle");
-    let pkg = Command::new(kardyn_bin())
+    let pkg = test_cli()
         .current_dir(&root)
         .args([
             "package",
@@ -1617,4 +1623,142 @@ fn cli_sentinel_3d_spotlights_debug_gizmos_shake_save_slots_and_package() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fingerprints_survive_rebuilds_and_detect_content_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("sample");
+    let out = temp.path().join("game");
+    let init = || {
+        test_cli()
+            .arg("init")
+            .arg(&root)
+            .arg("--force")
+            .output()
+            .unwrap()
+    };
+    assert!(init().status.success());
+    let id = std::fs::read_to_string(root.join("kardyn.project")).unwrap();
+    assert!(init().status.success());
+    assert_eq!(
+        id,
+        std::fs::read_to_string(root.join("kardyn.project")).unwrap()
+    );
+    let package = || {
+        let run = test_cli()
+            .arg("package")
+            .arg(root.join("scene.toml"))
+            .arg("--out")
+            .arg(&out)
+            .arg("--force")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{:?}", run.stderr);
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(out.join("kardyn-bundle.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let verify = || {
+        test_cli()
+            .arg("verify")
+            .arg(&out)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let first = package();
+    assert_eq!(first["project_id"], id.trim());
+    assert_eq!(first, package());
+    assert!(verify());
+    for name in ["engine_source_sha256", "packager_sha256", "content_sha256"] {
+        assert_eq!(first[name].as_str().unwrap().len(), 64);
+    }
+    std::fs::write(out.join("extra"), "unexpected").unwrap();
+    assert!(!verify());
+    std::fs::remove_file(out.join("extra")).unwrap();
+    std::fs::write(out.join("scene.toml"), "changed").unwrap();
+    assert!(!verify());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("scene.toml"))
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    let changed = package();
+    assert_ne!(first["content_sha256"], changed["content_sha256"]);
+    assert_eq!(first["packager_sha256"], changed["packager_sha256"]);
+    assert!(verify());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn telemetry_first_use_and_opt_out_are_local() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("kardyn");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(config.join("posthog-token"), "phc_fixture").unwrap();
+    let cli = || {
+        let mut cmd = Command::new(kardyn_bin());
+        cmd.current_dir(temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env_remove("CI")
+            .env_remove("DO_NOT_TRACK")
+            .env_remove("KARDYN_TELEMETRY");
+        cmd
+    };
+    for pair in [
+        ("CI", "1"),
+        ("DO_NOT_TRACK", "1"),
+        ("KARDYN_TELEMETRY", "0"),
+    ] {
+        assert!(
+            cli()
+                .env(pair.0, pair.1)
+                .args(["init", pair.0])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(!config.join("telemetry.json").exists());
+    }
+    let first = cli().args(["init", "private-name"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&first.stderr).contains("telemetry disable"));
+    let inspect = || {
+        cli()
+            .args(["telemetry", "inspect"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let events = inspect();
+    assert!(!String::from_utf8_lossy(&events).contains("private-name"));
+    assert_eq!(
+        serde_json::from_slice::<Vec<serde_json::Value>>(&events)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        cli()
+            .args(["telemetry", "disable"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        cli()
+            .args(["init", "another"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(inspect(), b"[]\n");
+    let state = std::fs::read(config.join("telemetry.json")).unwrap();
+    assert!(serde_json::from_slice::<serde_json::Value>(&state).unwrap()["installation"].is_null());
 }

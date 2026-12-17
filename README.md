@@ -56,6 +56,13 @@ Installer options:
 - `KARDYN_INSTALL_DIR=/custom/bin` changes the install location (defaults to `~/.local/bin`).
 - Prebuilt binaries currently ship for **Linux x86_64** on the [v0.1.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.1.0) with SHA-256 verification.
 
+### Development telemetry
+
+The development CLI after v0.1.0 reports pseudonymous usage to PostHog US
+by default when configured. Run `kardyn telemetry disable` before opening
+a project to opt out. Exported games do not send telemetry.
+See [project IDs, fingerprints and telemetry](docs/fingerprints-and-telemetry.md).
+
 ## Build and contribute
 
 Install from source with Rust, CMake and a C++ compiler.
@@ -87,7 +94,7 @@ Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`exampl
 - **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 2048x2048 PCF directional shadows, 6-plane 3D frustum culling, up to 8 dynamic Cook-Torrance PBR point and cone spotlights, sky gradients with sky-tinted hemisphere PBR IBL, atmospheric distance fog, optional `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive textures, glTF 2.0 skeletal animation with crossfade blending, billboard particles, world-space 3D debug gizmos (`world.debug.*`), and unbloomed 8x8 bitmap HUD overlays.
 - **TypeScript Scripting on QuickJS-ng**: In-process TypeScript transpilation with relative imports, transactional hot reload (failed reloads leave live state untouched), deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
 - **Spatial Stereo Audio**: Equal-power 3D panning (`world.playSoundAt`), looping music channel (`world.playMusic`), offline stereo WAV export and video audio muxing, plus live PulseAudio/PipeWire and ALSA stereo output in `--window` mode.
-- **CLI, MCP, Packaging & WebAssembly**: Single `kardyn` binary with 9 subcommands, a 7-tool stdio MCP server, standalone project bundler (`kardyn package` with SHA-256 manifest), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.1.0-wasm32.tar.gz`).
+- **CLI, MCP, Packaging & WebAssembly**: Single `kardyn` binary, a 7-tool stdio MCP server, standalone project bundler (`kardyn package` with SHA-256 manifest), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.1.0-wasm32.tar.gz`).
 
 ## Scene & Script Example
 
@@ -194,6 +201,9 @@ python3 -m http.server -d kardyn-v0.1.0-wasm32/web 8080
 | `kardyn profile <scene> --ticks N` | Measure script ms, physics ms, and simulation throughput (ticks/sec). |
 | `kardyn init <dir> --mode 2d\|3d` | Scaffold a runnable project with `scene.toml`, `script.ts`, `tsconfig.json`, and `sdk/kardyn.d.ts`. |
 | `kardyn package <scene> --out <dir> [--verify]` | Bundle scenes, linked levels, prefabs, scripts, meshes, textures, and audio with a SHA-256 manifest. |
+| `kardyn project-id [dir]` | Create or show the persistent project UUID. |
+| `kardyn verify <dir>` | Check bundle contents and compare the packaging executable. |
+| `kardyn telemetry <action>` | Show status, inspect pending events, enable or disable telemetry. |
 | `kardyn mcp` | Start a JSON-RPC stdio MCP server exposing `inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, and `determinism_diff`. |
 
 ## Workspace Layout
