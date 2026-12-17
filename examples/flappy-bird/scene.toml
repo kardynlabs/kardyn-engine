@@ -371,6 +371,62 @@ size = [0.74, 0.30, 0.1]
 color = [1.0, 1.0, 1.0, 1.0]
 texture = "assets/pipe_cap.png"
 
+# Spinning golden collectible coins inside each pipe gap
+[[entities]]
+name = "coin_0"
+tags = ["coin"]
+[entities.transform]
+position = [14.0, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.46, 0.46, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/coin.png"
+
+[[entities]]
+name = "coin_1"
+tags = ["coin"]
+[entities.transform]
+position = [19.4, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.46, 0.46, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/coin.png"
+
+[[entities]]
+name = "coin_2"
+tags = ["coin"]
+[entities.transform]
+position = [24.8, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.46, 0.46, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/coin.png"
+
+[[entities]]
+name = "coin_3"
+tags = ["coin"]
+[entities.transform]
+position = [30.2, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.46, 0.46, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/coin.png"
+
+[[entities]]
+name = "coin_4"
+tags = ["coin"]
+[entities.transform]
+position = [35.6, -50.0, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.46, 0.46, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/coin.png"
+
 # Layer 5: Foreground scrolling grass + soil strip (3 seamless tiles)
 [[entities]]
 name = "ground_a"

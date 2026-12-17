@@ -55,6 +55,15 @@ function syncPipeEntities(world: WorldApi, slot: PipeSlot): void {
   world.setPosition(`pipe_${slot.index}_bot`, slot.x, botBodyY, 0);
   world.setPosition(`pipe_${slot.index}_top_cap`, slot.x, topCapY, 0);
   world.setPosition(`pipe_${slot.index}_bot_cap`, slot.x, botCapY, 0);
+
+  if (!slot.scored) {
+    const bobY = slot.gapY + Math.sin(world.elapsedSecs * 5.2 + slot.index * 1.4) * 0.16;
+    const spinX = 0.24 + 0.76 * Math.abs(Math.cos(world.elapsedSecs * 4.0 + slot.index * 0.9));
+    world.setPosition(`coin_${slot.index}`, slot.x, bobY, 0);
+    world.setScale(`coin_${slot.index}`, spinX, 1.0, 1.0);
+  } else {
+    world.setPosition(`coin_${slot.index}`, slot.x, -50.0, 0);
+  }
 }
 
 function resetPipes(world: WorldApi): void {
@@ -79,6 +88,7 @@ function hidePipesOffscreen(world: WorldApi): void {
     world.setPosition(`pipe_${i}_bot`, x, -4.5, 0);
     world.setPosition(`pipe_${i}_top_cap`, x, 2.0, 0);
     world.setPosition(`pipe_${i}_bot_cap`, x, -1.0, 0);
+    world.setPosition(`coin_${i}`, x, -50.0, 0);
   }
 }
 
@@ -348,7 +358,7 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
     }
     for (const slot of pipes) {
       slot.x -= PIPE_SPEED * dt;
-      if (!slot.scored && slot.x < BIRD_X) {
+      if (!slot.scored && slot.x < BIRD_X + 0.35) {
         slot.scored = true;
         score += 1;
         if (score > best) {
@@ -357,10 +367,10 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
         scorePopTicks = 12;
         world.playSound("score", 0.95, 1.0);
         world.spawnParticles({
-          position: [BIRD_X + 0.3, slot.gapY, 0.25],
-          velocity: [0.6, 1.6, 0.0],
-          spread: 3.4,
-          count: 16,
+          position: [slot.x, slot.gapY, 0.25],
+          velocity: [0.4, 1.8, 0.0],
+          spread: 3.6,
+          count: 18,
           color: [1.0, 0.90, 0.24, 1.0],
           size: 0.16,
           lifetime: 0.55,
