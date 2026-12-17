@@ -4,24 +4,25 @@ Kardyn is a lightweight, fast-compiling, headless-first 2D and 3D game engine wi
 
 ## Features
 
-- Deterministic fixed-timestep simulation decoupled from rendering, with sparse JSON input recording and replay.
-- Unified 2D and 3D physics backed by Box2D v3 (2D) and Jolt Physics 5.7 (3D) with raycasts, collision events, and runtime spawn/despawn.
-- Headless and interactive `wgpu` rendering with 4x MSAA, 2048x2048 PCF directional shadows, Cook-Torrance PBR shading, glTF/GLB 3D meshes, sprite atlases, and 2D tilemaps with auto-merged colliders.
-- Embedded QuickJS-ng (`rquickjs`) runtime with in-process TypeScript transpilation, hot reload, strict `sdk/kardyn.d.ts` bindings, and deterministic audio event mixing.
-- Plain-text TOML/JSON scenes and prefabs with schema validation.
+- Deterministic fixed-timestep simulation decoupled from rendering, with sparse JSON input recording, metadata-validated replay, and per-tick bit-exact determinism checks.
+- Unified 2D and 3D physics backed by Box2D v3 (2D) and Jolt Physics 5.7 (3D) with rigid bodies, raycasts, collision events, and runtime spawn/despawn.
+- Headless and interactive `wgpu` rendering with 4x MSAA, 2048x2048 PCF directional shadows, Cook-Torrance PBR shading, glTF/GLB 3D scene hierarchies, sprite atlases, and frustum-culled 2D tilemaps with merged colliders.
+- Embedded QuickJS-ng (`rquickjs`) runtime with in-process TypeScript transpilation, multi-file relative imports, transactional hot reload, memory/timeout guards, and strict `sdk/kardyn.d.ts` bindings.
+- Plain-text TOML/JSON scenes and deep-merged prefabs with schema validation, plus offline deterministic WAV audio mixing (PCM WAV assets and procedural tones).
 - Built-in CLI (`run`, `run --window`, `test --headless`, `capture`, `inspect`, `profile`, `init`, `mcp`).
 
 ## Workspace Layout
 
-- `crates/kardyn-core`: entity handles, math, fixed-timestep clock, seeded RNG, input replay logs, audio event mixer, prefabs, tilemaps, and scene schema validation.
+- `crates/kardyn-core`: entity handles, math, fixed-timestep clock, seeded RNG, input replay logs, offline WAV audio mixer, deep-merged prefabs, tilemaps, and scene schema validation.
 - `crates/kardyn-physics`: unified deterministic 2D (Box2D) and 3D (Jolt Physics) physics layer.
-- `crates/kardyn-script`: embedded QuickJS-ng runtime, SWC TypeScript transpilation, hot reload, and gameplay hooks.
-- `crates/kardyn-render`: headless and `winit` windowed `wgpu` renderer (shadows, PBR, MSAA, glTF meshes, sprite atlases).
+- `crates/kardyn-script`: embedded QuickJS-ng runtime, SWC TypeScript transpilation, multi-file module loader, transactional hot reload, and gameplay hooks.
+- `crates/kardyn-render`: headless and `winit` windowed `wgpu` renderer (shadows, PBR, MSAA, glTF meshes, sprite atlases, tilemaps).
+- `crates/kardyn-runtime`: reusable simulation runtime library coordinating physics, scripting, camera follow, hot reload, recording/replay, and determinism verification.
 - `crates/kardyn-cli`: command-line tool and 7-tool stdio MCP server (`inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, `determinism_diff`).
 - `sdk/kardyn.d.ts`: strict TypeScript declarations for gameplay scripts.
-- `examples/`: `bounce-2d`, `stack-3d`, `platformer-2d` (tilemap + sprite atlas + prefabs + replay), and `gltf-3d` (glTF mesh + PBR + shadows).
+- `examples/`: `bounce-2d`, `stack-3d`, `platformer-2d` (tilemap, sprite atlas, prefabs, multi-file TS, replay), and `gltf-3d` (glTF mesh, PBR, shadows).
 
-See [docs/architecture.md](docs/architecture.md) for architecture details and the roadmap.
+See [docs/architecture.md](docs/architecture.md) for architecture details, current scope, and the roadmap.
 
 ## Quickstart
 
@@ -47,6 +48,8 @@ cargo run --bin kardyn -- profile examples/stack-3d/scene.toml --ticks 300
 # Scaffold a new project
 cargo run --bin kardyn -- init my-game --mode 2d
 ```
+
+For faster local incremental links on Linux, you can optionally configure `lld` or `mold` in your user `~/.cargo/config.toml`.
 
 ## License
 
