@@ -487,7 +487,7 @@ fn spawn_platform_backend(
     stop_flag: Arc<AtomicBool>,
 ) -> (AudioBackendKind, Option<JoinHandle<()>>) {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+    use cpal::{FromSample, SampleFormat, SizedSample};
     use std::sync::mpsc;
 
     fn build_typed_stream<T>(

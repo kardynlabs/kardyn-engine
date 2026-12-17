@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a bug in Kardyn (engine, physics, renderer, scripting, CLI, MCP, or WebAssembly).
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Kardyn version or commit SHA
+      placeholder: "v0.2.0 or 7-char git SHA"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux x86_64
+        - macOS arm64 (Apple Silicon)
+        - macOS x86_64
+        - Windows x86_64
+        - WebAssembly (browser)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps and minimal scene
+      description: Include the exact command and a minimal scene.toml / script.ts that reproduces the issue. Remove private assets first.
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output or logs
+      render: text

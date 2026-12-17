@@ -72,7 +72,15 @@ Install from source with Rust, CMake and a C++ compiler:
 cargo install --locked --git https://github.com/youhanasheriff/kardyn kardyn-cli
 ```
 
-See [Contributing](CONTRIBUTING.md) for local builds, tests and pull requests.
+See [Contributing](CONTRIBUTING.md) for the branch and pull request workflow, local CI checks, and maintainer merge policy.
+
+## Agent Skills
+
+Kardyn ships reusable Agent Skills (`SKILL.md`) for coding agents and contributors:
+
+- [`skills/kardyn-game-dev`](skills/kardyn-game-dev/SKILL.md): scaffold, script, visually verify, and package 2D/3D games.
+- [`skills/kardyn-mcp-testing`](skills/kardyn-mcp-testing/SKILL.md): closed-loop testing and visual debugging through `kardyn mcp` and headless CLI commands.
+- [`skills/kardyn-contribute`](skills/kardyn-contribute/SKILL.md): engine crate architecture, branch/PR workflow, local CI gates, and CLA checklist.
 
 ## Showcase
 
@@ -235,6 +243,7 @@ python3 -m http.server -d kardyn-v0.2.0-wasm32/web 8080
 | [`crates/kardyn-cli`](crates/kardyn-cli) | `kardyn` CLI binary, Ed25519 verification, and 7-tool stdio MCP server. |
 | [`crates/kardyn-wasm`](crates/kardyn-wasm) | `wasm32-unknown-unknown` C-ABI crate exposing scene parsing/validation, deterministic RNG, tilemap collider merging, and stereo audio synthesis. |
 | [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) | Strict TypeScript type definitions for gameplay scripts. |
+| [`skills/`](skills/) | Reusable `SKILL.md` guides for coding agents building games, running MCP tests, and contributing PRs. |
 | [`web/`](web/) | Zero-dependency HTML5 Canvas + WebAudio runner loading `kardyn_wasm.wasm`. |
 | [`keys/`](keys/) | Official Ed25519 public key (`kardyn-release.pub`) for verifying signed release binaries. |
 | [`scripts/`](scripts/) | `package-release.sh` (versioned signed release tarball + SHA-256), `sign-engine.sh`, and `build-web.sh` (WASM browser bundle). |
