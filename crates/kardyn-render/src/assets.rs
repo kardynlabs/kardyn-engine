@@ -446,7 +446,7 @@ impl AssetCache {
     }
 }
 
-fn mtime_fingerprint(paths: &[&Path]) -> u64 {
+pub(crate) fn mtime_fingerprint(paths: &[&Path]) -> u64 {
     // FNV-1a 64-bit hash over each file's modified nanosecond timestamp + byte length.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for path in paths {

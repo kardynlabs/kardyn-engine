@@ -1224,6 +1224,7 @@ impl SimCore {
         }
 
         WorldSnapshot {
+            font: self.scene.scene.font.clone(),
             scene_name: self.scene.scene.name.clone(),
             mode: self.scene.scene.mode,
             tick: self.clock.tick(),
@@ -3585,6 +3586,10 @@ impl InteractiveHost {
 }
 
 impl WindowHost for InteractiveHost {
+    fn asset_root(&self) -> Option<&Path> {
+        Some(self.sim.base_dir())
+    }
+
     fn inspect_entity(&self, snapshot: &mut WorldSnapshot, index: usize) {
         self.sim.inspect_entity(snapshot, index);
     }

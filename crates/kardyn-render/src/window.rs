@@ -31,6 +31,11 @@ pub struct WindowConfig {
 
 /// Callback interface driving the simulation from the interactive window loop.
 pub trait WindowHost {
+    /// Override the initial window root when a game switches scene directories.
+    fn asset_root(&self) -> Option<&Path> {
+        None
+    }
+
     fn fixed_dt(&self) -> f32;
     fn step_tick(&mut self, keys_down: &BTreeSet<String>) -> anyhow::Result<()>;
     fn step_tick_with_mouse(
@@ -547,7 +552,7 @@ impl<H: WindowHost> WindowRunner<H> {
                 align: TextAlign::Right,
             });
         }
-        let asset_root: Option<&Path> = self.cfg.asset_root.as_deref();
+        let asset_root = self.host.asset_root().or(self.cfg.asset_root.as_deref());
 
         let mut encoder = gpu
             .core

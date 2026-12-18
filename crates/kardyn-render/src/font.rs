@@ -103,8 +103,8 @@ impl FontAtlas {
                 pen_y += row_h + pad;
                 row_h = 0;
             }
-            if pen_y + gh + pad >= size {
-                break;
+            if pen_x + gw + pad >= size || pen_y + gh + pad >= size {
+                return Err("ASCII glyphs exceed the 512x512 HUD atlas".into());
             }
 
             for row in 0..gh {

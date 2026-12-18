@@ -104,6 +104,19 @@ Scenes, prefabs, and input replay logs live in plain-text TOML or JSON files des
 - 2D grid tilemaps (`[[tilemaps]]`) supporting sprite atlases, separate visual rendering with camera frustum culling, and automatic horizontal run merging for static Box2D colliders.
 - Entities with explicit transforms, tags, rigid body settings, colliders (including `is_sensor` and 3D `convex_hull`), render primitives (box, sphere, circle, plane, sprite/atlas, glTF/GLB mesh, PBR albedo/normal/metallic-roughness textures, emissive factors), skeletal animation descriptors (`[entities.animation]`), and scripts.
 
+### Native HUD fonts
+
+Set `font` in the scene that displays the HUD. The path is relative to that scene, including after a transition to a different folder.
+
+```toml
+[scene]
+name = "scoreboard"
+mode = "2d"
+font = "assets/score.ttf"
+```
+
+Native windows, PNG captures and video share one font per scene and the printable ASCII range. Omit `font` to use the embedded Liberation Sans. Changes to the file refresh the atlas. Missing and unreadable fonts report the file path when rendering. Keep the file inside the project so `kardyn package` and `kardyn export --native` can include it. List transition scenes in `scene.scenes` to bundle their fonts too. The standalone browser player uses its own text renderer.
+
 ## Headless and Interactive CLI
 
 - `kardyn run <scene> [--ticks N] [--replay input.json] [--audio-out mix.wav]`: Run headlessly and optionally export an offline deterministic stereo WAV mixdown.
