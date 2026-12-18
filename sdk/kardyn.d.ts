@@ -76,6 +76,13 @@ export interface RaySpan extends RaycastHit {
   exit: RaycastHit | null;
 }
 
+export type NavPoint = [number, number, number];
+
+export type NavigationSurface =
+  | { kind: "grid"; origin: [number, number]; size: [number, number]; cellSize: number;
+      blocked?: [number, number][] }
+  | { kind: "mesh"; vertices: NavPoint[]; triangles: [number, number, number][] };
+
 export interface SpatialFilter {
   /** Collision layer bits to include. Defaults to all layers. */
   layers?: number;
@@ -379,6 +386,15 @@ export interface WorldApi {
     halfAngleDeg: number, options?: SpatialFilter & { occluders?: number }): string[];
   /** Cast to the named target. The layer filter selects possible blockers. */
   hasLineOfSight(origin: [number, number, number], target: string, options?: SpatialFilter): boolean;
+
+  /** Replace the walkable surface and stop all current routes on success. */
+  configureNavigation(surface: NavigationSurface): boolean;
+  /** Waypoints after start, including the projected destination. Null if unreachable. */
+  findPath(start: NavPoint, goal: NavPoint, radius?: number): NavPoint[] | null;
+  /** Follow a path with a kinematic body. Speed is in world units per second. */
+  setDestination(name: string, goal: NavPoint, options: { speed: number; radius: number }): boolean;
+  stopNavigation(name: string): boolean;
+  navigationStatus(name: string): "idle" | "moving" | "arrived" | "unreachable" | "blocked";
 
   rand(): number;
   log(message: string): void;

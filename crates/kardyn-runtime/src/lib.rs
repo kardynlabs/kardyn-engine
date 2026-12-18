@@ -1,6 +1,7 @@
 //! Reusable deterministic simulation runtime wiring core, physics, scripting,
 //! tilemaps, input replay, profiling, per-tick determinism verification, and hot reload.
 
+mod navigation;
 mod perception;
 
 use anyhow::{Context, Result};
@@ -134,6 +135,7 @@ struct SimCore {
     hierarchy_order: Vec<usize>,
     tile_visuals: Vec<TileVisualQuad>,
     physics: PhysicsWorld,
+    navigation: navigation::Navigation,
     assets: AssetCache,
     input: InputState,
     has_replay: bool,
@@ -1112,6 +1114,7 @@ impl SimCore {
             return false;
         };
         let rec = self.entities.remove(idx);
+        self.navigation.movers.remove(&rec.id);
         if rec.body_type.is_some() {
             let _ = self.physics.remove_entity(rec.id);
         }
@@ -1994,6 +1997,13 @@ impl ScriptHost for SimCore {
             .flatten()
     }
 
+    fn navigation(
+        &mut self,
+        request: kardyn_script::navigation::Request,
+    ) -> kardyn_script::navigation::Reply {
+        self.navigate(request)
+    }
+
     fn spatial_query(&self, spec: kardyn_script::SpatialQuery) -> Vec<String> {
         self.perceive(spec)
     }
@@ -2421,6 +2431,7 @@ impl Simulation {
             has_children: Vec::new(),
             hierarchy_order: Vec::new(),
             tile_visuals,
+            navigation: Default::default(),
             physics,
             assets: AssetCache::new(),
             input: InputState::new(),
@@ -2777,6 +2788,7 @@ impl Simulation {
         let p0 = prof.is_some().then(Instant::now);
         let collisions = {
             let mut core = self.core.borrow_mut();
+            core.step_navigation(dt);
             let events = core.physics.step(dt, tick)?;
             core.total_collisions += events.len();
             core.last_collisions = events.clone();
@@ -3124,6 +3136,7 @@ impl Simulation {
             has_children: Vec::new(),
             hierarchy_order: Vec::new(),
             tile_visuals,
+            navigation: Default::default(),
             physics,
             assets: AssetCache::new(),
             input: InputState::new(),

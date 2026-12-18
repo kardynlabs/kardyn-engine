@@ -2,6 +2,7 @@
 //! relative module loading, transactional hot reload, deterministic JS globals,
 //! and strict `null` semantics matching `sdk/kardyn.d.ts`.
 
+pub mod navigation;
 pub mod transpile;
 
 use kardyn_core::{
@@ -494,6 +495,9 @@ pub trait ScriptHost {
         max_distance: f32,
         exclude: Option<&str>,
     ) -> Option<RaycastHit>;
+    fn navigation(&mut self, _request: navigation::Request) -> navigation::Reply {
+        navigation::Reply::Unavailable
+    }
     fn spatial_query(&self, _spec: SpatialQuery) -> Vec<String> {
         Vec::new()
     }
@@ -1085,6 +1089,12 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .and_then(|h| h.borrow().raycast(origin, dir, max_distance, exclude))
+    }
+    fn navigation(&mut self, request: navigation::Request) -> navigation::Reply {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow_mut().navigation(request))
+            .unwrap_or_default()
     }
     fn spatial_query(&self, spec: SpatialQuery) -> Vec<String> {
         self.live
@@ -2316,6 +2326,17 @@ fn install_in_ctx<'js>(
         .map_err(js_err)?;
         bridge.set("_spatialQuery", f).map_err(js_err)?;
     }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| -> String {
+            let result = serde_json::from_str::<navigation::Request>(&json)
+                .map(|request| h.borrow_mut().navigation(request))
+                .unwrap_or_default();
+            serde_json::to_string(&result).unwrap_or_else(|_| "null".to_owned())
+        })
+        .map_err(js_err)?;
+        bridge.set("_navigation", f).map_err(js_err)?;
+    }
     // Strictly returns JS `null` (not `undefined`) when ray misses, matching sdk/kardyn.d.ts.
     for all in [false, true] {
         let h = host.clone();
@@ -2524,6 +2545,16 @@ fn install_in_ctx<'js>(
         globalThis.__kardyn_world.elapsedSecs = 0;
         globalThis.__kardyn_world.hasReplay = false;
         globalThis.__kardyn_world.isTest = false;
+        {
+            const nav = spec => JSON.parse(globalThis.__kardyn_bridge._navigation(JSON.stringify(spec)));
+            const world = globalThis.__kardyn_world;
+            world.configureNavigation = surface => nav({ op: "configure", surface }) === true;
+            world.findPath = (start, goal, radius = 0) => nav({ op: "path", start, goal, radius });
+            world.setDestination = (name, goal, { speed, radius }) =>
+                nav({ op: "destination", name, goal, speed, radius }) === true;
+            world.stopNavigation = name => nav({ op: "stop", name }) === true;
+            world.navigationStatus = name => nav({ op: "status", name }) || "idle";
+        }
         globalThis.__kardyn_world.overlapSphere = function(origin, radius, options) {
             return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, radius }));
         };
