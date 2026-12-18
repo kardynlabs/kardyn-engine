@@ -5,7 +5,7 @@ mod backend3d;
 
 use glam::{Quat, Vec3};
 use kardyn_core::{
-    BodyDesc, ColliderDesc, CollisionEvent, EntityId, JointDesc, PhysicsMode, RaycastHit,
+    BodyDesc, ColliderDesc, CollisionEvent, EntityId, JointDesc, PhysicsMode, RaySpan, RaycastHit,
     TransformDesc,
 };
 use std::path::Path;
@@ -214,6 +214,33 @@ impl PhysicsWorld {
         match &mut self.backend {
             Backend::Mode2D(w) => w.apply_angular_impulse(id, impulse),
             Backend::Mode3D(w) => w.apply_angular_impulse(id, impulse),
+        }
+    }
+
+    /// Nearest first, excluding sensors. Only the 3D backend has solid intervals.
+    pub fn raycast_all(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        exclude: Option<EntityId>,
+    ) -> Result<Vec<RaySpan>, PhysicsError> {
+        match &self.backend {
+            Backend::Mode3D(w) => w.raycast_all(origin, direction, max_distance, exclude),
+            Backend::Mode2D(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Apply linear and angular momentum together at a world-space point.
+    pub fn apply_impulse_at_point(
+        &mut self,
+        id: EntityId,
+        impulse: Vec3,
+        point: Vec3,
+    ) -> Result<(), PhysicsError> {
+        match &mut self.backend {
+            Backend::Mode3D(w) => w.apply_impulse_at_point(id, impulse, point),
+            Backend::Mode2D(_) => Err(PhysicsError::Box2D("point impulses require 3D".into())),
         }
     }
 

@@ -71,6 +71,29 @@ export interface RaycastHit {
   distance: number;
 }
 
+/** Entry fields match raycast. A clipped or open surface has no exit. */
+export interface RaySpan extends RaycastHit {
+  exit: RaycastHit | null;
+}
+
+export interface RoundSpec {
+  origin: [number, number, number];
+  direction: [number, number, number];
+  maxDistance: number;
+  exclude?: string;
+  energy: number;
+  momentum: number;
+  /** Energy per world unit. Strongest matching tag wins. Untagged cover stops the round. */
+  resistanceByTag: Record<string, number>;
+}
+
+/** The exit is null when the round stops in the material. */
+export interface RoundImpact extends RaySpan {
+  energyIn: number;
+  energyOut: number;
+  impulse: number;
+}
+
 export interface CharacterMoveOptions {
   /** Resize a 3D kinematic capsule, retaining foot position and checking overhead clearance. */
   capsuleHalfHeight?: number;
@@ -333,6 +356,15 @@ export interface WorldApi {
     /** 3D body to exclude, such as the shooter. */
     exclude?: string,
   ): RaycastHit | null;
+
+  /** Native 3D solid intersections, nearest first. Sensors are skipped. */
+  raycastAll(
+    ox: number, oy: number, oz: number,
+    dx: number, dy: number, dz: number,
+    maxDistance: number, exclude?: string,
+  ): RaySpan[];
+  /** Resolve a native 3D shot and apply point impulses to dynamic bodies. */
+  fireRound(spec: RoundSpec): RoundImpact[];
 
   rand(): number;
   log(message: string): void;

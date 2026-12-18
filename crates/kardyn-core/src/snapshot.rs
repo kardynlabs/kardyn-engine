@@ -29,6 +29,35 @@ pub struct RaycastHit {
     pub distance: f32,
 }
 
+/// A solid intersected by a finite 3D ray. Open surfaces and clipped
+/// intervals have no known exit within range.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RaySpan {
+    pub entry: RaycastHit,
+    pub exit: Option<RaycastHit>,
+}
+
+/// Single native hitscan request in game units. Unknown materials stop a shot.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoundSpec {
+    pub origin: [f32; 3],
+    pub direction: [f32; 3],
+    pub max_distance: f32,
+    pub exclude: Option<String>,
+    pub energy: f32,
+    pub momentum: f32,
+    pub resistance_by_tag: BTreeMap<String, f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundImpact {
+    pub span: RaySpan,
+    pub energy_in: f32,
+    pub energy_out: f32,
+    pub impulse: f32,
+}
+
 /// Static visual cell from a 2D tilemap, kept separate from gameplay entities.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TileVisualQuad {

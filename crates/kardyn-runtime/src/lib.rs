@@ -8,9 +8,10 @@ use kardyn_core::{
     AlphaMode, AnimationState, AudioBus, AudioBusVolumes, AudioClipDesc, AudioEvent, BodyDesc,
     BodyType, CameraDesc, ColliderDesc, ColliderShape, CollisionEvent, DebugLine, DeterministicRng,
     EntityAllocator, EntityDesc, EntityId, EntitySnapshot, HudItem, InputLog, InputState,
-    ParticleEmitterDesc, ParticleSnapshot, PhysicsMode, PointLightDesc, PostProcessDesc,
-    RaycastHit, RenderPrimitive, Scene, SimClock, SnapshotDiff, TextAlign, TileVisualQuad,
-    TrailDesc, TrailSegment, TransformDesc, WorldSnapshot, compute_spatial_pan_and_gain,
+    ParticleEmitterDesc, ParticleSnapshot, PhysicsMode, PointLightDesc, PostProcessDesc, RaySpan,
+    RaycastHit, RenderPrimitive, RoundImpact, RoundSpec, Scene, SimClock, SnapshotDiff, TextAlign,
+    TileVisualQuad, TrailDesc, TrailSegment, TransformDesc, WorldSnapshot,
+    compute_spatial_pan_and_gain,
 };
 use kardyn_physics::{CharacterMoveOptions, PhysicsWorld};
 use kardyn_render::{AssetCache, WindowHost};
@@ -1987,6 +1988,87 @@ impl ScriptHost for SimCore {
             .flatten()
     }
 
+    fn raycast_all(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        range: f32,
+        exclude: Option<&str>,
+    ) -> Vec<RaySpan> {
+        let ignored = exclude
+            .and_then(|name| self.name_to_idx.get(name))
+            .map(|&idx| self.entities[idx].id);
+        self.physics
+            .raycast_all(origin.into(), dir.into(), range, ignored)
+            .unwrap_or_default()
+    }
+
+    fn fire_round(&mut self, spec: RoundSpec) -> Vec<RoundImpact> {
+        let mut impacts = Vec::new();
+        if !spec.energy.is_finite()
+            || spec.energy <= 0.0
+            || !spec.momentum.is_finite()
+            || spec.momentum < 0.0
+            || spec
+                .resistance_by_tag
+                .values()
+                .any(|r| !r.is_finite() || *r < 0.0)
+        {
+            return impacts;
+        }
+        let direction = Vec3::from_array(spec.direction).normalize_or_zero();
+        let mut energy = spec.energy;
+        for mut span in self.raycast_all(
+            spec.origin,
+            spec.direction,
+            spec.max_distance,
+            spec.exclude.as_deref(),
+        ) {
+            let rec = &self.entities[self.name_to_idx[&span.entry.name]];
+            let resistance = rec
+                .tags
+                .iter()
+                .filter_map(|tag| spec.resistance_by_tag.get(tag).copied())
+                .reduce(f32::max);
+            let energy_in = energy;
+            energy = match (resistance, &span.exit) {
+                (Some(cost), Some(exit)) => {
+                    (energy - cost * (exit.distance - span.entry.distance)).max(0.0)
+                }
+                _ => 0.0,
+            };
+            // At fixed mass momentum scales with the square root of energy.
+            let impulse =
+                spec.momentum * ((energy_in / spec.energy).sqrt() - (energy / spec.energy).sqrt());
+            if rec.body_type == Some(BodyType::Dynamic)
+                && impulse > 0.0
+                && let Err(err) = self.physics.apply_impulse_at_point(
+                    rec.id,
+                    direction * impulse,
+                    span.entry.point.into(),
+                )
+            {
+                self.push_log(format!(
+                    "Point impulse failed on {}: {err}",
+                    span.entry.name
+                ));
+            }
+            if energy == 0.0 {
+                span.exit = None;
+            }
+            impacts.push(RoundImpact {
+                span,
+                energy_in,
+                energy_out: energy,
+                impulse,
+            });
+            if energy == 0.0 {
+                break;
+            }
+        }
+        impacts
+    }
+
     fn next_rand(&mut self) -> f32 {
         self.rng.next_f32()
     }
@@ -3185,6 +3267,22 @@ impl Simulation {
 
     pub fn despawn_entity(&mut self, name: &str) -> bool {
         self.core.borrow_mut().despawn_by_name(name)
+    }
+
+    pub fn raycast_all(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_distance: f32,
+        exclude: Option<&str>,
+    ) -> Vec<RaySpan> {
+        self.core
+            .borrow()
+            .raycast_all(origin, dir, max_distance, exclude)
+    }
+
+    pub fn fire_round(&mut self, spec: RoundSpec) -> Vec<RoundImpact> {
+        self.core.borrow_mut().fire_round(spec)
     }
 
     pub fn raycast(
@@ -4654,3 +4752,6 @@ collider = { shape = "box", half_extents = [1.0, 1.0, 1.0], is_sensor = true }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod ballistics_tests;

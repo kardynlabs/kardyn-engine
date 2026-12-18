@@ -4,7 +4,7 @@ use crate::{BodyState, PhysicsError, SweepHit};
 use glam::{Mat4, Quat, Vec3};
 use kardyn_core::{
     BodyDesc, BodyType, ColliderDesc, ColliderShape, CollisionEvent, EntityId, JointDesc,
-    JointKind, RaycastHit, TransformDesc,
+    JointKind, RaySpan, RaycastHit, TransformDesc,
 };
 use oxijolt::{
     Activation, AllowedDofs, BodyId, BodySettings, CompoundChild, ContactCandidate, ContactEvent,
@@ -514,6 +514,98 @@ impl Physics3D {
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
         body.add_angular_impulse(to_jvec3(impulse))
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))
+    }
+
+    pub fn apply_impulse_at_point(
+        &mut self,
+        id: EntityId,
+        impulse: Vec3,
+        point: Vec3,
+    ) -> Result<(), PhysicsError> {
+        if !impulse.is_finite() || !point.is_finite() {
+            return Err(PhysicsError::Jolt3D("non-finite point impulse".into()));
+        }
+        let body = *self
+            .entity_to_body
+            .get(&id)
+            .ok_or(PhysicsError::UnknownEntity(id))?;
+        self.world
+            .body_mut(body)
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?
+            .add_impulse_at_point(to_jvec3(impulse), to_jrvec3(point))
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))
+    }
+
+    pub fn raycast_all(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        range: f32,
+        exclude: Option<EntityId>,
+    ) -> Result<Vec<RaySpan>, PhysicsError> {
+        let Some(unit) = direction.try_normalize() else {
+            return Ok(vec![]);
+        };
+        let delta = unit * range;
+        let end = origin + delta;
+        if !origin.is_finite() || !end.is_finite() || range <= 0.0 {
+            return Ok(vec![]);
+        }
+        let filter = exclude
+            .and_then(|id| self.entity_to_body.get(&id))
+            .map(|id| QueryFilter::new().exclude_body(*id))
+            .unwrap_or_default();
+        let cast = |from, offset| {
+            self.world
+                .cast_ray_all(&RayCast::new(to_jrvec3(from), to_jvec3(offset)), &filter)
+                .map_err(|e| PhysicsError::Jolt3D(e.to_string()))
+        };
+        let entries = cast(origin, delta)?;
+        if entries.is_empty() {
+            return Ok(vec![]);
+        }
+        // Convex leaves report their first face. A ray from the other end finds
+        // the far face of that same leaf, even in a compound with air gaps.
+        // Fraction zero on the return cast means the segment ended inside.
+        let exits: HashMap<_, _> = cast(end, -delta)?
+            .into_iter()
+            .filter(|h| h.fraction > 0.0)
+            .map(|h| ((h.body, h.sub_shape_id), h))
+            .collect();
+        let mut spans = Vec::new();
+        for hit in entries {
+            if self.sensor_bodies.contains(&hit.body) {
+                continue;
+            }
+            let Some((entity, name)) = self.body_to_entity.get(&hit.body) else {
+                continue;
+            };
+            let face = |distance: f32, normal| RaycastHit {
+                entity: *entity,
+                name: name.clone(),
+                distance,
+                point: (origin + unit * distance).to_array(),
+                normal: from_jvec3(normal).to_array(),
+            };
+            // Triangles and planes have no solid interior. Never infer thickness
+            // from two unrelated triangles of a level mesh.
+            let exit = exits
+                .get(&(hit.body, hit.sub_shape_id))
+                .filter(|_| self.entity_shapes.contains_key(entity))
+                .map(|h| face(range - h.distance, h.normal))
+                .filter(|h| h.distance > hit.distance);
+            spans.push(RaySpan {
+                entry: face(hit.distance, hit.normal),
+                exit,
+            });
+        }
+        spans.sort_by(|a, b| {
+            a.entry
+                .distance
+                .total_cmp(&b.entry.distance)
+                .then_with(|| a.entry.entity.cmp(&b.entry.entity))
+        });
+        Ok(spans)
     }
 
     pub fn raycast(

@@ -4,7 +4,10 @@
 
 pub mod transpile;
 
-use kardyn_core::{CollisionEvent, DeterministicRng, ParticleEmitterDesc, RaycastHit, TrailDesc};
+use kardyn_core::{
+    CollisionEvent, DeterministicRng, ParticleEmitterDesc, RaySpan, RaycastHit, RoundImpact,
+    RoundSpec, TrailDesc,
+};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Runtime, Value};
@@ -478,6 +481,18 @@ pub trait ScriptHost {
         max_distance: f32,
         exclude: Option<&str>,
     ) -> Option<RaycastHit>;
+    fn raycast_all(
+        &self,
+        _origin: [f32; 3],
+        _dir: [f32; 3],
+        _range: f32,
+        _exclude: Option<&str>,
+    ) -> Vec<RaySpan> {
+        Vec::new()
+    }
+    fn fire_round(&mut self, _spec: RoundSpec) -> Vec<RoundImpact> {
+        Vec::new()
+    }
     fn next_rand(&mut self) -> f32;
     fn log(&mut self, message: String);
     fn record_assertion_failure(&mut self, message: String);
@@ -1054,6 +1069,24 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .and_then(|h| h.borrow().raycast(origin, dir, max_distance, exclude))
+    }
+    fn raycast_all(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        range: f32,
+        exclude: Option<&str>,
+    ) -> Vec<RaySpan> {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().raycast_all(origin, dir, range, exclude))
+            .unwrap_or_default()
+    }
+    fn fire_round(&mut self, spec: RoundSpec) -> Vec<RoundImpact> {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow_mut().fire_round(spec))
+            .unwrap_or_default()
     }
     fn next_rand(&mut self) -> f32 {
         match &self.live {
@@ -2252,20 +2285,27 @@ fn install_in_ctx<'js>(
     }
     bridge.set("state", state_obj).map_err(js_err)?;
     // Strictly returns JS `null` (not `undefined`) when ray misses, matching sdk/kardyn.d.ts.
-    {
+    for all in [false, true] {
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>,
                   args: rquickjs::function::Rest<Value<'js>>|
                   -> rquickjs::Result<Value<'js>> {
+                let miss = || {
+                    if all {
+                        Ok(rquickjs::Array::new(ctx.clone())?.into_value())
+                    } else {
+                        Ok(Value::new_null(ctx.clone()))
+                    }
+                };
                 let mut values = [0.0f32; 7];
                 if args.0.len() < 7 {
-                    return Ok(Value::new_null(ctx));
+                    return miss();
                 }
                 for (dst, arg) in values.iter_mut().zip(&args.0) {
                     let Some(v) = arg.as_number() else {
-                        return Ok(Value::new_null(ctx));
+                        return miss();
                     };
                     *dst = v as f32;
                 }
@@ -2276,6 +2316,19 @@ fn install_in_ctx<'js>(
                     .and_then(Value::as_string)
                     .map(|s| s.to_string())
                     .transpose()?;
+                if all {
+                    let hits = h.borrow().raycast_all(
+                        [ox, oy, oz],
+                        [dx, dy, dz],
+                        range,
+                        exclude.as_deref(),
+                    );
+                    let array = rquickjs::Array::new(ctx.clone())?;
+                    for (index, span) in hits.iter().enumerate() {
+                        array.set(index, span_to_js(&ctx, span)?)?;
+                    }
+                    return Ok(array.into_value());
+                }
                 let hit = h
                     .borrow()
                     .raycast([ox, oy, oz], [dx, dy, dz], range, exclude.as_deref());
@@ -2286,7 +2339,30 @@ fn install_in_ctx<'js>(
             },
         )
         .map_err(js_err)?;
-        bridge.set("raycast", f).map_err(js_err)?;
+        bridge
+            .set(if all { "raycastAll" } else { "raycast" }, f)
+            .map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, json: String| -> rquickjs::Result<rquickjs::Array<'js>> {
+                let array = rquickjs::Array::new(ctx.clone())?;
+                if let Ok(spec) = serde_json::from_str::<RoundSpec>(&json) {
+                    for (index, impact) in h.borrow_mut().fire_round(spec).iter().enumerate() {
+                        let obj = span_to_js(&ctx, &impact.span)?;
+                        obj.set("energyIn", impact.energy_in)?;
+                        obj.set("energyOut", impact.energy_out)?;
+                        obj.set("impulse", impact.impulse)?;
+                        array.set(index, obj)?;
+                    }
+                }
+                Ok(array)
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_fireRoundJson", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -2416,6 +2492,9 @@ fn install_in_ctx<'js>(
         globalThis.__kardyn_world.elapsedSecs = 0;
         globalThis.__kardyn_world.hasReplay = false;
         globalThis.__kardyn_world.isTest = false;
+        globalThis.__kardyn_world.fireRound = function(spec) {
+            return globalThis.__kardyn_bridge._fireRoundJson(JSON.stringify(spec));
+        };
         globalThis.__kardyn_world.spawnEntity = function(spec) {
             return globalThis.__kardyn_bridge._spawnEntityJson(JSON.stringify(spec));
         };
@@ -2803,6 +2882,16 @@ fn collision_to_js<'js>(ctx: &Ctx<'js>, ev: &CollisionEvent) -> rquickjs::Result
     obj.set("point", vec3_to_js(ctx, ev.point)?)?;
     obj.set("normal", vec3_to_js(ctx, ev.normal)?)?;
     obj.set("isSensor", ev.is_sensor)?;
+    Ok(obj)
+}
+
+fn span_to_js<'js>(ctx: &Ctx<'js>, span: &RaySpan) -> rquickjs::Result<Object<'js>> {
+    let obj = raycast_to_js(ctx, &span.entry)?;
+    if let Some(exit) = &span.exit {
+        obj.set("exit", raycast_to_js(ctx, exit)?)?;
+    } else {
+        obj.set("exit", Value::new_null(ctx.clone()))?;
+    }
     Ok(obj)
 }
 
