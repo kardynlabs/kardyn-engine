@@ -60,6 +60,57 @@ fn cli_headless_test_all_examples_pass() {
 }
 
 #[test]
+fn east_dock_props_settle_inside_the_yard_after_sustained_fire() {
+    for name in ["case0", "drum0"] {
+        let mut sim = kardyn_runtime::Simulation::from_scene_file(
+            workspace_root().join("examples/fps-3d/scene.toml"),
+        )
+        .unwrap();
+        let prop = |sim: &kardyn_runtime::Simulation| {
+            sim.snapshot()
+                .entities
+                .into_iter()
+                .find(|e| e.name == name)
+                .unwrap()
+        };
+        sim.step_ticks(30).unwrap();
+        let start = prop(&sim).position;
+        // Keep aiming at the moving prop for one magazine using gameplay inputs.
+        for _ in 0..12 {
+            let [x, y, z] = prop(&sim).position;
+            let camera = sim.camera();
+            let [cx, cy, cz] = camera.position;
+            let [tx, ty, tz] = camera.target;
+            let yaw = (x - cx).atan2(cz - z) - (tx - cx).atan2(cz - tz);
+            let pitch = (cy - y - 0.1).atan2((x - cx).hypot(cz - z))
+                + (ty - cy).atan2((tx - cx).hypot(cz - tz));
+            sim.step_once_with_input(
+                ["KeyF".into()].into(),
+                [("lookX".into(), yaw), ("lookY".into(), pitch)].into(),
+            )
+            .unwrap();
+            sim.step_ticks(9).unwrap();
+        }
+        sim.step_ticks(300).unwrap();
+        let end = prop(&sim);
+        let [x, y, z] = end.position;
+        assert!(
+            (x - start[0]).hypot(z - start[2]) > 0.5,
+            "{name} did not move"
+        );
+        assert!(
+            x.abs() < 8.33 && (0.0..3.0).contains(&y) && (-15.28..9.28).contains(&z),
+            "{name} left the yard at {:?}",
+            end.position
+        );
+        assert!(
+            end.angular_velocity.iter().all(|v| v.abs() < 0.01),
+            "{name} kept spinning"
+        );
+    }
+}
+
+#[test]
 fn cli_inspect_capture_profile_and_audio_wav() {
     let root = workspace_root();
     let inspect = test_cli()

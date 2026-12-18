@@ -376,9 +376,10 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
       const dx = point[0] - p.x,
         dy = point[1] - p.y,
         dz = point[2] - p.z;
-      const force = name.startsWith("case") ? 38 : 31;
-      // Give resting props a lift without stacking it on airborne hits.
-      const lift = Math.abs(linearVelocity.y) < 0.1 ? 14 : 0;
+      // Keep the first kick, then reduce follow-up hits during vertical travel.
+      const movingVertically = Math.abs(linearVelocity.y) >= 0.1;
+      const force = (name.startsWith("case") ? 38 : 31) * (movingVertically ? 0.25 : 1);
+      const lift = movingVertically ? 0 : 14;
       const fx = d[0] * force,
         fy = lift + d[1] * force * 0.32,
         fz = d[2] * force;
