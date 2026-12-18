@@ -2015,3 +2015,82 @@ fn cli_init_and_skills_install_provision_agent_skills_and_mcp_config() {
         .expect("run kardyn skills install --force");
     assert!(force_ok.status.success());
 }
+
+#[test]
+fn native_export_runs_from_only_an_isolated_binary() {
+    let exported = tempfile::tempdir().unwrap();
+    let root = workspace_root();
+    let result = test_cli()
+        .current_dir(&root)
+        .args([
+            "export",
+            "--native",
+            "examples/flappy-bird-3d/scene.toml",
+            "--out",
+        ])
+        .arg(exported.path())
+        .args(["--name", "flappy3d-app", "--title", "Flappy Kardyn 3D"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let isolated = tempfile::tempdir().unwrap();
+    let name = format!("flappy3d-app{}", std::env::consts::EXE_SUFFIX);
+    let binary = isolated.path().join(&name);
+    std::fs::copy(exported.path().join(&name), &binary).unwrap();
+    drop(exported);
+    assert_eq!(std::fs::read_dir(isolated.path()).unwrap().count(), 1);
+    let config = isolated.path().join("config");
+    let run = || {
+        Command::new(&binary)
+            .current_dir(isolated.path())
+            // Standalone startup must ignore even an explicit telemetry opt-in.
+            .env("KARDYN_TELEMETRY", "1")
+            .env("XDG_CONFIG_HOME", &config)
+            .env("APPDATA", &config)
+            .env("PATH", "")
+            .args(["--headless", "--ticks", "60", "--mute"])
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stdout).contains("ticks=60"));
+    let second = run();
+    assert!(second.status.success());
+    assert_eq!(first.stdout, second.stdout);
+    assert!(
+        !config.exists(),
+        "standalone startup wrote development config"
+    );
+    let reference = test_cli()
+        .current_dir(root)
+        .args(["run", "examples/flappy-bird-3d/scene.toml", "--ticks", "60"])
+        .output()
+        .unwrap();
+    assert!(reference.status.success());
+    assert_eq!(first.stdout, reference.stdout);
+    let nested = Command::new(&binary).arg("export").output().unwrap();
+    assert!(!nested.status.success());
+    assert!(String::from_utf8_lossy(&nested.stderr).contains("already bundled"));
+    // Corrupt one byte of the embedded payload while preserving the executable prefix.
+    let mut bytes = std::fs::read(&binary).unwrap();
+    let footer = bytes.len() - 56;
+    let len = u64::from_le_bytes(bytes[footer..footer + 8].try_into().unwrap()) as usize;
+    bytes[footer - len] ^= 1;
+    let tampered = isolated
+        .path()
+        .join(format!("tampered{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(&binary, &tampered).unwrap();
+    std::fs::write(&tampered, bytes).unwrap();
+    let result = Command::new(tampered).arg("--headless").output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("SHA-256 mismatch"));
+}

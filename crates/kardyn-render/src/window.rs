@@ -22,6 +22,8 @@ use winit::window::{Window, WindowId};
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
     pub title: String,
+    /// Optional application title overriding the scene title.
+    pub window_title: Option<String>,
     pub width: u32,
     pub height: u32,
     pub asset_root: Option<PathBuf>,
@@ -222,7 +224,13 @@ struct WindowRunner<H: WindowHost> {
 impl<H: WindowHost> WindowRunner<H> {
     fn init_gpu(&mut self, event_loop: &ActiveEventLoop) -> Result<(), RenderError> {
         let attrs = Window::default_attributes()
-            .with_title(self.cfg.title.clone())
+            .with_title(
+                self.cfg
+                    .window_title
+                    .as_ref()
+                    .unwrap_or(&self.cfg.title)
+                    .clone(),
+            )
             .with_inner_size(LogicalSize::new(self.cfg.width, self.cfg.height));
         let window = Arc::new(
             event_loop

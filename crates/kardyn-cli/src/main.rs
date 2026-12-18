@@ -1,5 +1,6 @@
 //! Kardyn headless and interactive CLI + MCP server entrypoint.
 
+mod export_native;
 mod fingerprint;
 mod init;
 mod mcp;
@@ -44,6 +45,8 @@ enum SkillsAction {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Export a standalone game executable for the current platform.
+    Export(export_native::ExportOptions),
     /// Check a packaged game's files and compare its packaging executable.
     Verify(fingerprint::Verify),
     /// Add a persistent UUID to an existing project, or print its current ID.
@@ -66,6 +69,9 @@ enum Command {
         /// Open an interactive window with live input and hot reload.
         #[arg(long)]
         window: bool,
+        /// Override the OS window title.
+        #[arg(long)]
+        window_title: Option<String>,
         /// Replay a recorded JSON input log during execution.
         #[arg(long)]
         replay: Option<PathBuf>,
@@ -208,6 +214,9 @@ fn load_sim(scene: &Path, is_test: bool, replay: Option<InputLog>) -> Result<Sim
 }
 
 fn main() -> Result<()> {
+    if export_native::try_run_embedded()? {
+        return Ok(());
+    }
     let cli = Cli::parse();
 
     let activity = telemetry::activity(&cli.command);
@@ -220,6 +229,7 @@ fn main() -> Result<()> {
 
 fn execute(command: Command) -> Result<()> {
     match command {
+        Command::Export(opts) => export_native::export(opts)?,
         Command::Verify(opts) => opts.check()?,
         Command::ProjectId { dir } => println!("{}", fingerprint::initialize(&dir)?),
         Command::Telemetry { action } => telemetry::manage(action)?,
@@ -228,6 +238,7 @@ fn execute(command: Command) -> Result<()> {
             scene,
             ticks,
             window,
+            window_title,
             replay,
             record,
             audio_out,
@@ -253,6 +264,7 @@ fn execute(command: Command) -> Result<()> {
                 let snap = sim.snapshot();
                 let asset_root = sim.base_dir().to_path_buf();
                 let cfg = WindowConfig {
+                    window_title,
                     title: format!("Kardyn - {}", snap.scene_name),
                     width,
                     height,
