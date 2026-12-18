@@ -249,7 +249,7 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | `kardyn run <scene> [--ticks N] [--audio-out mix.wav]` | Run headlessly and optionally export a deterministic stereo WAV mixdown. |
 | `kardyn run <scene> --window [--mute] [--replay\|--record file]` | Open a `winit` + `wgpu` interactive window with live audio and hot reload. |
 | `kardyn test --headless <scene> [--replay file]` | Step deterministically, run script assertions, and check bit-exact parity across two passes. |
-| `kardyn capture <scene> --ticks N --out frame.png` | Render a 4x MSAA offscreen PNG frame via `wgpu`. |
+| `kardyn capture <scene> --ticks N --out frame.png` | Render an offscreen PNG via `wgpu`. Add `--compare baseline.png` for a [visual regression check](#compare-captures). |
 | `kardyn export --web <scene> --out <dir> [--title <title>]` | Export a playable static browser site with assets and a SHA-256 manifest. |
 | `kardyn export --native <scene> --out <binary> [--title <title>]` | Export a standalone single-binary native game with an embedded SHA-256 verified payload. |
 | `kardyn video <scene> --out clip.mp4 [--ticks N] [--fps 60]` | Export deterministic MP4, WebM, MOV, MKV, GIF, or raw PNG sequences with stereo audio. |
@@ -262,6 +262,18 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | `kardyn verify <dir> [--signature file]` | Check bundle contents, compare the packaging executable, and verify Ed25519 release signatures. |
 | `kardyn telemetry <action>` | Show status, inspect pending events, enable or disable telemetry. |
 | `kardyn mcp` | Start a JSON-RPC stdio MCP server exposing `inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, and `determinism_diff`. |
+
+### Compare captures
+
+Use the same renderer, resolution, scene, tick and input replay for both frames. The first comparison below passes. The second intentionally fails because the ball has moved. Both save the new image for inspection.
+
+```sh
+kardyn capture examples/bounce-2d/scene.toml --ticks 1 --out captures/base.png
+kardyn capture examples/bounce-2d/scene.toml --ticks 1 --out captures/same.png --compare captures/base.png
+kardyn capture examples/bounce-2d/scene.toml --ticks 45 --out captures/moved.png --compare captures/base.png
+```
+
+A pixel counts once if any red, green, blue or alpha channel changes by more than `--pixel-threshold` (0 to 255). The command reports the changed pixel count, total and ratio. It exits with an error if that ratio exceeds `--max-diff-ratio` (0 to 1). Both thresholds default to zero and require `--compare`. For example, `--pixel-threshold 2 --max-diff-ratio 0.001` allows up to 0.1% of pixels to exceed a two-level channel difference. The baseline must be a separate PNG with matching dimensions.
 
 ## Workspace Layout
 

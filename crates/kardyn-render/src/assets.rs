@@ -480,7 +480,9 @@ pub fn decode_png_file(path: &Path) -> Result<RgbaImage, RenderError> {
         source,
     })?;
     let mut decoder = png::Decoder::new(BufReader::new(file));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    decoder.set_transformations(
+        png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
+    );
     let mut reader = decoder
         .read_info()
         .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", path.display())))?;
