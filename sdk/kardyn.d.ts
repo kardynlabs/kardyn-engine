@@ -76,6 +76,12 @@ export interface RaySpan extends RaycastHit {
   exit: RaycastHit | null;
 }
 
+export interface SpatialFilter {
+  /** Collision layer bits to include. Defaults to all layers. */
+  layers?: number;
+  exclude?: string;
+}
+
 export interface RoundSpec {
   origin: [number, number, number];
   direction: [number, number, number];
@@ -365,6 +371,14 @@ export interface WorldApi {
   ): RaySpan[];
   /** Resolve a native 3D shot and apply point impulses to dynamic bodies. */
   fireRound(spec: RoundSpec): RoundImpact[];
+
+  /** Collider overlaps, sorted by distance to center then name. Includes sensors. */
+  overlapSphere(origin: [number, number, number], radius: number, options?: SpatialFilter): string[];
+  /** Visible centers within the inclusive cone. Occluders default to all solid layers. */
+  visionCone(origin: [number, number, number], direction: [number, number, number], radius: number,
+    halfAngleDeg: number, options?: SpatialFilter & { occluders?: number }): string[];
+  /** Cast to the named target. The layer filter selects possible blockers. */
+  hasLineOfSight(origin: [number, number, number], target: string, options?: SpatialFilter): boolean;
 
   rand(): number;
   log(message: string): void;

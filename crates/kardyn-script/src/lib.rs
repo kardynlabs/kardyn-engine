@@ -23,6 +23,19 @@ use thiserror::Error;
 
 pub use transpile::transpile_typescript;
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SpatialQuery {
+    pub origin: [f32; 3],
+    pub radius: Option<f32>,
+    pub direction: Option<[f32; 3]>,
+    pub half_angle_deg: Option<f32>,
+    pub layers: Option<u32>,
+    pub occluders: Option<u32>,
+    pub exclude: Option<String>,
+    pub target: Option<String>,
+}
+
 const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_HOOK_TIMEOUT_MS: u64 = 2_000;
@@ -481,6 +494,9 @@ pub trait ScriptHost {
         max_distance: f32,
         exclude: Option<&str>,
     ) -> Option<RaycastHit>;
+    fn spatial_query(&self, _spec: SpatialQuery) -> Vec<String> {
+        Vec::new()
+    }
     fn raycast_all(
         &self,
         _origin: [f32; 3],
@@ -1069,6 +1085,12 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .and_then(|h| h.borrow().raycast(origin, dir, max_distance, exclude))
+    }
+    fn spatial_query(&self, spec: SpatialQuery) -> Vec<String> {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().spatial_query(spec))
+            .unwrap_or_default()
     }
     fn raycast_all(
         &self,
@@ -2284,6 +2306,16 @@ fn install_in_ctx<'js>(
         state_obj.set("clear", f).map_err(js_err)?;
     }
     bridge.set("state", state_obj).map_err(js_err)?;
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| -> Vec<String> {
+            serde_json::from_str::<SpatialQuery>(&json)
+                .map(|spec| h.borrow().spatial_query(spec))
+                .unwrap_or_default()
+        })
+        .map_err(js_err)?;
+        bridge.set("_spatialQuery", f).map_err(js_err)?;
+    }
     // Strictly returns JS `null` (not `undefined`) when ray misses, matching sdk/kardyn.d.ts.
     for all in [false, true] {
         let h = host.clone();
@@ -2492,6 +2524,15 @@ fn install_in_ctx<'js>(
         globalThis.__kardyn_world.elapsedSecs = 0;
         globalThis.__kardyn_world.hasReplay = false;
         globalThis.__kardyn_world.isTest = false;
+        globalThis.__kardyn_world.overlapSphere = function(origin, radius, options) {
+            return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, radius }));
+        };
+        globalThis.__kardyn_world.visionCone = function(origin, direction, radius, halfAngleDeg, options) {
+            return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, direction, radius, halfAngleDeg }));
+        };
+        globalThis.__kardyn_world.hasLineOfSight = function(origin, target, options) {
+            return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, target })).length > 0;
+        };
         globalThis.__kardyn_world.fireRound = function(spec) {
             return globalThis.__kardyn_bridge._fireRoundJson(JSON.stringify(spec));
         };

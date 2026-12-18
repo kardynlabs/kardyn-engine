@@ -608,6 +608,42 @@ impl Physics3D {
         Ok(spans)
     }
 
+    pub fn overlap_sphere(&self, center: Vec3, radius: f32) -> Result<Vec<EntityId>, PhysicsError> {
+        let shape = Shape::new_sphere(radius).map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        let query = oxijolt::CollideShape::new(&shape, to_jrvec3(center), JQuat::IDENTITY)
+            .collide_with_back_faces(true);
+        let hits = self
+            .world
+            .collide_shape(&query, &QueryFilter::default())
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        Ok(hits
+            .into_iter()
+            .filter_map(|hit| self.body_to_entity.get(&hit.body).map(|entry| entry.0))
+            .collect())
+    }
+
+    pub fn sight_hits(
+        &self,
+        origin: Vec3,
+        delta: Vec3,
+    ) -> Result<Vec<(EntityId, f32)>, PhysicsError> {
+        let ray = RayCast::new(to_jrvec3(origin), to_jvec3(delta));
+        let hits = self
+            .world
+            .cast_ray_all(&ray, &QueryFilter::default())
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        Ok(hits
+            .into_iter()
+            .filter_map(|hit| {
+                if self.sensor_bodies.contains(&hit.body) {
+                    return None;
+                }
+                let &(id, _) = self.body_to_entity.get(&hit.body)?;
+                Some((id, hit.fraction))
+            })
+            .collect())
+    }
+
     pub fn raycast(
         &self,
         origin: Vec3,

@@ -1,6 +1,8 @@
 //! Reusable deterministic simulation runtime wiring core, physics, scripting,
 //! tilemaps, input replay, profiling, per-tick determinism verification, and hot reload.
 
+mod perception;
+
 use anyhow::{Context, Result};
 use glam::{Quat, Vec3};
 use kardyn_audio::LiveAudioSink;
@@ -124,6 +126,7 @@ struct SimCore {
     rng: DeterministicRng,
     allocator: EntityAllocator,
     entities: Vec<EntityRecord>,
+    id_to_idx: HashMap<EntityId, usize>,
     name_to_idx: HashMap<String, usize>,
     tag_index: HashMap<String, Vec<usize>>,
     parent_idx: Vec<Option<usize>>,
@@ -209,9 +212,11 @@ impl SimCore {
     }
 
     fn rebuild_indices(&mut self) {
+        self.id_to_idx.clear();
         self.name_to_idx.clear();
         self.tag_index.clear();
         for (i, rec) in self.entities.iter().enumerate() {
+            self.id_to_idx.insert(rec.id, i);
             self.name_to_idx.insert(rec.name.clone(), i);
             for tag in &rec.tags {
                 self.tag_index.entry(tag.clone()).or_default().push(i);
@@ -702,6 +707,7 @@ impl SimCore {
 
         let tags = dedup_tags(&spec.tags);
         let idx = self.entities.len();
+        self.id_to_idx.insert(id, idx);
         self.name_to_idx.insert(spec.name.clone(), idx);
         for tag in &tags {
             self.tag_index.entry(tag.clone()).or_default().push(idx);
@@ -1988,6 +1994,10 @@ impl ScriptHost for SimCore {
             .flatten()
     }
 
+    fn spatial_query(&self, spec: kardyn_script::SpatialQuery) -> Vec<String> {
+        self.perceive(spec)
+    }
+
     fn raycast_all(
         &self,
         origin: [f32; 3],
@@ -2399,6 +2409,11 @@ impl Simulation {
             clock,
             rng,
             allocator,
+            id_to_idx: entities
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.id, i))
+                .collect(),
             entities,
             name_to_idx,
             tag_index,
@@ -3097,6 +3112,11 @@ impl Simulation {
             clock,
             rng,
             allocator,
+            id_to_idx: entities
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.id, i))
+                .collect(),
             entities,
             name_to_idx,
             tag_index,

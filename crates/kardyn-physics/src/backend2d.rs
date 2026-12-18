@@ -538,6 +538,35 @@ impl Physics2D {
         Ok(())
     }
 
+    pub fn overlap_sphere(&self, center: Vec3, radius: f32) -> Vec<EntityId> {
+        let probe = ShapeProxy::from_circle(&Circle::unit(radius));
+        self.world
+            .overlap_shape_all([center.x, center.y], &probe, QueryFilter::all())
+            .into_iter()
+            .filter_map(|id| {
+                let shape = self.world.shape(id)?;
+                self.body_to_entity
+                    .get(&shape.body_id())
+                    .map(|entry| entry.0)
+            })
+            .collect()
+    }
+
+    pub fn sight_hits(&self, origin: Vec3, delta: Vec3) -> Vec<(EntityId, f32)> {
+        self.world
+            .cast_ray_all([origin.x, origin.y], [delta.x, delta.y], QueryFilter::all())
+            .into_iter()
+            .filter_map(|hit| {
+                let shape = self.world.shape(hit.shape_id)?;
+                if shape.is_sensor() {
+                    return None;
+                }
+                let &(id, _) = self.body_to_entity.get(&shape.body_id())?;
+                Some((id, hit.fraction))
+            })
+            .collect()
+    }
+
     pub fn raycast(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<RaycastHit> {
         let dir2 = glam::Vec2::new(direction.x, direction.y);
         if dir2.length_squared() < 1e-8 || max_distance <= 0.0 {
