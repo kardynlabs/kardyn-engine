@@ -106,9 +106,19 @@ jobs:
             tar -xzf dist/*.tar.gz -C "$tmp"
             bin="$(find "$tmp" -maxdepth 2 -name 'kardyn' | head -n 1)"
           fi
-          "$bin" --version
-          "$bin" test --headless examples/sanctuary-3d/scene.toml
-          "$bin" test --headless examples/flappy-bird-3d/scene.toml --replay examples/flappy-bird-3d/replay.json
+          (
+            cd "$(dirname "$bin")"
+            export KARDYN_TELEMETRY=0
+            "$bin" --version
+            "$bin" test --headless examples/sanctuary-3d/scene.toml
+            "$bin" test --headless examples/flappy-bird-3d/scene.toml --replay examples/flappy-bird-3d/replay.json
+            "$bin" test --headless examples/relay-3d/scene.toml --replay examples/relay-3d/replay.json
+            test -s docs/mobile.md
+            test -s scripts/check-ios-simulator.py
+            "$bin" export --android examples/platformer-2d/scene.toml --out "$tmp/android"
+            test -s "$tmp/android/gradle/wrapper/gradle-wrapper.jar"
+            cmp examples/platformer-2d/assets/atlas.png "$tmp/android/app/src/main/assets/game/assets/atlas.png"
+          )
 
       - name: Upload native release artifact
         uses: actions/upload-artifact@v4
@@ -145,7 +155,7 @@ jobs:
           cp -R web "${STAGE_DIR}/${ARCHIVE_BASE}/web"
           cp LICENSE README.md ROADMAP.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
           mkdir -p "${STAGE_DIR}/${ARCHIVE_BASE}/docs"
-          cp docs/{architecture,instance-passes,fingerprints-and-telemetry}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
+          cp docs/{architecture,instance-passes,fingerprints-and-telemetry,mobile}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
           tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
           (cd dist && sha256sum "${ARCHIVE_BASE}.tar.gz" > "${ARCHIVE_BASE}.tar.gz.sha256")
           cat "dist/${ARCHIVE_BASE}.tar.gz.sha256"
