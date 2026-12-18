@@ -315,6 +315,27 @@ impl Physics3D {
                         .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
                 }
             }
+            JointKind::Cone => {
+                let axis = Vec3::from(joint.axis).normalize_or(Vec3::Z);
+                let angle = joint.swing_deg.unwrap_or([45.; 2])[0].to_radians();
+                let settings = oxijolt::ConeConstraintSettings::new(p1, to_jvec3(axis), angle);
+                self.world
+                    .create_constraint(body_a, body_b, &settings)
+                    .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+            }
+            JointKind::SwingTwist => {
+                let axis = Vec3::from(joint.axis).normalize_or(Vec3::Z);
+                let plane = axis.any_orthonormal_vector();
+                let [normal, side] = joint.swing_deg.unwrap_or([45.; 2]);
+                let [lo, hi] = joint.limits_deg.unwrap_or([-30., 30.]);
+                let settings =
+                    oxijolt::SwingTwistConstraintSettings::new(p1, to_jvec3(axis), to_jvec3(plane))
+                        .half_cone_angles(normal.to_radians(), side.to_radians())
+                        .twist_limits(lo.to_radians(), hi.to_radians());
+                self.world
+                    .create_constraint(body_a, body_b, &settings)
+                    .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+            }
             JointKind::Fixed => {
                 let settings = FixedConstraintSettings::new(
                     p1,

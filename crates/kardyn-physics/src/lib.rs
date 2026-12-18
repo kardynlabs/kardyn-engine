@@ -1306,6 +1306,7 @@ mod tests {
                 min_length: None,
                 max_length: None,
                 limits_deg: None,
+                swing_deg: None,
                 motor_speed: None,
                 max_motor_torque: None,
                 collide_connected: false,

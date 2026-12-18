@@ -252,6 +252,11 @@ impl Physics2D {
                     .create_revolute_joint(def)
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
             }
+            JointKind::Cone | JointKind::SwingTwist => {
+                return Err(PhysicsError::Box2D(
+                    "cone and swing_twist require 3D physics".into(),
+                ));
+            }
             JointKind::Fixed => {
                 let def = WeldJointDef::from_world_anchor(&self.world, body_a, body_b, anchor_a)
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?

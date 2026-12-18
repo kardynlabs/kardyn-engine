@@ -346,13 +346,16 @@ fn default_point_light_range() -> f32 {
     10.0
 }
 
-/// Supported physics constraint kinds shared across Box2D (2D) and Jolt (3D).
+/// Cone and swing-twist constraints are specific to Jolt (3D).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JointKind {
     Distance,
     Revolute,
     Fixed,
+    Cone,
+    #[serde(rename = "swing_twist")]
+    SwingTwist,
 }
 
 /// Physics joint connecting two rigid-body entities.
@@ -377,6 +380,9 @@ pub struct JointDesc {
     pub max_length: Option<f32>,
     #[serde(default)]
     pub limits_deg: Option<[f32; 2]>,
+    /// Normal and plane swing half angles. Cone joints require equal values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swing_deg: Option<[f32; 2]>,
     #[serde(default)]
     pub motor_speed: Option<f32>,
     #[serde(default)]
@@ -1887,6 +1893,46 @@ impl Scene {
                     path: format!("{prefix}.limits_deg"),
                     message: "must be finite with min <= max".into(),
                 });
+            }
+            let articulated = matches!(joint.kind, JointKind::SwingTwist | JointKind::Cone);
+            if articulated && self.scene.mode != PhysicsMode::Mode3D {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.kind"),
+                    message: "cone and swing_twist require 3D physics".into(),
+                });
+            }
+            if let Some([a, b]) = joint.swing_deg
+                && (!articulated
+                    || !(0.0..=180.0).contains(&a)
+                    || !(0.0..=180.0).contains(&b)
+                    || (joint.kind == JointKind::Cone && a != b))
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.swing_deg"),
+                    message:
+                        "swing_twist needs two half angles in [0,180], cone needs equal half angles"
+                            .into(),
+                });
+            }
+            if articulated
+                && joint.limits_deg.is_some_and(|[lo, hi]| {
+                    joint.kind == JointKind::Cone || lo < -180. || hi > 180.
+                })
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.limits_deg"),
+                    message: "only swing_twist accepts twist limits in [-180,180]".into(),
+                });
+            }
+            if articulated
+                && (joint.motor_speed.is_some()
+                    || joint.max_motor_torque.is_some()
+                    || joint.anchor_b.is_some()
+                    || joint.length.is_some()
+                    || joint.min_length.is_some()
+                    || joint.max_length.is_some())
+            {
+                issues.push(ValidationIssue{path:prefix.clone(),message:"cone and swing_twist use one shared anchor without length or motor settings".into()});
             }
             if let Some(speed) = joint.motor_speed
                 && !speed.is_finite()
