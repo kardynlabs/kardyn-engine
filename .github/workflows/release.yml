@@ -143,7 +143,9 @@ jobs:
           trap 'rm -rf "${STAGE_DIR}"' EXIT
           mkdir -p "${STAGE_DIR}/${ARCHIVE_BASE}" dist
           cp -R web "${STAGE_DIR}/${ARCHIVE_BASE}/web"
-          cp LICENSE README.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
+          cp LICENSE README.md ROADMAP.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
+          mkdir -p "${STAGE_DIR}/${ARCHIVE_BASE}/docs"
+          cp docs/{architecture,instance-passes,fingerprints-and-telemetry}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
           tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
           (cd dist && sha256sum "${ARCHIVE_BASE}.tar.gz" > "${ARCHIVE_BASE}.tar.gz.sha256")
           cat "dist/${ARCHIVE_BASE}.tar.gz.sha256"
