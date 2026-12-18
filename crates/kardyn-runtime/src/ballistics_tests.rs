@@ -117,3 +117,61 @@ fn loss_and_point_impulses_are_repeatable_and_cover_stops_the_round() {
     assert_eq!(hits[0].energy_out, 0.);
     assert!(hits[0].span.exit.is_none());
 }
+
+#[test]
+fn east_dock_cover_replays_distinguish_a_pass_through_from_a_stop() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/fps-3d");
+    for (replay, cover, target, tick) in [
+        ("crate", "case0", "unit1", 31),
+        ("bunker", "bunker3", "unit2", 75),
+    ] {
+        let input = InputLog::from_file(dir.join(format!("replay-{replay}.json"))).unwrap();
+        let scene = dir.join("scene.toml");
+        let mut initial =
+            Simulation::from_scene_file_with_options(&scene, false, Some(input.clone())).unwrap();
+        initial.step_ticks(tick).unwrap();
+        let camera = initial.camera();
+        let direction = Vec3::from(camera.target) - Vec3::from(camera.position);
+        let path = initial.raycast_all(camera.position, direction.to_array(), 65., Some("player"));
+        assert_eq!(path[0].entry.name, cover);
+        assert_eq!(
+            path[1].entry.name, target,
+            "shot must line up with a warden behind cover"
+        );
+        let (end, _, report) =
+            Simulation::verify_determinism(&scene, 150, Some(input), true).unwrap();
+        assert!(report.deterministic);
+        let body = |name| end.entities.iter().find(|x| x.name == name).unwrap();
+        assert!(
+            end.logs
+                .iter()
+                .any(|line| line.contains(&format!("Impact {cover} at")))
+        );
+        if replay == "crate" {
+            let distance =
+                Vec3::from(body("case0").position).distance(Vec3::new(-2.49, 0.46, 3.08));
+            assert!(distance > 0.2);
+            assert!(end.logs.iter().any(|line| line.contains("Exit case0 at")));
+            let damage: f32 = end
+                .logs
+                .iter()
+                .find_map(|line| line.strip_prefix("Damage unit1 "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                damage > 0.0 && damage < 1.0,
+                "unobstructed leg damage is one"
+            );
+        } else {
+            assert!(
+                !end.logs
+                    .iter()
+                    .any(|line| line.contains("Damage ") || line.contains("Exit "))
+            );
+            assert!(
+                Vec3::from(body("unit2").position).distance(Vec3::new(3.35, 0.94, -2.24)) < 0.01
+            );
+        }
+    }
+}

@@ -1,0 +1,30 @@
+{
+  "scene": "fps-3d",
+  "seed": 701,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    {
+      "tick": 1,
+      "keys_down": [
+        "KeyD"
+      ]
+    },
+    {
+      "tick": 64,
+      "keys_down": []
+    },
+    {
+      "tick": 75,
+      "keys_down": [
+        "KeyF"
+      ],
+      "axes": {
+        "lookY": 0.062
+      }
+    },
+    {
+      "tick": 76,
+      "keys_down": []
+    }
+  ]
+}

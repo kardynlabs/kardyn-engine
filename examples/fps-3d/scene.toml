@@ -262,6 +262,7 @@ hidden = true
 
 [[entities]]
 name = "bunker0"
+tags = ["concrete"]
 [entities.transform]
 position = [-3.5, 0.68, -1]
 [entities.body]
@@ -275,6 +276,7 @@ hidden = true
 
 [[entities]]
 name = "bunker1"
+tags = ["concrete"]
 [entities.transform]
 position = [3.58, 0.68, -6]
 [entities.body]
@@ -288,6 +290,7 @@ hidden = true
 
 [[entities]]
 name = "bunker2"
+tags = ["concrete"]
 [entities.transform]
 position = [-3.39, 0.68, -12]
 [entities.body]
@@ -301,6 +304,7 @@ hidden = true
 
 [[entities]]
 name = "bunker3"
+tags = ["concrete"]
 [entities.transform]
 position = [3.76, 0.68, 4]
 [entities.body]
@@ -404,6 +408,7 @@ color = [1, 1, 1, 1]
 
 [[entities]]
 name = "drum0"
+tags = ["sheet"]
 [entities.transform]
 position = [2.13, 0.53, 2.27]
 [entities.body]
@@ -422,6 +427,7 @@ color = [1, 1, 1, 1]
 
 [[entities]]
 name = "drum1"
+tags = ["sheet"]
 [entities.transform]
 position = [-1.75, 0.53, -3.11]
 [entities.body]
@@ -440,6 +446,7 @@ color = [1, 1, 1, 1]
 
 [[entities]]
 name = "drum2"
+tags = ["sheet"]
 [entities.transform]
 position = [4.04, 0.53, -4.49]
 [entities.body]
@@ -458,6 +465,7 @@ color = [1, 1, 1, 1]
 
 [[entities]]
 name = "drum3"
+tags = ["sheet"]
 [entities.transform]
 position = [-3.94, 0.53, 4.07]
 [entities.body]
@@ -476,6 +484,7 @@ color = [1, 1, 1, 1]
 
 [[entities]]
 name = "case0"
+tags = ["wood"]
 [entities.transform]
 position = [-2.49, 0.46, 3.08]
 [entities.body]
@@ -494,6 +503,7 @@ color = [1, 1, 1, 1]
 
 [[entities]]
 name = "case1"
+tags = ["wood"]
 [entities.transform]
 position = [2.91, 0.46, -8.07]
 [entities.body]
@@ -512,6 +522,7 @@ color = [1, 1, 1, 1]
 
 [[entities]]
 name = "case2"
+tags = ["wood"]
 [entities.transform]
 position = [3.98, 0.46, -8.07]
 [entities.body]
@@ -530,6 +541,7 @@ color = [1, 1, 1, 1]
 
 [[entities]]
 name = "case3"
+tags = ["wood"]
 [entities.transform]
 position = [3.71, 1.39, -8.07]
 [entities.body]
@@ -548,6 +560,7 @@ color = [1, 1, 1, 1]
 
 [[entities]]
 name = "case4"
+tags = ["wood"]
 [entities.transform]
 position = [-3.85, 0.46, -4.11]
 [entities.body]
