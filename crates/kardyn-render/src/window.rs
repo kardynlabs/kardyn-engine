@@ -318,6 +318,7 @@ impl<H: WindowHost> WindowRunner<H> {
             let adapter = request_best_adapter(&instance, Some(&surface)).await?;
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
+                    required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
                     label: Some("kardyn-window-device"),
                     ..Default::default()
                 })

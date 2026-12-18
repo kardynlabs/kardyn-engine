@@ -20,3 +20,5 @@ thiserror.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 meshopt-pure = { version = "1.3", default-features = false }
+ktx2 = "0.5"
+bcdec_rs = "0.2"

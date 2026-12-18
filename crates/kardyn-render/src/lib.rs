@@ -2,8 +2,10 @@
 //! 4x MSAA, textured 2D sprites/tilemaps, glTF 3D meshes, and persistent GPU buffers.
 
 pub mod assets;
+mod compressed;
 pub mod font;
 pub mod gamepad;
+use compressed::MaterialImage;
 mod lod;
 pub mod mesh;
 pub mod window;
@@ -2191,7 +2193,21 @@ impl RenderCore {
         self.cached_size = (width, height);
     }
 
-    fn ensure_gpu_texture(&mut self, key: &str, is_srgb: bool, stamp: u64, img: &RgbaImage) {
+    fn ensure_gpu_texture(
+        &mut self,
+        key: &str,
+        is_srgb: bool,
+        stamp: u64,
+        img: &MaterialImage,
+    ) -> Result<(), RenderError> {
+        if let MaterialImage::Bc7(map) = img
+            && map.srgb != is_srgb
+        {
+            return Err(RenderError::AssetDecode(format!(
+                "{key}: expected {} BC7",
+                if is_srgb { "sRGB" } else { "linear" }
+            )));
+        }
         let map = if is_srgb {
             &mut self.gpu_srgb_textures
         } else {
@@ -2206,9 +2222,15 @@ impl RenderCore {
             } else {
                 wgpu::TextureFormat::Rgba8Unorm
             };
-            let view = upload_texture_view(&self.device, &self.queue, key, img, format);
+            let view = match img {
+                MaterialImage::Rgba(img) => {
+                    upload_texture_view(&self.device, &self.queue, key, img, format)
+                }
+                MaterialImage::Bc7(img) => img.upload(&self.device, &self.queue, key)?,
+            };
             map.insert(key.to_string(), (stamp, view));
         }
+        Ok(())
     }
 
     fn ensure_material_bg(&mut self, key: &MaterialKey) {
@@ -2573,7 +2595,7 @@ impl RenderCore {
             &self.cached_heightfields,
         )?;
         for (key, is_srgb, stamp, img) in pending_textures {
-            self.ensure_gpu_texture(&key, is_srgb, stamp, &img);
+            self.ensure_gpu_texture(&key, is_srgb, stamp, &img)?;
         }
         for (canon_key, stamp, loaded) in pending_static_meshes {
             self.ensure_static_meshes(&canon_key, stamp, &loaded);
@@ -3643,7 +3665,7 @@ pub struct HeadlessRenderer {
 }
 
 impl HeadlessRenderer {
-    /// Logical RGBA8 bytes of cached material maps including mips, excluding sky and render targets.
+    /// Logical bytes of cached material maps including mips, excluding sky and render targets.
     pub fn material_texture_bytes(&self) -> u64 {
         self.core
             .gpu_srgb_textures
@@ -3651,11 +3673,12 @@ impl HeadlessRenderer {
             .chain(self.core.gpu_linear_textures.values())
             .map(|(_, view)| {
                 let t = view.texture();
+                let (bw, bh) = t.format().block_dimensions();
                 (0..t.mip_level_count())
                     .map(|level| {
-                        u64::from((t.width() >> level).max(1))
-                            * u64::from((t.height() >> level).max(1))
-                            * 4
+                        u64::from((t.width() >> level).max(1).div_ceil(bw))
+                            * u64::from((t.height() >> level).max(1).div_ceil(bh))
+                            * u64::from(t.format().block_copy_size(None).unwrap())
                     })
                     .sum::<u64>()
             })
@@ -3675,6 +3698,7 @@ impl HeadlessRenderer {
         let adapter = request_best_adapter(&instance, None).await?;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
                 label: Some("kardyn-headless-device"),
                 ..Default::default()
             })
@@ -4298,7 +4322,7 @@ struct BuiltScene {
     instanced_batches: Vec<InstancedBatch>,
     skinned_batches: Vec<SkinnedBatch>,
     joint_mats: Vec<[[f32; 4]; 4]>,
-    pending_textures: Vec<(String, bool, u64, Arc<RgbaImage>)>,
+    pending_textures: Vec<(String, bool, u64, MaterialImage)>,
     pending_static_meshes: Vec<(String, u64, Arc<LoadedMesh>)>,
     pending_skinned_meshes: Vec<(String, u64, Arc<LoadedMesh>)>,
     pending_heightfield_meshes: Vec<(String, MeshSection)>,
@@ -4376,7 +4400,7 @@ fn build_scene_batches(
     let mut skinned_batches: Vec<SkinnedBatch> = Vec::new();
     let mut skinned_index: HashMap<((String, usize), MaterialKey, bool), usize> = HashMap::new();
     let mut joint_mats: Vec<[[f32; 4]; 4]> = Vec::new();
-    let mut pending_textures: Vec<(String, bool, u64, Arc<RgbaImage>)> = Vec::new();
+    let mut pending_textures: Vec<(String, bool, u64, MaterialImage)> = Vec::new();
     let mut seen_pending_textures: std::collections::HashSet<(String, bool)> =
         std::collections::HashSet::new();
     let mut pending_static_meshes: Vec<(String, u64, Arc<LoadedMesh>)> = Vec::new();
@@ -4387,7 +4411,7 @@ fn build_scene_batches(
         std::collections::HashSet::new();
     let mut pending_heightfield_meshes: Vec<(String, MeshSection)> = Vec::new();
     let mut seen_heightfields: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut frame_pngs: HashMap<String, (String, u64, Arc<RgbaImage>)> = HashMap::new();
+    let mut frame_maps: HashMap<String, (String, u64, MaterialImage)> = HashMap::new();
     let mut frame_meshes: HashMap<&str, (String, u64, Arc<LoadedMesh>)> = HashMap::new();
     let cam_pos = Vec3::from_array(camera.position);
     let projection_scale = viewport[1] as f32 / (camera.fov_deg.to_radians() * 0.5).tan();
@@ -4400,28 +4424,28 @@ fn build_scene_batches(
         .inverse(),
     );
 
-    let mut push_pending_tex = |k: &str, is_srgb: bool, stamp: u64, img: &Arc<RgbaImage>| {
+    let mut push_pending_tex = |k: &str, is_srgb: bool, stamp: u64, img: &MaterialImage| {
         let dedup = (k.to_string(), is_srgb);
         if seen_pending_textures.insert(dedup.clone()) {
-            pending_textures.push((dedup.0, is_srgb, stamp, Arc::clone(img)));
+            pending_textures.push((dedup.0, is_srgb, stamp, img.clone()));
         }
     };
 
-    type PushTexFn<'a> = dyn FnMut(&str, bool, u64, &Arc<RgbaImage>) + 'a;
-    let mut resolve_png_key = |tex_rel: &str,
+    type PushTexFn<'a> = dyn FnMut(&str, bool, u64, &MaterialImage) + 'a;
+    let mut resolve_map_key = |tex_rel: &str,
                                is_srgb: bool,
                                assets: &mut AssetCache,
                                push_tex: &mut PushTexFn<'_>|
      -> Result<String, RenderError> {
-        if let Some((key, stamp, img)) = frame_pngs.get(tex_rel) {
+        if let Some((key, stamp, img)) = frame_maps.get(tex_rel) {
             push_tex(key, is_srgb, *stamp, img);
             return Ok(key.clone());
         }
         let full = resolve_asset_path(tex_rel, asset_root);
-        let ((canon, stamp), img) = assets.load_png(&full)?;
+        let ((canon, stamp), img) = assets.load_material(&full)?;
         let key = canon.display().to_string();
         push_tex(&key, is_srgb, stamp, &img);
-        frame_pngs.insert(tex_rel.to_string(), (key.clone(), stamp, img));
+        frame_maps.insert(tex_rel.to_string(), (key.clone(), stamp, img));
         Ok(key)
     };
 
@@ -4458,7 +4482,7 @@ fn build_scene_batches(
                 continue;
             }
             let tex_key = match &tile.texture_path {
-                Some(rel) => Some(resolve_png_key(rel, true, assets, &mut push_pending_tex)?),
+                Some(rel) => Some(resolve_map_key(rel, true, assets, &mut push_pending_tex)?),
                 None => None,
             };
             let mat_key = MaterialKey::new(tex_key, None, None, 0.0, [0.0; 3]);
@@ -4503,7 +4527,7 @@ fn build_scene_batches(
                 // Bounded painter's order in [-0.30, +0.50] so arbitrary entity counts never clip.
                 let z = -0.30 + 0.80 * (idx as f32 / entity_count);
                 let tex_key = match &ent.texture_path {
-                    Some(rel) => Some(resolve_png_key(rel, true, assets, &mut push_pending_tex)?),
+                    Some(rel) => Some(resolve_map_key(rel, true, assets, &mut push_pending_tex)?),
                     None => None,
                 };
                 let mat_key = MaterialKey::new(tex_key, None, None, 0.0, [0.0; 3]);
@@ -4562,15 +4586,15 @@ fn build_scene_batches(
                     continue;
                 }
                 let explicit_albedo = match &ent.texture_path {
-                    Some(rel) => Some(resolve_png_key(rel, true, assets, &mut push_pending_tex)?),
+                    Some(rel) => Some(resolve_map_key(rel, true, assets, &mut push_pending_tex)?),
                     None => None,
                 };
                 let explicit_normal = match &ent.normal_texture_path {
-                    Some(rel) => Some(resolve_png_key(rel, false, assets, &mut push_pending_tex)?),
+                    Some(rel) => Some(resolve_map_key(rel, false, assets, &mut push_pending_tex)?),
                     None => None,
                 };
                 let explicit_mr = match &ent.metallic_roughness_texture_path {
-                    Some(rel) => Some(resolve_png_key(rel, false, assets, &mut push_pending_tex)?),
+                    Some(rel) => Some(resolve_map_key(rel, false, assets, &mut push_pending_tex)?),
                     None => None,
                 };
 
@@ -4628,7 +4652,12 @@ fn build_scene_batches(
                                         Some(et.clone())
                                     } else if let Some(emb) = &section.embedded_texture {
                                         let k = format!("__gltf_sk_emb::{canon_str}#sec{sec_idx}");
-                                        push_pending_tex(&k, true, stamp, emb);
+                                        push_pending_tex(
+                                            &k,
+                                            true,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
                                         Some(k)
                                     } else {
                                         None
@@ -4639,7 +4668,12 @@ fn build_scene_batches(
                                         (Some(en.clone()), ent.normal_scale)
                                     } else if let Some(emb) = &section.embedded_normal_texture {
                                         let k = format!("__gltf_sk_nrm::{canon_str}#sec{sec_idx}");
-                                        push_pending_tex(&k, false, stamp, emb);
+                                        push_pending_tex(
+                                            &k,
+                                            false,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
                                         (Some(k), section.normal_scale * ent.normal_scale)
                                     } else {
                                         (None, 0.0)
@@ -4648,7 +4682,12 @@ fn build_scene_batches(
                                         Some(emr.clone())
                                     } else if let Some(emb) = &section.embedded_mr_texture {
                                         let k = format!("__gltf_sk_mr::{canon_str}#sec{sec_idx}");
-                                        push_pending_tex(&k, false, stamp, emb);
+                                        push_pending_tex(
+                                            &k,
+                                            false,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
                                         Some(k)
                                     } else {
                                         None
@@ -4680,7 +4719,12 @@ fn build_scene_batches(
                                         let k = format!(
                                             "__gltf_emit::{canon_str}#{use_gpu_skinning}:{sec_idx}"
                                         );
-                                        push_pending_tex(&k, true, stamp, emb);
+                                        push_pending_tex(
+                                            &k,
+                                            true,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
                                         mat_key.emissive_key = Some(k);
                                     }
                                     let mesh_key = (canon_str.clone(), sec_idx);
@@ -4793,7 +4837,12 @@ fn build_scene_batches(
                                         Some(et.clone())
                                     } else if let Some(emb) = &section.embedded_texture {
                                         let k = format!("__gltf_emb::{canon_str}#sec{sec_idx}");
-                                        push_pending_tex(&k, true, stamp, emb);
+                                        push_pending_tex(
+                                            &k,
+                                            true,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
                                         Some(k)
                                     } else {
                                         None
@@ -4803,7 +4852,12 @@ fn build_scene_batches(
                                             (Some(en.clone()), ent.normal_scale)
                                         } else if let Some(emb) = &section.embedded_normal_texture {
                                             let k = format!("__gltf_nrm::{canon_str}#sec{sec_idx}");
-                                            push_pending_tex(&k, false, stamp, emb);
+                                            push_pending_tex(
+                                                &k,
+                                                false,
+                                                stamp,
+                                                &MaterialImage::Rgba(emb.clone()),
+                                            );
                                             (Some(k), section.normal_scale * ent.normal_scale)
                                         } else {
                                             (None, 0.0)
@@ -4812,7 +4866,12 @@ fn build_scene_batches(
                                         Some(emr.clone())
                                     } else if let Some(emb) = &section.embedded_mr_texture {
                                         let k = format!("__gltf_mr::{canon_str}#sec{sec_idx}");
-                                        push_pending_tex(&k, false, stamp, emb);
+                                        push_pending_tex(
+                                            &k,
+                                            false,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
                                         Some(k)
                                     } else {
                                         None
@@ -4844,7 +4903,12 @@ fn build_scene_batches(
                                         let k = format!(
                                             "__gltf_emit::{canon_str}#{use_gpu_skinning}:{sec_idx}"
                                         );
-                                        push_pending_tex(&k, true, stamp, emb);
+                                        push_pending_tex(
+                                            &k,
+                                            true,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
                                         mat_key.emissive_key = Some(k);
                                     }
                                     if preload_only {
