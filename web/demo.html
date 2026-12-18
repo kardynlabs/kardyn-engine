@@ -44,8 +44,14 @@
     }
     .switch {
       display: flex;
+      flex-wrap: wrap;
+      align-items: center;
       gap: 10px;
       margin: 28px 0 16px;
+    }
+    .direct {
+      margin-left: auto;
+      font-size: 14px;
     }
     button {
       font: inherit;
@@ -83,30 +89,53 @@
     </nav>
     <h1>Small engine. Real play.</h1>
     <p>
-      One game, two dimensions. Fly through the emerald pipes, collect coins,
-      and chase your best score. Play instantly with Space, click, or touch.
+      Play 2D and 3D games exported directly from Kardyn right in your browser:
+      Flappy Kardyn in 2D and 3D, plus East Dock 07, a 3D first-person shooting
+      range with pointer-lock aim, recoil, reload, and breakable targets.
     </p>
     <div class="switch" role="group" aria-label="Choose a demo">
-      <button data-demo="flappy-2d" aria-pressed="true">Play 2D</button
-      ><button data-demo="flappy-3d" aria-pressed="false">Play 3D</button>
+      <button data-demo="fps-3d" aria-pressed="true">East Dock 07 (3D FPS)</button
+      ><button data-demo="flappy-3d" aria-pressed="false">Flappy 3D</button
+      ><button data-demo="flappy-2d" aria-pressed="false">Flappy 2D</button
+      ><a id="open-direct" class="direct" href="./fps-3d/" target="_blank" rel="noopener">Open standalone</a>
     </div>
     <iframe
       id="game"
-      src="./flappy-2d/"
-      title="Flappy Kardyn interactive demo"
-      allow="autoplay"
+      src="./fps-3d/"
+      title="Kardyn interactive demo"
+      allow="autoplay; fullscreen; pointer-lock"
       allowfullscreen
     ></iframe>
-    <footer>
-      Built with Kardyn. Free to play, hosted on GitHub Pages. R to restart.
+    <footer id="demo-hint">
+      Click the viewport to capture mouse aim. WASD move, LMB fire, RMB aim, R reload, Space jump, C crouch, F8 restart.
     </footer>
   </main>
   <script>
-    for (const button of document.querySelectorAll("[data-demo]"))
-      button.onclick = () => {
-        for (const b of document.querySelectorAll("[data-demo]"))
-          b.setAttribute("aria-pressed", String(b === button));
-        document.getElementById("game").src = "./" + button.dataset.demo + "/";
-      };
+    const hints = {
+      "fps-3d":
+        "Click the viewport to capture mouse aim. WASD move, LMB fire, RMB aim, R reload, Space jump, C crouch, F8 restart.",
+      "flappy-3d":
+        "Flappy Kardyn 3D. Space, click, or touch to flap. R to restart.",
+      "flappy-2d":
+        "Flappy Kardyn 2D. Space, click, or touch to flap. R to restart.",
+    };
+    const buttons = [...document.querySelectorAll("[data-demo]")];
+    const frame = document.getElementById("game");
+    const direct = document.getElementById("open-direct");
+    const hint = document.getElementById("demo-hint");
+    function selectDemo(id) {
+      if (!(id in hints)) id = "fps-3d";
+      for (const b of buttons)
+        b.setAttribute("aria-pressed", String(b.dataset.demo === id));
+      frame.src = "./" + id + "/";
+      direct.href = "./" + id + "/";
+      hint.textContent = hints[id];
+    }
+    for (const button of buttons)
+      button.onclick = () => selectDemo(button.dataset.demo);
+    const param =
+      new URLSearchParams(location.search).get("demo") ||
+      location.hash.replace(/^#/, "");
+    if (param && param in hints) selectDemo(param);
   </script>
 </html>

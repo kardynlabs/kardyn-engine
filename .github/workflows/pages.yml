@@ -6,6 +6,7 @@ on:
     paths:
       - "web/**"
       - "examples/flappy-bird*/**"
+      - "examples/fps-3d/**"
       - "crates/kardyn-cli/**"
       - ".github/workflows/pages.yml"
 permissions:
@@ -35,6 +36,7 @@ jobs:
         run: |
           target/release/kardyn export --web examples/flappy-bird/scene.toml --out site/flappy-2d --title 'Flappy Kardyn 2D'
           target/release/kardyn export --web examples/flappy-bird-3d/scene.toml --out site/flappy-3d --title 'Flappy Kardyn 3D'
+          target/release/kardyn export --web examples/fps-3d/scene.toml --out site/fps-3d --title 'East Dock 07'
           cp web/demo.html site/index.html
           touch site/.nojekyll
         env:
@@ -45,7 +47,7 @@ jobs:
       - name: Verify exported gameplay
         run: node --test web/tests/runtime.test.mjs
         env:
-          KARDYN_WEB_EXPORTS: '["${{ github.workspace }}/site/flappy-2d", "${{ github.workspace }}/site/flappy-3d"]'
+          KARDYN_WEB_EXPORTS: '["${{ github.workspace }}/site/flappy-2d", "${{ github.workspace }}/site/flappy-3d", "${{ github.workspace }}/site/fps-3d"]'
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
