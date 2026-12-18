@@ -149,6 +149,44 @@ test("gravity, bounce, angular response, sensors and input edges", () => {
   assert.ok(sensor.world.getEntity("ball").position.y < 0);
 });
 
+test("flat contacts dissipate spin without converting repeated sliding into torque", () => {
+  function slide(hz, friction, spin) {
+    const box = entity(
+      "case",
+      [0, 0.5, 0],
+      {
+        shape: "box",
+        half_extents: [0.5, 0.5, 0.5],
+      },
+      "dynamic",
+    );
+    box.body.friction = friction;
+    const floor = entity("floor", [0, -1, 0], {
+      shape: "box",
+      half_extents: [20, 1, 20],
+    });
+    const desc = scene([box, floor], "3d");
+    desc.scene.fixed_dt = 1 / hz;
+    const p = new Player(desc, fakeCanvas());
+    p.world.setVelocity("case", 4, 0, 0);
+    p.world.setAngularVelocity("case", 0, 0, spin);
+    for (let i = 0; i < hz * 2; i++) {
+      p.step();
+      assert.ok(Math.abs(p.world.getEntity("case").angularVelocity.z) <= spin);
+    }
+    return p.world.getEntity("case");
+  }
+  for (const hz of [30, 60, 120]) {
+    const box = slide(hz, 0.65, 2);
+    assert.ok(box.position.x > 0.5);
+    assert.ok(Math.abs(box.angularVelocity.z) < 0.001);
+    assert.equal(slide(hz, 0.65, 0).angularVelocity.z, 0);
+  }
+  const free = slide(60, 0, 2);
+  assert.equal(free.angularVelocity.z, 2);
+  assert.equal(free.linearVelocity.x, 4);
+});
+
 test("FPS character sweep, raycast with ignore, spawn/despawn and look axes", () => {
   const player = entity(
     "player",
@@ -229,6 +267,39 @@ for (const dir of JSON.parse(process.env.KARDYN_WEB_EXPORTS || "[]"))
     assert.ok(p.hooks.length > 0);
     p.render();
     if (p.world.getEntity("player") && p.world.getEntity("unit0")) {
+      // Fire one off-center shot at each prop in a fresh copy of the real game.
+      for (const name of ["case0", "drum0"]) {
+        const game = new Player(desc, fakeCanvas(), base);
+        await game.load(name);
+        for (let i = 0; i < 30; i++) game.step();
+        const prop = game.entities.get(name);
+        const [x, y, z] = prop.transform.position;
+        const [cx, cy, cz] = game.camera.position;
+        game.look = {
+          x: Math.atan2(x - cx, cz - z),
+          y: Math.atan2(cy - y - 0.15, Math.hypot(x - cx, cz - z)) - 0.035,
+        };
+        game.down.add("MouseLeft");
+        game.step();
+        game.down.clear();
+        const spin = Math.hypot(...prop.w);
+        assert.ok(
+          spin > 0.1 && Math.hypot(...prop.v) > 1,
+          name + " must react",
+        );
+        for (let i = 0; i < 180; i++) {
+          game.step();
+          assert.ok(
+            Math.hypot(...prop.w) <= spin,
+            name + " gained spin on contact",
+          );
+        }
+        const [endX, , endZ] = prop.transform.position;
+        assert.ok(Math.hypot(endX - x, endZ - z) > 1, name + " must slide");
+        assert.ok(Math.hypot(...prop.w) < 0.01, name + " must settle");
+        const [pitch, , roll] = prop.transform.rotation_deg;
+        assert.ok(Math.hypot(pitch, roll) < 0.1, name + " must rest flat");
+      }
       // Exercise East Dock 07 FPS: move, fire while grounded at unit0, crouch, jump, reload, and render.
       const startZ = p.world.getEntity("player").position.z;
       p.down.add("KeyW");
