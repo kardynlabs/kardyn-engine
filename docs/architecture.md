@@ -13,6 +13,14 @@ Kardyn separates deterministic simulation from rendering and exposes the engine 
 - `crates/kardyn-cli`: Binary entrypoint (`kardyn`) exposing headless and interactive commands (`run`, `test`, `capture`, `video`, `inspect`, `profile`, `init`, `project-id`, `package`, `verify`, `telemetry`, `mcp`) plus a 7-tool stdio MCP server.
 - `crates/kardyn-wasm`: Portable `wasm32-unknown-unknown` (`cdylib` + `rlib`) C-ABI module compiling `kardyn-core` and `kardyn-audio` to WebAssembly with Native == WASM parity for scene TOML/JSON validation and parsing, deterministic RNG, tilemap collider span merging, and stereo PCM audio synthesis, paired with the browser web runner in `web/` and `scripts/build-web.sh`.
 
+## Mobile runtime
+
+The [mobile hosts](mobile.md) supply a surface, a monotonic frame timestamp, safe insets and individual contacts in physical pixels. Rust maps at most 32 simultaneous contacts to the existing input frame. A stick keeps its contact until release or cancellation. A short button tap survives until the next fixed tick. Rotation or interruption clears contacts and pending taps.
+
+The host owns the simulation independently of the swap chain. Detaching drops the graphics context and the clock accumulator. A resumed game waits for a fresh pair of timestamps before stepping. Each frame consumes at most 100 ms and six ticks. A long pause cannot advance gameplay in the background.
+
+For 2D, Rust reuses the scene batcher, sprite atlas and HUD geometry in a single color pass with no depth or storage buffers. The 3D path requires standard WebGPU limits and uses single sampling and 1024-pixel shadow layers on mobile. Android tries Vulkan first and can fall back to GLES for 2D. UIKit supplies a Metal layer on iOS.
+
 ## Native visibility and lighting
 
 In 3D, Rust assigns each active point light or spotlight to a conservative range of screen tiles and depth slices. The forward shader visits only the lights in the fragment's cluster, in scene order. It still checks range and cone angle per fragment. The first eligible spotlight keeps its own shadow map. Scenes can declare up to 64 named local lights, including inactive entries. At capacity, `world.setLight` can update a name but returns `false` for a new one.

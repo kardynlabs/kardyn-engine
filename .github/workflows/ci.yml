@@ -109,3 +109,18 @@ jobs:
       - name: Run workspace tests
         if: runner.os != 'Linux'
         run: cargo test --workspace --locked
+
+      - name: Build the platformer for iOS and Simulator
+        if: runner.os == 'macOS'
+        env:
+          KARDYN_TELEMETRY: "0"
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          cargo run --locked -p kardyn-cli --bin kardyn -- export --ios examples/platformer-2d/scene.toml --out "$RUNNER_TEMP/kardyn-ios"
+          cd "$RUNNER_TEMP/kardyn-ios"
+          for destination in "generic/platform=iOS Simulator" "generic/platform=iOS"; do
+            xcodebuild -quiet -project Kardyn.xcodeproj -scheme Kardyn -configuration Debug \
+              -destination "$destination" -derivedDataPath "$RUNNER_TEMP/ios-build" \
+              CODE_SIGNING_ALLOWED=NO build
+          done
+          test -f "$RUNNER_TEMP/ios-build/Build/Products/Debug-iphonesimulator/Kardyn.app/Resources/game/assets/atlas.png"

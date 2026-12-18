@@ -22,7 +22,18 @@ fn main() {
         }
     }
     let mut hash = Context::new(&SHA256);
+    for entry in [
+        "LICENSE",
+        "crates/kardyn-render/assets/LiberationSans-Regular.ttf",
+    ] {
+        files.push(root.join(entry));
+        println!(
+            "cargo:rerun-if-changed={entry}",
+            entry = root.join(entry).display()
+        );
+    }
     files.sort();
+    let mut sources = String::from("&[");
     for path in files {
         let name = path
             .strip_prefix(root)
@@ -30,11 +41,62 @@ fn main() {
             .to_str()
             .unwrap()
             .replace('\\', "/");
+        // Embed only build inputs. Exclude the CLI itself and all generated output.
+        let template = name
+            .strip_prefix("crates/kardyn-cli/src/mobile/")
+            .filter(|path| {
+                matches!(
+                    *path,
+                    "android/app/build.gradle"
+                        | "android/app/src/androidTest/java/dev/kardyn/GameTest.java"
+                        | "android/app/src/main/AndroidManifest.xml"
+                        | "android/app/src/main/java/dev/kardyn/Game.java"
+                        | "android/build-rust.sh"
+                        | "android/gradle/wrapper/LICENSE"
+                        | "android/gradle/wrapper/NOTICE"
+                        | "android/gradle/wrapper/gradle-wrapper.jar"
+                        | "android/gradle/wrapper/gradle-wrapper.properties"
+                        | "android/gradle.properties"
+                        | "android/gradlew"
+                        | "android/settings.gradle"
+                        | "ios/Game.swift"
+                        | "ios/Game.xcconfig"
+                        | "ios/Kardyn.xcodeproj/project.pbxproj"
+                        | "ios/build-ios.sh"
+                        | "ios/include/kardyn.h"
+                        | "ios/include/module.modulemap"
+                        | "ios/prepare.py"
+                )
+            });
+        let runtime = (!name.starts_with("crates/kardyn-cli/")
+            || name == "crates/kardyn-cli/Cargo.toml")
+            && (name == "LICENSE"
+                || name.ends_with("Cargo.toml")
+                || name == "Cargo.lock"
+                || name.ends_with(".rs")
+                || name.ends_with(".wgsl")
+                || name.ends_with(".ttf"));
+        if runtime || template.is_some() {
+            let dest = template
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("engine/{name}"));
+            let source = path.canonicalize().unwrap();
+            sources.push_str(&format!("({dest:?},include_bytes!({source:?})),"));
+        }
+        if name == "LICENSE" || name.ends_with(".ttf") {
+            continue;
+        }
         for bytes in [name.as_bytes(), &fs::read(&path).unwrap()] {
             hash.update(&(bytes.len() as u64).to_be_bytes());
             hash.update(bytes);
         }
     }
+    sources.push(']');
+    fs::write(
+        Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("mobile.rs"),
+        sources,
+    )
+    .unwrap();
     println!(
         "cargo:rustc-env=KARDYN_SOURCE_HASH={}",
         hex::encode(hash.finish())

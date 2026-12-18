@@ -1,0 +1,24 @@
+[package]
+name = "kardyn-mobile"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Native mobile surface, lifecycle and touch integration for Kardyn."
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+kardyn-core = { path = "../kardyn-core" }
+kardyn-render = { path = "../kardyn-render" }
+kardyn-runtime = { path = "../kardyn-runtime" }
+wgpu.workspace = true
+pollster.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"
+ndk-sys = "0.6"
+raw-window-handle = "0.6"

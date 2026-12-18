@@ -1,5 +1,6 @@
 //! Kardyn headless and interactive CLI + MCP server entrypoint.
 
+mod export_mobile;
 mod export_native;
 mod export_web;
 mod fingerprint;
@@ -46,7 +47,7 @@ enum SkillsAction {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Export a standalone native executable or playable browser game.
+    /// Export a desktop binary, browser game or native mobile project.
     Export(export_native::ExportOptions),
     /// Check a packaged game's files and compare its packaging executable.
     Verify(fingerprint::Verify),
@@ -231,7 +232,9 @@ fn main() -> Result<()> {
 fn execute(command: Command) -> Result<()> {
     match command {
         Command::Export(opts) => {
-            if opts.target.web {
+            if opts.target.android || opts.target.ios {
+                export_mobile::export(&opts.scene, &opts.out, opts.target.android)?;
+            } else if opts.target.web {
                 export_web::export_web(&opts.scene, &opts.out, opts.title.as_deref())?;
             } else {
                 export_native::export(opts)?;

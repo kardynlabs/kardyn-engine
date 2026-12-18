@@ -22,6 +22,8 @@ Completed for native games in v0.7.0. See [the native APIs](docs/architecture.md
 
 ## Track 3. First-class Android and iOS support
 
+See [mobile builds and device checks](docs/mobile.md). Verify the same game on both physical platforms before closing this track.
+
 1. **Shared controls and Android** [#19](https://github.com/youhanasheriff/kardyn/issues/19). Unify multi-touch, virtual joysticks and buttons in Rust. Account for safe areas and DPI. Tune mobile `wgpu` presets for Vulkan and GLES. Have `kardyn export --android` generate an NDK `cdylib` build and Gradle wrapper for APK and AAB output.
 2. **iOS** [#20](https://github.com/youhanasheriff/kardyn/issues/20). Reuse the same input and scaling rules with a mobile Metal preset. Have `kardyn export --ios` generate an XCFramework and an Xcode project with a Swift and Metal host.
 

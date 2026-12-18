@@ -10,6 +10,8 @@ mod occlusion;
 use compressed::MaterialImage;
 mod lod;
 pub mod mesh;
+pub mod mobile;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod window;
 
 use bytemuck::{Pod, Zeroable};
@@ -26,9 +28,14 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 
 pub use assets::{AssetCache, LoadedMesh, MeshSection, RgbaImage, SkinnedMeshSection};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use window::{WindowConfig, WindowHost, append_entity_inspector, run_windowed};
 
-const SHADOW_MAP_SIZE: u32 = 2048;
+const SHADOW_MAP_SIZE: u32 = if cfg!(any(target_os = "android", target_os = "ios")) {
+    1024
+} else {
+    2048
+};
 
 const ENV_MIP_LEVELS: u32 = 5;
 const CSM_NEAR_EXTENT: f32 = 12.0;
@@ -460,7 +467,9 @@ impl RenderCore {
         color_format: wgpu::TextureFormat,
     ) -> Self {
         // Select once per device. Pipelines and targets must agree for every pass.
-        let samples = if std::env::var("KARDYN_MSAA").as_deref() == Ok("1") {
+        let samples = if cfg!(any(target_os = "android", target_os = "ios"))
+            || std::env::var("KARDYN_MSAA").as_deref() == Ok("1")
+        {
             1
         } else {
             4
