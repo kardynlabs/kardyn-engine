@@ -14,9 +14,11 @@ Completed in v0.6.0 for native rendering. See [measurements and limits](docs/ins
 
 ## Track 2. Rust physics, ballistics and navigation
 
-1. **Multi-hit ballistics** [#14](https://github.com/youhanasheriff/kardyn/issues/14). Account for material thickness, energy loss and impulses as a round passes through cover. Preserve first-hit raycasts.
-2. **Navigation and perception** [#17](https://github.com/youhanasheriff/kardyn/issues/17). Provide `overlapSphere`, vision cones and line-of-sight queries. Add 3D NavMesh paths, 2D A* and crowd steering with deterministic replay.
-3. **Articulated bodies**. Extend existing Jolt joints with the constraints and limits needed for ragdolls.
+Completed for native games in v0.7.0. See [the native APIs](docs/architecture.md#native-queries-navigation-and-articulation) and [Relay 07](examples/relay-3d/README.md).
+
+1. **Multi-hit ballistics** [#14](https://github.com/youhanasheriff/kardyn/issues/14). Shots lose energy through cover and transfer momentum at impact. First-hit raycasts remain available.
+2. **Navigation and perception** [#17](https://github.com/youhanasheriff/kardyn/issues/17). Rust handles sphere overlaps, vision cones, sight rays, 3D NavMesh paths, 2D A* and crowd steering.
+3. **Articulated bodies**. Cone and swing-twist joints work alongside hinges for articulated ragdolls.
 
 ## Track 3. First-class Android and iOS support
 
