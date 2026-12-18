@@ -202,7 +202,7 @@ class MeshRenderer {
       uniform float focal, aspect; varying vec4 tint; varying vec2 texcoord;
       varying vec3 worldNormal, worldPosition;
       void main(){vec3 p=basis*position+origin;vec3 d=p-eye;float z=dot(d,forward);
-        gl_Position=vec4(dot(d,right)*focal/aspect,dot(d,up)*focal,1.0002*z-.20002,z);
+        gl_Position=vec4(dot(d,right)*focal/aspect,dot(d,up)*focal,1.00008*z-.0800032,z);
         worldPosition=p;worldNormal=normalize(basis*normal);tint=color;texcoord=uv;}
     `,
       ),
@@ -314,16 +314,26 @@ class MeshRenderer {
       "uniform4fv",
       Array.from({ length: 4 }, (_, i) => lights[i]?.range || 1),
     );
-    for (const e of player.entities.values()) {
+    const camToWorld = (local) =>
+      add(
+        camera.position,
+        add(
+          mul(right, local[0]),
+          add(mul(up, local[1]), mul(forward, -local[2])),
+        ),
+      );
+    const drawEntity = (e, camSpace) => {
       const r = e.render,
         mesh = player.meshes.get(r?.mesh);
-      if (!mesh || (r.color?.[3] ?? 1) === 0) continue;
-      const origin = player.transform(e),
+      if (!mesh || r.hidden || (r.color?.[3] ?? 1) === 0) return;
+      const xform = (pt) =>
+        camSpace ? camToWorld(player.transform(e, pt)) : player.transform(e, pt);
+      const origin = xform([0, 0, 0]),
         basis = [
           [1, 0, 0],
           [0, 1, 0],
           [0, 0, 1],
-        ].flatMap((p) => sub(player.transform(e, p), origin));
+        ].flatMap((p) => sub(xform(p), origin));
       u("origin", "uniform3fv", origin);
       u("basis", "uniformMatrix3fv", false, basis);
       u("emissive", "uniform3fv", r.emissive || [0, 0, 0]);
@@ -345,6 +355,11 @@ class MeshRenderer {
         if (batch.image) {
           let texture = this.textures.get(batch.image);
           if (!texture) {
+            const isPot = (n) => n > 0 && (n & (n - 1)) === 0;
+            const wrap =
+              isPot(batch.image.width) && isPot(batch.image.height)
+                ? gl.REPEAT
+                : gl.CLAMP_TO_EDGE;
             texture = gl.createTexture();
             gl.bindTexture(gl.TEXTURE_2D, texture);
             gl.texImage2D(
@@ -356,22 +371,23 @@ class MeshRenderer {
               batch.image,
             );
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-            gl.texParameteri(
-              gl.TEXTURE_2D,
-              gl.TEXTURE_WRAP_S,
-              gl.CLAMP_TO_EDGE,
-            );
-            gl.texParameteri(
-              gl.TEXTURE_2D,
-              gl.TEXTURE_WRAP_T,
-              gl.CLAMP_TO_EDGE,
-            );
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
             this.textures.set(batch.image, texture);
           }
           gl.bindTexture(gl.TEXTURE_2D, texture);
         }
         gl.drawArrays(gl.TRIANGLES, 0, batch.count);
       }
+    };
+    const camEntities = [];
+    for (const e of player.entities.values()) {
+      if (e.render?.camera_space) camEntities.push(e);
+      else drawEntity(e, false);
+    }
+    if (camEntities.length) {
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      for (const e of camEntities) drawEntity(e, true);
     }
     return this.canvas;
   }
@@ -416,6 +432,7 @@ export class Player {
     this.released = new Set();
     this.mouse = { x: 0, y: 0 };
     this.delta = { x: 0, y: 0 };
+    this.look = { x: 0, y: 0 };
     this.scroll = { x: 0, y: 0 };
     this.audio = null;
     this.buses = { master: 1, sfx: 1, music: 1 };
@@ -443,6 +460,28 @@ export class Player {
           angularVelocity: vec(e.w),
         }
       : null;
+  }
+  cameraFrame() {
+    const eye = this.camera.position || [0, 0, 0],
+      target = this.camera.target || [0, 0, -1],
+      forward = unit(sub(target, eye)),
+      right = unit(cross(forward, [0, 1, 0])),
+      up = cross(right, forward);
+    return { eye, forward, right, up };
+  }
+  cameraToWorld(local) {
+    const { eye, forward, right, up } = this.cameraFrame();
+    return add(
+      eye,
+      add(mul(right, local[0]), add(mul(up, local[1]), mul(forward, -local[2]))),
+    );
+  }
+  cameraDirToWorld(local) {
+    const { forward, right, up } = this.cameraFrame();
+    return add(
+      mul(right, local[0]),
+      add(mul(up, local[1]), mul(forward, -local[2])),
+    );
   }
   change(n, fn) {
     const e = this.entities.get(n);
@@ -472,12 +511,21 @@ export class Player {
         isKeyDown: (k) => p.down.has(k),
         wasKeyPressed: (k) => p.pressed.has(k),
         wasKeyReleased: (k) => p.released.has(k),
-        axis: (n) =>
-          n === "horizontal"
-            ? Number(p.down.has("KeyD") || p.down.has("ArrowRight")) -
+        axis: (n) => {
+          if (n === "lookX") return p.look.x;
+          if (n === "lookY") return p.look.y;
+          if (n === "horizontal")
+            return (
+              Number(p.down.has("KeyD") || p.down.has("ArrowRight")) -
               Number(p.down.has("KeyA") || p.down.has("ArrowLeft"))
-            : Number(p.down.has("KeyW") || p.down.has("ArrowUp")) -
-              Number(p.down.has("KeyS") || p.down.has("ArrowDown")),
+            );
+          if (n === "vertical")
+            return (
+              Number(p.down.has("KeyW") || p.down.has("ArrowUp")) -
+              Number(p.down.has("KeyS") || p.down.has("ArrowDown"))
+            );
+          return 0;
+        },
         isMouseDown: (b) => p.down.has(mouse(b)),
         wasMousePressed: (b) => p.pressed.has(mouse(b)),
         wasMouseReleased: (b) => p.released.has(mouse(b)),
@@ -539,6 +587,12 @@ export class Player {
           n,
           (e) => (e.w = add(e.w, mul([x, y, z], 1 / (e.body?.mass || 1)))),
         ),
+      spawnEntity: (spec) => p.spawnEntity(spec),
+      despawnEntity: (n) => p.entities.delete(n),
+      moveCharacter: (n, dx, dy, dz = 0, options = {}) =>
+        p.moveCharacter(n, [dx, dy, dz], options),
+      raycast: (ox, oy, oz, dx, dy, dz, maxDist, ignoreEntity = null) =>
+        p.raycast([ox, oy, oz], [dx, dy, dz], maxDist, ignoreEntity),
       setCamera: (position, target, orthoHeight) =>
         Object.assign(p.camera, {
           position,
@@ -555,19 +609,25 @@ export class Player {
         return true;
       },
       spawnParticles: (s) => {
-        for (let i = 0; i < Math.min(s.count ?? 12, 1000); i++)
+        const count = Math.min(s.count ?? 12, 1000);
+        for (let i = 0; i < count; i++) {
+          const basePos = s.position || [0, 0, 0],
+            jitter = [0, 1, 2].map(() => (p.rand() - 0.5) * (s.spread ?? 1.5)),
+            rawVel = add(s.velocity || [0, 0, 0], jitter),
+            pos = s.cameraSpace ? p.cameraToWorld(basePos) : [...basePos],
+            vel = s.cameraSpace ? p.cameraDirToWorld(rawVel) : rawVel;
           p.particles.push({
-            p: [...(s.position || [0, 0, 0])],
-            v: add(
-              s.velocity || [0, 0, 0],
-              [0, 1, 2].map(() => (p.rand() - 0.5) * (s.spread ?? 1.5)),
-            ),
+            p: pos,
+            v: vel,
             life: s.lifetime ?? 0.6,
             total: s.lifetime ?? 0.6,
             color: s.color || [1, 0.72, 0.25, 1],
             size: s.size ?? 0.16,
             gravity: s.gravityScale ?? 0.4,
+            tailOffset: s.tailOffset ? [...s.tailOffset] : null,
+            streakSeconds: s.streakSeconds ?? 0,
           });
+        }
         return true;
       },
       playSound: (n, v = 1, r = 1) => {
@@ -601,7 +661,7 @@ export class Player {
       },
     };
   }
-  async load() {
+  async load(cacheBust = "") {
     const imagePaths = new Set(),
       meshPaths = new Set();
     for (const e of this.entities.values()) {
@@ -652,9 +712,273 @@ export class Player {
           });
       }),
     );
-    for (const s of this.scene.scripts)
-      this.hooks.push(await import(new URL(s.path, this.assetBase).href));
+    for (const s of this.scene.scripts) {
+      const modUrl = new URL(s.path, this.assetBase);
+      if (cacheBust) modUrl.searchParams.set("run", cacheBust);
+      this.hooks.push(await import(modUrl.href));
+    }
     this.hooks.forEach((h) => h.onInit?.(this.world));
+  }
+  spawnEntity(spec) {
+    if (!spec?.name || this.entities.has(spec.name)) return false;
+    const src = spec.meshSource ? this.entities.get(spec.meshSource) : null;
+    if (spec.meshSource && !src?.render?.mesh) return false;
+    const render = src
+      ? {
+          ...structuredClone(src.render),
+          hidden: false,
+          color: spec.color || src.render.color || [1, 1, 1, 1],
+        }
+      : {
+          primitive: spec.shape || "box",
+          color: spec.color || [0.85, 0.85, 0.9, 1],
+          size: spec.halfExtents || [
+            spec.radius || 0.5,
+            spec.halfHeight || spec.radius || 0.5,
+            spec.radius || 0.5,
+          ],
+          hidden: false,
+        };
+    const collider = spec.shape
+      ? {
+          shape: spec.shape,
+          half_extents: spec.halfExtents,
+          radius: spec.radius,
+          half_height: spec.halfHeight,
+          is_sensor: false,
+          layer: spec.layer ?? 1,
+          mask: spec.mask ?? 0xffffffff,
+        }
+      : null;
+    const body = spec.bodyType
+      ? {
+          body_type: spec.bodyType,
+          mass: spec.mass ?? 1,
+          friction: spec.friction ?? 0.5,
+          restitution: spec.restitution ?? 0.2,
+          linear_damping: 0.02,
+          angular_damping: 0.02,
+          gravity_scale: 1,
+          fixed_rotation: !!spec.fixedRotation,
+        }
+      : null;
+    this.entities.set(spec.name, {
+      name: spec.name,
+      tags: [...(spec.tags || [])],
+      parent: spec.parent || null,
+      transform: {
+        position: [...(spec.position || [0, 0, 0])],
+        rotation_deg: [...(spec.rotationDeg || [0, 0, 0])],
+        scale: [1, 1, 1],
+      },
+      body,
+      collider,
+      render,
+      v: [...(spec.linearVelocity || [0, 0, 0])],
+      w: [0, 0, 0],
+    });
+    return true;
+  }
+  moveCharacter(name, delta, options = {}) {
+    const e = this.entities.get(name);
+    if (!e || !e.collider) return null;
+    const c = e.collider,
+      skin = options.skinWidth ?? 0.015,
+      stepHeight = options.stepHeight ?? 0.21;
+    let hh = c.half_height ?? 0.54;
+    const radius = c.radius ?? 0.29,
+      reqHh = options.capsuleHalfHeight ?? hh;
+    const pos = [...e.transform.position];
+    const solids = [...this.entities.values()].filter(
+      (b) =>
+        b !== e &&
+        b.collider &&
+        !b.collider.is_sensor &&
+        b.body?.body_type === "static" &&
+        (c.layer & b.collider.mask) &&
+        (b.collider.layer & c.mask),
+    );
+    const overlapsBox = (p, halfY, b) => {
+      const bp = b.transform.position,
+        bh = this.half(b);
+      return (
+        Math.abs(p[0] - bp[0]) < radius + bh[0] - 1e-4 &&
+        Math.abs(p[1] - bp[1]) < halfY + bh[1] - 1e-4 &&
+        Math.abs(p[2] - bp[2]) < radius + bh[2] - 1e-4
+      );
+    };
+    const clearAt = (p, halfY) => !solids.some((b) => overlapsBox(p, halfY, b));
+    if (c.shape === "capsule" && Math.abs(reqHh - hh) > 1e-4) {
+      const nextHalfY = reqHh + radius;
+      const candidate = [pos[0], pos[1] + (reqHh - hh), pos[2]];
+      if (reqHh < hh || clearAt(candidate, nextHalfY)) {
+        pos[1] = candidate[1];
+        hh = reqHh;
+        c.half_height = hh;
+      }
+    }
+    const halfY = c.shape === "capsule" ? hh + radius : this.half(e)[1];
+    let grounded = false,
+      hitWall = false,
+      hitCeiling = false,
+      groundNormal = [0, 1, 0];
+    // Horizontal sweep with wall slide and low-ledge step-up.
+    for (const axis of [0, 2]) {
+      const move = delta[axis];
+      if (!move) continue;
+      const next = [...pos];
+      next[axis] += move;
+      let blocked = false;
+      for (const b of solids) {
+        if (!overlapsBox(next, halfY, b)) continue;
+        const bp = b.transform.position,
+          bh = this.half(b),
+          top = bp[1] + bh[1],
+          feet = pos[1] - halfY;
+        if (top - feet > 0 && top - feet <= stepHeight + 0.02) {
+          const stepped = [next[0], top + halfY + 0.001, next[2]];
+          if (clearAt(stepped, halfY)) {
+            pos[0] = stepped[0];
+            pos[1] = stepped[1];
+            pos[2] = stepped[2];
+            grounded = true;
+            blocked = false;
+            break;
+          }
+        }
+        blocked = true;
+        hitWall = true;
+        next[axis] =
+          move > 0
+            ? bp[axis] - bh[axis] - radius - skin
+            : bp[axis] + bh[axis] + radius + skin;
+      }
+      if (!blocked || clearAt(next, halfY)) pos[axis] = next[axis];
+    }
+    // Vertical sweep for floor grounding and ceiling stops.
+    if (delta[1]) {
+      const next = [pos[0], pos[1] + delta[1], pos[2]];
+      for (const b of solids) {
+        if (!overlapsBox(next, halfY, b)) continue;
+        const bp = b.transform.position,
+          bh = this.half(b);
+        if (delta[1] <= 0) {
+          next[1] = bp[1] + bh[1] + halfY;
+          grounded = true;
+          groundNormal = [0, 1, 0];
+        } else {
+          next[1] = bp[1] - bh[1] - halfY - skin;
+          hitCeiling = true;
+        }
+      }
+      pos[1] = next[1];
+    }
+    // Check if resting directly on a supporting floor surface.
+    if (!grounded) {
+      const probe = [pos[0], pos[1] - 0.025, pos[2]];
+      if (!clearAt(probe, halfY)) {
+        grounded = true;
+        groundNormal = [0, 1, 0];
+      }
+    }
+    e.transform.position = pos;
+    return {
+      position: vec(pos),
+      grounded,
+      hitWall,
+      hitCeiling,
+      groundNormal: vec(groundNormal),
+      capsuleHalfHeight: c.shape === "capsule" ? hh : undefined,
+    };
+  }
+  raycast(origin, dir, maxDistance, ignoreEntity = null) {
+    const len = Math.hypot(...dir);
+    if (len < 1e-8 || !(maxDistance > 0)) return null;
+    const d = mul(dir, 1 / len);
+    let best = null;
+    for (const e of this.entities.values()) {
+      if (!e.collider || e.collider.is_sensor || e.name === ignoreEntity)
+        continue;
+      const c = e.collider,
+        p = e.transform.position,
+        h = this.half(e);
+      if (c.shape === "plane") {
+        const n = c.normal || [0, 1, 0],
+          denom = dot(n, d);
+        if (Math.abs(denom) < 1e-6) continue;
+        const t = dot(sub(p, origin), n) / denom;
+        if (t >= 0 && t <= maxDistance && (!best || t < best.t))
+          best = {
+            name: e.name,
+            t,
+            normal: denom < 0 ? n : mul(n, -1),
+          };
+        continue;
+      }
+      if (c.shape === "sphere" || c.shape === "circle") {
+        const r = h[0],
+          oc = sub(origin, p),
+          b = dot(oc, d),
+          cc = dot(oc, oc) - r * r,
+          disc = b * b - cc;
+        if (disc < 0) continue;
+        const t = -b - Math.sqrt(disc);
+        if (t >= 0 && t <= maxDistance && (!best || t < best.t)) {
+          const hitPt = add(origin, mul(d, t));
+          best = { name: e.name, t, normal: unit(sub(hitPt, p)) };
+        }
+        continue;
+      }
+      // Oriented box / capsule AABB slab test.
+      const invRot = mul(e.transform.rotation_deg || [0, 0, 0], -1),
+        lo = rotate(sub(origin, p), invRot),
+        ld = rotate(d, invRot);
+      let tmin = 0,
+        tmax = maxDistance,
+        hitAxis = -1,
+        hitSign = 1;
+      for (let i = 0; i < 3; i++) {
+        if (Math.abs(ld[i]) < 1e-8) {
+          if (lo[i] < -h[i] || lo[i] > h[i]) {
+            tmin = Infinity;
+            break;
+          }
+          continue;
+        }
+        let t1 = (-h[i] - lo[i]) / ld[i],
+          t2 = (h[i] - lo[i]) / ld[i],
+          sign = -1;
+        if (t1 > t2) {
+          [t1, t2] = [t2, t1];
+          sign = 1;
+        }
+        if (t1 > tmin) {
+          tmin = t1;
+          hitAxis = i;
+          hitSign = sign;
+        }
+        tmax = Math.min(tmax, t2);
+        if (tmin > tmax) break;
+      }
+      if (tmin <= tmax && tmin >= 0 && tmin <= maxDistance && (!best || tmin < best.t)) {
+        const ln = [0, 0, 0];
+        if (hitAxis >= 0) ln[hitAxis] = hitSign;
+        else ln[1] = 1;
+        best = {
+          name: e.name,
+          t: tmin,
+          normal: unit(rotate(ln, e.transform.rotation_deg || [0, 0, 0])),
+        };
+      }
+    }
+    if (!best) return null;
+    const pt = add(origin, mul(d, best.t));
+    return {
+      entity: best.name,
+      point: vec(pt),
+      normal: vec(best.normal),
+      distance: best.t,
+    };
   }
   unlockAudio() {
     if (!this.audio) {
@@ -748,6 +1072,11 @@ export class Player {
   }
   half(e) {
     const c = e.collider;
+    if (c.shape === "capsule") {
+      const r = c.radius || 0.35,
+        hh = c.half_height ?? 0.5;
+      return [r, hh + r, r].map((v, i) => v * Math.abs(e.transform.scale[i]));
+    }
     return (
       c.half_extents || [c.radius || 0.5, c.radius || 0.5, c.radius || 0.5]
     ).map((v, i) => v * Math.abs(e.transform.scale[i]));
@@ -882,6 +1211,7 @@ export class Player {
     this.pressed.clear();
     this.released.clear();
     this.delta = { x: 0, y: 0 };
+    this.look = { x: 0, y: 0 };
     this.scroll = { x: 0, y: 0 };
   }
   render() {
@@ -942,8 +1272,10 @@ export class Player {
     const faces = [];
     for (const e of this.entities.values()) {
       const r = e.render;
-      if (!r || (r.color?.[3] ?? 1) === 0) continue;
-      const origin = this.transform(e),
+      if (!r || r.hidden || (r.color?.[3] ?? 1) === 0) continue;
+      const origin = r.camera_space
+          ? this.cameraToWorld(this.transform(e))
+          : this.transform(e),
         p = project(origin);
       if (!p) continue;
       if (mode === "2d") {
@@ -1035,7 +1367,11 @@ export class Player {
         }
       }
       for (const t of triangles) {
-        const world = t.points.map((v) => this.transform(e, v)),
+        const world = t.points.map((v) =>
+            r.camera_space
+              ? this.cameraToWorld(this.transform(e, v))
+              : this.transform(e, v),
+          ),
           screen = world.map(project);
         if (screen.some((v) => !v)) continue;
         const normal = unit(
@@ -1113,10 +1449,26 @@ export class Player {
     for (const particle of this.particles) {
       const p = project(particle.p);
       if (!p) continue;
-      ctx.fillStyle = css([
-        ...particle.color.slice(0, 3),
-        ((particle.color[3] ?? 1) * particle.life) / particle.total,
-      ]);
+      const alpha = ((particle.color[3] ?? 1) * particle.life) / particle.total,
+        col = css([...particle.color.slice(0, 3), alpha]);
+      const tail = particle.tailOffset
+        ? add(particle.p, particle.tailOffset)
+        : particle.streakSeconds > 0
+          ? sub(particle.p, mul(particle.v, particle.streakSeconds))
+          : null;
+      if (tail) {
+        const q = project(tail);
+        if (q) {
+          ctx.strokeStyle = col;
+          ctx.lineWidth = Math.max(1, particle.size * p[2] * 2);
+          ctx.beginPath();
+          ctx.moveTo(p[0], p[1]);
+          ctx.lineTo(q[0], q[1]);
+          ctx.stroke();
+          continue;
+        }
+      }
+      ctx.fillStyle = col;
       ctx.beginPath();
       ctx.arc(p[0], p[1], Math.max(0.5, particle.size * p[2]), 0, Math.PI * 2);
       ctx.fill();
@@ -1153,17 +1505,30 @@ export class Player {
 
 async function boot() {
   const canvas = document.getElementById("viewport"),
-    status = document.getElementById("status");
+    status = document.getElementById("status"),
+    restartBtn = document.getElementById("restart"),
+    hint = document.querySelector("footer span");
   let player,
     accumulator = 0,
-    last = 0;
-  async function start(url = new URL("scene.json", import.meta.url)) {
+    last = 0,
+    runCount = 0;
+  async function start(
+    url = new URL("scene.json", import.meta.url),
+    freshModule = false,
+  ) {
     player?.stopMusic();
     if (player?.audio) void player.audio.close();
     const scene = await (await fetchOK(url)).json();
     player = new Player(scene, canvas, new URL("./", import.meta.url));
-    await player.load();
+    await player.load(freshModule ? String(++runCount) : "");
+    const isFps = !!scene.camera?.pointer_lock;
     status.textContent = scene.scene.name;
+    if (restartBtn)
+      restartBtn.textContent = isFps ? "Restart (F8)" : "Restart (R)";
+    if (hint)
+      hint.textContent = isFps
+        ? "Click to lock mouse. WASD move, LMB shoot, RMB aim, R reload, Space jump, C crouch, F8 restart."
+        : "Space / click / touch to flap. R to restart.";
     canvas.focus();
     accumulator = 0;
     last = 0;
@@ -1180,14 +1545,18 @@ async function boot() {
   };
   window.addEventListener("keydown", (e) => {
     if (
-      ["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(
+      ["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "F8"].includes(
         e.code,
       )
     )
       e.preventDefault();
     player?.unlockAudio();
     key(e.code, true);
-    if (e.code === "KeyR" && !e.repeat) {
+    if (e.code === "F8" && !e.repeat) {
+      void start(undefined, true).catch(fail);
+      return;
+    }
+    if (e.code === "KeyR" && !e.repeat && !player?.scene?.camera?.pointer_lock) {
       player?.hooks.forEach((h) => h.onInit?.(player.world));
       player?.pressed.clear();
     }
@@ -1198,13 +1567,27 @@ async function boot() {
   canvas.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     canvas.focus();
-    canvas.setPointerCapture(e.pointerId);
+    const isFps = !!player?.scene?.camera?.pointer_lock;
+    if (isFps && document.pointerLockElement !== canvas) {
+      try {
+        canvas.requestPointerLock?.();
+      } catch {
+        // Fallback drag look remains active if pointer lock is unavailable.
+      }
+    } else if (!isFps) {
+      canvas.setPointerCapture(e.pointerId);
+    }
     player?.unlockAudio();
     key(button(e), true);
   });
   canvas.addEventListener("pointerup", (e) => key(button(e), false));
   canvas.addEventListener("pointercancel", (e) => key(button(e), false));
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  document.addEventListener("mousemove", (e) => {
+    if (!player || document.pointerLockElement !== canvas) return;
+    player.look.x += e.movementX * 0.002;
+    player.look.y += e.movementY * 0.002;
+  });
   canvas.addEventListener("pointermove", (e) => {
     if (!player) return;
     const r = canvas.getBoundingClientRect(),
@@ -1214,6 +1597,14 @@ async function boot() {
       };
     player.delta = { x: next.x - player.mouse.x, y: next.y - player.mouse.y };
     player.mouse = next;
+    if (
+      player.scene?.camera?.pointer_lock &&
+      document.pointerLockElement !== canvas &&
+      (e.buttons & 1 || e.buttons & 2)
+    ) {
+      player.look.x += e.movementX * 0.003;
+      player.look.y += e.movementY * 0.003;
+    }
   });
   canvas.addEventListener(
     "wheel",
@@ -1228,10 +1619,14 @@ async function boot() {
     last = 0;
     accumulator = 0;
   });
-  document.getElementById("restart").onclick = () => {
+  restartBtn.onclick = () => {
     player?.unlockAudio();
-    player?.hooks.forEach((h) => h.onInit?.(player.world));
-    canvas.focus();
+    if (player?.scene?.camera?.pointer_lock) {
+      void start(undefined, true).catch(fail);
+    } else {
+      player?.hooks.forEach((h) => h.onInit?.(player.world));
+      canvas.focus();
+    }
   };
   await start();
   function frame(now) {

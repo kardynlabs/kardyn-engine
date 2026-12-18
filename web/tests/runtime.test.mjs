@@ -149,6 +149,63 @@ test("gravity, bounce, angular response, sensors and input edges", () => {
   assert.ok(sensor.world.getEntity("ball").position.y < 0);
 });
 
+test("FPS character sweep, raycast with ignore, spawn/despawn and look axes", () => {
+  const player = entity(
+    "player",
+    [0, 0.86, 5],
+    { shape: "capsule", radius: 0.29, half_height: 0.54 },
+    "kinematic",
+  );
+  const floor = entity("slab", [0, -0.15, 0], {
+    shape: "box",
+    half_extents: [10, 0.15, 10],
+  });
+  const target = entity(
+    "unit0",
+    [0, 0.94, 0],
+    { shape: "box", half_extents: [0.43, 0.94, 0.25] },
+    "dynamic",
+  );
+  const partTemplate = {
+    name: "part-core",
+    transform: transform([0, 0, 0]),
+    tags: [],
+    render: { primitive: "mesh", mesh: "core.glb", hidden: true },
+  };
+  const p = new Player(
+    scene([player, floor, target, partTemplate], "3d"),
+    fakeCanvas(),
+  );
+  p.look = { x: 0.12, y: -0.04 };
+  assert.equal(p.world.input.axis("lookX"), 0.12);
+  assert.equal(p.world.input.axis("lookY"), -0.04);
+  const m = p.world.moveCharacter("player", 0, -0.2, -1, {
+    capsuleHalfHeight: 0.27,
+    stepHeight: 0.21,
+    skinWidth: 0.015,
+  });
+  assert.ok(m && m.grounded && m.capsuleHalfHeight < 0.4);
+  const hit = p.world.raycast(0, 1.2, 5, 0, 0, -1, 20, "player");
+  assert.ok(hit && hit.entity === "unit0" && hit.distance > 4 && hit.distance < 5);
+  assert.equal(p.world.despawnEntity("unit0"), true);
+  assert.equal(p.world.getEntity("unit0"), null);
+  assert.equal(
+    p.world.spawnEntity({
+      name: "unit0-core",
+      tags: ["wreckage"],
+      meshSource: "part-core",
+      bodyType: "dynamic",
+      mass: 8,
+      position: [0, 1, 0],
+      shape: "box",
+      halfExtents: [0.25, 0.3, 0.2],
+    }),
+    true,
+  );
+  assert.equal(p.world.findByTag("wreckage").length, 1);
+  assert.equal(p.entities.get("unit0-core").render.hidden, false);
+});
+
 // Optional exported directories exercise the real gameplay hooks and asset loaders.
 const nativeFetch = globalThis.fetch;
 globalThis.fetch = async (url) =>
@@ -171,6 +228,35 @@ for (const dir of JSON.parse(process.env.KARDYN_WEB_EXPORTS || "[]"))
     await p.load();
     assert.ok(p.hooks.length > 0);
     p.render();
+    if (p.world.getEntity("player") && p.world.getEntity("unit0")) {
+      // Exercise East Dock 07 FPS: move, fire while grounded at unit0, crouch, jump, reload, and render.
+      const startZ = p.world.getEntity("player").position.z;
+      p.down.add("KeyW");
+      for (let i = 0; i < 30; i++) p.step();
+      p.down.delete("KeyW");
+      assert.ok(
+        p.world.getEntity("player").position.z < startZ - 0.5,
+        "FPS player must move forward",
+      );
+      p.down.add("MouseLeft");
+      for (let i = 0; i < 30; i++) p.step();
+      p.down.delete("MouseLeft");
+      assert.equal(
+        p.world.findByTag("wreckage").length,
+        6,
+        "FPS live fire must break apart unit0 into 6 wreckage parts",
+      );
+      p.down.add("KeyC");
+      for (let i = 0; i < 5; i++) p.step();
+      p.down.delete("KeyC");
+      p.pressed.add("Space");
+      p.step();
+      p.pressed.add("KeyR");
+      for (let i = 0; i < 90; i++) p.step();
+      p.render();
+      assert.ok(p.hud.length > 0, "FPS HUD must render");
+      return;
+    }
     if (!p.world.getEntity("bird")) {
       for (let i = 0; i < 240; i++) p.step();
       p.render();
