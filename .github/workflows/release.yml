@@ -106,9 +106,15 @@ jobs:
             tar -xzf dist/*.tar.gz -C "$tmp"
             bin="$(find "$tmp" -maxdepth 2 -name 'kardyn' | head -n 1)"
           fi
+          export KARDYN_TELEMETRY=0
+          cd "$(dirname "$bin")"
           "$bin" --version
           "$bin" test --headless examples/sanctuary-3d/scene.toml
           "$bin" test --headless examples/flappy-bird-3d/scene.toml --replay examples/flappy-bird-3d/replay.json
+          "$bin" test --headless examples/relay-3d/scene.toml --ticks 600 --replay examples/relay-3d/replay.json
+          for cover in crate bunker; do
+            "$bin" test --headless examples/fps-3d/scene.toml --ticks 150 --replay "examples/fps-3d/replay-$cover.json"
+          done
 
       - name: Upload native release artifact
         uses: actions/upload-artifact@v4
