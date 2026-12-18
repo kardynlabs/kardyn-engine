@@ -1,0 +1,604 @@
+[scene]
+name = "fps-3d"
+mode = "3d"
+seed = 701
+fixed_dt = 0.016666668
+gravity = [0, -9.81, 0]
+default_ticks = 780
+
+[camera]
+pointer_lock = true
+position = [0, 1.61, 7.8]
+target = [0, 1.32, 0]
+fov_deg = 64
+
+[lighting]
+direction = [-0.51, 0.82, 0.31]
+color = [1.0, 0.89, 0.73]
+intensity = 3.55
+shadows = true
+skybox = "assets/sky.png"
+ibl_intensity = 0.81
+
+[post_process]
+tonemap = true
+exposure = 1.06
+bloom_intensity = 0.24
+bloom_threshold = 0.83
+fog_color = [0.76, 0.80, 0.82]
+fog_start = 6
+fog_end = 46
+ssao_intensity = 0.52
+ssao_radius = 0.43
+
+[[scripts]]
+path = "script.ts"
+
+[[lights]]
+name = "flash"
+position = [0, 1.5, 7]
+color = [1, 0.52, 0.16]
+intensity = 0
+range = 4
+
+[[audio]]
+name = "shot"
+path = "assets/shot.wav"
+
+[[audio]]
+name = "clang"
+path = "assets/clang.wav"
+
+[[audio]]
+name = "latch"
+path = "assets/latch.wav"
+
+[[audio]]
+name = "step"
+path = "assets/step.wav"
+
+[[audio]]
+name = "down"
+path = "assets/down.wav"
+
+[[audio]]
+name = "wind"
+path = "assets/wind.wav"
+
+[[entities]]
+name = "depot"
+[entities.transform]
+position = [0, 0, 0]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/yard.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "player"
+[entities.transform]
+position = [0, 0.86, 7.8]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "capsule"
+radius = 0.29
+half_height = 0.54
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "carbine"
+[entities.transform]
+position = [0.18, -0.208, -0.416]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/carbine.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+camera_space = true
+
+[[entities]]
+name = "mag"
+[entities.transform]
+position = [0.18, -0.208, -0.416]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/mag.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+camera_space = true
+
+[[entities]]
+name = "slab"
+[entities.transform]
+position = [0, -0.15, -3]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [10, 0.15, 14]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "boundary-1"
+[entities.transform]
+position = [-8.77, 3, -3]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.44, 3, 13]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "gate-1"
+[entities.transform]
+position = [0, 3, -16]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [9, 3, 0.72]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "boundary1"
+[entities.transform]
+position = [8.77, 3, -3]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.44, 3, 13]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "gate1"
+[entities.transform]
+position = [0, 3, 10]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [9, 3, 0.72]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "freight0"
+[entities.transform]
+position = [-6.47, 1.34, -6]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [1.63, 1.34, 3]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "freight1"
+[entities.transform]
+position = [6.4, 1.34, -10]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [1.63, 1.34, 3]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "freight2"
+[entities.transform]
+position = [-6.47, 1.34, 3]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [1.63, 1.34, 3]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "freight3"
+[entities.transform]
+position = [6.46, 1.34, 2]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [1.63, 1.34, 3]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "bunker0"
+[entities.transform]
+position = [-3.5, 0.68, -1]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [1.19, 0.68, 0.37]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "bunker1"
+[entities.transform]
+position = [3.58, 0.68, -6]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [1.19, 0.68, 0.37]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "bunker2"
+[entities.transform]
+position = [-3.39, 0.68, -12]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [1.19, 0.68, 0.37]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "bunker3"
+[entities.transform]
+position = [3.76, 0.68, 4]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [1.19, 0.68, 0.37]
+[entities.render]
+primitive = "box"
+hidden = true
+
+[[entities]]
+name = "unit0"
+[entities.transform]
+position = [0, 0.942, -0.5]
+[entities.body]
+body_type = "dynamic"
+mass = 24
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.43, 0.94, 0.245]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/warden.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "unit1"
+[entities.transform]
+position = [-3.23, 0.942, 1.68]
+[entities.body]
+body_type = "dynamic"
+mass = 24
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.43, 0.94, 0.245]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/warden.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "unit2"
+[entities.transform]
+position = [3.35, 0.942, -2.24]
+[entities.body]
+body_type = "dynamic"
+mass = 24
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.43, 0.94, 0.245]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/warden.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "unit3"
+[entities.transform]
+position = [-2.53, 0.942, -7]
+[entities.body]
+body_type = "dynamic"
+mass = 24
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.43, 0.94, 0.245]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/warden.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "unit4"
+[entities.transform]
+position = [1.04, 0.942, -10.6]
+[entities.body]
+body_type = "dynamic"
+mass = 24
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.43, 0.94, 0.245]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/warden.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "drum0"
+[entities.transform]
+position = [2.13, 0.53, 2.27]
+[entities.body]
+body_type = "dynamic"
+mass = 6
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.34, 0.52, 0.34]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/drum.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "drum1"
+[entities.transform]
+position = [-1.75, 0.53, -3.11]
+[entities.body]
+body_type = "dynamic"
+mass = 6
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.34, 0.52, 0.34]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/drum.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "drum2"
+[entities.transform]
+position = [4.04, 0.53, -4.49]
+[entities.body]
+body_type = "dynamic"
+mass = 6
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.34, 0.52, 0.34]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/drum.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "drum3"
+[entities.transform]
+position = [-3.94, 0.53, 4.07]
+[entities.body]
+body_type = "dynamic"
+mass = 6
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.34, 0.52, 0.34]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/drum.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "case0"
+[entities.transform]
+position = [-2.49, 0.46, 3.08]
+[entities.body]
+body_type = "dynamic"
+mass = 8
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.514, 0.46, 0.514]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/case.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "case1"
+[entities.transform]
+position = [2.91, 0.46, -8.07]
+[entities.body]
+body_type = "dynamic"
+mass = 8
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.514, 0.46, 0.514]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/case.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "case2"
+[entities.transform]
+position = [3.98, 0.46, -8.07]
+[entities.body]
+body_type = "dynamic"
+mass = 8
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.514, 0.46, 0.514]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/case.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "case3"
+[entities.transform]
+position = [3.71, 1.39, -8.07]
+[entities.body]
+body_type = "dynamic"
+mass = 8
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.514, 0.46, 0.514]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/case.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+[[entities]]
+name = "case4"
+[entities.transform]
+position = [-3.85, 0.46, -4.11]
+[entities.body]
+body_type = "dynamic"
+mass = 8
+friction = 0.65
+angular_damping = 0.28
+[entities.collider]
+shape = "box"
+half_extents = [0.514, 0.46, 0.514]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/case.glb"
+normal_scale = 0.6
+color = [1, 1, 1, 1]
+
+
+# Reusable brass, ejected in alternating slots.
+
+[[entities]]
+name = "brass0"
+[entities.transform]
+position = [0, -4, 0]
+[entities.body]
+body_type = "dynamic"
+mass = 0.012
+restitution = 0.42
+[entities.collider]
+shape = "box"
+half_extents = [0.007, 0.025, 0.007]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/brass.glb"
+color = [1, 1, 1, 1]
+cast_shadow = false
+
+[[entities]]
+name = "brass1"
+[entities.transform]
+position = [1, -4, 0]
+[entities.body]
+body_type = "dynamic"
+mass = 0.012
+restitution = 0.42
+[entities.collider]
+shape = "box"
+half_extents = [0.007, 0.025, 0.007]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/brass.glb"
+color = [1, 1, 1, 1]
+cast_shadow = false
+
+[[entities]]
+name = "brass2"
+[entities.transform]
+position = [2, -4, 0]
+[entities.body]
+body_type = "dynamic"
+mass = 0.012
+restitution = 0.42
+[entities.collider]
+shape = "box"
+half_extents = [0.007, 0.025, 0.007]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/brass.glb"
+color = [1, 1, 1, 1]
+cast_shadow = false
+
+[[entities]]
+name = "brass3"
+[entities.transform]
+position = [3, -4, 0]
+[entities.body]
+body_type = "dynamic"
+mass = 0.012
+restitution = 0.42
+[entities.collider]
+shape = "box"
+half_extents = [0.007, 0.025, 0.007]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/brass.glb"
+color = [1, 1, 1, 1]
+cast_shadow = false

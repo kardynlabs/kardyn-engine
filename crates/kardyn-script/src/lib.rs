@@ -187,6 +187,8 @@ pub struct PostProcessUpdateSpec {
 #[serde(rename_all = "camelCase")]
 pub struct ParticleBurstSpec {
     #[serde(default)]
+    pub camera_space: bool,
+    #[serde(default)]
     pub position: [f32; 3],
     #[serde(default)]
     pub velocity: [f32; 3],
@@ -227,6 +229,7 @@ fn default_particle_gravity_scale() -> f32 {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CharacterMoveOptionsSpec {
+    pub capsule_half_height: Option<f32>,
     #[serde(default = "default_max_slope_deg")]
     pub max_slope_deg: f32,
     #[serde(default = "default_step_height")]
@@ -253,6 +256,7 @@ fn default_max_slides() -> u32 {
 impl Default for CharacterMoveOptionsSpec {
     fn default() -> Self {
         Self {
+            capsule_half_height: None,
             max_slope_deg: default_max_slope_deg(),
             step_height: default_step_height(),
             skin_width: default_skin_width(),
@@ -264,6 +268,7 @@ impl Default for CharacterMoveOptionsSpec {
 /// Character controller sweep result returned to TypeScript.
 #[derive(Debug, Clone, Copy)]
 pub struct ScriptCharacterMoveResult {
+    pub capsule_half_height: Option<f32>,
     pub position: [f32; 3],
     pub grounded: bool,
     pub hit_wall: bool,
@@ -457,7 +462,13 @@ pub trait ScriptHost {
     fn camera_ray(&self, _norm_x: f32, _norm_y: f32, _aspect: f32) -> ([f32; 3], [f32; 3]) {
         ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0])
     }
-    fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_distance: f32) -> Option<RaycastHit>;
+    fn raycast(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_distance: f32,
+        exclude: Option<&str>,
+    ) -> Option<RaycastHit>;
     fn next_rand(&mut self) -> f32;
     fn log(&mut self, message: String);
     fn record_assertion_failure(&mut self, message: String);
@@ -1024,10 +1035,16 @@ impl ScriptHost for SwitchableHost {
                 h.borrow().camera_ray(norm_x, norm_y, aspect)
             })
     }
-    fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_distance: f32) -> Option<RaycastHit> {
+    fn raycast(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_distance: f32,
+        exclude: Option<&str>,
+    ) -> Option<RaycastHit> {
         self.live
             .as_ref()
-            .and_then(|h| h.borrow().raycast(origin, dir, max_distance))
+            .and_then(|h| h.borrow().raycast(origin, dir, max_distance, exclude))
     }
     fn next_rand(&mut self) -> f32 {
         match &self.live {
@@ -2129,10 +2146,26 @@ fn install_in_ctx<'js>(
                   dx: f64,
                   dy: f64,
                   dz: f64,
-                  opts_json: String|
+                  opts: Object<'js>|
                   -> rquickjs::Result<Value<'js>> {
-                let opts = serde_json::from_str::<CharacterMoveOptionsSpec>(&opts_json)
-                    .unwrap_or_default();
+                let opts = CharacterMoveOptionsSpec {
+                    capsule_half_height: opts
+                        .get::<_, f64>("capsuleHalfHeight")
+                        .ok()
+                        .map(|v| v as f32),
+                    max_slope_deg: opts
+                        .get::<_, f64>("maxSlopeDeg")
+                        .map_or_else(|_| default_max_slope_deg(), |v| v as f32),
+                    step_height: opts
+                        .get::<_, f64>("stepHeight")
+                        .map_or_else(|_| default_step_height(), |v| v as f32),
+                    skin_width: opts
+                        .get::<_, f64>("skinWidth")
+                        .map_or_else(|_| default_skin_width(), |v| v as f32),
+                    max_slides: opts
+                        .get("maxSlides")
+                        .unwrap_or_else(|_| default_max_slides()),
+                };
                 let res =
                     h.borrow_mut()
                         .move_character(&name, [dx as f32, dy as f32, dz as f32], opts);
@@ -2140,6 +2173,9 @@ fn install_in_ctx<'js>(
                     Some(r) => {
                         let obj = Object::new(ctx.clone())?;
                         obj.set("position", vec3_to_js(&ctx, r.position)?)?;
+                        if let Some(height) = r.capsule_half_height {
+                            obj.set("capsuleHalfHeight", height as f64)?;
+                        }
                         obj.set("grounded", r.grounded)?;
                         obj.set("hitWall", r.hit_wall)?;
                         obj.set("hitCeiling", r.hit_ceiling)?;
@@ -2212,17 +2248,28 @@ fn install_in_ctx<'js>(
         let f = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>,
-                  args: rquickjs::function::Rest<f64>|
+                  args: rquickjs::function::Rest<Value<'js>>|
                   -> rquickjs::Result<Value<'js>> {
+                let mut values = [0.0f32; 7];
                 if args.0.len() < 7 {
                     return Ok(Value::new_null(ctx));
                 }
-                let a = &args.0;
-                let hit = h.borrow().raycast(
-                    [a[0] as f32, a[1] as f32, a[2] as f32],
-                    [a[3] as f32, a[4] as f32, a[5] as f32],
-                    a[6] as f32,
-                );
+                for (dst, arg) in values.iter_mut().zip(&args.0) {
+                    let Some(v) = arg.as_number() else {
+                        return Ok(Value::new_null(ctx));
+                    };
+                    *dst = v as f32;
+                }
+                let [ox, oy, oz, dx, dy, dz, range] = values;
+                let exclude = args
+                    .0
+                    .get(7)
+                    .and_then(Value::as_string)
+                    .map(|s| s.to_string())
+                    .transpose()?;
+                let hit = h
+                    .borrow()
+                    .raycast([ox, oy, oz], [dx, dy, dz], range, exclude.as_deref());
                 match hit {
                     Some(hit) => Ok(raycast_to_js(&ctx, &hit)?.into_value()),
                     None => Ok(Value::new_null(ctx)),
@@ -2424,7 +2471,7 @@ fn install_in_ctx<'js>(
                 dx || 0,
                 dy || 0,
                 dz === undefined ? 0 : dz,
-                JSON.stringify(options || {}),
+                options || {},
             );
         };
         globalThis.__kardyn_bridge.state.get = function(key) {
@@ -2623,6 +2670,7 @@ fn parse_point_light_js(val: Option<Value<'_>>) -> Option<PointLightUpdateSpec> 
 
 fn parse_particle_burst_js(val: Option<Value<'_>>) -> Option<ParticleBurstSpec> {
     let mut spec = ParticleBurstSpec {
+        camera_space: false,
         position: [0.0; 3],
         velocity: [0.0; 3],
         spread: default_particle_spread(),
@@ -2639,6 +2687,7 @@ fn parse_particle_burst_js(val: Option<Value<'_>>) -> Option<ParticleBurstSpec> 
         return Some(spec);
     }
     let obj = v.as_object()?;
+    spec.camera_space = obj.get("cameraSpace").unwrap_or(false);
     if let Ok(pv) = obj.get::<_, Value>("position")
         && !pv.is_undefined()
     {
@@ -2844,7 +2893,13 @@ mod tests {
         fn input_axis(&self, name: &str) -> f32 {
             if name == "horizontal" { 1.0 } else { 0.0 }
         }
-        fn raycast(&self, _o: [f32; 3], _d: [f32; 3], _max: f32) -> Option<RaycastHit> {
+        fn raycast(
+            &self,
+            _o: [f32; 3],
+            _d: [f32; 3],
+            _max: f32,
+            _: Option<&str>,
+        ) -> Option<RaycastHit> {
             if self.ray_misses {
                 return None;
             }

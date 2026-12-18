@@ -125,6 +125,9 @@ fn default_test_ticks() -> u64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraDesc {
+    /// Capture relative mouse motion on click in native windows.
+    #[serde(default)]
+    pub pointer_lock: bool,
     #[serde(default = "default_cam_pos")]
     pub position: [f32; 3],
     #[serde(default)]
@@ -160,6 +163,7 @@ fn default_ortho_height() -> f32 {
 impl Default for CameraDesc {
     fn default() -> Self {
         Self {
+            pointer_lock: false,
             position: default_cam_pos(),
             target: [0.0, 0.0, 0.0],
             up: default_cam_up(),
@@ -872,6 +876,12 @@ pub enum AlphaMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderDesc {
+    /// Suppress the visual for a collision-only entity.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Draw a rigid glTF mesh in camera coordinates with independent depth.
+    #[serde(default)]
+    pub camera_space: bool,
     pub primitive: RenderPrimitive,
     #[serde(default = "default_color")]
     pub color: [f32; 4],

@@ -35,6 +35,7 @@ const MAX_HUD_ITEMS: usize = 256;
 const MAX_POINT_LIGHTS: usize = 8;
 
 struct LiveParticle {
+    camera_space: bool,
     position: Vec3,
     velocity: Vec3,
     color: [f32; 4],
@@ -95,6 +96,7 @@ struct EntityRecord {
     uv_rect: [f32; 4],
     metallic: f32,
     roughness: f32,
+    camera_space: bool,
     cast_shadow: bool,
     alpha_mode: Option<AlphaMode>,
     alpha_cutoff: f32,
@@ -714,6 +716,7 @@ impl SimCore {
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             metallic: 0.05,
             roughness: 0.55,
+            camera_space: false,
             cast_shadow: mode == PhysicsMode::Mode3D,
             alpha_mode: None,
             alpha_cutoff: 0.5,
@@ -928,6 +931,7 @@ impl SimCore {
                     self.particles.remove(0);
                 }
                 self.particles.push(LiveParticle {
+                    camera_space: false,
                     position: pos + rot * (Vec3::from_array(desc.offset) * rec.scale),
                     velocity: rot * (Vec3::from_array(desc.velocity) + jitter * desc.spread),
                     color: desc.color_start,
@@ -1007,6 +1011,7 @@ impl SimCore {
             let jitter_mag = self.rng.next_f32() * spec.spread;
             let life_jitter = 0.75 + self.rng.next_f32() * 0.5;
             self.particles.push(LiveParticle {
+                camera_space: spec.camera_space,
                 position: base_pos,
                 velocity: base_vel + jitter_dir * jitter_mag,
                 color: spec.color,
@@ -1142,6 +1147,7 @@ impl SimCore {
                     uv_rect: rec.uv_rect,
                     metallic: rec.metallic,
                     roughness: rec.roughness,
+                    camera_space: rec.camera_space,
                     cast_shadow: rec.cast_shadow,
                     alpha_mode: rec.alpha_mode,
                     alpha_cutoff: rec.alpha_cutoff,
@@ -1157,6 +1163,7 @@ impl SimCore {
             .map(|p| {
                 let life_left = (1.0 - (p.age / p.lifetime).clamp(0.0, 1.0)).clamp(0.0, 1.0);
                 ParticleSnapshot {
+                    camera_space: p.camera_space,
                     position: p.position.to_array(),
                     color: std::array::from_fn(|i| {
                         p.color_end[i] + (p.color[i] - p.color_end[i]) * life_left
@@ -1562,6 +1569,31 @@ impl ScriptHost for SimCore {
         let &idx = self.name_to_idx.get(name)?;
         let rec = &mut self.entities[idx];
         rec.body_type?;
+        let mut capsule_half_height = None;
+        if rec.body_type == Some(BodyType::Kinematic)
+            && let Some(ColliderDesc {
+                shape:
+                    ColliderShape::Capsule {
+                        radius,
+                        half_height,
+                    },
+                ..
+            }) = &mut rec.collider
+        {
+            if let Some(next) = options.capsule_half_height
+                && next != *half_height
+                && self
+                    .physics
+                    .resize_capsule(rec.id, *radius, *half_height, next)
+                    .ok()?
+            {
+                *half_height = next;
+                if rec.primitive == Some(RenderPrimitive::Capsule) {
+                    rec.render_size[1] = next;
+                }
+            }
+            capsule_half_height = Some(*half_height);
+        }
         let phys_opts = CharacterMoveOptions {
             max_slope_deg: options.max_slope_deg,
             step_height: options.step_height,
@@ -1578,6 +1610,7 @@ impl ScriptHost for SimCore {
         }
         self.maybe_sync_hierarchy_for(idx);
         Some(ScriptCharacterMoveResult {
+            capsule_half_height,
             position: res.position.to_array(),
             grounded: res.grounded,
             hit_wall: res.hit_wall,
@@ -1890,12 +1923,22 @@ impl ScriptHost for SimCore {
         self.compute_camera_ray(norm_x, norm_y, aspect)
     }
 
-    fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_distance: f32) -> Option<RaycastHit> {
+    fn raycast(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_distance: f32,
+        exclude: Option<&str>,
+    ) -> Option<RaycastHit> {
+        let ignored = exclude
+            .and_then(|name| self.name_to_idx.get(name))
+            .map(|&idx| self.entities[idx].id);
         self.physics
-            .raycast(
+            .raycast_excluding(
                 Vec3::from_array(origin),
                 Vec3::from_array(dir),
                 max_distance,
+                ignored,
             )
             .ok()
             .flatten()
@@ -2160,6 +2203,7 @@ impl Simulation {
                 uv_rect: props.uv_rect,
                 metallic: props.metallic,
                 roughness: props.roughness,
+                camera_space: props.camera_space,
                 cast_shadow: props.cast_shadow,
                 alpha_mode: props.alpha_mode,
                 alpha_cutoff: props.alpha_cutoff,
@@ -2873,6 +2917,7 @@ impl Simulation {
                 uv_rect: props.uv_rect,
                 metallic: props.metallic,
                 roughness: props.roughness,
+                camera_space: props.camera_space,
                 cast_shadow: props.cast_shadow,
                 alpha_mode: props.alpha_mode,
                 alpha_cutoff: props.alpha_cutoff,
@@ -3105,7 +3150,7 @@ impl Simulation {
         dir: [f32; 3],
         max_distance: f32,
     ) -> Option<RaycastHit> {
-        self.core.borrow().raycast(origin, dir, max_distance)
+        self.core.borrow().raycast(origin, dir, max_distance, None)
     }
 
     pub fn snapshot(&self) -> WorldSnapshot {
@@ -3530,6 +3575,7 @@ struct DerivedRenderProps {
     uv_rect: [f32; 4],
     metallic: f32,
     roughness: f32,
+    camera_space: bool,
     cast_shadow: bool,
     alpha_mode: Option<AlphaMode>,
     alpha_cutoff: f32,
@@ -3575,7 +3621,7 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
             .cast_shadow
             .unwrap_or(mode == PhysicsMode::Mode3D && render.primitive != RenderPrimitive::Plane);
         DerivedRenderProps {
-            primitive: Some(render.primitive),
+            primitive: (!render.hidden).then_some(render.primitive),
             color: render.color,
             render_size: size,
             mesh_path: render.mesh.clone(),
@@ -3587,7 +3633,8 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
             uv_rect,
             metallic: render.metallic,
             roughness: render.roughness,
-            cast_shadow,
+            camera_space: render.camera_space,
+            cast_shadow: cast_shadow && !render.camera_space,
             alpha_mode: render.alpha_mode,
             alpha_cutoff: render.alpha_cutoff,
             double_sided: render.double_sided,
@@ -3608,6 +3655,7 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             metallic: 0.05,
             roughness: 0.55,
+            camera_space: false,
             cast_shadow,
             alpha_mode: None,
             alpha_cutoff: 0.5,
@@ -3623,6 +3671,125 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capsule_stances_respect_clearance_and_filtered_rays_hit_the_wall() {
+        let scene = Scene::from_toml_str(
+            r#"
+[scene]
+name="clearance"
+mode="3d"
+[[entities]]
+name="actor"
+transform={position=[0,0.8,0]}
+body={body_type="kinematic"}
+collider={shape="capsule",radius=0.3,half_height=0.5}
+render={primitive="box",hidden=true}
+[[entities]]
+name="wall"
+transform={position=[0,1,-3]}
+body={body_type="static"}
+collider={shape="box",half_extents=[2,1,0.25]}
+[[entities]]
+name="roof"
+transform={position=[2,1.4,0]}
+body={body_type="static"}
+collider={shape="box",half_extents=[0.8,0.1,1]}
+"#,
+        )
+        .unwrap();
+        let mut sim = Simulation::from_scene(scene, Path::new(".")).unwrap();
+        sim.step_ticks(1).unwrap();
+        assert!(sim.snapshot().entities[0].primitive.is_none());
+        let mut core = sim.core.borrow_mut();
+        let hit = core
+            .raycast([0.0, 0.8, 0.0], [0.0, 0.0, -2.0], 10.0, Some("actor"))
+            .unwrap();
+        assert_eq!(hit.name, "wall");
+        assert!((hit.distance - 2.75).abs() < 0.001 && (hit.point[2] + 2.75).abs() < 0.001);
+        assert!(hit.normal[2] > 0.99);
+        let mut step = |dx, dz, height| {
+            core.move_character(
+                "actor",
+                [dx, 0.0, dz],
+                CharacterMoveOptionsSpec {
+                    capsule_half_height: Some(height),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let crouched = step(2.0, 0.0, 0.25);
+        assert!((crouched.position[1] - 0.55).abs() < 0.001);
+        assert_eq!(step(0.0, 0.0, 0.5).capsule_half_height, Some(0.25));
+        step(-2.0, 0.0, 0.25);
+        let upright = step(0.0, -4.0, 0.5);
+        assert_eq!(upright.capsule_half_height, Some(0.5));
+        assert!(upright.hit_wall && upright.position[2] > -2.5);
+    }
+
+    #[test]
+    fn foreground_retains_depth_order_in_front_of_a_near_wall() {
+        let scene = Scene::from_toml_str(
+            r#"
+[scene]
+name="foreground"
+mode="3d"
+[camera]
+position=[4,2,0]
+target=[3,2,0]
+[[entities]]
+name="wall"
+transform={position=[3.8,2,0]}
+render={primitive="box",size=[0.04,2,2],color=[0,0,0,1],emissive=[1,0,0]}
+[[entities]]
+name="sight"
+transform={position=[0,0,-0.6]}
+render={primitive="box",size=[0.07,0.07,0.03],camera_space=true,color=[0,0,0,1],emissive=[0,1,0]}
+[[entities]]
+name="barrel"
+transform={position=[0,0,-1.0]}
+render={primitive="box",size=[0.34,0.34,0.03],camera_space=true,color=[0,0,0,1],emissive=[0,0,1]}
+"#,
+        )
+        .unwrap();
+        let sim = Simulation::from_scene(scene, Path::new(".")).unwrap();
+        let mut snap = sim.snapshot();
+        assert!(!snap.entities[1].cast_shadow);
+        let mut renderer = kardyn_render::HeadlessRenderer::new().unwrap();
+        for hdr in [false, true] {
+            snap.post_process.tonemap = hdr;
+            let rgba = renderer
+                .render_to_rgba(&snap, &snap.camera, 128, 128, None)
+                .unwrap();
+            let pixel = |x: usize, channel: usize| rgba[(64 * 128 + x) * 4 + channel];
+            assert!(pixel(64, 1) > 170 && pixel(64, 0) < 90);
+            assert!(pixel(96, 2) > 170 && pixel(96, 1) < 90);
+            assert!(pixel(127, 0) > 170 && pixel(127, 2) < 90);
+        }
+    }
+
+    #[test]
+    fn east_dock_replay_finishes_and_moves_the_props() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/fps-3d");
+        let replay = InputLog::from_file(dir.join("replay.json")).unwrap();
+        let (snap, _, report) =
+            Simulation::verify_determinism(dir.join("scene.toml"), 780, Some(replay), true)
+                .unwrap();
+        assert!(report.deterministic);
+        assert!(
+            snap.hud
+                .iter()
+                .any(|h| matches!(h,HudItem::Text{text,..} if text=="SECTOR CLEAR"))
+        );
+        for (name, start) in [
+            ("drum0", [2.13, 0.53, 2.27]),
+            ("case0", [-2.49, 0.46, 3.08]),
+        ] {
+            let item = snap.entities.iter().find(|e| e.name == name).unwrap();
+            assert!(Vec3::from_array(item.position).distance(Vec3::from_array(start)) > 0.5);
+        }
+    }
 
     fn effect_scene() -> Scene {
         Scene::from_toml_str(r#"[scene]
