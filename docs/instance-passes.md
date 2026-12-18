@@ -44,3 +44,39 @@ Median of three release runs per setting at 1280×720 with 4× MSAA. Triangles a
 | On | Off | 268,147 | 0.425 | 4.399 |
 
 The extra CPU work increased submission time. Fewer triangles reduced total frame time on this path. The final shadowed captures differed by less than 0.05 levels per RGB channel on average across the full image.
+
+## BC7 material maps
+
+Supply external KTX2 files in the existing scene texture fields. Use BC7 sRGB for color and BC7 UNORM for data. The renderer rejects a mismatch.
+
+```toml
+texture = "assets/crate-color.ktx2"
+normal_texture = "assets/crate-normal.ktx2"
+metallic_roughness_texture = "assets/crate-orm.ktx2"
+```
+
+Export a single 2D image with authored mip levels and no supercompression. The renderer uploads BC7 directly when the adapter supports it and both base dimensions are multiples of four. Otherwise it decodes each mip to RGBA8 on the CPU. Both paths preserve the file's mip count. This support covers external material maps. Sky textures and embedded glTF images keep their existing loaders. Basis Universal, arrays and cubemaps are unsupported.
+
+Run `cargo test --locked -p kardyn-render compressed::` to check mip order, edge blocks, color space and texture storage. The 8×8 test image with four levels takes 112 bytes in BC7 or 340 bytes in RGBA8. Each BC7 level uses at least one 16-byte block. These figures exclude driver allocation padding and CPU copies.
+
+### East Dock texture benchmark
+
+The benchmark extracts the six material sets from `case.glb` and rotates them across 192 crates. Each crate uses one set across all its sections. Both formats use the same external overrides, with 18 maps at 128×128 and eight mip levels each. This isolates the material format from embedded texture batching.
+
+```sh
+export KARDYN_BENCH_DIR="$(mktemp -d)"
+uv run --with ispc_texcomp==1.0.1 --with pillow --with numpy python scripts/bench-textures.py "$KARDYN_BENCH_DIR"
+cargo build --locked --release -p kardyn-cli --example instance_passes
+for ext in png ktx2 ktx2 png png ktx2; do
+    KARDYN_MSAA=4 KARDYN_LOD=0 KARDYN_BENCH_MAPS="$ext" target/release/examples/instance_passes "$KARDYN_BENCH_DIR/$ext" --move
+done
+```
+
+Median of three runs per format at 1280×720, with the same warmup, camera path and readback as above. Omit `--move` for a closer fixed view.
+
+| Format | Material bytes including mips | Frame ms with shadows | Frame ms without shadows |
+| --- | ---: | ---: | ---: |
+| PNG uploaded as RGBA8 | 1,572,840 | 7.356 | 5.095 |
+| KTX2 uploaded as BC7 | 393,696 | 7.304 | 5.083 |
+
+Native BC7 saved 75% of logical GPU texture storage. Timing differences were within run variation. On the shadowed frame, mean absolute RGB channel error on a 0 to 255 scale was 0.305 at the near position and 0.008 at the far position. The largest channel differences were 44 and 3 respectively. Compression is lossy, especially on fine detail up close.

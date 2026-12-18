@@ -357,6 +357,7 @@ pub type AssetStamp = (PathBuf, u64);
 pub struct AssetCache {
     pub(crate) lod: super::lod::History,
     preloaded: HashMap<String, u64>,
+    bc7: HashMap<PathBuf, (u64, Arc<super::compressed::Bc7>)>,
     textures: HashMap<PathBuf, (u64, Arc<RgbaImage>)>,
     meshes: HashMap<PathBuf, (u64, Vec<PathBuf>, Arc<LoadedMesh>)>,
 }
@@ -372,6 +373,36 @@ impl AssetCache {
         }
         self.preloaded.insert(key.to_owned(), stamp);
         true
+    }
+
+    pub(crate) fn load_material(
+        &mut self,
+        path: &Path,
+    ) -> Result<(AssetStamp, super::MaterialImage), RenderError> {
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"))
+        {
+            let (stamp, img) = self.load_png(path)?;
+            return Ok((stamp, super::MaterialImage::Rgba(img)));
+        }
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let stamp = mtime_fingerprint(&[&canonical]);
+        if let Some((cached, img)) = self.bc7.get(&canonical)
+            && *cached == stamp
+        {
+            return Ok(((canonical, stamp), super::MaterialImage::Bc7(img.clone())));
+        }
+        let bytes = std::fs::read(&canonical).map_err(|source| RenderError::AssetIo {
+            path: canonical.display().to_string(),
+            source,
+        })?;
+        let img = Arc::new(
+            super::compressed::Bc7::parse(&bytes)
+                .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", canonical.display())))?,
+        );
+        self.bc7.insert(canonical.clone(), (stamp, img.clone()));
+        Ok(((canonical, stamp), super::MaterialImage::Bc7(img)))
     }
 
     pub fn load_png(&mut self, path: &Path) -> Result<(AssetStamp, Arc<RgbaImage>), RenderError> {

@@ -19,10 +19,26 @@ fn main() -> anyhow::Result<()> {
     scene.entities.clear();
     scene.hud.clear();
     scene.point_lights.clear();
+    // Rotate through the six East Dock material sets using the same overrides for both formats.
+    let maps = std::env::var("KARDYN_BENCH_MAPS").ok();
+    let map_dir = std::env::var("KARDYN_BENCH_DIR").unwrap_or_else(|_| "assets/bench".into());
+    if let Some(ext) = &maps {
+        anyhow::ensure!(
+            matches!(ext.as_str(), "png" | "ktx2"),
+            "expected png or ktx2"
+        );
+    }
     for row in 0..12 {
         for col in 0..16 {
             let mut e = prop.clone();
             let id = row * 16 + col;
+            if let Some(ext) = &maps {
+                let map =
+                    |channel: u32| Some(format!("{map_dir}/{}.{ext}", (id % 6) * 3 + channel));
+                e.texture_path = map(0);
+                e.normal_texture_path = map(1);
+                e.metallic_roughness_texture_path = map(2);
+            }
             e.id = EntityId::new(id, 1);
             e.name = format!("case{id}");
             e.position = [(col as f32 - 7.5) * 1.8, 0., 6. - row as f32 * 2.5];

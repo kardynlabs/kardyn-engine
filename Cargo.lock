@@ -250,6 +250,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcdec_rs"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d521509f38a9ab0fce76656a0416161ee5d42c1eab6672b958391e2ac7a0e31"
+
+[[package]]
 name = "better_scoped_tls"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1712,11 +1718,13 @@ name = "kardyn-render"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "bcdec_rs",
  "bytemuck",
  "fontdue",
  "glam",
  "gltf",
  "kardyn-core",
+ "ktx2",
  "meshopt-pure",
  "png",
  "pollster",
@@ -1780,6 +1788,15 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
+name = "ktx2"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d50be8a24c37debdf3170be6ca396d5b5b165f37f94837891adac735ca416b8"
+dependencies = [
+ "bitflags 2.13.2",
+]
 
 [[package]]
 name = "lazy_static"
