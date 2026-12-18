@@ -30,7 +30,21 @@ Both backends expose a uniform command and query surface to `kardyn-runtime` and
 
 ## Rust and TypeScript Boundary
 
-Gameplay logic is written in TypeScript and executed inside an embedded QuickJS-ng (`rquickjs`) context.
+**Rust owns every hot loop. TypeScript is thin gameplay glue.** Apply this rule to every new engine feature and game example in the [roadmap](../ROADMAP.md).
+
+Rust owns the work that scales with entity count, pixels, samples or packets. That includes math, rendering and GPU dispatch, physics, ballistics, navigation, crowd steering, perception, UI layout, audio DSP and networking. Rust can delegate work to shaders and native libraries such as Box2D and Jolt.
+
+TypeScript runs in QuickJS-ng (`rquickjs`). Use it for game rules, triggers, state transitions, spawn requests, scoring and UI bindings. Keep tight per-entity math loops out of JavaScript. If a script needs to scan a whole crowd every tick, add a native query and return just the results the game needs.
+
+For example, a guard script decides when to chase the player. Rust checks visibility, finds a path and steers around obstacles. The script reacts when the guard arrives or loses sight of the player. Keep the search and steering data in Rust across ticks.
+
+### Editing a game
+
+Run `kardyn run scene.toml --window` with the prebuilt release binary. Edit a TypeScript module or a TOML scene or prefab and save it. The window keeps running the same release-optimized Rust engine during development. These edits require **zero Rust compilation**. Rebuild the binary only when changing the engine itself.
+
+For small edits, the reload target is roughly **10 to 50 ms after change detection**. The [window loop](../crates/kardyn-render/src/window.rs) polls for changes at 150 ms intervals. Allow for that delay and the next frame when timing a save. The [runtime](../crates/kardyn-runtime/src/lib.rs) reloads scripts in isolation, while a scene or prefab edit rebuilds the simulation from disk. Large scenes and assets can take longer.
+
+### Script API guarantees
 
 - **Coarse boundary**: Scripts do not call into Rust per vertex or per broadphase pair. Rust drives lifecycle hooks (`onInit`, `onFixedUpdate`, `onCollision`) and exposes entity, tag, keyboard/mouse/scroll/gamepad input, physics, character controller (`moveCharacter`), multi-scene loading (`loadScene`), persistent state (`world.state`), skeletal animation crossfade, point light, particle burst, HUD drawing, camera-ray picking, and spatial audio/music APIs.
 - **Strict typing**: `sdk/kardyn.d.ts` defines the exact runtime API so editors and `tsc --noEmit --strict` catch mismatches statically.
@@ -69,6 +83,8 @@ Scenes, prefabs, and input replay logs live in plain-text TOML or JSON files des
 - **WebAssembly target**: `kardyn-core`, `kardyn-audio`, and `kardyn-wasm` build natively for `wasm32-unknown-unknown` with zero C/C++ dependencies. Native Box2D/Jolt C++ physics and embedded QuickJS-ng remain native-host crates.
 
 ## Roadmap
+
+See the [ordered roadmap](../ROADMAP.md) for upcoming work. The milestones below record what has already shipped.
 
 ### Milestone 1: Headless Vertical Slice (Complete)
 

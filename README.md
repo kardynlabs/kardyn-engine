@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **Status (`v0.5.0`):** Kardyn v0.5.0 ships East Dock 07 (a playable 3D FPS with pointer-lock aim, camera-space viewmodels, crouching capsule sweeps, breakable targets, and tracers), 90 to 122 fps 3D renderer and shadow optimizations, 13 runnable 2D and 3D examples (with [live browser demos](https://youhanasheriff.github.io/kardyn/) for East Dock 07, Flappy 3D, and Flappy 2D), `kardyn export --web` and `kardyn export --native`, signed prebuilt binaries for Linux, macOS, and Windows, and a WebAssembly bundle. See the [post-v0.5.0 roadmap](#roadmap-post-v050) for upcoming work toward `v1.0`.
+> **Status (`v0.5.0`):** Kardyn v0.5.0 ships East Dock 07 (a playable 3D FPS with pointer-lock aim, camera-space viewmodels, crouching capsule sweeps, breakable targets, and tracers), 90 to 122 fps 3D renderer and shadow optimizations, 13 runnable 2D and 3D examples (with [live browser demos](https://youhanasheriff.github.io/kardyn/) for East Dock 07, Flappy 3D, and Flappy 2D), `kardyn export --web` and `kardyn export --native`, signed prebuilt binaries for Linux, macOS, and Windows, and a WebAssembly bundle. See the [post-v0.5.0 roadmap](ROADMAP.md) for upcoming work toward `v1.0`.
 
 ## Install
 
@@ -281,12 +281,7 @@ See [docs/architecture.md](docs/architecture.md) for deep technical details and 
 
 ## Roadmap (Post-v0.5.0)
 
-Planned work toward `v1.0` (many tracked as `good first issue` tickets on GitHub):
-
-- **Typography & Audio Polish**: Custom per-scene TrueType (`.ttf`) font paths ([#5](https://github.com/youhanasheriff/kardyn/issues/5)) and music fade-in/fade-out transitions ([#6](https://github.com/youhanasheriff/kardyn/issues/6)).
-- **Input & Starter Templates**: Gamepad rumble/haptics API ([#7](https://github.com/youhanasheriff/kardyn/issues/7)) and top-down 2D arcade starter template ([#8](https://github.com/youhanasheriff/kardyn/issues/8)).
-- **Diagnostics & Visual Regression Tooling**: Frame-time history graph in the `F3` stats HUD ([#9](https://github.com/youhanasheriff/kardyn/issues/9)) and `--compare` pixel-diff checks in `kardyn capture` ([#10](https://github.com/youhanasheriff/kardyn/issues/10)).
-- **Browser Runtime Fidelity**: Full WebGPU/WebAssembly physics and skeletal animation parity for `kardyn export --web`.
+The [ordered roadmap](ROADMAP.md) covers rendering, physics and navigation, Android and iOS, production game systems, and creator tooling. Each track links to the GitHub issues for upcoming work.
 
 ## License
 
