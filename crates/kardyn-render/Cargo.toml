@@ -19,3 +19,4 @@ pollster.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
 winit.workspace = true
+meshopt-pure = { version = "1.3", default-features = false }

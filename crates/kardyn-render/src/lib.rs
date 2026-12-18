@@ -4,6 +4,7 @@
 pub mod assets;
 pub mod font;
 pub mod gamepad;
+mod lod;
 pub mod mesh;
 pub mod window;
 
@@ -299,6 +300,8 @@ enum SurfaceKind {
     TwoSidedSolid,
 }
 
+type RigidKey = (String, usize, bool);
+
 struct RigidGpuMesh {
     surface: StaticGpuMesh,
     shadow: StaticGpuMesh,
@@ -406,7 +409,7 @@ pub(crate) struct RenderCore {
     gpu_srgb_textures: HashMap<String, (u64, wgpu::TextureView)>,
     gpu_linear_textures: HashMap<String, (u64, wgpu::TextureView)>,
     material_bgs: HashMap<MaterialKey, (u64, wgpu::BindGroup)>,
-    static_meshes: HashMap<(String, usize), (u64, RigidGpuMesh)>,
+    static_meshes: HashMap<RigidKey, (u64, RigidGpuMesh)>,
     static_skinned_meshes: HashMap<(String, usize), (u64, StaticGpuMesh)>,
     cached_heightfields: std::collections::HashSet<String>,
     instance_buf: wgpu::Buffer,
@@ -2408,7 +2411,7 @@ impl RenderCore {
             if section.indices.is_empty() {
                 continue;
             }
-            let key = (canon_key.to_string(), sec_idx);
+            let key = (canon_key.to_string(), sec_idx, false);
             let up_to_date = self
                 .static_meshes
                 .get(&key)
@@ -2418,6 +2421,13 @@ impl RenderCore {
             }
             let mesh = RigidGpuMesh::upload(&self.device, section);
             self.static_meshes.insert(key, (stamp, mesh));
+            let low_key = (canon_key.to_owned(), sec_idx, true);
+            if let Some(Some(low)) = loaded.reduced.get(sec_idx) {
+                self.static_meshes
+                    .insert(low_key, (stamp, RigidGpuMesh::upload(&self.device, low)));
+            } else {
+                self.static_meshes.remove(&low_key);
+            }
         }
     }
 
@@ -2425,7 +2435,7 @@ impl RenderCore {
         if section.indices.is_empty() {
             return;
         }
-        let map_key = (key.clone(), 0);
+        let map_key = (key.clone(), 0, false);
         if self.static_meshes.contains_key(&map_key) {
             return;
         }
@@ -2556,7 +2566,7 @@ impl RenderCore {
         } = build_scene_batches(
             snapshot,
             camera,
-            aspect,
+            [width, height],
             &views,
             asset_root,
             &mut self.assets,
@@ -2736,7 +2746,7 @@ impl RenderCore {
 
         struct InstancedDrawSlot {
             kind: SurfaceKind,
-            mesh_key: (String, usize),
+            mesh_key: RigidKey,
             material_key: MaterialKey,
             shadows: [std::ops::Range<u32>; 3],
             instance_range: std::ops::Range<u32>,
@@ -2747,14 +2757,20 @@ impl RenderCore {
         let mut instanced_opaque_slots: Vec<InstancedDrawSlot> = Vec::new();
         let mut instanced_transparent_slots: Vec<InstancedDrawSlot> = Vec::new();
         let mut previous_ranges = [0..0, 0..0, 0..0, 0..0];
+        let mut triangles = 0;
         for ib in instanced_batches {
-            if ib.instances.is_empty() || !self.static_meshes.contains_key(&ib.mesh_key) {
+            let Some((_, mesh)) = self.static_meshes.get(&ib.mesh_key) else {
+                continue;
+            };
+            let triangle_count = mesh.surface.index_count / 3;
+            if ib.instances.is_empty() {
                 continue;
             }
             self.ensure_material_bg(&ib.material_key);
             let is_blend = ib.material_key.alpha_mode == AlphaMode::Blend;
             let [camera, near, far, spot] =
                 pack_passes(&ib.instances, &mut all_instances, &mut previous_ranges);
+            triangles += u64::from(triangle_count) * camera.len() as u64;
             let visible = &all_instances[camera.start as usize..camera.end as usize];
             let slot = InstancedDrawSlot {
                 kind: if ib.material_key.alpha_mode != AlphaMode::Opaque
@@ -2788,6 +2804,7 @@ impl RenderCore {
         self.instance_stats = InstanceStats {
             draws: [0; 4],
             upload_bytes: 0,
+            triangles,
         };
         self.upload_instances(&all_instances);
 
@@ -3614,6 +3631,8 @@ pub struct InstanceStats {
     pub draws: [usize; 4],
     /// Bytes written to the rigid instance buffer.
     pub upload_bytes: usize,
+    /// Rigid triangles submitted to the camera pass.
+    pub triangles: u64,
 }
 
 /// Headless offscreen `wgpu` renderer with double-buffered reusable readback targets.
@@ -3624,6 +3643,25 @@ pub struct HeadlessRenderer {
 }
 
 impl HeadlessRenderer {
+    /// Logical RGBA8 bytes of cached material maps including mips, excluding sky and render targets.
+    pub fn material_texture_bytes(&self) -> u64 {
+        self.core
+            .gpu_srgb_textures
+            .values()
+            .chain(self.core.gpu_linear_textures.values())
+            .map(|(_, view)| {
+                let t = view.texture();
+                (0..t.mip_level_count())
+                    .map(|level| {
+                        u64::from((t.width() >> level).max(1))
+                            * u64::from((t.height() >> level).max(1))
+                            * 4
+                    })
+                    .sum::<u64>()
+            })
+            .sum()
+    }
+
     pub fn instance_stats(&self) -> InstanceStats {
         self.core.instance_stats
     }
@@ -4242,7 +4280,7 @@ fn pack_passes(
 }
 
 struct InstancedBatch {
-    mesh_key: (String, usize),
+    mesh_key: RigidKey,
     material_key: MaterialKey,
     instances: Vec<(Visibility, InstanceRaw)>,
 }
@@ -4307,22 +4345,25 @@ fn heightfield_cache_key(
 fn build_scene_batches(
     snapshot: &WorldSnapshot,
     camera: &CameraDesc,
-    aspect: f32,
+    viewport: [u32; 2],
     views: &[Option<Frustum>; 4],
     asset_root: Option<&Path>,
     assets: &mut AssetCache,
     cached_heightfields: &std::collections::HashSet<String>,
 ) -> Result<BuiltScene, RenderError> {
+    let aspect = viewport[0] as f32 / viewport[1] as f32;
+    assets.lod.begin_frame();
     let mut opaque_batches: Vec<MeshBatch> = Vec::new();
     let mut batch_index: HashMap<(MaterialKey, bool), usize> = HashMap::new();
     let mut transparent_batches: Vec<(f32, MeshBatch)> = Vec::new();
     let mut instanced_batches: Vec<InstancedBatch> = Vec::new();
-    let mut instanced_index: HashMap<((String, usize), MaterialKey), usize> = HashMap::new();
+    let mut instanced_index: HashMap<(RigidKey, MaterialKey), usize> = HashMap::new();
     // Repeated props use the same embedded maps. Resolve their texture keys
     // once per section and override set, before cloning strings or queuing maps.
     #[derive(Hash, PartialEq, Eq)]
     struct EmbeddedKey<'a> {
         path: &'a str,
+        reduced: bool,
         section: usize,
         normal_scale: u32,
         emissive: [u32; 3],
@@ -4349,6 +4390,7 @@ fn build_scene_batches(
     let mut frame_pngs: HashMap<String, (String, u64, Arc<RgbaImage>)> = HashMap::new();
     let mut frame_meshes: HashMap<&str, (String, u64, Arc<LoadedMesh>)> = HashMap::new();
     let cam_pos = Vec3::from_array(camera.position);
+    let projection_scale = viewport[1] as f32 / (camera.fov_deg.to_radians() * 0.5).tan();
     let camera_rot = Quat::from_mat4(
         &look_at_rh(
             cam_pos,
@@ -4698,6 +4740,27 @@ fn build_scene_batches(
                                     if visibility.0 == 0 && !preload_only {
                                         continue;
                                     }
+                                    let reduced = is_static
+                                        && !preload_only
+                                        && !ent.camera_space
+                                        && snapshot.mode == PhysicsMode::Mode3D
+                                        && loaded.reduced.get(sec_idx).is_some_and(Option::is_some)
+                                        && ent.alpha_mode.unwrap_or(section.alpha_mode)
+                                            == AlphaMode::Opaque
+                                        && {
+                                            let (center, radius) = loaded.bounds[sec_idx];
+                                            let offset =
+                                                pos + rot * (effective_scale * center) - cam_pos;
+                                            let depth = offset.dot(camera_rot * -Vec3::Z);
+                                            let radius =
+                                                radius * effective_scale.abs().max_element();
+                                            assets.lod.projected(
+                                                (ent.id, sec_idx),
+                                                radius,
+                                                depth,
+                                                projection_scale,
+                                            )
+                                        };
                                     let embedded = (is_static
                                         && !preload_only
                                         && explicit_albedo.is_none()
@@ -4705,6 +4768,7 @@ fn build_scene_batches(
                                         && explicit_mr.is_none())
                                     .then(|| EmbeddedKey {
                                         path: mesh_rel,
+                                        reduced,
                                         section: sec_idx,
                                         normal_scale: ent.normal_scale.to_bits(),
                                         emissive: ent.emissive.map(f32::to_bits),
@@ -4787,7 +4851,7 @@ fn build_scene_batches(
                                         continue;
                                     }
                                     if is_static && eff_alpha_mode != AlphaMode::Blend {
-                                        let mesh_key = (canon_str.clone(), sec_idx);
+                                        let mesh_key = (canon_str.clone(), sec_idx, reduced);
                                         let group_key = (mesh_key.clone(), mat_key.clone());
                                         let gi = if let Some(&i) = instanced_index.get(&group_key) {
                                             i
@@ -5020,7 +5084,7 @@ fn build_scene_batches(
                                 );
                                 mat_key.camera_space = ent.camera_space;
                                 let visibility = Visibility(if ent.cast_shadow { 15 } else { 1 });
-                                let mesh_key = (hf_key, 0);
+                                let mesh_key = (hf_key, 0, false);
                                 let group_key = (mesh_key.clone(), mat_key.clone());
                                 let gi = if let Some(&i) = instanced_index.get(&group_key) {
                                     i
@@ -6402,7 +6466,7 @@ mod tests {
         let scene = build_scene_batches(
             &mixed,
             &cam,
-            1.5,
+            [960, 640],
             &views,
             Some(&glb_root),
             &mut AssetCache::new(),
