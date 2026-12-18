@@ -183,6 +183,8 @@ pub struct PostProcessUpdateSpec {
     pub ssao_intensity: Option<f32>,
     #[serde(default)]
     pub ssao_radius: Option<f32>,
+    pub contact_shadows: Option<f32>,
+    pub decals: Option<Vec<kardyn_core::scene::Decal>>,
 }
 
 /// Deterministic particle burst command sent from TypeScript.

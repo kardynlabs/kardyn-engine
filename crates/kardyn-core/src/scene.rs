@@ -204,6 +204,32 @@ fn default_ibl_intensity() -> f32 {
     1.0
 }
 
+/// Circular world-space projection onto surfaces facing the decal normal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decal {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub radius: f32,
+    pub depth: f32,
+    pub color: [f32; 4],
+}
+
+impl Decal {
+    pub const LIMIT: usize = 16;
+    pub fn valid(&self) -> bool {
+        all_finite(&self.position)
+            && glam::Vec3::from_array(self.normal)
+                .try_normalize()
+                .is_some()
+            && self.radius.is_finite()
+            && self.radius > 0.0
+            && self.depth.is_finite()
+            && self.depth > 0.0
+            && self.color.iter().all(|v| (0.0..=1.0).contains(v))
+    }
+}
+
 /// Post-processing and atmospheric distance fog settings for 3D rendering.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -235,6 +261,10 @@ pub struct PostProcessDesc {
     /// World-space hemisphere sampling radius for SSAO (defaults to `0.6`).
     #[serde(default = "default_ssao_radius")]
     pub ssao_radius: f32,
+    #[serde(default)]
+    pub contact_shadows: f32,
+    #[serde(default)]
+    pub decals: Vec<Decal>,
 }
 
 fn default_ssao_radius() -> f32 {
@@ -269,6 +299,8 @@ impl Default for PostProcessDesc {
             fog_end: default_fog_end(),
             ssao_intensity: 0.0,
             ssao_radius: default_ssao_radius(),
+            contact_shadows: 0.0,
+            decals: Vec::new(),
         }
     }
 }
@@ -1159,6 +1191,15 @@ impl Scene {
                     path: "post_process.bloom_threshold".into(),
                     message: "must be finite and >= 0.0".into(),
                 });
+            }
+            if !(0.0..=1.0).contains(&pp.contact_shadows) {
+                issues.push(ValidationIssue {
+                    path: "post_process.contact_shadows".into(),
+                    message: "must be in [0, 1]".into(),
+                });
+            }
+            if pp.decals.len() > Decal::LIMIT || !pp.decals.iter().all(Decal::valid) {
+                issues.push(ValidationIssue {path:"post_process.decals".into(),message:"expected up to 16 finite decals with nonzero normals, positive radius and depth and RGBA in [0, 1]".into()});
             }
             if !pp.ssao_intensity.is_finite() || !(0.0..=3.0).contains(&pp.ssao_intensity) {
                 issues.push(ValidationIssue {
@@ -2649,6 +2690,8 @@ mode = "3d"
 skybox = "   "
 ibl_intensity = -0.5
 [post_process]
+contact_shadows = 1.1
+decals = [{position=[0,0,0],normal=[0,0,0],radius=1,depth=1,color=[1,1,1,1]}]
 ssao_intensity = 5.0
 ssao_radius = 0.0
 [[lights]]
@@ -2665,6 +2708,8 @@ alpha_cutoff = 1.5
         let err = Scene::from_toml_str(invalid).unwrap_err().to_string();
         assert!(err.contains("lighting.skybox"));
         assert!(err.contains("lighting.ibl_intensity"));
+        assert!(err.contains("post_process.contact_shadows"));
+        assert!(err.contains("post_process.decals"));
         assert!(err.contains("post_process.ssao_intensity"));
         assert!(err.contains("post_process.ssao_radius"));
         assert!(err.contains("shadow_caster requires a spotlight direction"));

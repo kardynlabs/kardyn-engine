@@ -1,6 +1,8 @@
 struct SsaoUniforms {
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
+    sun: vec4<f32>, // view-space direction and contact strength
+    strength: vec4<f32>,
     params: vec4<f32>, // x: full_width, y: full_height, z: radius, w: world depth minimum
 };
 
@@ -51,17 +53,41 @@ fn load_depth(uv: vec2<f32>) -> f32 {
 fn fs_ssao(input: FullscreenOut) -> @location(0) vec4<f32> {
     let d_center = load_depth(input.uv);
     if (d_center >= 0.9995 || d_center < ssao_u.params.w) {
-        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
 
     let inv_res = vec2<f32>(1.0 / max(ssao_u.params.x, 1.0), 1.0 / max(ssao_u.params.y, 1.0));
     let p_c = load_view_pos(input.uv);
     let p_r = load_view_pos(input.uv + vec2<f32>(inv_res.x * 2.0, 0.0));
     let p_u = load_view_pos(input.uv + vec2<f32>(0.0, inv_res.y * 2.0));
-    let raw_n = cross(p_r - p_c, p_u - p_c);
+    let p_l = load_view_pos(input.uv - vec2<f32>(inv_res.x * 2.0, 0.0));
+    let p_d = load_view_pos(input.uv - vec2<f32>(0.0, inv_res.y * 2.0));
+    // Use the less discontinuous neighbor at silhouettes.
+    let dx = select(p_r - p_c, p_c - p_l, abs(p_r.z-p_c.z) > abs(p_c.z-p_l.z));
+    let dy = select(p_u - p_c, p_c - p_d, abs(p_u.z-p_c.z) > abs(p_c.z-p_d.z));
+    let raw_n = cross(dx, dy);
     let n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-10);
     // Ensure view-space normal faces the camera (origin in view space).
     let view_n = select(n, -n, dot(n, -p_c) < 0.0);
+
+    var contact = 0.0;
+    if (ssao_u.sun.w > 0.0 && dot(view_n, ssao_u.sun.xyz) > 0.04) {
+        for (var step = 1; step <= 10; step++) {
+            let ray = p_c + view_n * 0.018 + ssao_u.sun.xyz * (0.045 * f32(step));
+            let clip = ssao_u.proj * vec4<f32>(ray, 1.0);
+            if (clip.w <= 0.0) { break; }
+            let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+            if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { break; }
+            let gap = load_view_pos(uv).z - ray.z;
+            if (gap > 0.012 && gap < 0.14 && load_depth(uv) >= ssao_u.params.w) {
+                contact = ssao_u.sun.w * (1.0 - f32(step) * 0.075);
+                break;
+            }
+        }
+    }
+    if (ssao_u.strength.x == 0.0) {
+        return vec4<f32>(1.0 - contact, -p_c.z, 0.0, 1.0);
+    }
 
     // Build deterministic per-pixel rotated tangent basis (no random texture required).
     let px_f = floor(input.uv * ssao_u.params.xy);
@@ -99,14 +125,15 @@ fn fs_ssao(input: FullscreenOut) -> @location(0) vec4<f32> {
             let s_uv = vec2<f32>(s_ndc.x * 0.5 + 0.5, 0.5 - s_ndc.y * 0.5);
             if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
                 let sample_view = load_view_pos(s_uv);
-                let range_check = smoothstep(0.0, 1.0, radius / max(abs(p_c.z - sample_view.z), 0.001));
+                let range_check = 1.0 - smoothstep(radius, radius * 1.8, abs(p_c.z - sample_view.z));
                 // Right-handed view space: closer surfaces have larger (less negative) z.
-                let occluded = select(0.0, 1.0, sample_view.z >= sample_pos.z + bias);
+                let occluded = select(0.0, 1.0, sample_view.z >= sample_pos.z + bias && sample_view.z < -0.099);
                 occlusion += occluded * range_check;
             }
         }
     }
 
-    let ao = clamp(1.0 - (occlusion / 12.0), 0.15, 1.0);
-    return vec4<f32>(ao, ao, ao, 1.0);
+    // Avoid stacking two estimates of the same occluder.
+    let loss = max(contact, ssao_u.strength.x * occlusion / 12.0);
+    return vec4<f32>(max(0.12, 1.0 - loss), -p_c.z, 0.0, 1.0);
 }

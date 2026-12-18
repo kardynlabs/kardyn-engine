@@ -1441,6 +1441,17 @@ impl ScriptHost for SimCore {
         {
             self.post_process.bloom_threshold = bt;
         }
+        if let Some(v) = spec.contact_shadows
+            && (0.0..=1.0).contains(&v)
+        {
+            self.post_process.contact_shadows = v;
+        }
+        if let Some(decals) = spec.decals
+            && decals.len() <= kardyn_core::scene::Decal::LIMIT
+            && decals.iter().all(|d| d.valid())
+        {
+            self.post_process.decals = decals;
+        }
         if let Some(si) = spec.ssao_intensity
             && si.is_finite()
             && (0.0..=3.0).contains(&si)

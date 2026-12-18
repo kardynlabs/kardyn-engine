@@ -4,6 +4,12 @@ struct PointLight {
     spot_dir_cos: vec4<f32>,    // xyz: unit spotlight dir, w: cos(outer_cone) or -2.0 for point light
 };
 
+struct Decal {
+    center_radius: vec4<f32>,
+    normal_depth: vec4<f32>,
+    color: vec4<f32>,
+};
+
 struct Uniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
@@ -17,13 +23,14 @@ struct Uniforms {
     fog_color: vec4<f32>,       // rgb: linear fog color, w: fog_enabled (1.0 / 0.0)
     fog_params: vec4<f32>,      // x: fog_start, y: fog_end, z: hdr_mode (1.0 skips inline tonemap), w: csm_near_split
     sky_top_col: vec4<f32>,     // rgb: linear zenith sky tint, w: env_ibl_enabled (1.0/0.0)
-    sky_horizon_col: vec4<f32>, // rgb: linear horizon sky tint, w: unused
+    sky_horizon_col: vec4<f32>, // rgb: linear horizon sky tint, w: decal count
     point_lights: array<PointLight, 8>,
+    decals: array<Decal, 16>,
 };
 
 struct MaterialUniforms {
     emissive_and_normal_scale: vec4<f32>, // xyz: emissive RGB, w: normal_scale (0.0 disables normal map)
-    alpha_params: vec4<f32>,              // x: alpha_cutoff, y: alpha_mode (0=opaque, 1=mask, 2=blend), zw: unused
+    alpha_params: vec4<f32>,              // x: alpha_cutoff, y: alpha_mode (0=opaque, 1=mask, 2=blend), z: two-sided, w: camera space
 };
 
 @group(0) @binding(0)
@@ -308,7 +315,22 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     let v = normalize(uniforms.camera_pos.xyz - input.world_pos);
     let l = normalize(uniforms.light_dir.xyz);
 
-    let albedo = base_color.rgb;
+    var albedo = base_color.rgb;
+    if (material_u.alpha_params.w == 0.0 && alpha_mode < 1.5) {
+        for (var i = 0u; i < u32(uniforms.sky_horizon_col.w); i++) {
+            let mark = uniforms.decals[i];
+            let delta = input.world_pos - mark.center_radius.xyz;
+            let bounds = vec2<f32>(mark.center_radius.w, mark.normal_depth.w);
+            if (dot(delta, delta) > dot(bounds, bounds)) { continue; }
+            let axis = mark.normal_depth.xyz;
+            let z = dot(delta, axis);
+            if (abs(z) > mark.normal_depth.w || dot(axis, geom_n) < 0.45) { continue; }
+            let radial = delta - z * axis;
+            let r2 = dot(radial, radial) / (mark.center_radius.w * mark.center_radius.w);
+            let coverage = 1.0 - smoothstep(0.48, 1.0, r2);
+            albedo = mix(albedo, mark.color.rgb, coverage * mark.color.a);
+        }
+    }
     let metallic = clamp(input.material.x * mr_sample.b, 0.0, 1.0);
     let roughness = clamp(input.material.y * mr_sample.g, 0.04, 1.0);
     let ndotv = max(dot(n, v), 0.001);

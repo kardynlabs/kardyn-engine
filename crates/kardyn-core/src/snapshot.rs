@@ -752,7 +752,22 @@ impl WorldSnapshot {
                 ),
             });
         }
-        if self.post_process.tonemap != other.post_process.tonemap
+        if self.post_process.decals.len() != other.post_process.decals.len()
+            || self
+                .post_process
+                .decals
+                .iter()
+                .zip(&other.post_process.decals)
+                .any(|(a, b)| {
+                    !f32_slice_bit_eq(&a.position, &b.position)
+                        || !f32_slice_bit_eq(&a.normal, &b.normal)
+                        || !f32_slice_bit_eq(&a.color, &b.color)
+                        || a.depth.to_bits() != b.depth.to_bits()
+                        || a.radius.to_bits() != b.radius.to_bits()
+                })
+            || self.post_process.contact_shadows.to_bits()
+                != other.post_process.contact_shadows.to_bits()
+            || self.post_process.tonemap != other.post_process.tonemap
             || self.post_process.exposure.to_bits() != other.post_process.exposure.to_bits()
             || self.post_process.bloom_intensity.to_bits()
                 != other.post_process.bloom_intensity.to_bits()

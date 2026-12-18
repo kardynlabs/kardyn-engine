@@ -80,3 +80,39 @@ Median of three runs per format at 1280×720, with the same warmup, camera path 
 | KTX2 uploaded as BC7 | 393,696 | 7.304 | 5.083 |
 
 Native BC7 saved 75% of logical GPU texture storage. Timing differences were within run variation. On the shadowed frame, mean absolute RGB channel error on a 0 to 255 scale was 0.305 at the near position and 0.008 at the far position. The largest channel differences were 44 and 3 respectively. Compression is lossy, especially on fine detail up close.
+
+## Projected decals and contact shadows
+
+Both features default to off. Set `contact_shadows` in the scene's `[post_process]` table or use `world.setPostProcess` at runtime. Contact strength ranges from zero to one. An empty decal list clears the marks. A runtime update replaces the list, so keep the active marks in the script.
+
+```ts
+world.setPostProcess({
+  contactShadows: 0.35,
+  decals: [{
+    position: [0, 0, -0.5],
+    normal: [0, 1, 0],
+    radius: 0.11,
+    depth: 0.09,
+    color: [0.01, 0.007, 0.004, 0.95],
+  }],
+});
+```
+
+Each mark projects a soft circle of linear RGBA color into the material before lighting. Radius and depth are in world units. Depth extends to either side of the center. Use a shallow depth to limit spill onto adjacent surfaces. Back-facing, steeply angled, blended and camera-space surfaces are excluded. Up to 16 marks can be active, applied in list order. Positions stay fixed in the world. East Dock uses the hit point and surface normal for impacts on static scenery.
+
+Contact shadows trace up to 0.45 world units toward the directional light in screen space. Occluders outside the image or hidden from the camera cannot contribute. The stronger of contact occlusion and SSAO wins at each sample. The filter uses depth differences to avoid spreading shadows across silhouettes.
+
+### East Dock replay comparison
+
+```sh
+KARDYN_MSAA=4 KARDYN_LOD=0 cargo run --release --locked -p kardyn-cli --example surface_effects -- /tmp/east-dock-effects
+```
+
+The benchmark renders the same replay snapshot twice at 1280×720 and alternates submission order. Sample every second tick, warm up for 20 pairs and time the next 120 pairs including GPU readback. Both paths use the original embedded textures and SSAO. The enabled path adds five fixed floor marks and contact strength 0.35. The median of three run medians was 10.426 ms disabled and 11.178 ms enabled.
+
+| Capture pair | Rigid camera triangles | Cached material bytes |
+| --- | ---: | ---: |
+| 19-0.png and 19-1.png | 98,452 | 40,638,868 |
+| 139-0.png and 139-1.png | 93,260 | 41,163,148 |
+
+The suffix is 0 for disabled and 1 for enabled. Geometry and texture counts matched within each pair.

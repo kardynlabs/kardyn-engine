@@ -58,6 +58,26 @@ fn fs_bright_extract(input: FullscreenOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c * scale, 1.0);
 }
 
+// Keep the center depth for the second axis. Sky and view weapons use zero.
+@fragment
+fn fs_ao_blur(input: FullscreenOut) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(input.pos.xy);
+    let limit = vec2<i32>(textureDimensions(src_tex)) - vec2<i32>(1);
+    let dir = vec2<i32>(sign(post_u.params1.xy));
+    let center = textureLoad(src_tex, px, 0).rg;
+    var sum = center.r;
+    var weight = 1.0;
+    for (var i = -2; i <= 2; i++) {
+        if (i == 0) { continue; }
+        let sample = textureLoad(src_tex, clamp(px + dir * i, vec2<i32>(0), limit), 0).rg;
+        let dz = abs(center.g - sample.g);
+        let w = (1.0 - smoothstep(0.02, 0.04 + center.g * 0.035, dz)) * (1.0 - 0.32 * f32(abs(i)));
+        sum += sample.r * w;
+        weight += w;
+    }
+    return vec4<f32>(sum / weight, center.g, 0.0, 1.0);
+}
+
 @fragment
 fn fs_blur(input: FullscreenOut) -> @location(0) vec4<f32> {
     let dir = post_u.params1.xy;

@@ -103,6 +103,7 @@ struct MainUniforms {
     sky_top_col: [f32; 4],
     sky_horizon_col: [f32; 4],
     point_lights: [GpuPointLight; MAX_POINT_LIGHTS],
+    decals: [[[f32; 4]; 3]; kardyn_core::scene::Decal::LIMIT],
 }
 
 #[repr(C)]
@@ -110,6 +111,8 @@ struct MainUniforms {
 struct SsaoUniforms {
     proj: [[f32; 4]; 4],
     inv_proj: [[f32; 4]; 4],
+    sun: [f32; 4],
+    strength: [f32; 4],
     params: [f32; 4], // full_w, full_h, radius, world_min
 }
 
@@ -163,7 +166,7 @@ struct PostUniforms {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct MaterialUniforms {
     emissive_and_normal_scale: [f32; 4],
-    alpha_params: [f32; 4], // alpha_cutoff, alpha_mode (0/1/2), 0, 0
+    alpha_params: [f32; 4], // alpha_cutoff, alpha_mode (0/1/2), double_sided, camera_space
 }
 
 /// Grow-only persistent GPU vertex/index buffer slot reused across frames.
@@ -386,6 +389,7 @@ pub(crate) struct RenderCore {
     post_sampler: wgpu::Sampler,
     post_bright_pipeline: wgpu::RenderPipeline,
     post_blur_pipeline: wgpu::RenderPipeline,
+    ao_blur: wgpu::RenderPipeline,
     post_composite_pipeline: wgpu::RenderPipeline,
     post_ubuf_extract: wgpu::Buffer,
     post_ubuf_blur_h: wgpu::Buffer,
@@ -1733,6 +1737,7 @@ impl RenderCore {
         };
         let post_bright_pipeline =
             make_post_pipeline("kardyn-post-bright", "fs_bright_extract", hdr_format);
+        let ao_blur = make_post_pipeline("kardyn-ao-blur", "fs_ao_blur", hdr_format);
         let post_blur_pipeline = make_post_pipeline("kardyn-post-blur", "fs_blur", hdr_format);
         let post_composite_pipeline =
             make_post_pipeline("kardyn-post-composite", "fs_composite", color_format);
@@ -1860,6 +1865,7 @@ impl RenderCore {
             AlphaMode::Opaque,
             0.5,
             false,
+            false,
             "kardyn-default-material",
         );
 
@@ -1920,6 +1926,7 @@ impl RenderCore {
             post_sampler,
             post_bright_pipeline,
             post_blur_pipeline,
+            ao_blur,
             post_composite_pipeline,
             post_ubuf_extract,
             post_ubuf_blur_h,
@@ -2295,6 +2302,7 @@ impl RenderCore {
             key.alpha_mode,
             key.alpha_cutoff(),
             key.double_sided,
+            key.camera_space,
             "kardyn-material-bg",
         );
         self.material_bgs.insert(key.clone(), (combined_stamp, bg));
@@ -2623,10 +2631,16 @@ impl RenderCore {
         }
 
         let pp = &snapshot.post_process;
+        let contact = if light.intensity > 0.0 {
+            pp.contact_shadows
+        } else {
+            0.0
+        };
+        let occlusion = pp.ssao_intensity > 0.0 || contact > 0.0;
         let use_post = is_3d
             && (pp.bloom_intensity > 0.0
                 || pp.tonemap
-                || pp.ssao_intensity > 0.0
+                || occlusion
                 || (pp.exposure - 1.0).abs() > 1e-4);
         let fog_linear = pp
             .fog_color
@@ -2641,11 +2655,28 @@ impl RenderCore {
             top_s[2].powf(2.2),
             if has_env_sky { 1.0 } else { 0.0 },
         ];
+        let mut decals = [[[0.; 4]; 3]; kardyn_core::scene::Decal::LIMIT];
+        let mut count = 0;
+        for d in pp.decals.iter().take(decals.len()) {
+            let p = Vec3::from_array(d.position);
+            if !views[0].is_some_and(|view| view.intersects_sphere(p, d.radius.hypot(d.depth))) {
+                continue;
+            }
+            decals[count] = [
+                p.extend(d.radius).to_array(),
+                Vec3::from_array(d.normal)
+                    .normalize_or_zero()
+                    .extend(d.depth)
+                    .to_array(),
+                d.color,
+            ];
+            count += 1;
+        }
         let sky_horizon_col = [
             hor_s[0].powf(2.2),
             hor_s[1].powf(2.2),
             hor_s[2].powf(2.2),
-            0.0,
+            count as f32,
         ];
 
         let main_uniforms = MainUniforms {
@@ -2683,6 +2714,7 @@ impl RenderCore {
             sky_top_col,
             sky_horizon_col,
             point_lights: gpu_lights,
+            decals,
         };
         self.queue
             .write_buffer(&self.main_ubuf, 0, bytemuck::bytes_of(&main_uniforms));
@@ -3000,9 +3032,14 @@ impl RenderCore {
             };
             let u_comp = PostUniforms {
                 params0,
-                params1: [0.0, 0.0, pp.ssao_intensity, 0.0],
+                params1: [0.0, 0.0, if occlusion { 1. } else { 0. }, 0.0],
             };
             let u_ssao = SsaoUniforms {
+                strength: [pp.ssao_intensity, 0., 0., 0.],
+                sun: (proj_mat.inverse() * view_proj)
+                    .transform_vector3(light_dir)
+                    .extend(contact)
+                    .to_array(),
                 proj: proj_mat.to_cols_array_2d(),
                 inv_proj: inv_proj_mat.to_cols_array_2d(),
                 params: [width as f32, height as f32, pp.ssao_radius, world_min],
@@ -3044,7 +3081,7 @@ impl RenderCore {
                         view: msaa_depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
-                            store: if pp.ssao_intensity > 0.0 {
+                            store: if occlusion {
                                 wgpu::StoreOp::Store
                             } else {
                                 wgpu::StoreOp::Discard
@@ -3226,7 +3263,7 @@ impl RenderCore {
             }
 
             // 2b. Screen-Space Ambient Occlusion (SSAO) from stored MSAA depth + 1 smooth blur pass.
-            if pp.ssao_intensity > 0.0 {
+            if occlusion {
                 self.ssao_cleared_white = false;
                 {
                     let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3266,7 +3303,7 @@ impl RenderCore {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    hpass.set_pipeline(&self.post_blur_pipeline);
+                    hpass.set_pipeline(&self.ao_blur);
                     hpass.set_bind_group(0, self.post_bg_ssao_h.as_ref().unwrap(), &[]);
                     hpass.draw(0..3, 0..1);
                 }
@@ -3287,7 +3324,7 @@ impl RenderCore {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    vpass.set_pipeline(&self.post_blur_pipeline);
+                    vpass.set_pipeline(&self.ao_blur);
                     vpass.set_bind_group(0, self.post_bg_ssao_v.as_ref().unwrap(), &[]);
                     vpass.draw(0..3, 0..1);
                 }
@@ -3694,7 +3731,13 @@ impl HeadlessRenderer {
     }
 
     async fn new_async() -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        // Avoid vkSetDebugUtilsObjectNameEXT races in the Linux Vulkan loader
+        // during parallel headless rendering. Keep validation and wgpu labels.
+        if cfg!(target_os = "linux") {
+            desc.flags.insert(wgpu::InstanceFlags::DISCARD_HAL_LABELS);
+        }
+        let instance = wgpu::Instance::new(desc);
         let adapter = request_best_adapter(&instance, None).await?;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -4152,6 +4195,7 @@ fn create_material_bg(
     alpha_mode: AlphaMode,
     alpha_cutoff: f32,
     double_sided: bool,
+    camera_space: bool,
     label: &str,
 ) -> wgpu::BindGroup {
     let alpha_mode_f = match alpha_mode {
@@ -4165,7 +4209,7 @@ fn create_material_bg(
             alpha_cutoff,
             alpha_mode_f,
             if double_sided { 1.0 } else { 0.0 },
-            0.0,
+            if camera_space { 1.0 } else { 0.0 },
         ],
     };
     let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -6769,6 +6813,51 @@ mod tests {
         assert!(
             magenta_sky > 1500,
             "equirectangular skybox dome should render visibly (>1500 magenta sky pixels), got {magenta_sky}"
+        );
+        let mut variant = m8_snap.clone();
+        variant.post_process.decals.push(kardyn_core::scene::Decal {
+            position: [0., 0., 1.5],
+            normal: [0., 1., 0.],
+            radius: 0.7,
+            depth: 0.2,
+            color: [1., 0., 0., 1.],
+        });
+        let mut render = |s: &WorldSnapshot| {
+            renderer
+                .render_to_rgba(s, &cam, 200, 140, Some(&dir))
+                .unwrap()
+        };
+        let marked = render(&variant);
+        let changed = marked
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(px_no_ssao.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            (20..800).contains(&changed),
+            "unexpected decal footprint {changed}"
+        );
+        variant.post_process.decals[0].normal = [0., -1., 0.];
+        assert_eq!(render(&variant), px_no_ssao, "back projection");
+        variant.post_process.decals[0].normal = [0., 1., 0.];
+        variant.post_process.decals[0].position[1] = 0.6;
+        assert_eq!(render(&variant), px_no_ssao, "depth rejection");
+        variant.post_process.decals.clear();
+        variant.post_process.contact_shadows = 1.;
+        let contact = render(&variant);
+        assert!(
+            contact
+                .iter()
+                .zip(&px_no_ssao)
+                .any(|(a, b)| *a < b.saturating_sub(4))
+        );
+        variant.post_process.contact_shadows = 0.;
+        assert_eq!(
+            render(&variant),
+            px_no_ssao,
+            "disabled effects retain no history"
         );
         m8_snap.post_process.ssao_intensity = 1.4;
         let px_ssao = renderer

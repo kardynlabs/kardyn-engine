@@ -30,6 +30,7 @@ fog_start = 6
 fog_end = 54
 ssao_intensity = 0.81
 ssao_radius = 0.43
+contact_shadows = 0.35
 
 [[scripts]]
 path = "script.ts"

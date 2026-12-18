@@ -1,5 +1,6 @@
-import type { WorldApi, Vec3 } from "../../sdk/kardyn";
+import type { WorldApi, Vec3, Decal } from "../../sdk/kardyn";
 
+const marks: Decal[] = [];
 type V = [number, number, number];
 type Color = [number, number, number, number];
 const white: Color = [0.97, 0.98, 1, 1],
@@ -331,6 +332,17 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
     name = h.entity;
   const bot = /^unit[0-4]$/.test(name),
     prop = name.startsWith("drum") || name.startsWith("case");
+  if (/^(slab|boundary|gate|freight|bunker)/.test(name)) {
+    if (marks.length === 16) marks.shift();
+    marks.push({
+      position: point,
+      normal: arr(h.normal),
+      radius: 0.065,
+      depth: 0.09,
+      color: [0.04, 0.03, 0.02, 0.95],
+    });
+    w.setPostProcess({ decals: marks });
+  }
   const idx = Number(name.slice(4));
   const zone = bot ? h.point.y - w.getEntity(name)!.position.y : 0;
   const head = zone > 0.58;
