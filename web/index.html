@@ -1,159 +1,113 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width,initial-scale=1,viewport-fit=cover"
+  />
   <title>Kardyn Web Runner</title>
   <style>
     :root {
       color-scheme: dark;
-      --bg: #0c1018;
-      --panel: #141b28;
-      --border: #253147;
-      --text: #e6edf7;
-      --muted: #8ea0bc;
-      --accent: #4cc2ff;
-      --ok: #46d98c;
-      --err: #ff6b6b;
+      font-family: system-ui, sans-serif;
+      background: #080e19;
+      color: #eef6ff;
     }
-    * { box-sizing: border-box; }
+    * {
+      box-sizing: border-box;
+    }
     body {
       margin: 0;
-      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      min-height: 100vh;
+      min-height: 100svh;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+    }
+    header,
+    footer {
+      padding: 12px 24px;
       display: flex;
-      flex-direction: column;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
     }
     header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 12px 20px;
-      border-bottom: 1px solid var(--border);
-      background: var(--panel);
-      gap: 12px;
-      flex-wrap: wrap;
+      border-bottom: 1px solid #26344d;
     }
-    header h1 {
+    h1 {
+      font-size: 15px;
+      letter-spacing: 0.15em;
       margin: 0;
-      font-size: 16px;
-      letter-spacing: 0.04em;
     }
-    .meta {
-      font-size: 12px;
-      color: var(--muted);
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    a {
+      color: #84ddff;
     }
     main {
       display: grid;
-      grid-template-columns: minmax(360px, 1.25fr) minmax(320px, 1fr);
-      gap: 16px;
-      padding: 16px 20px;
-      flex: 1;
-    }
-    @media (max-width: 960px) {
-      main { grid-template-columns: 1fr; }
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 8px;
+      place-items: center;
+      min-height: 0;
       padding: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
     }
     canvas {
-      width: 100%;
-      height: auto;
-      background: #070a10;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      cursor: grab;
       display: block;
+      width: min(100%, 1280px);
+      aspect-ratio: 16/9;
+      background: #111c2c;
+      touch-action: none;
+      border-radius: 12px;
+      box-shadow: 0 18px 70px #0008;
+      outline: none;
     }
-    canvas:active { cursor: grabbing; }
-    .toolbar {
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-      align-items: center;
+    footer {
+      font-size: 12px;
+      color: #9baecb;
     }
-    button, select {
-      background: #1c2638;
-      color: var(--text);
-      border: 1px solid var(--border);
+    button {
+      background: #1b3049;
+      color: white;
+      border: 1px solid #496583;
       border-radius: 6px;
-      padding: 6px 11px;
-      font-size: 13px;
+      padding: 7px 14px;
       cursor: pointer;
     }
-    button:hover, select:hover { border-color: var(--accent); }
-    button.primary {
-      background: #17364f;
-      border-color: var(--accent);
+    #status {
+      color: #ffcc8a;
     }
-    textarea {
-      width: 100%;
-      flex: 1;
-      min-height: 360px;
-      background: #0b0f17;
-      color: #dbe7fa;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 10px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12.5px;
-      line-height: 1.45;
-      resize: vertical;
+    @media (max-width: 600px) {
+      header,
+      footer {
+        padding: 10px;
+        font-size: 11px;
+      }
+      main {
+        padding: 0;
+      }
+      canvas {
+        border-radius: 0;
+      }
     }
-    .status {
-      padding: 8px 10px;
-      border-radius: 6px;
-      font-size: 12.5px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      border: 1px solid var(--border);
-      background: #0d1320;
-      white-space: pre-wrap;
-    }
-    .status.ok { border-color: var(--ok); color: var(--ok); }
-    .status.err { border-color: var(--err); color: var(--err); }
   </style>
-</head>
-<body>
   <header>
-    <h1>KARDYN WEB RUNNER</h1>
-    <div id="engine-meta" class="meta">loading kardyn_wasm.wasm...</div>
+    <h1>KARDYN</h1>
+    <span id="status" role="status">Loading scene...</span
+    ><button id="restart">Restart (R)</button>
   </header>
-
   <main>
-    <section class="card">
-      <div class="toolbar">
-        <select id="preset-select" aria-label="Scene preset">
-          <option value="arena3d">Preset: 3D Spotlight Arena</option>
-          <option value="platformer2d">Preset: 2D Tilemap Courtyard</option>
-        </select>
-        <button id="btn-reset" type="button">Reset Camera</button>
-        <button id="btn-audio-l" type="button">Tone Left</button>
-        <button id="btn-audio-c" type="button">Tone Center</button>
-        <button id="btn-audio-r" type="button">Tone Right</button>
-      </div>
-      <canvas id="viewport" width="760" height="460"></canvas>
-      <div id="render-stats" class="meta">Drag canvas to orbit in 3D mode. Audio uses kardyn-audio stereo WASM mixer.</div>
-    </section>
-
-    <section class="card">
-      <div class="toolbar">
-        <button id="btn-apply" class="primary" type="button">Validate and Render</button>
-        <span class="meta">Schema validation runs inside kardyn-core compiled to wasm32.</span>
-      </div>
-      <div id="status-box" class="status">Initializing WebAssembly module...</div>
-      <textarea id="scene-editor" spellcheck="false"></textarea>
-    </section>
+    <canvas
+      id="viewport"
+      width="1280"
+      height="720"
+      tabindex="0"
+      aria-label="Playable Kardyn scene. Space or tap to flap. R to restart."
+    ></canvas>
   </main>
-
+  <footer>
+    <span>Space / click / touch to flap. R to restart.</span
+    ><a
+      href="https://github.com/youhanasheriff/kardyn"
+      target="_blank"
+      rel="noopener"
+      >View source</a
+    >
+  </footer>
   <script type="module" src="./kardyn.js"></script>
-</body>
 </html>

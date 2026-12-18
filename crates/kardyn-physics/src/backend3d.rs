@@ -107,6 +107,30 @@ impl Physics3D {
         asset_root: Option<&Path>,
     ) -> Result<(), PhysicsError> {
         let shape = match &collider.shape {
+            ColliderShape::Heightfield { .. } => {
+                // Meshes preserve rectangular grids and exact sample heights without heightfield compression.
+                if body.body_type != BodyType::Static || collider.is_sensor {
+                    return Err(PhysicsError::UnsupportedCollider(
+                        "heightfield requires a static non-sensor body".into(),
+                    ));
+                }
+                let (vertices, mut triangles) =
+                    collider.shape.heightfield_geometry().ok_or_else(|| {
+                        PhysicsError::UnsupportedCollider("invalid heightfield grid".into())
+                    })?;
+                let vertices: Vec<_> = vertices
+                    .into_iter()
+                    .map(|p| to_jvec3(Vec3::from_array(p) * transform.scale_vec()))
+                    .collect();
+                if transform.scale_vec().element_product() < 0.0 {
+                    for triangle in &mut triangles {
+                        triangle.swap(1, 2);
+                    }
+                }
+                Shape::new_mesh(&vertices, &triangles)
+                    .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?
+                    .0
+            }
             ColliderShape::Box { half_extents } => Shape::new_box(JVec3::new(
                 half_extents[0],
                 half_extents[1],
@@ -212,7 +236,9 @@ impl Physics3D {
         }
         if !matches!(
             collider.shape,
-            ColliderShape::Plane { .. } | ColliderShape::TriMesh { .. }
+            ColliderShape::Plane { .. }
+                | ColliderShape::TriMesh { .. }
+                | ColliderShape::Heightfield { .. }
         ) {
             self.entity_shapes.insert(id, shape);
         }

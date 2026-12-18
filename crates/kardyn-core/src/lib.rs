@@ -21,14 +21,19 @@ pub use input::{InputError, InputFrame, InputLog, InputState, normalize_mouse_bu
 pub use rng::DeterministicRng;
 pub use scene::{
     AlphaMode, AnimationDesc, BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape,
-    EntityDesc, JointDesc, JointKind, LightingDesc, PhysicsMode, PointLightDesc, PostProcessDesc,
-    PrefabFile, PrefabTemplate, RenderDesc, RenderPrimitive, Scene, SceneError, SceneMeta,
-    ScriptDesc, SpriteAtlasDesc, TileColliderSpan, TileRenderCell, TilemapDesc, TransformDesc,
-    ValidationIssue,
+    EntityDesc, JointDesc, JointKind, LightingDesc, ParticleEmitterDesc, PhysicsMode,
+    PointLightDesc, PostProcessDesc, PrefabFile, PrefabTemplate, RenderDesc, RenderPrimitive,
+    Scene, SceneError, SceneMeta, ScriptDesc, SpriteAtlasDesc, TileColliderSpan, TileRenderCell,
+    TilemapDesc, TrailDesc, TransformDesc, ValidationIssue,
 };
 pub use snapshot::{
     AnimationState, CollisionEvent, DebugLine, EntitySnapshot, HudItem, ParticleSnapshot,
-    RaycastHit, SnapshotDiff, TextAlign, TileVisualQuad, WorldSnapshot,
+    RaycastHit, SnapshotDiff, TextAlign, TileVisualQuad, TrailSegment, WorldSnapshot,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Load, resolve prefabs, and validate a scene descriptor from disk.
+pub fn load_scene_from_path(path: impl AsRef<std::path::Path>) -> Result<Scene, SceneError> {
+    Scene::from_file(path)
+}

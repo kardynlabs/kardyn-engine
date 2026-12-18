@@ -51,6 +51,9 @@ pub struct AnimationState {
     pub time: f32,
     #[serde(default)]
     pub previous_clip: Option<String>,
+    /// Frozen outgoing playback state, preserving interrupted crossfades.
+    #[serde(default)]
+    pub previous_state: Option<Box<AnimationState>>,
     #[serde(default)]
     pub previous_time: f32,
     #[serde(default)]
@@ -70,6 +73,7 @@ impl Default for AnimationState {
             speed: 1.0,
             time: 0.0,
             previous_clip: None,
+            previous_state: None,
             previous_time: 0.0,
             previous_looping: true,
             blend_elapsed: 0.0,
@@ -80,7 +84,14 @@ impl Default for AnimationState {
 
 impl AnimationState {
     pub fn bit_eq(&self, other: &Self) -> bool {
-        self.clip == other.clip
+        self.previous_state
+            .as_deref()
+            .zip(other.previous_state.as_deref())
+            .map_or(
+                self.previous_state.is_none() && other.previous_state.is_none(),
+                |(a, b)| a.bit_eq(b),
+            )
+            && self.clip == other.clip
             && self.playing == other.playing
             && self.looping == other.looping
             && self.speed.to_bits() == other.speed.to_bits()
@@ -106,6 +117,27 @@ impl ParticleSnapshot {
         f32_slice_bit_eq(&self.position, &other.position)
             && f32_slice_bit_eq(&self.color, &other.color)
             && self.size.to_bits() == other.size.to_bits()
+    }
+}
+
+/// Camera-facing ribbon segment with independently tapered endpoints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrailSegment {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub widths: [f32; 2],
+    pub colors: [[f32; 4]; 2],
+}
+impl TrailSegment {
+    pub fn bit_eq(&self, other: &Self) -> bool {
+        f32_slice_bit_eq(&self.start, &other.start)
+            && f32_slice_bit_eq(&self.end, &other.end)
+            && f32_slice_bit_eq(&self.widths, &other.widths)
+            && self
+                .colors
+                .iter()
+                .zip(&other.colors)
+                .all(|(a, b)| f32_slice_bit_eq(a, b))
     }
 }
 
@@ -312,6 +344,9 @@ pub struct EntitySnapshot {
     pub scale: [f32; 3],
     pub linear_velocity: [f32; 3],
     pub angular_velocity: [f32; 3],
+    /// Shared collider grid when the entity renders a heightfield primitive.
+    #[serde(default)]
+    pub heightfield: Option<crate::ColliderShape>,
     pub primitive: Option<RenderPrimitive>,
     pub color: [f32; 4],
     pub render_size: [f32; 3],
@@ -390,6 +425,8 @@ pub struct WorldSnapshot {
     #[serde(default)]
     pub particles: Vec<ParticleSnapshot>,
     #[serde(default)]
+    pub trails: Vec<TrailSegment>,
+    #[serde(default)]
     pub debug_lines: Vec<DebugLine>,
     #[serde(default)]
     pub hud: Vec<HudItem>,
@@ -426,6 +463,7 @@ impl EntitySnapshot {
             && f32_slice_bit_eq(&self.scale, &other.scale)
             && f32_slice_bit_eq(&self.linear_velocity, &other.linear_velocity)
             && f32_slice_bit_eq(&self.angular_velocity, &other.angular_velocity)
+            && self.heightfield == other.heightfield
             && self.primitive == other.primitive
             && f32_slice_bit_eq(&self.color, &other.color)
             && f32_slice_bit_eq(&self.render_size, &other.render_size)
@@ -580,6 +618,19 @@ impl WorldSnapshot {
                     self.point_lights.len(),
                     other.point_lights.len()
                 ),
+            });
+        }
+        if self.trails.len() != other.trails.len()
+            || !self
+                .trails
+                .iter()
+                .zip(&other.trails)
+                .all(|(a, b)| a.bit_eq(b))
+        {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "trails".into(),
+                detail: "ribbon segments differ".into(),
             });
         }
         if self.entities.len() != other.entities.len() {
@@ -789,6 +840,7 @@ mod tests {
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
             }],
             particles: Vec::new(),
+            trails: Vec::new(),
             debug_lines: Vec::new(),
             hud: Vec::new(),
             collisions: Vec::new(),

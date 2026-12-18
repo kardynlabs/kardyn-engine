@@ -276,7 +276,7 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
     // Self-lit 3D glowing particle billboard path (roughness < 0.01 cannot occur on validated PBR materials).
     if (input.material.y < 0.01) {
         let centered = (input.uv - vec2<f32>(0.5, 0.5)) * 2.0;
-        let radial = 1.0 - dot(centered, centered);
+        let radial = select(1.0 - dot(centered, centered), 1.0 - centered.x * centered.x, input.material.x < -0.5);
         if (radial <= 0.0) {
             discard;
         }
@@ -314,7 +314,11 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
     let ndotv = max(dot(n, v), 0.001);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
-    let shadow = sample_csm_shadow(input.world_pos, geom_n, l);
+    let ndotl_sun = dot(n, l);
+    var shadow: f32 = 1.0;
+    if (ndotl_sun > 0.0) {
+        shadow = sample_csm_shadow(input.world_pos, geom_n, l);
+    }
     let radiance = uniforms.light_color.rgb * uniforms.light_dir.w;
     var direct = cook_torrance_brdf(n, v, l, albedo, metallic, roughness, f0, ndotv) * radiance * shadow;
 
@@ -336,7 +340,7 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
                 let inner_cos = mix(outer_cos, 1.0, 0.28);
                 atten *= smoothstep(outer_cos, inner_cos, spot_cos);
             }
-            if (atten > 0.0001) {
+            if (atten > 0.0001 && dot(n, pl_dir) > 0.0) {
                 var spot_shadow: f32 = 1.0;
                 if (i32(i) == spot_shadow_idx) {
                     let spot_offset = input.world_pos + geom_n * 0.035;

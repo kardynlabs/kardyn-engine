@@ -4,7 +4,7 @@
 
 pub mod transpile;
 
-use kardyn_core::{CollisionEvent, DeterministicRng, RaycastHit};
+use kardyn_core::{CollisionEvent, DeterministicRng, ParticleEmitterDesc, RaycastHit, TrailDesc};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Runtime, Value};
@@ -377,6 +377,12 @@ pub trait ScriptHost {
         false
     }
     fn set_light(&mut self, _name: &str, _spec: PointLightUpdateSpec) -> bool {
+        false
+    }
+    fn set_emitter(&mut self, _name: &str, _spec: Option<ParticleEmitterDesc>) -> bool {
+        false
+    }
+    fn set_trail(&mut self, _name: &str, _spec: Option<TrailDesc>) -> bool {
         false
     }
     fn spawn_particles(&mut self, _spec: ParticleBurstSpec) -> bool {
@@ -902,6 +908,16 @@ impl ScriptHost for SwitchableHost {
             .as_ref()
             .is_some_and(|h| h.borrow_mut().set_light(name, spec))
     }
+    fn set_emitter(&mut self, name: &str, spec: Option<ParticleEmitterDesc>) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_emitter(name, spec))
+    }
+    fn set_trail(&mut self, name: &str, spec: Option<TrailDesc>) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_trail(name, spec))
+    }
     fn spawn_particles(&mut self, spec: ParticleBurstSpec) -> bool {
         self.live
             .as_ref()
@@ -1355,7 +1371,18 @@ impl ScriptRuntime {
         self.vm.arm_timeout(self.hook_timeout_ms);
         let res = self.vm.context.with(|ctx| -> Result<(), ScriptError> {
             let globals = ctx.globals();
-            let world: Value = globals.get("__kardyn_world").map_err(js_err)?;
+            let world_obj: Object = globals.get("__kardyn_world").map_err(js_err)?;
+            {
+                let h = self.host.borrow();
+                world_obj.set("tick", h.tick() as f64).map_err(js_err)?;
+                world_obj.set("dt", h.dt() as f64).map_err(js_err)?;
+                world_obj
+                    .set("elapsedSecs", h.elapsed_secs())
+                    .map_err(js_err)?;
+                world_obj.set("hasReplay", h.has_replay()).map_err(js_err)?;
+                world_obj.set("isTest", h.is_test()).map_err(js_err)?;
+            }
+            let world: Value = world_obj.into_value();
             let scripts: rquickjs::Array = globals.get("__kardyn_scripts").map_err(js_err)?;
 
             for idx in 0..scripts.len() {
@@ -1443,54 +1470,56 @@ fn install_in_ctx<'js>(
 
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |key: String| h.borrow().is_key_down(&key))
-            .map_err(js_err)?;
+        let f = Function::new(ctx.clone(), move |key: rquickjs::CString<'js>| {
+            std::str::from_utf8(key.as_bytes()).is_ok_and(|k| h.borrow().is_key_down(k))
+        })
+        .map_err(js_err)?;
         input_obj.set("isKeyDown", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |key: String| {
-            h.borrow().was_key_pressed(&key)
+        let f = Function::new(ctx.clone(), move |key: rquickjs::CString<'js>| {
+            std::str::from_utf8(key.as_bytes()).is_ok_and(|k| h.borrow().was_key_pressed(k))
         })
         .map_err(js_err)?;
         input_obj.set("wasKeyPressed", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |key: String| {
-            h.borrow().was_key_released(&key)
+        let f = Function::new(ctx.clone(), move |key: rquickjs::CString<'js>| {
+            std::str::from_utf8(key.as_bytes()).is_ok_and(|k| h.borrow().was_key_released(k))
         })
         .map_err(js_err)?;
         input_obj.set("wasKeyReleased", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |name: String| {
-            h.borrow().input_axis(&name) as f64
+        let f = Function::new(ctx.clone(), move |name: rquickjs::CString<'js>| {
+            std::str::from_utf8(name.as_bytes()).map_or(0.0, |n| h.borrow().input_axis(n) as f64)
         })
         .map_err(js_err)?;
         input_obj.set("axis", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |btn: String| {
-            h.borrow().is_mouse_down(&btn)
+        let f = Function::new(ctx.clone(), move |btn: rquickjs::CString<'js>| {
+            std::str::from_utf8(btn.as_bytes()).is_ok_and(|b| h.borrow().is_mouse_down(b))
         })
         .map_err(js_err)?;
         input_obj.set("isMouseDown", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |btn: String| {
-            h.borrow().was_mouse_pressed(&btn)
+        let f = Function::new(ctx.clone(), move |btn: rquickjs::CString<'js>| {
+            std::str::from_utf8(btn.as_bytes()).is_ok_and(|b| h.borrow().was_mouse_pressed(b))
         })
         .map_err(js_err)?;
         input_obj.set("wasMousePressed", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |btn: String| {
-            h.borrow().was_mouse_released(&btn)
+        let f = Function::new(ctx.clone(), move |btn: rquickjs::CString<'js>| {
+            std::str::from_utf8(btn.as_bytes()).is_ok_and(|b| h.borrow().was_mouse_released(b))
         })
         .map_err(js_err)?;
         input_obj.set("wasMouseReleased", f).map_err(js_err)?;
@@ -1544,84 +1573,81 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |json: String| {
-            #[derive(Deserialize)]
-            struct RectArgs {
-                x: f32,
-                y: f32,
-                w: f32,
-                h: f32,
-                color: [f32; 4],
-            }
-            if let Ok(a) = serde_json::from_str::<RectArgs>(&json) {
-                h.borrow_mut().hud_rect(a.x, a.y, a.w, a.h, a.color);
+        let f = Function::new(ctx.clone(), move |args: rquickjs::function::Rest<f64>| {
+            let a = &args.0;
+            if a.len() >= 8 {
+                h.borrow_mut().hud_rect(
+                    a[0] as f32,
+                    a[1] as f32,
+                    a[2] as f32,
+                    a[3] as f32,
+                    [a[4] as f32, a[5] as f32, a[6] as f32, a[7] as f32],
+                );
             }
         })
         .map_err(js_err)?;
-        ui_obj.set("_rectJson", f).map_err(js_err)?;
+        ui_obj.set("_rect", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |json: String| {
-            #[derive(Deserialize)]
-            struct PanelArgs {
-                x: f32,
-                y: f32,
-                w: f32,
-                h: f32,
-                fill: [f32; 4],
-                border: [f32; 4],
-                border_px: f32,
-            }
-            if let Ok(a) = serde_json::from_str::<PanelArgs>(&json) {
-                h.borrow_mut()
-                    .hud_panel(a.x, a.y, a.w, a.h, a.fill, a.border, a.border_px);
+        let f = Function::new(ctx.clone(), move |args: rquickjs::function::Rest<f64>| {
+            let a = &args.0;
+            if a.len() >= 13 {
+                h.borrow_mut().hud_panel(
+                    a[0] as f32,
+                    a[1] as f32,
+                    a[2] as f32,
+                    a[3] as f32,
+                    [a[4] as f32, a[5] as f32, a[6] as f32, a[7] as f32],
+                    [a[8] as f32, a[9] as f32, a[10] as f32, a[11] as f32],
+                    a[12] as f32,
+                );
             }
         })
         .map_err(js_err)?;
-        ui_obj.set("_panelJson", f).map_err(js_err)?;
+        ui_obj.set("_panel", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |json: String| {
-            #[derive(Deserialize)]
-            struct BarArgs {
-                x: f32,
-                y: f32,
-                w: f32,
-                h: f32,
-                value: f32,
-                bg: [f32; 4],
-                fill: [f32; 4],
-            }
-            if let Ok(a) = serde_json::from_str::<BarArgs>(&json) {
-                h.borrow_mut()
-                    .hud_bar(a.x, a.y, a.w, a.h, a.value, a.bg, a.fill);
+        let f = Function::new(ctx.clone(), move |args: rquickjs::function::Rest<f64>| {
+            let a = &args.0;
+            if a.len() >= 13 {
+                h.borrow_mut().hud_bar(
+                    a[0] as f32,
+                    a[1] as f32,
+                    a[2] as f32,
+                    a[3] as f32,
+                    a[4] as f32,
+                    [a[5] as f32, a[6] as f32, a[7] as f32, a[8] as f32],
+                    [a[9] as f32, a[10] as f32, a[11] as f32, a[12] as f32],
+                );
             }
         })
         .map_err(js_err)?;
-        ui_obj.set("_barJson", f).map_err(js_err)?;
+        ui_obj.set("_bar", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |json: String| {
-            #[derive(Deserialize)]
-            struct TextArgs {
-                x: f32,
-                y: f32,
-                text: String,
-                scale: f32,
-                color: [f32; 4],
-                #[serde(default)]
-                align: String,
-            }
-            if let Ok(a) = serde_json::from_str::<TextArgs>(&json) {
-                h.borrow_mut()
-                    .hud_text(a.x, a.y, a.text, a.scale, a.color, &a.align);
-            }
-        })
+        let f = Function::new(
+            ctx.clone(),
+            move |text: String,
+                  align: rquickjs::CString<'js>,
+                  args: rquickjs::function::Rest<f64>| {
+                let a = &args.0;
+                if a.len() >= 7 {
+                    h.borrow_mut().hud_text(
+                        a[0] as f32,
+                        a[1] as f32,
+                        text,
+                        a[2] as f32,
+                        [a[3] as f32, a[4] as f32, a[5] as f32, a[6] as f32],
+                        std::str::from_utf8(align.as_bytes()).unwrap_or("left"),
+                    );
+                }
+            },
+        )
         .map_err(js_err)?;
-        ui_obj.set("_textJson", f).map_err(js_err)?;
+        ui_obj.set("_text", f).map_err(js_err)?;
     }
     bridge.set("ui", ui_obj).map_err(js_err)?;
 
@@ -1655,8 +1681,11 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
-                let view = h.borrow().get_entity(&name);
+            move |ctx: Ctx<'js>, name: rquickjs::CString<'js>| -> rquickjs::Result<Value<'js>> {
+                let Ok(name_str) = std::str::from_utf8(name.as_bytes()) else {
+                    return Ok(Value::new_null(ctx));
+                };
+                let view = h.borrow().get_entity(name_str);
                 match view {
                     Some(v) => Ok(entity_to_js(&ctx, &v)?.into_value()),
                     None => Ok(Value::new_null(ctx)),
@@ -1686,8 +1715,12 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, tag: String| -> rquickjs::Result<rquickjs::Array<'js>> {
-                let list = h.borrow().find_by_tag(&tag);
+            move |ctx: Ctx<'js>,
+                  tag: rquickjs::CString<'js>|
+                  -> rquickjs::Result<rquickjs::Array<'js>> {
+                let list = std::str::from_utf8(tag.as_bytes())
+                    .map(|t| h.borrow().find_by_tag(t))
+                    .unwrap_or_default();
                 let arr = rquickjs::Array::new(ctx.clone())?;
                 for (i, item) in list.iter().enumerate() {
                     arr.set(i, entity_to_js(&ctx, item)?)?;
@@ -1702,9 +1735,15 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |name: String, x: f64, y: f64, z: rquickjs::function::Opt<f64>| -> bool {
-                h.borrow_mut()
-                    .set_position(&name, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
+            move |name: rquickjs::CString<'js>,
+                  x: f64,
+                  y: f64,
+                  z: rquickjs::function::Opt<f64>|
+                  -> bool {
+                std::str::from_utf8(name.as_bytes()).is_ok_and(|n| {
+                    h.borrow_mut()
+                        .set_position(n, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
+                })
             },
         )
         .map_err(js_err)?;
@@ -1714,9 +1753,11 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |name: String, rx: f64, ry: f64, rz: f64| -> bool {
-                h.borrow_mut()
-                    .set_rotation_deg(&name, [rx as f32, ry as f32, rz as f32])
+            move |name: rquickjs::CString<'js>, rx: f64, ry: f64, rz: f64| -> bool {
+                std::str::from_utf8(name.as_bytes()).is_ok_and(|n| {
+                    h.borrow_mut()
+                        .set_rotation_deg(n, [rx as f32, ry as f32, rz as f32])
+                })
             },
         )
         .map_err(js_err)?;
@@ -1726,9 +1767,11 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |name: String, sx: f64, sy: f64, sz: f64| -> bool {
-                h.borrow_mut()
-                    .set_scale(&name, [sx as f32, sy as f32, sz as f32])
+            move |name: rquickjs::CString<'js>, sx: f64, sy: f64, sz: f64| -> bool {
+                std::str::from_utf8(name.as_bytes()).is_ok_and(|n| {
+                    h.borrow_mut()
+                        .set_scale(n, [sx as f32, sy as f32, sz as f32])
+                })
             },
         )
         .map_err(js_err)?;
@@ -1738,11 +1781,16 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |name: String, r: f64, g: f64, b: f64, a: rquickjs::function::Opt<f64>| -> bool {
-                h.borrow_mut().set_color(
-                    &name,
-                    [r as f32, g as f32, b as f32, a.0.unwrap_or(1.0) as f32],
-                )
+            move |name: rquickjs::CString<'js>,
+                  r: f64,
+                  g: f64,
+                  b: f64,
+                  a: rquickjs::function::Opt<f64>|
+                  -> bool {
+                std::str::from_utf8(name.as_bytes()).is_ok_and(|n| {
+                    h.borrow_mut()
+                        .set_color(n, [r as f32, g as f32, b as f32, a.0.unwrap_or(1.0) as f32])
+                })
             },
         )
         .map_err(js_err)?;
@@ -1752,9 +1800,11 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |name: String, r: f64, g: f64, b: f64| -> bool {
-                h.borrow_mut()
-                    .set_emissive(&name, [r as f32, g as f32, b as f32])
+            move |name: rquickjs::CString<'js>, r: f64, g: f64, b: f64| -> bool {
+                std::str::from_utf8(name.as_bytes()).is_ok_and(|n| {
+                    h.borrow_mut()
+                        .set_emissive(n, [r as f32, g as f32, b as f32])
+                })
             },
         )
         .map_err(js_err)?;
@@ -1764,9 +1814,15 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |name: String, x: f64, y: f64, z: rquickjs::function::Opt<f64>| -> bool {
-                h.borrow_mut()
-                    .set_velocity(&name, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
+            move |name: rquickjs::CString<'js>,
+                  x: f64,
+                  y: f64,
+                  z: rquickjs::function::Opt<f64>|
+                  -> bool {
+                std::str::from_utf8(name.as_bytes()).is_ok_and(|n| {
+                    h.borrow_mut()
+                        .set_velocity(n, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
+                })
             },
         )
         .map_err(js_err)?;
@@ -1776,9 +1832,15 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |name: String, x: f64, y: f64, z: rquickjs::function::Opt<f64>| -> bool {
-                h.borrow_mut()
-                    .apply_impulse(&name, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
+            move |name: rquickjs::CString<'js>,
+                  x: f64,
+                  y: f64,
+                  z: rquickjs::function::Opt<f64>|
+                  -> bool {
+                std::str::from_utf8(name.as_bytes()).is_ok_and(|n| {
+                    h.borrow_mut()
+                        .apply_impulse(n, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
+                })
             },
         )
         .map_err(js_err)?;
@@ -1788,9 +1850,15 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |name: String, x: f64, y: f64, z: rquickjs::function::Opt<f64>| -> bool {
-                h.borrow_mut()
-                    .set_angular_velocity(&name, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
+            move |name: rquickjs::CString<'js>,
+                  x: f64,
+                  y: f64,
+                  z: rquickjs::function::Opt<f64>|
+                  -> bool {
+                std::str::from_utf8(name.as_bytes()).is_ok_and(|n| {
+                    h.borrow_mut()
+                        .set_angular_velocity(n, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
+                })
             },
         )
         .map_err(js_err)?;
@@ -1800,9 +1868,15 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |name: String, x: f64, y: f64, z: rquickjs::function::Opt<f64>| -> bool {
-                h.borrow_mut()
-                    .apply_angular_impulse(&name, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
+            move |name: rquickjs::CString<'js>,
+                  x: f64,
+                  y: f64,
+                  z: rquickjs::function::Opt<f64>|
+                  -> bool {
+                std::str::from_utf8(name.as_bytes()).is_ok_and(|n| {
+                    h.borrow_mut()
+                        .apply_angular_impulse(n, [x as f32, y as f32, z.0.unwrap_or(0.0) as f32])
+                })
             },
         )
         .map_err(js_err)?;
@@ -1911,51 +1985,48 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |json: String| {
-            #[derive(Deserialize)]
-            struct LineArgs {
-                from: [f32; 3],
-                to: [f32; 3],
-                color: [f32; 4],
-            }
-            if let Ok(a) = serde_json::from_str::<LineArgs>(&json) {
-                h.borrow_mut().debug_line(a.from, a.to, a.color);
+        let f = Function::new(ctx.clone(), move |args: rquickjs::function::Rest<f64>| {
+            let a = &args.0;
+            if a.len() >= 10 {
+                h.borrow_mut().debug_line(
+                    [a[0] as f32, a[1] as f32, a[2] as f32],
+                    [a[3] as f32, a[4] as f32, a[5] as f32],
+                    [a[6] as f32, a[7] as f32, a[8] as f32, a[9] as f32],
+                );
             }
         })
         .map_err(js_err)?;
-        debug_obj.set("_lineJson", f).map_err(js_err)?;
+        debug_obj.set("_line", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |json: String| {
-            #[derive(Deserialize)]
-            struct BoxArgs {
-                center: [f32; 3],
-                half_extents: [f32; 3],
-                color: [f32; 4],
-            }
-            if let Ok(a) = serde_json::from_str::<BoxArgs>(&json) {
-                h.borrow_mut().debug_box(a.center, a.half_extents, a.color);
+        let f = Function::new(ctx.clone(), move |args: rquickjs::function::Rest<f64>| {
+            let a = &args.0;
+            if a.len() >= 10 {
+                h.borrow_mut().debug_box(
+                    [a[0] as f32, a[1] as f32, a[2] as f32],
+                    [a[3] as f32, a[4] as f32, a[5] as f32],
+                    [a[6] as f32, a[7] as f32, a[8] as f32, a[9] as f32],
+                );
             }
         })
         .map_err(js_err)?;
-        debug_obj.set("_boxJson", f).map_err(js_err)?;
+        debug_obj.set("_box", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |json: String| {
-            #[derive(Deserialize)]
-            struct SphereArgs {
-                center: [f32; 3],
-                radius: f32,
-                color: [f32; 4],
-            }
-            if let Ok(a) = serde_json::from_str::<SphereArgs>(&json) {
-                h.borrow_mut().debug_sphere(a.center, a.radius, a.color);
+        let f = Function::new(ctx.clone(), move |args: rquickjs::function::Rest<f64>| {
+            let a = &args.0;
+            if a.len() >= 8 {
+                h.borrow_mut().debug_sphere(
+                    [a[0] as f32, a[1] as f32, a[2] as f32],
+                    a[3] as f32,
+                    [a[4] as f32, a[5] as f32, a[6] as f32, a[7] as f32],
+                );
             }
         })
         .map_err(js_err)?;
-        debug_obj.set("_sphereJson", f).map_err(js_err)?;
+        debug_obj.set("_sphere", f).map_err(js_err)?;
     }
     bridge.set("debug", debug_obj).map_err(js_err)?;
     {
@@ -2174,25 +2245,58 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |name: String, json: String| -> bool {
-            let Ok(spec) = serde_json::from_str::<PointLightUpdateSpec>(&json) else {
-                return false;
-            };
-            h.borrow_mut().set_light(&name, spec)
-        })
+        let f = Function::new(
+            ctx.clone(),
+            move |name: rquickjs::CString<'js>,
+                  spec_val: rquickjs::function::Opt<Value<'js>>|
+                  -> bool {
+                let Ok(name_str) = std::str::from_utf8(name.as_bytes()) else {
+                    return false;
+                };
+                let Some(spec) = parse_point_light_js(spec_val.0) else {
+                    return false;
+                };
+                h.borrow_mut().set_light(name_str, spec)
+            },
+        )
         .map_err(js_err)?;
-        bridge.set("_setLightJson", f).map_err(js_err)?;
+        bridge.set("setLight", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |json: String| -> bool {
-            let Ok(spec) = serde_json::from_str::<ParticleBurstSpec>(&json) else {
+        let f = Function::new(ctx.clone(), move |name: String, json: String| -> bool {
+            let Ok(spec) = serde_json::from_str::<Option<ParticleEmitterDesc>>(&json) else {
                 return false;
             };
-            h.borrow_mut().spawn_particles(spec)
+            h.borrow_mut().set_emitter(&name, spec)
         })
         .map_err(js_err)?;
-        bridge.set("_spawnParticlesJson", f).map_err(js_err)?;
+        bridge.set("_setEmitterJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String, json: String| -> bool {
+            let Ok(spec) = serde_json::from_str::<Option<TrailDesc>>(&json) else {
+                return false;
+            };
+            h.borrow_mut().set_trail(&name, spec)
+        })
+        .map_err(js_err)?;
+        bridge.set("_setTrailJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |spec_val: rquickjs::function::Opt<Value<'js>>| -> bool {
+                let Some(spec) = parse_particle_burst_js(spec_val.0) else {
+                    return false;
+                };
+                h.borrow_mut().spawn_particles(spec)
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("spawnParticles", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -2251,13 +2355,11 @@ fn install_in_ctx<'js>(
     ctx.eval::<(), _>(
         r#"
         globalThis.__kardyn_world = Object.create(globalThis.__kardyn_bridge);
-        Object.defineProperties(globalThis.__kardyn_world, {
-            tick: { get() { return globalThis.__kardyn_bridge._tick(); } },
-            dt: { get() { return globalThis.__kardyn_bridge._dt(); } },
-            elapsedSecs: { get() { return globalThis.__kardyn_bridge._elapsedSecs(); } },
-            hasReplay: { get() { return globalThis.__kardyn_bridge._hasReplay(); } },
-            isTest: { get() { return globalThis.__kardyn_bridge._isTest(); } },
-        });
+        globalThis.__kardyn_world.tick = 0;
+        globalThis.__kardyn_world.dt = 0;
+        globalThis.__kardyn_world.elapsedSecs = 0;
+        globalThis.__kardyn_world.hasReplay = false;
+        globalThis.__kardyn_world.isTest = false;
         globalThis.__kardyn_world.spawnEntity = function(spec) {
             return globalThis.__kardyn_bridge._spawnEntityJson(JSON.stringify(spec));
         };
@@ -2271,35 +2373,38 @@ fn install_in_ctx<'js>(
         globalThis.__kardyn_world.setAnimation = function(name, spec) {
             return globalThis.__kardyn_bridge._setAnimationJson(name, JSON.stringify(spec || {}));
         };
-        globalThis.__kardyn_world.setLight = function(name, spec) {
-            return globalThis.__kardyn_bridge._setLightJson(name, JSON.stringify(spec || {}));
+        globalThis.__kardyn_world.setEmitter = function(name, spec) {
+            return globalThis.__kardyn_bridge._setEmitterJson(name, JSON.stringify(spec));
         };
-        globalThis.__kardyn_world.spawnParticles = function(spec) {
-            return globalThis.__kardyn_bridge._spawnParticlesJson(JSON.stringify(spec || {}));
+        globalThis.__kardyn_world.setTrail = function(name, spec) {
+            return globalThis.__kardyn_bridge._setTrailJson(name, JSON.stringify(spec));
         };
         globalThis.__kardyn_world.setPostProcess = function(spec) {
             globalThis.__kardyn_bridge._setPostProcessJson(JSON.stringify(spec || {}));
         };
         globalThis.__kardyn_bridge.debug.line = function(from, to, color) {
-            globalThis.__kardyn_bridge.debug._lineJson(JSON.stringify({
-                from: from || [0, 0, 0],
-                to: to || [0, 0, 0],
-                color: color || [0.15, 1.0, 0.45, 1.0],
-            }));
+            const a = from || [0, 0, 0];
+            const b = to || [0, 0, 0];
+            const c = color || [0.15, 1.0, 0.45, 1.0];
+            globalThis.__kardyn_bridge.debug._line(
+                a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], c[3],
+            );
         };
         globalThis.__kardyn_bridge.debug.box = function(center, halfExtents, color) {
-            globalThis.__kardyn_bridge.debug._boxJson(JSON.stringify({
-                center: center || [0, 0, 0],
-                half_extents: halfExtents || [0.5, 0.5, 0.5],
-                color: color || [0.15, 1.0, 0.45, 1.0],
-            }));
+            const p = center || [0, 0, 0];
+            const h = halfExtents || [0.5, 0.5, 0.5];
+            const c = color || [0.15, 1.0, 0.45, 1.0];
+            globalThis.__kardyn_bridge.debug._box(
+                p[0], p[1], p[2], h[0], h[1], h[2], c[0], c[1], c[2], c[3],
+            );
         };
         globalThis.__kardyn_bridge.debug.sphere = function(center, radius, color) {
-            globalThis.__kardyn_bridge.debug._sphereJson(JSON.stringify({
-                center: center || [0, 0, 0],
-                radius: radius === undefined ? 0.5 : radius,
-                color: color || [0.15, 1.0, 0.45, 1.0],
-            }));
+            const p = center || [0, 0, 0];
+            const r = radius === undefined ? 0.5 : radius;
+            const c = color || [0.15, 1.0, 0.45, 1.0];
+            globalThis.__kardyn_bridge.debug._sphere(
+                p[0], p[1], p[2], r, c[0], c[1], c[2], c[3],
+            );
         };
         globalThis.__kardyn_world.playSoundAt = function(clip, pos, volume, pitch, maxDistance) {
             const p = pos || [0, 0, 0];
@@ -2335,31 +2440,33 @@ fn install_in_ctx<'js>(
             globalThis.__kardyn_bridge.state._setJson(key, JSON.stringify(value));
         };
         globalThis.__kardyn_bridge.ui.rect = function(x, y, w, h, color) {
-            globalThis.__kardyn_bridge.ui._rectJson(JSON.stringify({ x, y, w, h, color: color || [0.1, 0.12, 0.16, 0.8] }));
+            const c = color || [0.1, 0.12, 0.16, 0.8];
+            globalThis.__kardyn_bridge.ui._rect(x, y, w, h, c[0], c[1], c[2], c[3]);
         };
         globalThis.__kardyn_bridge.ui.panel = function(x, y, w, h, fillColor, borderColor, borderPx) {
-            globalThis.__kardyn_bridge.ui._panelJson(JSON.stringify({
-                x, y, w, h,
-                fill: fillColor || [0.06, 0.09, 0.14, 0.82],
-                border: borderColor || [0.35, 0.72, 1.0, 0.9],
-                border_px: borderPx === undefined ? 2.0 : borderPx,
-            }));
+            const f = fillColor || [0.06, 0.09, 0.14, 0.82];
+            const b = borderColor || [0.35, 0.72, 1.0, 0.9];
+            globalThis.__kardyn_bridge.ui._panel(
+                x, y, w, h, f[0], f[1], f[2], f[3], b[0], b[1], b[2], b[3],
+                borderPx === undefined ? 2.0 : borderPx,
+            );
         };
         globalThis.__kardyn_bridge.ui.bar = function(x, y, w, h, value, bg, fill) {
-            globalThis.__kardyn_bridge.ui._barJson(JSON.stringify({
-                x, y, w, h, value,
-                bg: bg || [0.12, 0.14, 0.18, 0.85],
-                fill: fill || [0.22, 0.85, 0.55, 1.0],
-            }));
+            const b = bg || [0.12, 0.14, 0.18, 0.85];
+            const f = fill || [0.22, 0.85, 0.55, 1.0];
+            globalThis.__kardyn_bridge.ui._bar(
+                x, y, w, h, value, b[0], b[1], b[2], b[3], f[0], f[1], f[2], f[3],
+            );
         };
         globalThis.__kardyn_bridge.ui.text = function(x, y, text, scale, color, align) {
-            globalThis.__kardyn_bridge.ui._textJson(JSON.stringify({
+            const c = color || [0.95, 0.97, 1.0, 1.0];
+            globalThis.__kardyn_bridge.ui._text(
+                String(text),
+                align || "left",
                 x, y,
-                text: String(text),
-                scale: scale === undefined ? 1.2 : scale,
-                color: color || [0.95, 0.97, 1.0, 1.0],
-                align: align || "left",
-            }));
+                scale === undefined ? 1.2 : scale,
+                c[0], c[1], c[2], c[3],
+            );
         };
         globalThis.__kardyn_world.setCamera = function(pos, target, orthoHeight) {
             if (orthoHeight === undefined) {
@@ -2408,6 +2515,175 @@ fn install_in_ctx<'js>(
     .map_err(|e| ScriptError::Runtime(format_caught(e)))?;
 
     Ok(())
+}
+
+fn js_val_to_f32(v: &Value<'_>) -> Option<f32> {
+    v.as_number().map(|n| n as f32)
+}
+
+fn js_val_to_vec3(v: &Value<'_>) -> Option<[f32; 3]> {
+    let arr = v.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([
+        arr.get::<f64>(0).ok()? as f32,
+        arr.get::<f64>(1).ok()? as f32,
+        arr.get::<f64>(2).ok()? as f32,
+    ])
+}
+
+fn js_val_to_vec4(v: &Value<'_>) -> Option<[f32; 4]> {
+    let arr = v.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    Some([
+        arr.get::<f64>(0).ok()? as f32,
+        arr.get::<f64>(1).ok()? as f32,
+        arr.get::<f64>(2).ok()? as f32,
+        arr.get::<f64>(3).ok()? as f32,
+    ])
+}
+
+fn parse_point_light_js(val: Option<Value<'_>>) -> Option<PointLightUpdateSpec> {
+    let mut spec = PointLightUpdateSpec::default();
+    let Some(v) = val else {
+        return Some(spec);
+    };
+    if v.is_undefined() || v.is_null() {
+        return Some(spec);
+    }
+    let obj = v.as_object()?;
+    if let Ok(pv) = obj.get::<_, Value>("position")
+        && !pv.is_undefined()
+    {
+        if pv.is_null() {
+            spec.position = None;
+        } else {
+            spec.position = Some(js_val_to_vec3(&pv)?);
+        }
+    }
+    if let Ok(cv) = obj.get::<_, Value>("color")
+        && !cv.is_undefined()
+    {
+        if cv.is_null() {
+            spec.color = None;
+        } else {
+            spec.color = Some(js_val_to_vec3(&cv)?);
+        }
+    }
+    if let Ok(iv) = obj.get::<_, Value>("intensity")
+        && !iv.is_undefined()
+    {
+        if iv.is_null() {
+            spec.intensity = None;
+        } else {
+            spec.intensity = Some(js_val_to_f32(&iv)?);
+        }
+    }
+    if let Ok(rv) = obj.get::<_, Value>("range")
+        && !rv.is_undefined()
+    {
+        if rv.is_null() {
+            spec.range = None;
+        } else {
+            spec.range = Some(js_val_to_f32(&rv)?);
+        }
+    }
+    if let Ok(dv) = obj.get::<_, Value>("direction")
+        && !dv.is_undefined()
+    {
+        if dv.is_null() {
+            spec.direction = Some(None);
+        } else {
+            spec.direction = Some(Some(js_val_to_vec3(&dv)?));
+        }
+    }
+    if let Ok(cv) = obj.get::<_, Value>("coneDeg")
+        && !cv.is_undefined()
+    {
+        if cv.is_null() {
+            spec.cone_deg = Some(None);
+        } else {
+            spec.cone_deg = Some(Some(js_val_to_f32(&cv)?));
+        }
+    }
+    if let Ok(sv) = obj.get::<_, Value>("shadowCaster")
+        && !sv.is_undefined()
+    {
+        if sv.is_null() {
+            spec.shadow_caster = None;
+        } else {
+            spec.shadow_caster = Some(sv.as_bool()?);
+        }
+    }
+    Some(spec)
+}
+
+fn parse_particle_burst_js(val: Option<Value<'_>>) -> Option<ParticleBurstSpec> {
+    let mut spec = ParticleBurstSpec {
+        position: [0.0; 3],
+        velocity: [0.0; 3],
+        spread: default_particle_spread(),
+        count: default_particle_count(),
+        color: default_particle_color(),
+        size: default_particle_size(),
+        lifetime: default_particle_lifetime(),
+        gravity_scale: default_particle_gravity_scale(),
+    };
+    let Some(v) = val else {
+        return Some(spec);
+    };
+    if v.is_undefined() || v.is_null() {
+        return Some(spec);
+    }
+    let obj = v.as_object()?;
+    if let Ok(pv) = obj.get::<_, Value>("position")
+        && !pv.is_undefined()
+    {
+        spec.position = js_val_to_vec3(&pv)?;
+    }
+    if let Ok(vv) = obj.get::<_, Value>("velocity")
+        && !vv.is_undefined()
+    {
+        spec.velocity = js_val_to_vec3(&vv)?;
+    }
+    if let Ok(sv) = obj.get::<_, Value>("spread")
+        && !sv.is_undefined()
+    {
+        spec.spread = js_val_to_f32(&sv)?;
+    }
+    if let Ok(cv) = obj.get::<_, Value>("count")
+        && !cv.is_undefined()
+    {
+        let n = cv.as_number()?;
+        if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 {
+            return None;
+        }
+        spec.count = n as u32;
+    }
+    if let Ok(cv) = obj.get::<_, Value>("color")
+        && !cv.is_undefined()
+    {
+        spec.color = js_val_to_vec4(&cv)?;
+    }
+    if let Ok(sv) = obj.get::<_, Value>("size")
+        && !sv.is_undefined()
+    {
+        spec.size = js_val_to_f32(&sv)?;
+    }
+    if let Ok(lv) = obj.get::<_, Value>("lifetime")
+        && !lv.is_undefined()
+    {
+        spec.lifetime = js_val_to_f32(&lv)?;
+    }
+    if let Ok(gv) = obj.get::<_, Value>("gravityScale")
+        && !gv.is_undefined()
+    {
+        spec.gravity_scale = js_val_to_f32(&gv)?;
+    }
+    Some(spec)
 }
 
 fn entity_to_js<'js>(ctx: &Ctx<'js>, e: &ScriptEntityView) -> rquickjs::Result<Object<'js>> {

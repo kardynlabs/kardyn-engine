@@ -210,13 +210,27 @@ kardyn video examples/flappy-bird-3d/scene.toml --replay examples/flappy-bird-3d
 kardyn package examples/sanctuary-3d/scene.toml --verify --out dist/sanctuary-3d
 ```
 
-### WebAssembly Browser Runner
+### Playable browser export
 
-Download `kardyn-v0.3.0-wasm32.tar.gz` from the [v0.3.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.3.0), unpack it, and serve `web/`:
+Export a scene as a static site with native browser ES modules, sprites, textured 3D meshes, fixed-step physics, keyboard/touch controls, and WebAudio. No npm install or bundler is needed.
 
 ```bash
-tar -xzf kardyn-v0.3.0-wasm32.tar.gz
-python3 -m http.server -d kardyn-v0.3.0-wasm32/web 8080
+kardyn export --web examples/flappy-bird/scene.toml --out site/flappy-2d --title "Flappy Kardyn 2D"
+kardyn export --web examples/flappy-bird-3d/scene.toml --out site/flappy-3d
+python3 -m http.server -d site 8080
+```
+
+Open `http://localhost:8080/flappy-2d/` or `/flappy-3d/`. Space, click, or touch flaps; R restarts. Audio starts on the first interaction. The output directory must be empty. Each export includes a resolved `scene.json`, transitive assets under `assets/`, transpiled `.js` modules, and a SHA-256 `manifest.json`. If `./scripts/build-web.sh` has been run, the built WASM module is also copied; gameplay runs independently of it.
+
+The browser player uses Canvas for 2D sprites and HUD, WebGL for detailed static glTF/GLB meshes, and a projected Canvas fallback. Browser collision response uses boxes, spheres, circles, and planes, with mesh hulls approximated by their bounds. It does not reproduce the native Box2D/Jolt solver or skeletal animations.
+
+The `Playable web demos` workflow exports both games and publishes a switchable landing page using free GitHub Pages. Select **GitHub Actions** as the repository's Pages source, then run the workflow or push changes to `web/` or either Flappy Bird example on `main`.
+
+Runtime checks can also run without a browser:
+
+```bash
+node --test web/tests/runtime.test.mjs
+KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d"]' node --test web/tests/runtime.test.mjs
 ```
 
 ## CLI & MCP Reference
@@ -227,6 +241,8 @@ python3 -m http.server -d kardyn-v0.3.0-wasm32/web 8080
 | `kardyn run <scene> --window [--mute] [--replay\|--record file]` | Open a `winit` + `wgpu` interactive window with live audio and hot reload. |
 | `kardyn test --headless <scene> [--replay file]` | Step deterministically, run script assertions, and check bit-exact parity across two passes. |
 | `kardyn capture <scene> --ticks N --out frame.png` | Render a 4x MSAA offscreen PNG frame via `wgpu`. |
+| `kardyn export --web <scene> --out <dir> [--title <title>]` | Export a playable static browser site with assets and a SHA-256 manifest. |
+| `kardyn export --native <scene> --out <binary> [--title <title>]` | Export a standalone single-binary native game with an embedded SHA-256 verified payload. |
 | `kardyn video <scene> --out clip.mp4 [--ticks N] [--fps 60]` | Export deterministic MP4, WebM, MOV, MKV, GIF, or raw PNG sequences with stereo audio. |
 | `kardyn inspect <scene> --ticks N` | Output structured JSON state (entities, lights, post-process, debug lines, audio, logs). |
 | `kardyn profile <scene> --ticks N` | Measure script ms, physics ms, and simulation throughput (ticks/sec). |
@@ -244,15 +260,15 @@ python3 -m http.server -d kardyn-v0.3.0-wasm32/web 8080
 | --- | --- |
 | [`crates/kardyn-core`](crates/kardyn-core) | Entity handles, `glam` math, fixed clock, seeded RNG, input replay logs, stereo WAV mixer, prefabs, tilemaps, and TOML/JSON schema validation. |
 | [`crates/kardyn-audio`](crates/kardyn-audio) | Pure-Rust 64-voice stereo polyphonic mixer with equal-power panning, looping music channel, and native Linux (PulseAudio/ALSA), macOS (CoreAudio), and Windows (WASAPI) output sinks. |
-| [`crates/kardyn-physics`](crates/kardyn-physics) | Unified 2D (Box2D v3) and 3D (Jolt Physics 5.7) physics layer with trimeshes, capsules, collision layers/masks, CCD, sensors, joints, convex hulls, and character sweeps. |
+| [`crates/kardyn-physics`](crates/kardyn-physics) | Unified 2D (Box2D v3) and 3D (Jolt Physics 5.7) physics layer with trimeshes, heightfield terrains, capsules, collision layers/masks, CCD, sensors, joints, convex hulls, and character sweeps. |
 | [`crates/kardyn-script`](crates/kardyn-script) | Embedded QuickJS-ng (`rquickjs`) runtime, in-process SWC TypeScript transpiler, relative imports, and transactional hot reload. |
-| [`crates/kardyn-render`](crates/kardyn-render) | Shared `wgpu` renderer (MSAA, 2-cascade CSM + spotlight shadows, retained GPU instancing, GPU skinning, equirectangular skybox IBL, SSAO, sorted alpha blend + mask, HDR bloom + ACES, fog, debug gizmos, HUD, gamepad). |
-| [`crates/kardyn-runtime`](crates/kardyn-runtime) | Simulation runtime library uniting physics, scripting, parent-child hierarchies + bone sockets, multi-scene transitions, save slots, camera shake, hot reload, recording/replay, and determinism checks. |
+| [`crates/kardyn-render`](crates/kardyn-render) | Shared `wgpu` renderer (MSAA, 2-cascade CSM + spotlight shadows, retained GPU instancing, GPU skinning with crossfades, heightfield terrain caching, ribbon trails, F4 entity inspector, equirectangular skybox IBL, SSAO, sorted alpha blend + mask, HDR bloom + ACES, fog, debug gizmos, HUD, gamepad). |
+| [`crates/kardyn-runtime`](crates/kardyn-runtime) | Simulation runtime library uniting physics, scripting, parent-child hierarchies + bone sockets, persistent particle emitters and motion trails, multi-scene transitions, save slots, camera shake, hot reload, recording/replay, and determinism checks. |
 | [`crates/kardyn-cli`](crates/kardyn-cli) | `kardyn` CLI binary, Ed25519 verification, and 7-tool stdio MCP server. |
 | [`crates/kardyn-wasm`](crates/kardyn-wasm) | `wasm32-unknown-unknown` C-ABI crate exposing scene parsing/validation, deterministic RNG, tilemap collider merging, and stereo audio synthesis. |
 | [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) | Strict TypeScript type definitions for gameplay scripts. |
 | [`skills/`](skills/) | Reusable `SKILL.md` guides for coding agents building games, running MCP tests, and contributing PRs. |
-| [`web/`](web/) | Zero-dependency HTML5 Canvas + WebAudio runner loading `kardyn_wasm.wasm`. |
+| [`web/`](web/) | Dependency-free Canvas/WebGL + WebAudio player, optional WASM module, and demo landing page. |
 | [`keys/`](keys/) | Official Ed25519 public key (`kardyn-release.pub`) for verifying signed release binaries. |
 | [`scripts/`](scripts/) | `package-release.sh` (versioned signed release tarball + SHA-256), `sign-engine.sh`, and `build-web.sh` (WASM browser bundle). |
 

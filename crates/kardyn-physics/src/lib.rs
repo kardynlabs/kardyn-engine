@@ -455,6 +455,119 @@ mod tests {
     use super::*;
     use kardyn_core::{BodyType, ColliderShape, EntityAllocator};
 
+    #[test]
+    fn heightfield_ball_rolls_and_character_climbs_deterministically() {
+        fn run() -> (Vec3, Vec3) {
+            let mut alloc = EntityAllocator::new();
+            let terrain = alloc.spawn();
+            let ball = alloc.spawn();
+            let hero = alloc.spawn();
+            let mut world =
+                PhysicsWorld::new(PhysicsMode::Mode3D, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+            let body = BodyDesc {
+                body_type: BodyType::Static,
+                mass: 1.0,
+                friction: 0.6,
+                restitution: 0.0,
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                linear_damping: 0.0,
+                angular_damping: 0.0,
+                gravity_scale: 1.0,
+                fixed_rotation: false,
+                ccd: false,
+            };
+            let collider = |shape| ColliderDesc {
+                shape,
+                is_sensor: false,
+                layer: 1,
+                mask: u32::MAX,
+            };
+            let heights = (0..9)
+                .flat_map(|_| (0..17).map(|c| c as f32 * 0.2))
+                .collect();
+            world
+                .add_entity(
+                    terrain,
+                    "terrain".into(),
+                    &TransformDesc::default(),
+                    &body,
+                    &collider(ColliderShape::Heightfield {
+                        heights,
+                        rows: 9,
+                        cols: 17,
+                        scale: [1.0; 3],
+                    }),
+                )
+                .unwrap();
+            world
+                .add_entity(
+                    ball,
+                    "ball".into(),
+                    &TransformDesc {
+                        position: [2.0, 3.0, -1.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Dynamic,
+                        ..body.clone()
+                    },
+                    &collider(ColliderShape::Sphere { radius: 0.25 }),
+                )
+                .unwrap();
+            world
+                .add_entity(
+                    hero,
+                    "hero".into(),
+                    &TransformDesc {
+                        position: [-3.0, 2.0, 1.0],
+                        ..Default::default()
+                    },
+                    &BodyDesc {
+                        body_type: BodyType::Kinematic,
+                        fixed_rotation: true,
+                        ..body
+                    },
+                    &collider(ColliderShape::Capsule {
+                        radius: 0.25,
+                        half_height: 0.4,
+                    }),
+                )
+                .unwrap();
+            for _ in 0..20 {
+                world
+                    .move_character(
+                        hero,
+                        Vec3::new(0.0, -0.15, 0.0),
+                        CharacterMoveOptions::default(),
+                    )
+                    .unwrap();
+            }
+            let start = world.body_state(hero).unwrap().position;
+            let mut grounded = false;
+            for tick in 1..=120 {
+                world.step(1.0 / 60.0, tick).unwrap();
+                grounded |= world
+                    .move_character(
+                        hero,
+                        Vec3::new(0.025, -0.05, 0.0),
+                        CharacterMoveOptions::default(),
+                    )
+                    .unwrap()
+                    .grounded;
+            }
+            let b = world.body_state(ball).unwrap().position;
+            let h = world.body_state(hero).unwrap().position;
+            assert!(b.x < 1.0 && b.y > 0.2, "ball: {b:?}");
+            assert!(
+                grounded && h.x > start.x + 1.0 && h.y > start.y + 0.2,
+                "hero: {start:?} to {h:?}"
+            );
+            (b, h)
+        }
+        assert_eq!(run(), run());
+    }
+
     fn run_2d_sim() -> (BodyState, Vec<CollisionEvent>, Option<RaycastHit>) {
         let mut alloc = EntityAllocator::new();
         let floor_id = alloc.spawn();

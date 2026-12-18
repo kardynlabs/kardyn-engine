@@ -8,9 +8,9 @@ use kardyn_core::{
     AlphaMode, AnimationState, AudioBus, AudioBusVolumes, AudioClipDesc, AudioEvent, BodyDesc,
     BodyType, CameraDesc, ColliderDesc, ColliderShape, CollisionEvent, DebugLine, DeterministicRng,
     EntityAllocator, EntityDesc, EntityId, EntitySnapshot, HudItem, InputLog, InputState,
-    ParticleSnapshot, PhysicsMode, PointLightDesc, PostProcessDesc, RaycastHit, RenderPrimitive,
-    Scene, SimClock, SnapshotDiff, TextAlign, TileVisualQuad, TransformDesc, WorldSnapshot,
-    compute_spatial_pan_and_gain,
+    ParticleEmitterDesc, ParticleSnapshot, PhysicsMode, PointLightDesc, PostProcessDesc,
+    RaycastHit, RenderPrimitive, Scene, SimClock, SnapshotDiff, TextAlign, TileVisualQuad,
+    TrailDesc, TrailSegment, TransformDesc, WorldSnapshot, compute_spatial_pan_and_gain,
 };
 use kardyn_physics::{CharacterMoveOptions, PhysicsWorld};
 use kardyn_render::{AssetCache, WindowHost};
@@ -38,6 +38,8 @@ struct LiveParticle {
     position: Vec3,
     velocity: Vec3,
     color: [f32; 4],
+    color_end: [f32; 4],
+    size_end: f32,
     size: f32,
     age: f32,
     lifetime: f32,
@@ -58,7 +60,16 @@ pub enum RuntimeError {
     Physics(String, String),
 }
 
+struct TrailPoint {
+    position: Vec3,
+    age: f32,
+}
+
 struct EntityRecord {
+    emitter: Option<ParticleEmitterDesc>,
+    emitter_credit: f64,
+    trail: Option<TrailDesc>,
+    trail_points: Vec<TrailPoint>,
     id: EntityId,
     name: String,
     tags: Vec<String>,
@@ -111,6 +122,9 @@ struct SimCore {
     entities: Vec<EntityRecord>,
     name_to_idx: HashMap<String, usize>,
     tag_index: HashMap<String, Vec<usize>>,
+    parent_idx: Vec<Option<usize>>,
+    has_children: Vec<bool>,
+    hierarchy_order: Vec<usize>,
     tile_visuals: Vec<TileVisualQuad>,
     physics: PhysicsWorld,
     assets: AssetCache,
@@ -199,6 +213,74 @@ impl SimCore {
                 self.tag_index.entry(tag.clone()).or_default().push(i);
             }
         }
+        self.rebuild_hierarchy();
+    }
+
+    fn rebuild_hierarchy(&mut self) {
+        let count = self.entities.len();
+        self.parent_idx.clear();
+        self.parent_idx.resize(count, None);
+        self.has_children.clear();
+        self.has_children.resize(count, false);
+        self.hierarchy_order.clear();
+
+        let mut any_parent = false;
+        for (i, rec) in self.entities.iter().enumerate() {
+            if let Some(parent_name) = rec.parent.as_deref()
+                && let Some(&p_idx) = self.name_to_idx.get(parent_name)
+                && p_idx != i
+            {
+                self.parent_idx[i] = Some(p_idx);
+                self.has_children[p_idx] = true;
+                any_parent = true;
+            }
+        }
+        if !any_parent {
+            return;
+        }
+
+        fn visit(
+            idx: usize,
+            parent_idx: &[Option<usize>],
+            visited: &mut [bool],
+            visiting: &mut [bool],
+            order: &mut Vec<usize>,
+        ) {
+            if visited[idx] || visiting[idx] {
+                return;
+            }
+            visiting[idx] = true;
+            if let Some(p) = parent_idx[idx] {
+                visit(p, parent_idx, visited, visiting, order);
+                order.push(idx);
+            }
+            visiting[idx] = false;
+            visited[idx] = true;
+        }
+
+        let mut visited = vec![false; count];
+        let mut visiting = vec![false; count];
+        for i in 0..count {
+            if self.parent_idx[i].is_some() {
+                visit(
+                    i,
+                    &self.parent_idx,
+                    &mut visited,
+                    &mut visiting,
+                    &mut self.hierarchy_order,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn maybe_sync_hierarchy_for(&mut self, idx: usize) {
+        if !self.hierarchy_order.is_empty()
+            && (self.parent_idx.get(idx).copied().flatten().is_some()
+                || self.has_children.get(idx).copied().unwrap_or(false))
+        {
+            self.sync_hierarchy_transforms();
+        }
     }
 
     fn push_log(&mut self, message: String) {
@@ -243,87 +325,47 @@ impl SimCore {
             }
             rec.static_pos = v;
         }
-        self.sync_hierarchy_transforms();
+        self.maybe_sync_hierarchy_for(idx);
         Ok(())
     }
 
     fn sync_hierarchy_transforms(&mut self) {
-        if !self.entities.iter().any(|e| e.parent.is_some()) {
+        if self.hierarchy_order.is_empty() {
             return;
         }
-        let count = self.entities.len();
-        let mut resolved = vec![false; count];
-        let mut visiting = vec![false; count];
-        let mut world_trs: Vec<(Vec3, Quat, Vec3)> = self
-            .entities
-            .iter()
-            .map(|rec| {
-                let (p, r) = if rec.body_type.is_some()
-                    && let Some(state) = self.physics.body_state(rec.id)
+        for order_i in 0..self.hierarchy_order.len() {
+            let idx = self.hierarchy_order[order_i];
+            let Some(p_idx) = self.parent_idx[idx] else {
+                continue;
+            };
+            let (p_pos, p_rot, p_scale) = {
+                let p_rec = &self.entities[p_idx];
+                if p_rec.parent.is_none()
+                    && p_rec.body_type.is_some()
+                    && let Some(state) = self.physics.body_state(p_rec.id)
                 {
-                    (state.position, state.rotation)
+                    (state.position, state.rotation, p_rec.scale)
                 } else {
-                    (rec.static_pos, rec.static_rot)
-                };
-                (p, r, rec.scale)
-            })
-            .collect();
-
-        #[allow(clippy::too_many_arguments)]
-        fn resolve_idx(
-            idx: usize,
-            entities: &[EntityRecord],
-            name_to_idx: &HashMap<String, usize>,
-            base_dir: &Path,
-            assets: &mut AssetCache,
-            resolved: &mut [bool],
-            visiting: &mut [bool],
-            world_trs: &mut [(Vec3, Quat, Vec3)],
-        ) {
-            if resolved[idx] || visiting[idx] {
-                return;
-            }
-            visiting[idx] = true;
-            let Some(parent_name) = entities[idx].parent.as_deref() else {
-                visiting[idx] = false;
-                resolved[idx] = true;
-                return;
+                    (p_rec.static_pos, p_rec.static_rot, p_rec.scale)
+                }
             };
-            let Some(&p_idx) = name_to_idx.get(parent_name) else {
-                visiting[idx] = false;
-                resolved[idx] = true;
-                return;
-            };
-            if p_idx != idx {
-                resolve_idx(
-                    p_idx,
-                    entities,
-                    name_to_idx,
-                    base_dir,
-                    assets,
-                    resolved,
-                    visiting,
-                    world_trs,
-                );
-            }
-            let (p_pos, p_rot, p_scale) = world_trs[p_idx];
             let (anchor_pos, anchor_rot, anchor_scale) = if let Some(bone_name) =
-                entities[idx].parent_bone.as_deref()
-                && let Some(mesh_rel) = entities[p_idx].mesh_path.as_deref()
+                self.entities[idx].parent_bone.as_deref()
+                && let Some(mesh_rel) = self.entities[p_idx].mesh_path.as_deref()
             {
                 let full = {
                     let p = Path::new(mesh_rel);
                     if p.is_absolute() {
                         p.to_path_buf()
                     } else {
-                        base_dir.join(p)
+                        self.base_dir.join(p)
                     }
                 };
-                if let Ok((_, loaded)) = assets.load_gltf(&full)
+                if let Ok((_, loaded)) = self.assets.load_gltf(&full)
                     && let Some((b_pos, b_rot, b_scale)) = loaded
-                        .evaluate_node_transform(bone_name, entities[p_idx].animation.as_ref())
+                        .evaluate_node_transform(bone_name, self.entities[p_idx].animation.as_ref())
                 {
-                    let eff_p_scale = p_scale * Vec3::from_array(entities[p_idx].render_size);
+                    let eff_p_scale = p_scale * Vec3::from_array(self.entities[p_idx].render_size);
                     (
                         p_pos + p_rot * (b_pos * eff_p_scale),
                         (p_rot * b_rot).normalize(),
@@ -336,38 +378,16 @@ impl SimCore {
                 (p_pos, p_rot, p_scale)
             };
 
-            let rec = &entities[idx];
+            let rec = &mut self.entities[idx];
             let w_pos = anchor_pos + anchor_rot * (rec.local_pos * anchor_scale);
             let w_rot = (anchor_rot * rec.local_rot).normalize();
             let w_scale = anchor_scale * rec.local_scale;
-            world_trs[idx] = (w_pos, w_rot, w_scale);
-            visiting[idx] = false;
-            resolved[idx] = true;
-        }
-
-        for i in 0..count {
-            resolve_idx(
-                i,
-                &self.entities,
-                &self.name_to_idx,
-                &self.base_dir,
-                &mut self.assets,
-                &mut resolved,
-                &mut visiting,
-                &mut world_trs,
-            );
-        }
-
-        for (i, (w_pos, w_rot, w_scale)) in world_trs.into_iter().enumerate() {
-            if self.entities[i].parent.is_some() {
-                let rec = &mut self.entities[i];
-                rec.static_pos = w_pos;
-                rec.static_rot = w_rot;
-                rec.scale = w_scale;
-                if matches!(rec.body_type, Some(BodyType::Kinematic | BodyType::Static)) {
-                    let _ = self.physics.set_position(rec.id, w_pos);
-                    let _ = self.physics.set_rotation(rec.id, w_rot);
-                }
+            rec.static_pos = w_pos;
+            rec.static_rot = w_rot;
+            rec.scale = w_scale;
+            if matches!(rec.body_type, Some(BodyType::Kinematic | BodyType::Static)) {
+                let _ = self.physics.set_position(rec.id, w_pos);
+                let _ = self.physics.set_rotation(rec.id, w_rot);
             }
         }
     }
@@ -391,6 +411,7 @@ impl SimCore {
             rec.local_pos = rec.static_pos;
             rec.local_rot = rec.static_rot;
             rec.local_scale = rec.scale;
+            self.rebuild_hierarchy();
             return true;
         };
         if parent_name == child || !self.name_to_idx.contains_key(parent_name) {
@@ -417,6 +438,7 @@ impl SimCore {
         let rec = &mut self.entities[c_idx];
         rec.parent = Some(parent_name.to_string());
         rec.parent_bone = bone.map(|s| s.to_string());
+        self.rebuild_hierarchy();
         self.sync_hierarchy_transforms();
         true
     }
@@ -663,6 +685,10 @@ impl SimCore {
         }
         let has_parent = spec.parent.is_some();
         self.entities.push(EntityRecord {
+            emitter: None,
+            emitter_credit: 0.0,
+            trail: None,
+            trail_points: Vec::new(),
             id,
             name: spec.name,
             tags,
@@ -695,7 +721,11 @@ impl SimCore {
             animation: None,
         });
         if has_parent {
+            self.rebuild_hierarchy();
             self.sync_hierarchy_transforms();
+        } else {
+            self.parent_idx.push(None);
+            self.has_children.push(false);
         }
         true
     }
@@ -717,6 +747,7 @@ impl SimCore {
         let anim = self.entities[idx]
             .animation
             .get_or_insert_with(AnimationState::default);
+        let outgoing = anim.clone();
         let prev_clip = anim.clip.clone();
         let prev_time = anim.time;
         let prev_looping = anim.looping;
@@ -747,14 +778,15 @@ impl SimCore {
         if let Some(bd) = spec.blend_duration
             && bd > 0.0
             && (clip_changed || spec.reset_time)
-            && prev_clip.is_some()
         {
+            anim.previous_state = Some(Box::new(outgoing));
             anim.previous_clip = prev_clip;
             anim.previous_time = prev_time;
             anim.previous_looping = prev_looping;
             anim.blend_elapsed = 0.0;
             anim.blend_duration = bd;
-        } else if clip_changed && spec.blend_duration.unwrap_or(0.0) <= 0.0 {
+        } else if (clip_changed || spec.reset_time) && spec.blend_duration.unwrap_or(0.0) <= 0.0 {
+            anim.previous_state = None;
             anim.previous_clip = None;
             anim.blend_elapsed = 0.0;
             anim.blend_duration = 0.0;
@@ -840,6 +872,107 @@ impl SimCore {
         true
     }
 
+    fn advance_effects(&mut self, dt: f32) {
+        for idx in 0..self.entities.len() {
+            let has_trail = self.entities[idx].trail.is_some();
+            let has_active_emitter = self.entities[idx]
+                .emitter
+                .as_ref()
+                .is_some_and(|d| d.enabled);
+            if !has_trail && !has_active_emitter {
+                continue;
+            }
+            let (pos, rot) = {
+                let rec = &self.entities[idx];
+                if rec.body_type.is_some()
+                    && let Some(state) = self.physics.body_state(rec.id)
+                {
+                    (state.position, state.rotation)
+                } else {
+                    (rec.static_pos, rec.static_rot)
+                }
+            };
+            let rec = &mut self.entities[idx];
+            if let Some(desc) = &rec.trail {
+                for point in &mut rec.trail_points {
+                    point.age += dt;
+                }
+                rec.trail_points.retain(|p| p.age < desc.lifetime);
+                if desc.enabled
+                    && rec.trail_points.last().is_none_or(|p| {
+                        p.position.distance(pos) >= desc.min_distance && p.position != pos
+                    })
+                {
+                    if rec.trail_points.len() >= 4096 {
+                        rec.trail_points.remove(0);
+                    }
+                    rec.trail_points.push(TrailPoint {
+                        position: pos,
+                        age: 0.0,
+                    });
+                }
+            }
+            let Some(desc) = rec.emitter.as_ref().filter(|d| d.enabled) else {
+                continue;
+            };
+            rec.emitter_credit += f64::from(desc.rate) * f64::from(dt);
+            let count = rec.emitter_credit.floor().min(MAX_PARTICLES as f64) as usize;
+            rec.emitter_credit = rec.emitter_credit.fract();
+            for _ in 0..count {
+                let jitter = Vec3::new(
+                    self.rng.next_f32() * 2.0 - 1.0,
+                    self.rng.next_f32() * 2.0 - 1.0,
+                    self.rng.next_f32() * 2.0 - 1.0,
+                );
+                if self.particles.len() >= MAX_PARTICLES {
+                    self.particles.remove(0);
+                }
+                self.particles.push(LiveParticle {
+                    position: pos + rot * (Vec3::from_array(desc.offset) * rec.scale),
+                    velocity: rot * (Vec3::from_array(desc.velocity) + jitter * desc.spread),
+                    color: desc.color_start,
+                    color_end: desc.color_end,
+                    size: desc.size_start,
+                    size_end: desc.size_end,
+                    age: 0.0,
+                    lifetime: desc.lifetime,
+                    gravity_scale: desc.gravity_scale,
+                });
+            }
+        }
+    }
+
+    fn trail_segments(&self) -> Vec<TrailSegment> {
+        let mut segments = Vec::new();
+        for rec in &self.entities {
+            let Some(desc) = &rec.trail else {
+                continue;
+            };
+            for (segment_index, pair) in rec.trail_points.windows(2).enumerate() {
+                let fades: [f32; 2] = std::array::from_fn(|i| {
+                    if segment_index == 0 && i == 0 {
+                        0.0
+                    } else {
+                        (1.0 - pair[i].age / desc.lifetime).clamp(0.0, 1.0)
+                    }
+                });
+                segments.push(TrailSegment {
+                    start: pair[0].position.to_array(),
+                    end: pair[1].position.to_array(),
+                    widths: fades.map(|f| desc.width * f),
+                    colors: std::array::from_fn(|i| {
+                        std::array::from_fn(|c| {
+                            let value = desc.color_end[c]
+                                + (desc.color_start[c] - desc.color_end[c]) * fades[i];
+                            if c == 3 { value * fades[i] } else { value }
+                        })
+                    }),
+                });
+            }
+        }
+        segments
+    }
+
     fn spawn_particle_burst(&mut self, spec: ParticleBurstSpec) -> bool {
         if !spec.position.iter().all(|v| v.is_finite())
             || !spec.velocity.iter().all(|v| v.is_finite())
@@ -877,6 +1010,8 @@ impl SimCore {
                 position: base_pos,
                 velocity: base_vel + jitter_dir * jitter_mag,
                 color: spec.color,
+                color_end: [spec.color[0], spec.color[1], spec.color[2], 0.0],
+                size_end: spec.size * 0.45,
                 size: spec.size,
                 age: 0.0,
                 lifetime: spec.lifetime * life_jitter,
@@ -952,6 +1087,14 @@ impl SimCore {
     }
 
     fn snapshot(&self) -> WorldSnapshot {
+        self.build_snapshot(true)
+    }
+
+    fn render_snapshot(&self) -> WorldSnapshot {
+        self.build_snapshot(false)
+    }
+
+    fn build_snapshot(&self, include_history: bool) -> WorldSnapshot {
         let entities = self
             .entities
             .iter()
@@ -982,6 +1125,11 @@ impl SimCore {
                     scale: rec.scale.to_array(),
                     linear_velocity: lin,
                     angular_velocity: ang,
+                    heightfield: rec
+                        .collider
+                        .as_ref()
+                        .map(|c| c.shape.clone())
+                        .filter(|s| matches!(s, ColliderShape::Heightfield { .. })),
                     primitive: rec.primitive,
                     color: rec.color,
                     render_size: rec.render_size,
@@ -1010,8 +1158,10 @@ impl SimCore {
                 let life_left = (1.0 - (p.age / p.lifetime).clamp(0.0, 1.0)).clamp(0.0, 1.0);
                 ParticleSnapshot {
                     position: p.position.to_array(),
-                    color: [p.color[0], p.color[1], p.color[2], p.color[3] * life_left],
-                    size: p.size * (0.45 + 0.55 * life_left),
+                    color: std::array::from_fn(|i| {
+                        p.color_end[i] + (p.color[i] - p.color_end[i]) * life_left
+                    }),
+                    size: p.size_end + (p.size - p.size_end) * life_left,
                 }
             })
             .collect();
@@ -1037,12 +1187,29 @@ impl SimCore {
             entities,
             tile_visuals: self.tile_visuals.clone(),
             particles,
+            trails: self.trail_segments(),
             debug_lines: self.debug_lines.clone(),
             hud: self.hud.clone(),
-            collisions: self.last_collisions.clone(),
-            audio_events: self.audio_events.clone(),
-            state: self.persistent_state.clone(),
-            logs: self.logs.clone(),
+            collisions: if include_history {
+                self.last_collisions.clone()
+            } else {
+                Vec::new()
+            },
+            audio_events: if include_history {
+                self.audio_events.clone()
+            } else {
+                Vec::new()
+            },
+            state: if include_history {
+                self.persistent_state.clone()
+            } else {
+                BTreeMap::new()
+            },
+            logs: if include_history {
+                self.logs.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -1113,7 +1280,7 @@ impl ScriptHost for SimCore {
                 let _ = self.physics.set_rotation(rec.id, q);
             }
         }
-        self.sync_hierarchy_transforms();
+        self.maybe_sync_hierarchy_for(idx);
         true
     }
 
@@ -1130,7 +1297,7 @@ impl ScriptHost for SimCore {
         if rec.parent.is_none() {
             rec.scale = sv;
         }
-        self.sync_hierarchy_transforms();
+        self.maybe_sync_hierarchy_for(idx);
         true
     }
 
@@ -1409,7 +1576,7 @@ impl ScriptHost for SimCore {
         if rec.parent.is_none() {
             rec.local_pos = res.position;
         }
-        self.sync_hierarchy_transforms();
+        self.maybe_sync_hierarchy_for(idx);
         Some(ScriptCharacterMoveResult {
             position: res.position.to_array(),
             grounded: res.grounded,
@@ -1556,6 +1723,28 @@ impl ScriptHost for SimCore {
         self.set_light_control(name, spec)
     }
 
+    fn set_emitter(&mut self, name: &str, spec: Option<ParticleEmitterDesc>) -> bool {
+        if spec.as_ref().is_some_and(|d| !d.is_valid()) {
+            return false;
+        }
+        let Some(&idx) = self.name_to_idx.get(name) else {
+            return false;
+        };
+        self.entities[idx].emitter = spec;
+        self.entities[idx].emitter_credit = 0.0;
+        true
+    }
+    fn set_trail(&mut self, name: &str, spec: Option<TrailDesc>) -> bool {
+        if spec.as_ref().is_some_and(|d| !d.is_valid()) {
+            return false;
+        }
+        let Some(&idx) = self.name_to_idx.get(name) else {
+            return false;
+        };
+        self.entities[idx].trail = spec;
+        self.entities[idx].trail_points.clear();
+        true
+    }
     fn spawn_particles(&mut self, spec: ParticleBurstSpec) -> bool {
         self.spawn_particle_burst(spec)
     }
@@ -1942,6 +2131,10 @@ impl Simulation {
                 tag_index.entry(tag.clone()).or_default().push(idx);
             }
             entities.push(EntityRecord {
+                emitter: ent.emitter.clone(),
+                emitter_credit: 0.0,
+                trail: ent.trail.clone(),
+                trail_points: Vec::new(),
                 id,
                 name: ent.name.clone(),
                 tags,
@@ -2040,6 +2233,9 @@ impl Simulation {
             entities,
             name_to_idx,
             tag_index,
+            parent_idx: Vec::new(),
+            has_children: Vec::new(),
+            hierarchy_order: Vec::new(),
             tile_visuals,
             physics,
             assets: AssetCache::new(),
@@ -2061,6 +2257,7 @@ impl Simulation {
         }));
         {
             let mut c = core.borrow_mut();
+            c.rebuild_hierarchy();
             c.sync_hierarchy_transforms();
             c.update_camera_follow();
         }
@@ -2376,17 +2573,16 @@ impl Simulation {
         let (tick, dt) = {
             let mut core = self.core.borrow_mut();
             let tick = core.clock.advance_tick();
+            if let Some(rec) = &mut self.recorder {
+                rec.record_full_if_changed(tick, &keys_down, &axes, mouse_pos, scroll_delta);
+            }
             core.input
-                .advance_full(keys_down.clone(), axes.clone(), mouse_pos, scroll_delta);
+                .advance_full(keys_down, axes, mouse_pos, scroll_delta);
             core.pending_live_audio.clear();
             core.hud.clear();
             core.debug_lines.clear();
             (tick, core.clock.fixed_dt())
         };
-
-        if let Some(rec) = &mut self.recorder {
-            rec.record_full_if_changed(tick, &keys_down, &axes, mouse_pos, scroll_delta);
-        }
 
         let s0 = prof.is_some().then(Instant::now);
         self.scripts.call_fixed_update(dt)?;
@@ -2406,10 +2602,13 @@ impl Simulation {
                 {
                     let delta = dt * anim.speed;
                     anim.time += delta;
-                    if anim.blend_duration > 0.0 && anim.previous_clip.is_some() {
+                    if anim.blend_duration > 0.0
+                        && (anim.previous_state.is_some() || anim.previous_clip.is_some())
+                    {
                         anim.blend_elapsed += dt;
-                        anim.previous_time += delta;
+
                         if anim.blend_elapsed >= anim.blend_duration {
+                            anim.previous_state = None;
                             anim.previous_clip = None;
                             anim.blend_elapsed = 0.0;
                             anim.blend_duration = 0.0;
@@ -2444,6 +2643,7 @@ impl Simulation {
                 core.shake_offset = [0.0; 3];
             }
             core.sync_hierarchy_transforms();
+            core.advance_effects(dt);
             core.update_camera_follow();
             events
         };
@@ -2644,6 +2844,10 @@ impl Simulation {
                 tag_index.entry(tag.clone()).or_default().push(idx);
             }
             entities.push(EntityRecord {
+                emitter: ent.emitter.clone(),
+                emitter_credit: 0.0,
+                trail: ent.trail.clone(),
+                trail_points: Vec::new(),
                 id,
                 name: ent.name.clone(),
                 tags,
@@ -2726,6 +2930,9 @@ impl Simulation {
             entities,
             name_to_idx,
             tag_index,
+            parent_idx: Vec::new(),
+            has_children: Vec::new(),
+            hierarchy_order: Vec::new(),
             tile_visuals,
             physics,
             assets: AssetCache::new(),
@@ -2747,6 +2954,7 @@ impl Simulation {
         }));
         {
             let mut c = core.borrow_mut();
+            c.rebuild_hierarchy();
             c.sync_hierarchy_transforms();
             c.update_camera_follow();
         }
@@ -2904,8 +3112,33 @@ impl Simulation {
         self.core.borrow().snapshot()
     }
 
-    /// Generate world-space wireframe [`DebugLine`] segments for every active physics collider
-    /// and joint anchor (used by the interactive `--window` F2 debug overlay).
+    /// Lightweight snapshot for rendering frames (skips cloning audio/log/state history).
+    pub fn render_snapshot(&self) -> WorldSnapshot {
+        self.core.borrow().render_snapshot()
+    }
+
+    /// Append live inspector HUD fields and a selection box without advancing simulation.
+    pub fn inspect_entity(&self, snapshot: &mut WorldSnapshot, index: usize) {
+        let core = self.core.borrow();
+        let rec = core
+            .entities
+            .get(index.checked_rem(core.entities.len()).unwrap_or(0));
+        let body = rec
+            .and_then(|r| r.body_type)
+            .map(|b| format!("{b:?}"))
+            .unwrap_or_else(|| "none".into());
+        kardyn_render::append_entity_inspector(
+            snapshot,
+            index,
+            &body,
+            rec.and_then(|r| r.emitter.as_ref())
+                .is_some_and(|d| d.enabled),
+            rec.and_then(|r| r.trail.as_ref())
+                .is_some_and(|d| d.enabled),
+        );
+    }
+
+    /// Generate collider and joint wireframes for the interactive F2 overlay.
     pub fn collider_debug_lines(&self) -> Vec<DebugLine> {
         let core = self.core.borrow();
         let mode = core.scene.scene.mode;
@@ -3040,7 +3273,9 @@ impl Simulation {
                     push(&mut lines, pos - u * e, pos + u * e, color);
                     push(&mut lines, pos - v * e, pos + v * e, color);
                 }
-                ColliderShape::ConvexHull { .. } | ColliderShape::TriMesh { .. } => {
+                ColliderShape::Heightfield { .. }
+                | ColliderShape::ConvexHull { .. }
+                | ColliderShape::TriMesh { .. } => {
                     let he = Vec3::new(
                         (rec.render_size[0] * 0.5).max(0.25),
                         (rec.render_size[1] * 0.5).max(0.25),
@@ -3131,6 +3366,10 @@ impl InteractiveHost {
 }
 
 impl WindowHost for InteractiveHost {
+    fn inspect_entity(&self, snapshot: &mut WorldSnapshot, index: usize) {
+        self.sim.inspect_entity(snapshot, index);
+    }
+
     fn fixed_dt(&self) -> f32 {
         self.sim.fixed_dt()
     }
@@ -3187,7 +3426,7 @@ impl WindowHost for InteractiveHost {
     }
 
     fn snapshot(&self) -> WorldSnapshot {
-        self.sim.snapshot()
+        self.sim.render_snapshot()
     }
 
     fn collider_debug_lines(&self) -> Vec<DebugLine> {
@@ -3299,6 +3538,7 @@ struct DerivedRenderProps {
 
 fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProps {
     let collider_size = ent.collider.as_ref().map(|c| match &c.shape {
+        ColliderShape::Heightfield { .. } => [1.0; 3],
         ColliderShape::Box { half_extents } => *half_extents,
         ColliderShape::Sphere { radius } | ColliderShape::Circle { radius } => {
             [*radius, *radius, *radius]
@@ -3311,6 +3551,7 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
         ColliderShape::ConvexHull { .. } | ColliderShape::TriMesh { .. } => [1.0, 1.0, 1.0],
     });
     let collider_prim = ent.collider.as_ref().map(|c| match &c.shape {
+        ColliderShape::Heightfield { .. } => RenderPrimitive::Heightfield,
         ColliderShape::Box { .. } => RenderPrimitive::Box,
         ColliderShape::Sphere { .. } => RenderPrimitive::Sphere,
         ColliderShape::Circle { .. } => RenderPrimitive::Circle,
@@ -3382,6 +3623,251 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn effect_scene() -> Scene {
+        Scene::from_toml_str(r#"[scene]
+name = "effects"
+mode = "3d"
+fixed_dt = 0.125
+seed = 73
+gravity = [0.0, 0.0, 0.0]
+[[entities]]
+name = "torch"
+tags = ["fx"]
+emitter = { rate = 4.0, offset = [1.0, 0.0, 0.0], velocity = [0.0, 0.0, 0.0], spread = 0.0, lifetime = 1.0, color_start = [1.0, 0.0, 0.0, 1.0], color_end = [0.0, 0.0, 1.0, 0.0], size_start = 1.0, size_end = 0.0 }
+trail = { width = 0.4, lifetime = 0.5, min_distance = 0.1 }
+"#).unwrap()
+    }
+
+    #[test]
+    fn persistent_emitters_accumulate_and_interpolate_deterministically() {
+        let mut a = Simulation::from_scene(effect_scene(), Path::new(".")).unwrap();
+        let mut b = Simulation::from_scene(effect_scene(), Path::new(".")).unwrap();
+        a.step_ticks(1).unwrap();
+        b.step_ticks(1).unwrap();
+        assert!(a.snapshot().particles.is_empty());
+        a.step_ticks(1).unwrap();
+        b.step_ticks(1).unwrap();
+        assert_eq!(a.snapshot().particles.len(), 1);
+        assert_eq!(a.snapshot().particles[0].position, [1.0, 0.0, 0.0]);
+        a.step_ticks(2).unwrap();
+        b.step_ticks(2).unwrap();
+        assert!(a.snapshot().bit_eq(&b.snapshot()));
+        let particle = &a.snapshot().particles[0];
+        assert_eq!(particle.color, [0.75, 0.0, 0.25, 0.75]);
+        assert_eq!(particle.size, 0.75);
+        assert!(a.core.borrow_mut().set_emitter("torch", None));
+        a.step_ticks(10).unwrap();
+        assert!(a.snapshot().particles.is_empty());
+        assert!(
+            !a.core
+                .borrow_mut()
+                .set_emitter("missing", Some(ParticleEmitterDesc::default()))
+        );
+        assert!(!a.core.borrow_mut().set_trail(
+            "torch",
+            Some(TrailDesc {
+                width: -1.0,
+                ..Default::default()
+            })
+        ));
+    }
+
+    #[test]
+    fn emitter_jitter_uses_scene_seed_and_current_world_transform() {
+        let mut scene = effect_scene();
+        scene.entities[0].transform.position = [3.0, 4.0, 0.0];
+        scene.entities[0].transform.rotation_deg = [0.0, 0.0, 90.0];
+        scene.entities[0].transform.scale = [2.0; 3];
+        scene.entities[0].emitter.as_mut().unwrap().spread = 0.75;
+        let mut a = Simulation::from_scene(scene.clone(), Path::new(".")).unwrap();
+        let mut b = Simulation::from_scene(scene.clone(), Path::new(".")).unwrap();
+        scene.scene.seed += 1;
+        let mut c = Simulation::from_scene(scene, Path::new(".")).unwrap();
+        a.step_ticks(2).unwrap();
+        b.step_ticks(2).unwrap();
+        c.step_ticks(2).unwrap();
+        let position = Vec3::from_array(a.snapshot().particles[0].position);
+        assert!(position.distance(Vec3::new(3.0, 6.0, 0.0)) < 1e-5);
+        a.step_ticks(1).unwrap();
+        b.step_ticks(1).unwrap();
+        c.step_ticks(1).unwrap();
+        assert!(a.snapshot().bit_eq(&b.snapshot()));
+        assert_ne!(a.snapshot().particles, c.snapshot().particles);
+        assert!(a.core.borrow_mut().set_emitter(
+            "torch",
+            Some(ParticleEmitterDesc {
+                enabled: false,
+                ..Default::default()
+            })
+        ));
+        let count = a.snapshot().particles.len();
+        a.step_ticks(1).unwrap();
+        assert_eq!(a.snapshot().particles.len(), count);
+    }
+
+    #[test]
+    fn trails_record_world_motion_taper_and_expire() {
+        let mut sim = Simulation::from_scene(effect_scene(), Path::new(".")).unwrap();
+        sim.step_ticks(1).unwrap();
+        sim.step_ticks(1).unwrap();
+        assert_eq!(sim.core.borrow().entities[0].trail_points.len(), 1);
+        sim.set_position("torch", [0.05, 0.0, 0.0]).unwrap();
+        sim.step_ticks(1).unwrap();
+        assert!(sim.snapshot().trails.is_empty());
+        sim.set_position("torch", [1.0, 0.0, 0.0]).unwrap();
+        sim.step_ticks(1).unwrap();
+        let snapshot = sim.snapshot();
+        assert_eq!(snapshot.trails.len(), 1);
+        assert_eq!(snapshot.trails[0].widths, [0.0, 0.4]);
+        assert_eq!(snapshot.trails[0].colors[0][3], 0.0);
+        sim.core.borrow_mut().entities[0]
+            .trail
+            .as_mut()
+            .unwrap()
+            .enabled = false;
+        sim.step_ticks(4).unwrap();
+        assert!(sim.snapshot().trails.is_empty());
+        assert!(sim.core.borrow().entities[0].trail_points.is_empty());
+    }
+
+    #[test]
+    fn inspector_generates_live_fields_selection_and_empty_state() {
+        let sim = Simulation::from_scene(effect_scene(), Path::new(".")).unwrap();
+        let mut snapshot = sim.snapshot();
+        sim.inspect_entity(&mut snapshot, usize::MAX);
+        assert_eq!(snapshot.debug_lines.len(), 12);
+        let text = snapshot
+            .hud
+            .iter()
+            .find_map(|h| {
+                if let HudItem::Text { text, .. } = h {
+                    Some(text)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        for expected in [
+            "1 / 1",
+            "torch",
+            "fx",
+            "Body: none",
+            "Position:",
+            "Rotation",
+            "Velocity:",
+            "Angular:",
+            "Emitter: ON",
+            "Trail: ON",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+        assert_eq!(snapshot.tick, sim.snapshot().tick);
+        let mut empty = sim.core.borrow().scene.clone();
+        empty.entities.clear();
+        let sim = Simulation::from_scene(empty, Path::new(".")).unwrap();
+        let mut snapshot = sim.snapshot();
+        sim.inspect_entity(&mut snapshot, 10);
+        assert!(snapshot.debug_lines.is_empty());
+        assert!(matches!(&snapshot.hud[1], HudItem::Text { text, .. } if text.contains("0 / 0")));
+    }
+
+    #[test]
+    fn scripts_configure_and_remove_continuous_effects() {
+        let dir = std::env::temp_dir().join("kardyn_m11_script_effects");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("effects.ts"), r#"
+export function onInit(world: any) {
+  world.assert(world.setEmitter("torch", {rate: 8, sizeStart: 0.8, colorEnd: [0,0,1,0]}), "emitter");
+  world.assert(world.setTrail("torch", {width: 0.6, minDistance: 0.05}), "trail");
+  world.assert(!world.setEmitter("missing", {}), "missing");
+}
+export function onFixedUpdate(world: any) {
+  if (world.tick === 2) {
+    world.assert(world.setEmitter("torch", null), "remove emitter");
+    world.assert(world.setTrail("torch", null), "remove trail");
+  }
+}
+"#).unwrap();
+        let mut scene = effect_scene();
+        scene.scripts.push(kardyn_core::ScriptDesc {
+            path: "effects.ts".into(),
+        });
+        let mut sim = Simulation::from_scene(scene, &dir).unwrap();
+        assert_eq!(
+            sim.core.borrow().entities[0]
+                .emitter
+                .as_ref()
+                .unwrap()
+                .size_start,
+            0.8
+        );
+        assert_eq!(
+            sim.core.borrow().entities[0].trail.as_ref().unwrap().width,
+            0.6
+        );
+        sim.step_ticks(4).unwrap();
+        assert!(sim.core.borrow().entities[0].emitter.is_none());
+        assert!(sim.core.borrow().entities[0].trail.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn animation_transitions_capture_and_release_outgoing_states() {
+        let scene = Scene::from_toml_str(
+            r#"
+[scene]
+name = "crossfade"
+mode = "3d"
+[[entities]]
+name = "actor"
+animation = { playing = true, looping = false, speed = 1.0 }
+"#,
+        )
+        .unwrap();
+        let mut sim = Simulation::from_scene(scene, Path::new(".")).unwrap();
+        sim.step_ticks(12).unwrap();
+        let command = |clip: &str| AnimationControlSpec {
+            clip: Some(clip.into()),
+            blend_duration: Some(0.5),
+            reset_time: true,
+            ..Default::default()
+        };
+        let before = sim.snapshot().entities[0].animation.clone().unwrap();
+        assert!(
+            sim.core
+                .borrow_mut()
+                .set_animation_control("actor", command("walk"))
+        );
+        sim.step_ticks(6).unwrap();
+        let first = sim.snapshot().entities[0].animation.clone().unwrap();
+        assert_eq!(first.previous_state.as_deref(), Some(&before));
+        assert!(first.blend_elapsed > 0.0);
+        assert!(
+            sim.core
+                .borrow_mut()
+                .set_animation_control("actor", command("idle"))
+        );
+        let second = sim.snapshot().entities[0].animation.clone().unwrap();
+        assert_eq!(second.previous_state.as_deref(), Some(&first));
+        sim.step_ticks(40).unwrap();
+        let finished = sim.snapshot().entities[0].animation.clone().unwrap();
+        assert!(finished.previous_state.is_none() && finished.blend_duration == 0.0);
+        assert!(
+            sim.core
+                .borrow_mut()
+                .set_animation_control("actor", command("walk"))
+        );
+        assert_eq!(
+            sim.snapshot().entities[0]
+                .animation
+                .as_ref()
+                .unwrap()
+                .previous_state
+                .as_deref(),
+            Some(&finished)
+        );
+    }
 
     #[test]
     fn rejects_mismatched_replay_metadata_and_immovable_mutations() {

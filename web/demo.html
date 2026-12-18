@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Kardyn | Play in your browser</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, sans-serif;
+      background: #080e19;
+      color: #edf5ff;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: radial-gradient(ellipse at 25% 0, #173448, transparent 60%);
+    }
+    main {
+      max-width: 1400px;
+      margin: auto;
+      padding: 28px;
+    }
+    nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    a {
+      color: #8bdeff;
+      text-decoration: none;
+    }
+    h1 {
+      font-size: clamp(32px, 5vw, 66px);
+      letter-spacing: -0.05em;
+      margin: 44px 0 12px;
+    }
+    p {
+      color: #a8bdd6;
+      font-size: 17px;
+      max-width: 680px;
+      line-height: 1.6;
+    }
+    .switch {
+      display: flex;
+      gap: 10px;
+      margin: 28px 0 16px;
+    }
+    button {
+      font: inherit;
+      background: #122339;
+      color: #c7dcf3;
+      border: 1px solid #35516d;
+      border-radius: 24px;
+      padding: 10px 24px;
+      cursor: pointer;
+    }
+    button[aria-pressed="true"] {
+      background: #a4e9cb;
+      color: #092b22;
+      border-color: #a4e9cb;
+    }
+    iframe {
+      width: 100%;
+      height: min(78vw, 820px);
+      min-height: 380px;
+      border: 1px solid #2a4159;
+      border-radius: 16px;
+      background: #080e19;
+      box-shadow: 0 30px 90px #0008;
+    }
+    footer {
+      color: #8ba4bd;
+      font-size: 13px;
+      margin: 20px 0;
+    }
+  </style>
+  <main>
+    <nav>
+      <strong>KARDYN</strong
+      ><a href="https://github.com/youhanasheriff/kardyn">GitHub source</a>
+    </nav>
+    <h1>Small engine. Real play.</h1>
+    <p>
+      One game, two dimensions. Fly through the emerald pipes, collect coins,
+      and chase your best score. Play instantly with Space, click, or touch.
+    </p>
+    <div class="switch" role="group" aria-label="Choose a demo">
+      <button data-demo="flappy-2d" aria-pressed="true">Play 2D</button
+      ><button data-demo="flappy-3d" aria-pressed="false">Play 3D</button>
+    </div>
+    <iframe
+      id="game"
+      src="./flappy-2d/"
+      title="Flappy Kardyn interactive demo"
+      allow="autoplay"
+      allowfullscreen
+    ></iframe>
+    <footer>
+      Built with Kardyn. Free to play, hosted on GitHub Pages. R to restart.
+    </footer>
+  </main>
+  <script>
+    for (const button of document.querySelectorAll("[data-demo]"))
+      button.onclick = () => {
+        for (const b of document.querySelectorAll("[data-demo]"))
+          b.setAttribute("aria-pressed", String(b === button));
+        document.getElementById("game").src = "./" + button.dataset.demo + "/";
+      };
+  </script>
+</html>

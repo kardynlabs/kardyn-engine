@@ -171,7 +171,7 @@ pub fn export_video(opts: VideoExportOptions) -> Result<()> {
                 sim.step_ticks(target_tick - current_tick)?;
                 current_tick = target_tick;
             }
-            let snap = sim.snapshot();
+            let snap = sim.render_snapshot();
             let cam = sim.camera();
             let frame_path = parent.join(format!("{stem}_{frame_idx:05}.png"));
             renderer.render_to_png(
@@ -226,9 +226,28 @@ pub fn export_video(opts: VideoExportOptions) -> Result<()> {
         .take()
         .context("failed to open ffmpeg stdin pipe")?;
 
+    // Pipelined double-buffered GPU readback + dedicated ffmpeg writer thread with recycled buffers.
+    let frame_bytes = (opts.width as usize) * (opts.height as usize) * 4;
+    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+    for _ in 0..3 {
+        let _ = recycle_tx.send(Vec::with_capacity(frame_bytes));
+    }
+    let writer_handle = std::thread::spawn(move || -> Result<()> {
+        while let Ok(buf) = frame_rx.recv() {
+            stdin
+                .write_all(&buf)
+                .context("failed while piping RGBA frame to ffmpeg")?;
+            let _ = recycle_tx.send(buf);
+        }
+        stdin.flush()?;
+        Ok(())
+    });
+
     let mut current_tick = opts.start_tick;
     let end_tick = opts.start_tick + total_ticks;
     let stream_res: Result<()> = (|| {
+        let mut pending_slot: Option<usize> = None;
         for frame_idx in 0..num_frames {
             let target_tick = (opts.start_tick
                 + ((frame_idx as f64) * (sim_hz / fps as f64)).round() as u64)
@@ -237,31 +256,49 @@ pub fn export_video(opts: VideoExportOptions) -> Result<()> {
                 sim.step_ticks(target_tick - current_tick)?;
                 current_tick = target_tick;
             }
-            let snap = sim.snapshot();
+            let snap = sim.render_snapshot();
             let cam = sim.camera();
-            let rgba = renderer.render_to_rgba(
+            let new_slot = renderer.submit_rgba_frame(
                 &snap,
                 &cam,
                 opts.width,
                 opts.height,
                 Some(sim.base_dir()),
             )?;
-            stdin
-                .write_all(&rgba)
-                .context("failed while piping RGBA frame to ffmpeg")?;
+            if let Some(prev_slot) = pending_slot.replace(new_slot) {
+                let mut buf = recycle_rx
+                    .recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(frame_bytes));
+                renderer.read_submitted_frame(prev_slot, &mut buf)?;
+                frame_tx
+                    .send(buf)
+                    .map_err(|_| anyhow::anyhow!("ffmpeg writer thread exited early"))?;
+            }
+        }
+        if let Some(last_slot) = pending_slot {
+            let mut buf = recycle_rx
+                .recv()
+                .unwrap_or_else(|_| Vec::with_capacity(frame_bytes));
+            renderer.read_submitted_frame(last_slot, &mut buf)?;
+            frame_tx
+                .send(buf)
+                .map_err(|_| anyhow::anyhow!("ffmpeg writer thread exited early"))?;
         }
         // Step any final remaining ticks in the window so trailing audio events are captured.
         if current_tick < end_tick {
             sim.step_ticks(end_tick - current_tick)?;
         }
-        stdin.flush()?;
         Ok(())
     })();
 
-    drop(stdin);
+    drop(frame_tx);
+    let writer_res = writer_handle
+        .join()
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("ffmpeg writer thread panicked")));
     let output = child
         .wait_with_output()
         .context("failed to wait for ffmpeg process")?;
+    let stream_res = stream_res.and(writer_res);
     if let Err(err) = stream_res {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("{err}\nffmpeg stderr: {}", stderr.trim());
