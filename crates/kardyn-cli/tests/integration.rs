@@ -2094,3 +2094,122 @@ fn native_export_runs_from_only_an_isolated_binary() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("SHA-256 mismatch"));
 }
+
+#[test]
+fn cli_web_export_flappy_demos_have_complete_verified_assets() {
+    for example in ["flappy-bird", "flappy-bird-3d"] {
+        let temp = tempfile::tempdir().unwrap();
+        let out = temp.path().join("site");
+        let scene = workspace_root().join(format!("examples/{example}/scene.toml"));
+        let result = test_cli()
+            .args(["export", "--web"])
+            .arg(&scene)
+            .arg("--out")
+            .arg(&out)
+            .args(["--title", "Flight <Demo>"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        for file in [
+            "index.html",
+            "kardyn.js",
+            "scene.json",
+            "assets/script.js",
+            "manifest.json",
+        ] {
+            assert!(out.join(file).is_file(), "missing {file} for {example}");
+        }
+        assert!(
+            std::fs::read_to_string(out.join("index.html"))
+                .unwrap()
+                .contains("Flight &lt;Demo&gt;")
+        );
+        let script = std::fs::read_to_string(out.join("assets/script.js")).unwrap();
+        assert!(script.contains("export function onFixedUpdate"));
+        assert!(!script.contains("import type"));
+        assert!(!script.contains(": WorldApi"));
+        let descriptor: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("scene.json")).unwrap()).unwrap();
+        assert_eq!(descriptor["scripts"][0]["path"], "script.js");
+        assert_eq!(descriptor["asset_base"], "assets/");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["format"], "kardyn-web-v1");
+        let files = manifest["files"].as_array().unwrap();
+        for entry in files {
+            let path = entry["path"].as_str().unwrap();
+            let bytes = std::fs::read(out.join(path)).unwrap();
+            assert_eq!(entry["bytes"].as_u64().unwrap(), bytes.len() as u64);
+            assert_eq!(
+                entry["sha256"],
+                hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes))
+            );
+        }
+        let source_assets = scene.parent().unwrap().join("assets");
+        for asset in std::fs::read_dir(source_assets).unwrap() {
+            let asset = asset.unwrap();
+            if asset.file_type().unwrap().is_file() {
+                let name = asset.file_name();
+                assert!(out.join("assets/assets").join(name).is_file());
+            }
+        }
+        let refused = test_cli()
+            .args(["export", "--web"])
+            .arg(&scene)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+    }
+}
+
+#[test]
+fn cli_web_export_resolves_imports_and_linked_scenes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    std::fs::create_dir_all(root.join("next")).unwrap();
+    std::fs::write(root.join("scene.toml"), "[scene]\nname='entry'\nmode='2d'\nscenes=['next/scene.toml']\n[[scripts]]\npath='script.ts'\n").unwrap();
+    std::fs::write(
+        root.join("script.ts"),
+        "import { value } from './next/helper'; export function onInit(w: any) { w.log(value); }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("next/helper.ts"),
+        "export const value: number = 7;",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("next/scene.toml"),
+        "[scene]\nname='next'\nmode='2d'\n[[scripts]]\npath='helper.ts'\n",
+    )
+    .unwrap();
+    let out = temp.path().join("web");
+    let result = test_cli()
+        .args(["export", "--web"])
+        .arg(root.join("scene.toml"))
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(out.join("assets/script.js"))
+            .unwrap()
+            .contains("./next/helper.js")
+    );
+    assert!(out.join("assets/next/helper.js").is_file());
+    let next: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("assets/next/scene.json")).unwrap())
+            .unwrap();
+    assert_eq!(next["asset_base"], "assets/next/");
+}

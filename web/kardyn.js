@@ -1,561 +1,1266 @@
-const PRESETS = {
-  arena3d: `[scene]
-name = "web-spotlight-arena"
-mode = "3d"
-gravity = [0.0, -9.81, 0.0]
-fixed_dt = 0.016666668
-seed = 2026
-background = [0.04, 0.06, 0.12, 1.0]
-
-[camera]
-position = [0.0, 5.5, 10.5]
-target = [0.0, 1.0, 0.0]
-fov_deg = 48.0
-
-[lighting]
-sky_top = [0.04, 0.08, 0.22]
-sky_horizon = [0.34, 0.17, 0.22]
-direction = [-0.45, -0.82, -0.35]
-
-[post_process]
-bloom_intensity = 0.65
-tonemap = true
-fog_start = 9.0
-fog_end = 26.0
-
-[[lights]]
-name = "spot_crimson"
-position = [-3.2, 3.0, -1.6]
-direction = [0.52, -0.58, 0.62]
-cone_deg = 26.0
-color = [1.0, 0.26, 0.22]
-intensity = 2.8
-range = 12.0
-
-[[lights]]
-name = "spot_cyan"
-position = [3.2, 3.0, -1.6]
-direction = [-0.52, -0.58, 0.62]
-cone_deg = 26.0
-color = [0.22, 0.85, 1.0]
-intensity = 2.6
-range = 12.0
-
-[[entities]]
-name = "deck"
-[entities.transform]
-position = [0.0, -0.25, 0.0]
-[entities.render]
-primitive = "box"
-size = [10.0, 0.5, 8.0]
-color = [0.16, 0.20, 0.28, 1.0]
-metallic = 0.7
-roughness = 0.28
-
-[[entities]]
-name = "turret_left"
-[entities.transform]
-position = [-3.2, 1.1, -1.6]
-[entities.render]
-primitive = "box"
-size = [1.1, 2.2, 1.1]
-color = [0.85, 0.32, 0.28, 1.0]
-
-[[entities]]
-name = "turret_right"
-[entities.transform]
-position = [3.2, 1.1, -1.6]
-[entities.render]
-primitive = "box"
-size = [1.1, 2.2, 1.1]
-color = [0.24, 0.78, 0.96, 1.0]
-
-[[entities]]
-name = "runner"
-[entities.transform]
-position = [0.0, 0.9, 1.8]
-[entities.render]
-primitive = "sphere"
-size = [1.2, 1.2, 1.2]
-color = [0.98, 0.80, 0.34, 1.0]
-
-[[entities]]
-name = "barrier_mid"
-[entities.transform]
-position = [0.0, 0.65, -0.6]
-[entities.render]
-primitive = "box"
-size = [2.6, 1.3, 0.7]
-color = [0.32, 0.42, 0.56, 1.0]
-`,
-  platformer2d: `[scene]
-name = "web-tilemap-2d"
-mode = "2d"
-gravity = [0.0, -24.0, 0.0]
-fixed_dt = 0.016666668
-seed = 1337
-background = [0.07, 0.11, 0.19, 1.0]
-
-[camera]
-ortho_height = 9.0
-target = [0.0, 1.0, 0.0]
-
-[[tilemaps]]
-name = "ground"
-tile_size = 1.0
-origin = [-5.0, -2.5]
-width = 10
-height = 5
-solid_tiles = [1, 2]
-tiles = [
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 2, 2, 2, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  2, 2, 0, 0, 0, 0, 0, 0, 2, 2,
-  1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-]
-
-[tilemaps.palette]
-"1" = [0.28, 0.42, 0.62, 1.0]
-"2" = [0.42, 0.58, 0.78, 1.0]
-
-[[entities]]
-name = "hero"
-[entities.transform]
-position = [-2.5, 0.8, 0.0]
-[entities.render]
-primitive = "box"
-size = [0.85, 1.2, 1.0]
-color = [0.28, 0.84, 0.98, 1.0]
-
-[[entities]]
-name = "coin_a"
-[entities.transform]
-position = [0.0, 2.2, 0.0]
-[entities.render]
-primitive = "circle"
-size = [0.65, 0.65, 1.0]
-color = [0.99, 0.82, 0.25, 1.0]
-
-[[entities]]
-name = "coin_b"
-[entities.transform]
-position = [3.5, 0.5, 0.0]
-[entities.render]
-primitive = "circle"
-size = [0.65, 0.65, 1.0]
-color = [0.99, 0.82, 0.25, 1.0]
-`
-};
-
-const decoder = new TextDecoder();
-const encoder = new TextEncoder();
-
-let wasm = null;
-let audioCtx = null;
-let currentScene = null;
-let orbitYaw = 0.35;
-let orbitPitch = 0.36;
-let animTime = 0;
-
-function readUtf8(ptr, len) {
-  if (!ptr || len <= 0) return "";
-  return decoder.decode(new Uint8Array(wasm.memory.buffer, ptr, len));
-}
-
-async function loadKardynWasm(url = "./kardyn_wasm.wasm") {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} loading ${url}. Run ./scripts/build-web.sh first.`);
+// Dependency-free scene player. Simulation uses a fixed clock independent of rendering.
+const vec = (a = [0, 0, 0]) => ({ x: a[0], y: a[1], z: a[2] });
+const add = (a, b) => a.map((v, i) => v + b[i]);
+const sub = (a, b) => a.map((v, i) => v - b[i]);
+const dot = (a, b) => a.reduce((v, x, i) => v + x * b[i], 0);
+const mul = (a, s) => a.map((v) => v * s);
+const unit = (a) => mul(a, 1 / (Math.hypot(...a) || 1));
+const cross = (a, b) => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+];
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const css = (c = [1, 1, 1, 1]) =>
+  `rgba(${c
+    .slice(0, 3)
+    .map((v) => Math.round(clamp(v) * 255))
+    .join(",")},${c[3] ?? 1})`;
+function rotate(p, degrees) {
+  let [x, y, z] = p;
+  for (let i = 0; i < 3; i++) {
+    const c = Math.cos((degrees[i] * Math.PI) / 180),
+      s = Math.sin((degrees[i] * Math.PI) / 180);
+    if (i === 0) [y, z] = [y * c - z * s, y * s + z * c];
+    if (i === 1) [x, z] = [x * c + z * s, -x * s + z * c];
+    if (i === 2) [x, y] = [x * c - y * s, x * s + y * c];
   }
-  let instance;
-  if (WebAssembly.instantiateStreaming) {
-    try {
-      ({ instance } = await WebAssembly.instantiateStreaming(response.clone(), {}));
-    } catch {
-      const bytes = await response.arrayBuffer();
-      ({ instance } = await WebAssembly.instantiate(bytes, {}));
+  return [x, y, z];
+}
+function quaternion(d) {
+  const [x, y, z] = d.map((v) => (v * Math.PI) / 360),
+    c = [Math.cos(x), Math.cos(y), Math.cos(z)],
+    s = [Math.sin(x), Math.sin(y), Math.sin(z)];
+  return {
+    x: s[0] * c[1] * c[2] + c[0] * s[1] * s[2],
+    y: c[0] * s[1] * c[2] - s[0] * c[1] * s[2],
+    z: c[0] * c[1] * s[2] + s[0] * s[1] * c[2],
+    w: c[0] * c[1] * c[2] - s[0] * s[1] * s[2],
+  };
+}
+async function fetchOK(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`HTTP ${r.status}: ${url}`);
+  return r;
+}
+const imageAt = (url) =>
+  new Promise((resolve, reject) => {
+    const i = new Image();
+    i.onload = () => resolve(i);
+    i.onerror = () => reject(new Error(`Image failed: ${url}`));
+    i.src = url;
+  });
+
+// Load static glTF/GLB geometry, node transforms, base colors and embedded/external textures.
+async function loadMesh(url) {
+  const bytes = await (await fetchOK(url)).arrayBuffer();
+  let gltf, binary;
+  if (new DataView(bytes).getUint32(0, true) === 0x46546c67) {
+    const v = new DataView(bytes);
+    for (let p = 12; p < bytes.byteLength;) {
+      const n = v.getUint32(p, true),
+        type = v.getUint32(p + 4, true),
+        chunk = bytes.slice(p + 8, p + 8 + n);
+      if (type === 0x4e4f534a)
+        gltf = JSON.parse(new TextDecoder().decode(chunk));
+      if (type === 0x004e4942) binary = chunk;
+      p += 8 + n;
     }
-  } else {
-    const bytes = await response.arrayBuffer();
-    ({ instance } = await WebAssembly.instantiate(bytes, {}));
-  }
-  return instance.exports;
-}
-
-function parseSceneToml(tomlText) {
-  const bytes = encoder.encode(tomlText);
-  const ptr = wasm.kardyn_alloc(bytes.length);
-  if (!ptr) {
-    return { ok: false, error: "failed to allocate WASM input buffer" };
-  }
-  try {
-    new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
-    const outLen = wasm.kardyn_parse_scene_toml_json(ptr, bytes.length);
-    if (outLen < 0) {
-      const err = readUtf8(wasm.kardyn_error_ptr(), wasm.kardyn_error_len());
-      return { ok: false, error: err || "scene validation failed" };
+  } else gltf = JSON.parse(new TextDecoder().decode(bytes));
+  const buffers = await Promise.all(
+    (gltf.buffers || []).map((b) =>
+      b.uri
+        ? fetchOK(new URL(b.uri, url)).then((r) => r.arrayBuffer())
+        : binary,
+    ),
+  );
+  const access = (index) => {
+    const a = gltf.accessors[index],
+      b = gltf.bufferViews[a.bufferView],
+      data = new DataView(buffers[b.buffer]);
+    const n = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 }[a.type],
+      sizes = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
+    const size = sizes[a.componentType],
+      stride = b.byteStride || size * n,
+      offset = (b.byteOffset || 0) + (a.byteOffset || 0);
+    const read = {
+      5120: "getInt8",
+      5121: "getUint8",
+      5122: "getInt16",
+      5123: "getUint16",
+      5125: "getUint32",
+      5126: "getFloat32",
+    }[a.componentType];
+    return Array.from({ length: a.count }, (_, i) =>
+      Array.from({ length: n }, (_, j) =>
+        data[read](offset + i * stride + j * size, true),
+      ),
+    );
+  };
+  const images = await Promise.all(
+    (gltf.images || []).map(async (im) => {
+      if (im.uri) return imageAt(new URL(im.uri, url).href);
+      const b = gltf.bufferViews[im.bufferView],
+        blob = new Blob(
+          [
+            buffers[b.buffer].slice(
+              b.byteOffset || 0,
+              (b.byteOffset || 0) + b.byteLength,
+            ),
+          ],
+          { type: im.mimeType },
+        );
+      const u = URL.createObjectURL(blob);
+      try {
+        return await imageAt(u);
+      } finally {
+        URL.revokeObjectURL(u);
+      }
+    }),
+  );
+  const triangles = [];
+  const transform = (p, node) => {
+    if (node.matrix) {
+      const m = node.matrix;
+      return [0, 1, 2].map(
+        (i) => m[i] * p[0] + m[i + 4] * p[1] + m[i + 8] * p[2] + m[i + 12],
+      );
     }
-    const json = readUtf8(wasm.kardyn_result_ptr(), wasm.kardyn_result_len());
-    return { ok: true, scene: JSON.parse(json) };
-  } finally {
-    wasm.kardyn_free(ptr, bytes.length);
-  }
-}
-
-function playStereoTone(freqHz, pan, durationSecs = 0.24) {
-  if (!wasm) return;
-  if (!audioCtx) {
-    const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContextCtor) return;
-    audioCtx = new AudioContextCtor();
-  }
-  if (audioCtx.state === "suspended") {
-    audioCtx.resume();
-  }
-  const sampleRate = Math.round(audioCtx.sampleRate || 44100);
-  const frames = wasm.kardyn_mix_stereo_tone_f32(freqHz, pan, durationSecs, sampleRate);
-  if (frames <= 0) return;
-
-  const pcmPtr = wasm.kardyn_pcm_ptr();
-  const interleaved = new Float32Array(wasm.memory.buffer, pcmPtr, frames * 2);
-  const buffer = audioCtx.createBuffer(2, frames, sampleRate);
-  const chL = buffer.getChannelData(0);
-  const chR = buffer.getChannelData(1);
-  for (let i = 0; i < frames; i++) {
-    chL[i] = interleaved[i * 2];
-    chR[i] = interleaved[i * 2 + 1];
-  }
-  const source = audioCtx.createBufferSource();
-  source.buffer = buffer;
-  source.connect(audioCtx.destination);
-  source.start();
-}
-
-function rgbaCss(col, alphaScale = 1.0) {
-  const c = col || [0.8, 0.85, 0.92, 1.0];
-  const r = Math.round(Math.max(0, Math.min(1, c[0])) * 255);
-  const g = Math.round(Math.max(0, Math.min(1, c[1])) * 255);
-  const b = Math.round(Math.max(0, Math.min(1, c[2])) * 255);
-  const a = Math.max(0, Math.min(1, (c[3] ?? 1.0) * alphaScale));
-  return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
-}
-
-function drawBackground(ctx, w, h, scene) {
-  const lighting = scene.lighting || {};
-  if (lighting.sky_top && lighting.sky_horizon) {
-    const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, rgbaCss([...lighting.sky_top, 1.0]));
-    grad.addColorStop(0.75, rgbaCss([...lighting.sky_horizon, 1.0]));
-    grad.addColorStop(1, rgbaCss(scene.scene.background || [0.05, 0.07, 0.12, 1.0]));
-    ctx.fillStyle = grad;
-  } else {
-    ctx.fillStyle = rgbaCss(scene.scene.background || [0.07, 0.1, 0.16, 1.0]);
-  }
-  ctx.fillRect(0, 0, w, h);
-}
-
-function render2D(ctx, w, h, scene) {
-  const cam = scene.camera || {};
-  const orthoH = cam.ortho_height || 10.0;
-  const target = cam.target || [0, 0, 0];
-  const ppu = h / orthoH;
-  const toScreen = (x, y) => [
-    w * 0.5 + (x - target[0]) * ppu,
-    h * 0.5 - (y - target[1]) * ppu,
-  ];
-
-  for (const tm of scene.tilemaps || []) {
-    const ts = tm.tile_size || 1.0;
-    const origin = tm.origin || [0, 0];
-    const width = tm.width || 0;
-    const height = tm.height || 0;
-    const tiles = tm.tiles || [];
-    const palette = tm.palette || {};
-    ctx.strokeStyle = "rgba(180, 210, 245, 0.35)";
-    for (let r = 0; r < height; r++) {
-      const worldY = origin[1] + (height - 1 - r) * ts;
-      for (let c = 0; c < width; c++) {
-        const id = tiles[r * width + c] || 0;
-        if (id === 0) continue;
-        const col = palette[String(id)] || [0.33, 0.45, 0.60, 0.9];
-        ctx.fillStyle = rgbaCss(col);
-        const worldX = origin[0] + c * ts;
-        const [sx, sy] = toScreen(worldX, worldY + ts);
-        ctx.fillRect(sx, sy, ts * ppu, ts * ppu);
-        ctx.strokeRect(sx, sy, ts * ppu, ts * ppu);
+    let v = p.map((x, i) => x * (node.scale?.[i] ?? 1));
+    if (node.rotation) {
+      const q = node.rotation,
+        t = mul(cross(q.slice(0, 3), v), 2);
+      v = add(v, add(mul(t, q[3]), cross(q.slice(0, 3), t)));
+    }
+    return add(v, node.translation || [0, 0, 0]);
+  };
+  function visit(index, parents = []) {
+    const node = gltf.nodes[index],
+      chain = [node, ...parents];
+    for (const primitive of gltf.meshes?.[node.mesh]?.primitives || []) {
+      if (primitive.mode !== undefined && primitive.mode !== 4) continue;
+      const points = access(primitive.attributes.POSITION).map((p) =>
+        chain.reduce(transform, p),
+      );
+      const indices =
+        primitive.indices === undefined
+          ? points.map((_, i) => i)
+          : access(primitive.indices).flat();
+      const uv =
+        primitive.attributes.TEXCOORD_0 === undefined
+          ? null
+          : access(primitive.attributes.TEXCOORD_0);
+      const material =
+        gltf.materials?.[primitive.material]?.pbrMetallicRoughness || {};
+      const texture =
+        images[gltf.textures?.[material.baseColorTexture?.index]?.source];
+      for (let i = 0; i < indices.length; i += 3) {
+        const ids = indices.slice(i, i + 3);
+        triangles.push({
+          points: ids.map((j) => points[j]),
+          uv: uv && ids.map((j) => uv[j]),
+          color: material.baseColorFactor || [0.8, 0.85, 0.9, 1],
+          texture,
+        });
       }
     }
+    for (const child of node.children || []) visit(child, chain);
   }
+  for (const root of gltf.scenes?.[gltf.scene || 0]?.nodes || []) visit(root);
+  return triangles;
+}
 
-  for (const ent of scene.entities || []) {
-    const pos = ent.transform?.position || [0, 0, 0];
-    const render = ent.render || {};
-    const size = render.size || [1, 1, 1];
-    const [sx, sy] = toScreen(pos[0], pos[1]);
-    ctx.fillStyle = rgbaCss(render.color);
-    ctx.strokeStyle = "rgba(255,255,255,0.45)";
-    ctx.lineWidth = 1.5;
-    if (render.primitive === "circle" || render.primitive === "sphere") {
-      ctx.beginPath();
-      ctx.arc(sx, sy, size[0] * 0.5 * ppu, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    } else {
-      const rw = size[0] * ppu;
-      const rh = size[1] * ppu;
-      ctx.fillRect(sx - rw * 0.5, sy - rh * 0.5, rw, rh);
-      ctx.strokeRect(sx - rw * 0.5, sy - rh * 0.5, rw, rh);
+// WebGL batches keep detailed exported meshes interactive; Canvas supplies the HUD.
+class MeshRenderer {
+  constructor() {
+    this.canvas = document.createElement("canvas");
+    const gl = this.canvas.getContext("webgl", {
+      alpha: true,
+      antialias: true,
+      premultipliedAlpha: false,
+    });
+    if (!gl) throw new Error("WebGL unavailable");
+    this.gl = gl;
+    this.cache = new Map();
+    this.textures = new Map();
+    const shader = (type, source) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, source);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+        throw new Error(gl.getShaderInfoLog(s));
+      return s;
+    };
+    const program = gl.createProgram();
+    gl.attachShader(
+      program,
+      shader(
+        gl.VERTEX_SHADER,
+        `
+      attribute vec3 position, normal; attribute vec4 color; attribute vec2 uv;
+      uniform mat3 basis; uniform vec3 origin, eye, right, up, forward;
+      uniform float focal, aspect; varying vec4 tint; varying vec2 texcoord;
+      varying vec3 worldNormal, worldPosition;
+      void main(){vec3 p=basis*position+origin;vec3 d=p-eye;float z=dot(d,forward);
+        gl_Position=vec4(dot(d,right)*focal/aspect,dot(d,up)*focal,1.0002*z-.20002,z);
+        worldPosition=p;worldNormal=normalize(basis*normal);tint=color;texcoord=uv;}
+    `,
+      ),
+    );
+    gl.attachShader(
+      program,
+      shader(
+        gl.FRAGMENT_SHADER,
+        `
+      precision mediump float; varying vec4 tint; varying vec2 texcoord;
+      varying vec3 worldNormal, worldPosition; uniform vec3 light, emissive;
+      uniform vec4 overrideColor; uniform float overrideEnabled, textured;
+      uniform sampler2D image; uniform vec3 lightPosition[4], lightColor[4];
+      uniform vec4 lightStrength, lightRange;
+      void main(){vec3 n=normalize(worldNormal);float shade=.4+.6*abs(dot(n,light));
+        vec4 c=mix(tint,overrideColor,overrideEnabled);vec3 illumination=vec3(shade);
+        for(int i=0;i<4;i++){vec3 d=lightPosition[i]-worldPosition;float attenuation=max(0.,1.-length(d)/max(.01,lightRange[i]));
+          illumination+=lightColor[i]*lightStrength[i]*.06*attenuation*max(0.,dot(n,normalize(d)));}
+        if(textured>.5)c*=texture2D(image,texcoord);
+        if(c.a<.02)discard;gl_FragColor=vec4(c.rgb*illumination+emissive*.2,c.a);}
+    `,
+      ),
+    );
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+      throw new Error(gl.getProgramInfoLog(program));
+    this.program = program;
+    gl.useProgram(program);
+    this.uniform = (n, kind, ...v) =>
+      gl[kind](gl.getUniformLocation(program, n), ...v);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  }
+  batches(triangles) {
+    if (this.cache.has(triangles)) return this.cache.get(triangles);
+    const groups = new Map(),
+      gl = this.gl;
+    for (const t of triangles) {
+      const key = t.texture || null;
+      if (!groups.has(key)) groups.set(key, []);
+      const data = groups.get(key),
+        normal = unit(
+          cross(sub(t.points[1], t.points[0]), sub(t.points[2], t.points[0])),
+        );
+      t.points.forEach((p, i) =>
+        data.push(...p, ...normal, ...t.color, ...(t.uv?.[i] || [0, 0])),
+      );
     }
-    ctx.fillStyle = "rgba(235, 245, 255, 0.9)";
-    ctx.font = "11px ui-monospace, monospace";
-    ctx.fillText(ent.name, sx - 18, sy - size[1] * 0.5 * ppu - 5);
+    const batches = [...groups].map(([image, data]) => {
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+      return { buffer, image, count: data.length / 12 };
+    });
+    this.cache.set(triangles, batches);
+    return batches;
+  }
+  draw(player, width, height) {
+    const gl = this.gl,
+      u = this.uniform;
+    if (this.canvas.width !== width) this.canvas.width = width;
+    if (this.canvas.height !== height) this.canvas.height = height;
+    gl.viewport(0, 0, width, height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(this.program);
+    const camera = player.camera,
+      forward = unit(sub(camera.target, camera.position)),
+      right = unit(cross(forward, [0, 1, 0])),
+      up = cross(right, forward);
+    for (const [n, v] of Object.entries({
+      eye: camera.position,
+      forward,
+      right,
+      up,
+      light: unit(
+        mul(player.scene.lighting?.direction || [-0.4, -1, -0.5], -1),
+      ),
+    }))
+      u(n, "uniform3fv", v);
+    u(
+      "focal",
+      "uniform1f",
+      1 / Math.tan(((camera.fov_deg || 50) * Math.PI) / 360),
+    );
+    u("aspect", "uniform1f", width / height);
+    const lights = player.scene.lights.slice(0, 4);
+    u(
+      "lightPosition[0]",
+      "uniform3fv",
+      Array.from(
+        { length: 4 },
+        (_, i) => lights[i]?.position || [0, 0, 0],
+      ).flat(),
+    );
+    u(
+      "lightColor[0]",
+      "uniform3fv",
+      Array.from({ length: 4 }, (_, i) => lights[i]?.color || [0, 0, 0]).flat(),
+    );
+    u(
+      "lightStrength",
+      "uniform4fv",
+      Array.from({ length: 4 }, (_, i) => lights[i]?.intensity || 0),
+    );
+    u(
+      "lightRange",
+      "uniform4fv",
+      Array.from({ length: 4 }, (_, i) => lights[i]?.range || 1),
+    );
+    for (const e of player.entities.values()) {
+      const r = e.render,
+        mesh = player.meshes.get(r?.mesh);
+      if (!mesh || (r.color?.[3] ?? 1) === 0) continue;
+      const origin = player.transform(e),
+        basis = [
+          [1, 0, 0],
+          [0, 1, 0],
+          [0, 0, 1],
+        ].flatMap((p) => sub(player.transform(e, p), origin));
+      u("origin", "uniform3fv", origin);
+      u("basis", "uniformMatrix3fv", false, basis);
+      u("emissive", "uniform3fv", r.emissive || [0, 0, 0]);
+      u("overrideColor", "uniform4fv", e.tint || [1, 1, 1, 1]);
+      u("overrideEnabled", "uniform1f", e.tint ? 1 : 0);
+      for (const batch of this.batches(mesh)) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, batch.buffer);
+        for (const [name, size, offset] of [
+          ["position", 3, 0],
+          ["normal", 3, 12],
+          ["color", 4, 24],
+          ["uv", 2, 40],
+        ]) {
+          const a = gl.getAttribLocation(this.program, name);
+          gl.enableVertexAttribArray(a);
+          gl.vertexAttribPointer(a, size, gl.FLOAT, false, 48, offset);
+        }
+        u("textured", "uniform1f", batch.image ? 1 : 0);
+        if (batch.image) {
+          let texture = this.textures.get(batch.image);
+          if (!texture) {
+            texture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texImage2D(
+              gl.TEXTURE_2D,
+              0,
+              gl.RGBA,
+              gl.RGBA,
+              gl.UNSIGNED_BYTE,
+              batch.image,
+            );
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(
+              gl.TEXTURE_2D,
+              gl.TEXTURE_WRAP_S,
+              gl.CLAMP_TO_EDGE,
+            );
+            gl.texParameteri(
+              gl.TEXTURE_2D,
+              gl.TEXTURE_WRAP_T,
+              gl.CLAMP_TO_EDGE,
+            );
+            this.textures.set(batch.image, texture);
+          }
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+        }
+        gl.drawArrays(gl.TRIANGLES, 0, batch.count);
+      }
+    }
+    return this.canvas;
   }
 }
 
-function render3D(ctx, w, h, scene) {
-  const cam = scene.camera || {};
-  const target = cam.target || [0, 0.8, 0];
-  const basePos = cam.position || [0, 5, 10];
-  const dx0 = basePos[0] - target[0];
-  const dy0 = basePos[1] - target[1];
-  const dz0 = basePos[2] - target[2];
-  const radius = Math.max(3.0, Math.hypot(dx0, dy0, dz0));
-
-  const eye = [
-    target[0] + Math.sin(orbitYaw) * Math.cos(orbitPitch) * radius,
-    target[1] + Math.sin(orbitPitch) * radius,
-    target[2] + Math.cos(orbitYaw) * Math.cos(orbitPitch) * radius,
-  ];
-  const fwd = normalize([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
-  const right = normalize(cross(fwd, [0, 1, 0]));
-  const up = cross(right, fwd);
-  const focal = (h * 0.5) / Math.tan(((cam.fov_deg || 48) * Math.PI) / 360);
-
-  function project(p) {
-    const rel = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
-    const z = dot(rel, fwd);
-    if (z <= 0.15) return null;
-    const x = dot(rel, right);
-    const y = dot(rel, up);
-    return [w * 0.5 + (x * focal) / z, h * 0.5 - (y * focal) / z, z];
+export class Player {
+  constructor(scene, canvas, base = new URL("./", import.meta.url)) {
+    this.scene = structuredClone(scene);
+    this.canvas = canvas;
+    this.base = base;
+    this.assetBase = new URL(scene.asset_base || "assets/", base);
+    this.entities = new Map(
+      scene.entities.map((e) => [
+        e.name,
+        {
+          ...structuredClone(e),
+          v: [...(e.body?.linear_velocity || [0, 0, 0])],
+          w: [...(e.body?.angular_velocity || [0, 0, 0])],
+        },
+      ]),
+    );
+    this.camera = structuredClone(
+      scene.camera || {
+        position: [0, 4, 10],
+        target: [0, 0, 0],
+        fov_deg: 50,
+        ortho_height: 12,
+      },
+    );
+    this.dt = scene.scene.fixed_dt;
+    this.tick = 0;
+    this.seed = scene.scene.seed >>> 0;
+    this.hooks = [];
+    this.hud = [];
+    this.particles = [];
+    this.images = new Map();
+    this.meshes = new Map();
+    this.clips = new Map();
+    this.activeContacts = new Set();
+    this.down = new Set();
+    this.pressed = new Set();
+    this.released = new Set();
+    this.mouse = { x: 0, y: 0 };
+    this.delta = { x: 0, y: 0 };
+    this.scroll = { x: 0, y: 0 };
+    this.audio = null;
+    this.buses = { master: 1, sfx: 1, music: 1 };
+    this.busNodes = {};
+    this.music = null;
+    this.musicGeneration = 0;
+    this.shake = [0, 0];
+    this.data = new Map();
+    this.world = this.makeWorld();
   }
-
-  // Draw reference ground grid
-  ctx.strokeStyle = "rgba(130, 165, 215, 0.16)";
-  ctx.lineWidth = 1;
-  for (let i = -6; i <= 6; i++) {
-    const a = project([i, 0, -6]);
-    const b = project([i, 0, 6]);
-    if (a && b) {
-      ctx.beginPath();
-      ctx.moveTo(a[0], a[1]);
-      ctx.lineTo(b[0], b[1]);
-      ctx.stroke();
-    }
-    const c = project([-6, 0, i]);
-    const d = project([6, 0, i]);
-    if (c && d) {
-      ctx.beginPath();
-      ctx.moveTo(c[0], c[1]);
-      ctx.lineTo(d[0], d[1]);
-      ctx.stroke();
-    }
+  rand() {
+    let t = (this.seed = (this.seed + 0x6d2b79f5) >>> 0);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
-
-  // Sort entities back-to-front by camera depth
-  const sorted = [...(scene.entities || [])]
-    .map((ent) => {
-      const p = ent.transform?.position || [0, 0, 0];
-      const proj = project(p);
-      return { ent, proj };
-    })
-    .filter((item) => item.proj !== null)
-    .sort((a, b) => b.proj[2] - a.proj[2]);
-
-  for (const { ent, proj } of sorted) {
-    const pos = ent.transform?.position || [0, 0, 0];
-    const render = ent.render || {};
-    const size = render.size || [1, 1, 1];
-    const fill = rgbaCss(render.color, 0.82);
-
-    if (render.primitive === "sphere" || render.primitive === "circle") {
-      const rPx = Math.max(4, ((size[0] * 0.5) * focal) / proj[2]);
-      ctx.fillStyle = fill;
-      ctx.strokeStyle = "rgba(255,255,255,0.65)";
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(proj[0], proj[1], rPx, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    } else {
-      const hx = size[0] * 0.5;
-      const hy = size[1] * 0.5;
-      const hz = size[2] * 0.5;
-      const corners = [
-        [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
-        [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz],
-      ].map(([cx, cy, cz]) => project([pos[0] + cx, pos[1] + cy, pos[2] + cz]));
-      if (corners.every(Boolean)) {
-        const faces = [
-          [0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4],
-          [2, 3, 7, 6], [1, 2, 6, 5], [0, 3, 7, 4],
-        ];
-        ctx.fillStyle = fill;
-        ctx.strokeStyle = "rgba(230, 240, 255, 0.48)";
-        ctx.lineWidth = 1.1;
-        for (const f of faces) {
-          ctx.beginPath();
-          ctx.moveTo(corners[f[0]][0], corners[f[0]][1]);
-          for (let k = 1; k < 4; k++) {
-            ctx.lineTo(corners[f[k]][0], corners[f[k]][1]);
+  view(e) {
+    return e
+      ? {
+          name: e.name,
+          tags: [...(e.tags || [])],
+          position: vec(e.transform.position),
+          rotation: quaternion(e.transform.rotation_deg),
+          linearVelocity: vec(e.v),
+          angularVelocity: vec(e.w),
+        }
+      : null;
+  }
+  change(n, fn) {
+    const e = this.entities.get(n);
+    if (!e) return false;
+    fn(e);
+    return true;
+  }
+  makeWorld() {
+    const p = this,
+      mouse = (b) =>
+        ({ left: "MouseLeft", right: "MouseRight", middle: "MouseMiddle" })[
+          b
+        ] || b;
+    return {
+      get tick() {
+        return p.tick;
+      },
+      get dt() {
+        return p.dt;
+      },
+      get elapsedSecs() {
+        return p.tick * p.dt;
+      },
+      hasReplay: false,
+      isTest: false,
+      input: {
+        isKeyDown: (k) => p.down.has(k),
+        wasKeyPressed: (k) => p.pressed.has(k),
+        wasKeyReleased: (k) => p.released.has(k),
+        axis: (n) =>
+          n === "horizontal"
+            ? Number(p.down.has("KeyD") || p.down.has("ArrowRight")) -
+              Number(p.down.has("KeyA") || p.down.has("ArrowLeft"))
+            : Number(p.down.has("KeyW") || p.down.has("ArrowUp")) -
+              Number(p.down.has("KeyS") || p.down.has("ArrowDown")),
+        isMouseDown: (b) => p.down.has(mouse(b)),
+        wasMousePressed: (b) => p.pressed.has(mouse(b)),
+        wasMouseReleased: (b) => p.released.has(mouse(b)),
+        mousePosition: () => ({ ...p.mouse }),
+        mouseDelta: () => ({ ...p.delta }),
+        scrollDelta: () => ({ ...p.scroll }),
+      },
+      ui: Object.fromEntries(
+        ["rect", "panel", "bar", "text"]
+          .map((k) => [k, (...args) => p.hud.push([k, args])])
+          .concat([
+            [
+              "clear",
+              () => {
+                p.hud = [];
+              },
+            ],
+          ]),
+      ),
+      state: {
+        get: (k) => structuredClone(p.data.get(k) ?? null),
+        set: (k, v) => p.data.set(k, structuredClone(v)),
+        delete: (k) => p.data.delete(k),
+        keys: () => [...p.data.keys()].sort(),
+        clear: () => p.data.clear(),
+      },
+      getEntity: (n) => p.view(p.entities.get(n)),
+      listEntities: () => [...p.entities.values()].map((e) => p.view(e)),
+      findByTag: (t) =>
+        [...p.entities.values()]
+          .filter((e) => e.tags?.includes(t))
+          .map((e) => p.view(e)),
+      setPosition: (n, x, y, z = 0) =>
+        p.change(n, (e) => (e.transform.position = [x, y, z])),
+      setRotation: (n, ...r) =>
+        p.change(n, (e) => (e.transform.rotation_deg = r)),
+      setScale: (n, ...s) => p.change(n, (e) => (e.transform.scale = s)),
+      setColor: (n, r, g, b, a = 1) =>
+        p.change(n, (e) => {
+          if (e.render) {
+            e.render.color = [r, g, b, a];
+            e.tint = [r, g, b, a];
           }
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
+        }),
+      setEmissive: (n, ...v) =>
+        p.change(n, (e) => {
+          if (e.render) e.render.emissive = v;
+        }),
+      setVelocity: (n, x, y, z = 0) => p.change(n, (e) => (e.v = [x, y, z])),
+      setAngularVelocity: (n, x, y, z = 0) =>
+        p.change(n, (e) => (e.w = [x, y, z])),
+      applyImpulse: (n, x, y, z = 0) =>
+        p.change(
+          n,
+          (e) => (e.v = add(e.v, mul([x, y, z], 1 / (e.body?.mass || 1)))),
+        ),
+      applyAngularImpulse: (n, x, y, z = 0) =>
+        p.change(
+          n,
+          (e) => (e.w = add(e.w, mul([x, y, z], 1 / (e.body?.mass || 1)))),
+        ),
+      setCamera: (position, target, orthoHeight) =>
+        Object.assign(p.camera, {
+          position,
+          target,
+          ...(orthoHeight === undefined ? {} : { ortho_height: orthoHeight }),
+        }),
+      shakeCamera: (i, d) => {
+        p.shake = [i, d];
+      },
+      setLight: (n, s) => {
+        const light = p.scene.lights.find((l) => l.name === n);
+        if (!light) return false;
+        Object.assign(light, s);
+        return true;
+      },
+      spawnParticles: (s) => {
+        for (let i = 0; i < Math.min(s.count ?? 12, 1000); i++)
+          p.particles.push({
+            p: [...(s.position || [0, 0, 0])],
+            v: add(
+              s.velocity || [0, 0, 0],
+              [0, 1, 2].map(() => (p.rand() - 0.5) * (s.spread ?? 1.5)),
+            ),
+            life: s.lifetime ?? 0.6,
+            total: s.lifetime ?? 0.6,
+            color: s.color || [1, 0.72, 0.25, 1],
+            size: s.size ?? 0.16,
+            gravity: s.gravityScale ?? 0.4,
+          });
+        return true;
+      },
+      playSound: (n, v = 1, r = 1) => {
+        void p.sound(n, v, r, false);
+      },
+      playSoundAt: (n, pos, v = 1, r = 1, d = 20) => {
+        void p.sound(n, v, r, false, pos, d);
+      },
+      playMusic: (n, v = 1, loop = true, r = 1) => {
+        p.stopMusic();
+        void p.sound(n, v, r, true, null, 20, loop);
+      },
+      stopMusic: () => p.stopMusic(),
+      setAudioBusVolume: (b, v) => {
+        if (!(b in p.buses)) return false;
+        p.buses[b] = clamp(v, 0, 4);
+        if (p.busNodes[b]) p.busNodes[b].gain.value = p.buses[b];
+        return true;
+      },
+      getAudioBusVolume: (b) => p.buses[b] ?? 1,
+      loadScene: (path) => {
+        const target = new URL(path.replace(/\.toml$/, ".json"), p.assetBase);
+        if (!p.scene.scene.scenes.includes(path)) return false;
+        p.nextScene = target;
+        return true;
+      },
+      rand: () => p.rand(),
+      log: (message) => console.log(message),
+      assert: (condition, message) => {
+        if (!condition) throw new Error(message);
+      },
+    };
+  }
+  async load() {
+    const imagePaths = new Set(),
+      meshPaths = new Set();
+    for (const e of this.entities.values()) {
+      if (e.render?.texture) imagePaths.add(e.render.texture);
+      if (e.render?.mesh) meshPaths.add(e.render.mesh);
+      if (e.collider?.mesh) meshPaths.add(e.collider.mesh);
+    }
+    if (this.scene.lighting?.skybox) imagePaths.add(this.scene.lighting.skybox);
+    await Promise.all(
+      [...imagePaths].map(async (path) =>
+        this.images.set(path, await imageAt(new URL(path, this.assetBase))),
+      ),
+    );
+    await Promise.all(
+      [...meshPaths].map(async (path) =>
+        this.meshes.set(path, await loadMesh(new URL(path, this.assetBase))),
+      ),
+    );
+    if (
+      this.scene.scene.mode === "3d" &&
+      typeof document !== "undefined" &&
+      this.meshes.size
+    ) {
+      try {
+        this.meshRenderer = new MeshRenderer();
+      } catch (error) {
+        console.warn(error.message);
+      }
+    }
+    // Mesh bounds also supply collision extents for convex hull approximations.
+    for (const e of this.entities.values())
+      if (e.collider?.mesh) {
+        const points = this.meshes
+          .get(e.collider.mesh)
+          .flatMap((t) => t.points);
+        e.collider.half_extents = [0, 1, 2].map((i) =>
+          Math.max(0.01, ...points.map((v) => Math.abs(v[i]))),
+        );
+      }
+    await Promise.all(
+      (this.scene.audio || []).map(async (clip) => {
+        if (clip.path)
+          this.clips.set(clip.name, {
+            ...clip,
+            bytes: await (
+              await fetchOK(new URL(clip.path, this.assetBase))
+            ).arrayBuffer(),
+          });
+      }),
+    );
+    for (const s of this.scene.scripts)
+      this.hooks.push(await import(new URL(s.path, this.assetBase).href));
+    this.hooks.forEach((h) => h.onInit?.(this.world));
+  }
+  unlockAudio() {
+    if (!this.audio) {
+      const C = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (!C) return;
+      this.audio = new C();
+      for (const b of ["master", "sfx", "music"]) {
+        const n = this.audio.createGain();
+        n.gain.value = this.buses[b];
+        this.busNodes[b] = n;
+      }
+      this.busNodes.master.connect(this.audio.destination);
+      this.busNodes.sfx.connect(this.busNodes.master);
+      this.busNodes.music.connect(this.busNodes.master);
+    }
+    void this.audio.resume();
+    if (this.pendingMusic) {
+      const args = this.pendingMusic;
+      this.pendingMusic = null;
+      void this.sound(...args);
+    }
+  }
+  stopMusic() {
+    this.musicGeneration++;
+    this.music?.stop();
+    this.music = null;
+    this.pendingMusic = null;
+  }
+  async sound(
+    name,
+    volume,
+    pitch,
+    music,
+    pos = null,
+    distance = 20,
+    loop = true,
+  ) {
+    if (!this.audio) {
+      if (music)
+        this.pendingMusic = [name, volume, pitch, music, pos, distance, loop];
+      return;
+    }
+    const clip = this.clips.get(name);
+    if (!clip) return;
+    const generation = this.musicGeneration;
+    try {
+      clip.buffer ??= this.audio.decodeAudioData(clip.bytes.slice(0));
+      const buffer = await clip.buffer;
+      if (music && generation !== this.musicGeneration) return;
+      const s = this.audio.createBufferSource(),
+        g = this.audio.createGain();
+      s.buffer = buffer;
+      s.playbackRate.value = pitch;
+      s.loop = music && loop;
+      g.gain.value =
+        volume *
+        (clip.gain ?? 1) *
+        (pos
+          ? clamp(1 - Math.hypot(...sub(pos, this.camera.position)) / distance)
+          : 1);
+      s.connect(g);
+      if (pos && this.audio.createStereoPanner) {
+        const pan = this.audio.createStereoPanner();
+        pan.pan.value = clamp(
+          (pos[0] - this.camera.target[0]) / distance,
+          -1,
+          1,
+        );
+        g.connect(pan);
+        pan.connect(this.busNodes.sfx);
+      } else g.connect(this.busNodes[music ? "music" : "sfx"]);
+      if (music) this.music = s;
+      s.start();
+    } catch (error) {
+      console.warn(`Audio ${name}: ${error.message}`);
+    }
+  }
+  transform(e, p = [0, 0, 0], seen = new Set()) {
+    if (seen.has(e.name)) return p;
+    seen.add(e.name);
+    p = add(
+      rotate(
+        p.map((v, i) => v * e.transform.scale[i]),
+        e.transform.rotation_deg,
+      ),
+      e.transform.position,
+    );
+    return e.parent && this.entities.has(e.parent)
+      ? this.transform(this.entities.get(e.parent), p, seen)
+      : p;
+  }
+  half(e) {
+    const c = e.collider;
+    return (
+      c.half_extents || [c.radius || 0.5, c.radius || 0.5, c.radius || 0.5]
+    ).map((v, i) => v * Math.abs(e.transform.scale[i]));
+  }
+  contact(a, b) {
+    const c = a.collider,
+      d = b.collider,
+      pa = a.transform.position,
+      pb = b.transform.position,
+      dim = this.scene.scene.mode === "2d" ? 2 : 3,
+      ha = this.half(a),
+      hb = this.half(b);
+    if (d.shape === "plane") {
+      const n = d.normal,
+        depth =
+          dot(sub(pa, pb), n) -
+          ha.reduce((s, v, i) => s + Math.abs(n[i]) * v, 0);
+      return depth < 0 ? { n, depth: -depth } : null;
+    }
+    const round = (s) => ["sphere", "circle"].includes(s);
+    if (round(c.shape)) {
+      const diff = sub(pa, pb);
+      let near;
+      if (round(d.shape)) {
+        const length = Math.hypot(...diff.slice(0, dim)),
+          depth = ha[0] + hb[0] - length;
+        return depth > 0
+          ? { n: length ? mul(diff, 1 / length) : [0, 1, 0], depth }
+          : null;
+      }
+      near = diff.map((v, i) => (i < dim ? clamp(v, -hb[i], hb[i]) : v));
+      const delta = sub(diff, near),
+        length = Math.hypot(...delta.slice(0, dim));
+      if (length > 0)
+        return length < ha[0]
+          ? { n: mul(delta, 1 / length), depth: ha[0] - length }
+          : null;
+    }
+    const overlaps = ha.map((v, i) => v + hb[i] - Math.abs(pa[i] - pb[i]));
+    if (overlaps.slice(0, dim).some((v) => v <= 0)) return null;
+    const axis = overlaps.indexOf(Math.min(...overlaps.slice(0, dim))),
+      n = [0, 0, 0];
+    n[axis] = pa[axis] >= pb[axis] ? 1 : -1;
+    return { n, depth: overlaps[axis] };
+  }
+  step() {
+    this.tick++;
+    this.hud = [];
+    this.hooks.forEach((h) => h.onFixedUpdate?.(this.world, this.dt));
+    const bodies = [...this.entities.values()].filter(
+        (e) => e.body && e.collider,
+      ),
+      contacts = new Set();
+    for (const a of bodies) {
+      if (a.body.body_type === "static") continue;
+      if (a.body.body_type === "dynamic")
+        a.v = add(
+          a.v,
+          mul(this.scene.scene.gravity, this.dt * (a.body.gravity_scale ?? 1)),
+        );
+      a.transform.position = add(a.transform.position, mul(a.v, this.dt));
+      if (!a.body.fixed_rotation)
+        a.transform.rotation_deg = add(
+          a.transform.rotation_deg,
+          mul(a.w, (this.dt * 180) / Math.PI),
+        );
+      a.v = mul(a.v, 1 / (1 + (a.body.linear_damping || 0) * this.dt));
+      a.w = mul(a.w, 1 / (1 + (a.body.angular_damping || 0) * this.dt));
+    }
+    for (const a of bodies.filter((e) => e.body.body_type === "dynamic"))
+      for (const b of bodies) {
+        if (
+          a === b ||
+          !(a.collider.layer & b.collider.mask) ||
+          !(b.collider.layer & a.collider.mask)
+        )
+          continue;
+        const hit = this.contact(a, b);
+        if (!hit) continue;
+        const key = [a.name, b.name].sort().join("\0");
+        contacts.add(key);
+        const sensor = a.collider.is_sensor || b.collider.is_sensor;
+        if (!sensor) {
+          a.transform.position = add(
+            a.transform.position,
+            mul(hit.n, hit.depth + 0.0001),
+          );
+          const rel = sub(a.v, b.v),
+            speed = dot(rel, hit.n);
+          if (speed < 0) {
+            a.v = sub(
+              a.v,
+              mul(
+                hit.n,
+                speed *
+                  (1 +
+                    Math.max(a.body.restitution || 0, b.body.restitution || 0)),
+              ),
+            );
+            if (!a.body.fixed_rotation)
+              a.w = add(a.w, mul(cross(hit.n, rel), 1.8));
+            const tangent = sub(a.v, mul(hit.n, dot(a.v, hit.n)));
+            a.v = sub(
+              a.v,
+              mul(
+                tangent,
+                Math.min(0.18, (a.body.friction || 0.5) * this.dt * 9),
+              ),
+            );
+          }
+        }
+        if (!this.activeContacts.has(key)) {
+          const event = {
+            tick: this.tick,
+            entityA: a.name,
+            entityB: b.name,
+            normal: vec(hit.n),
+            point: vec(a.transform.position),
+            isSensor: !!sensor,
+          };
+          this.hooks.forEach((h) => h.onCollision?.(this.world, event));
+        }
+      }
+    this.activeContacts = contacts;
+    for (const p of this.particles) {
+      p.life -= this.dt;
+      p.v = add(p.v, mul(this.scene.scene.gravity, this.dt * p.gravity));
+      p.p = add(p.p, mul(p.v, this.dt));
+    }
+    this.particles = this.particles.filter((p) => p.life > 0);
+    this.shake[1] -= this.dt;
+    this.pressed.clear();
+    this.released.clear();
+    this.delta = { x: 0, y: 0 };
+    this.scroll = { x: 0, y: 0 };
+  }
+  render() {
+    const canvas = this.canvas,
+      ctx = canvas.getContext("2d"),
+      width = canvas.width,
+      height = canvas.height,
+      mode = this.scene.scene.mode;
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = css(this.scene.scene.background);
+    ctx.fillRect(0, 0, width, height);
+    if (this.scene.lighting) {
+      const gradient = ctx.createLinearGradient(0, 0, 0, height);
+      gradient.addColorStop(
+        0,
+        css(this.scene.lighting.sky_top || this.scene.scene.background),
+      );
+      gradient.addColorStop(
+        1,
+        css(this.scene.lighting.sky_horizon || this.scene.scene.background),
+      );
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, width, height);
+    }
+    const skybox = this.images.get(this.scene.lighting?.skybox);
+    if (skybox) ctx.drawImage(skybox, 0, 0, width, height);
+    const camera = this.camera,
+      forward = unit(sub(camera.target, camera.position)),
+      right = unit(cross(forward, [0, 1, 0])),
+      up = cross(right, forward),
+      focal = height / (2 * Math.tan(((camera.fov_deg || 50) * Math.PI) / 360));
+    const offset =
+      this.shake[1] > 0
+        ? Math.sin(this.tick * 17) * this.shake[0] * height * 0.015
+        : 0;
+    const project = (p) => {
+      if (mode === "2d") {
+        const s = height / camera.ortho_height;
+        return [
+          width / 2 + (p[0] - camera.target[0]) * s + offset,
+          height / 2 - (p[1] - camera.target[1]) * s,
+          s,
+          p[2],
+        ];
+      }
+      const d = sub(p, camera.position),
+        z = dot(d, forward);
+      if (z < 0.1) return null;
+      return [
+        width / 2 + (dot(d, right) * focal) / z + offset,
+        height / 2 - (dot(d, up) * focal) / z,
+        focal / z,
+        z,
+      ];
+    };
+    if (this.meshRenderer)
+      ctx.drawImage(this.meshRenderer.draw(this, width, height), offset, 0);
+    const faces = [];
+    for (const e of this.entities.values()) {
+      const r = e.render;
+      if (!r || (r.color?.[3] ?? 1) === 0) continue;
+      const origin = this.transform(e),
+        p = project(origin);
+      if (!p) continue;
+      if (mode === "2d") {
+        const size = r.size ||
+            e.collider?.half_extents || [
+              e.collider?.radius || 0.5,
+              e.collider?.radius || 0.5,
+              0.5,
+            ],
+          s = e.transform.scale,
+          im = this.images.get(r.texture),
+          w = size[0] * 2 * p[2] * s[0],
+          h = size[1] * 2 * p[2] * s[1];
+        ctx.save();
+        ctx.translate(p[0], p[1]);
+        ctx.rotate((-e.transform.rotation_deg[2] * Math.PI) / 180);
+        ctx.globalAlpha = r.color?.[3] ?? 1;
+        if (im) {
+          const a = r.atlas;
+          if (a) {
+            const columns = a.columns || 1,
+              rows = a.rows || 1,
+              frame = a.frame || 0,
+              sw = im.width / columns,
+              sh = im.height / rows;
+            ctx.drawImage(
+              im,
+              (frame % columns) * sw,
+              Math.floor(frame / columns) * sh,
+              sw,
+              sh,
+              -w / 2,
+              -h / 2,
+              w,
+              h,
+            );
+          } else ctx.drawImage(im, -w / 2, -h / 2, w, h);
+        } else {
+          ctx.fillStyle = css(r.color);
+          if (["circle", "sphere"].includes(r.primitive)) {
+            ctx.beginPath();
+            ctx.ellipse(0, 0, w / 2, h / 2, 0, 0, Math.PI * 2);
+            ctx.fill();
+          } else ctx.fillRect(-w / 2, -h / 2, w, h);
+        }
+        ctx.restore();
+        continue;
+      }
+      if (this.meshRenderer && this.meshes.has(r.mesh)) continue;
+      let triangles = this.meshes.get(r.mesh);
+      if (!triangles) {
+        const size = r.size || e.collider?.half_extents || [0.5, 0.5, 0.5];
+        if (["sphere", "circle", "capsule"].includes(r.primitive)) {
+          triangles = [];
+          for (let lat = 0; lat < 8; lat++)
+            for (let lon = 0; lon < 12; lon++) {
+              const point = (a, b) => [
+                  Math.cos(b) * Math.sin(a) * size[0],
+                  Math.cos(a) * size[0],
+                  Math.sin(b) * Math.sin(a) * size[0],
+                ],
+                a = (lat * Math.PI) / 8,
+                b = (lon * Math.PI) / 6,
+                c = ((lat + 1) * Math.PI) / 8,
+                d = ((lon + 1) * Math.PI) / 6;
+              for (const points of [
+                [point(a, b), point(c, b), point(c, d)],
+                [point(a, b), point(c, d), point(a, d)],
+              ])
+                triangles.push({ points, color: r.color });
+            }
+        } else {
+          const v = Array.from({ length: 8 }, (_, i) =>
+            size.map((n, j) => n * (i & (1 << j) ? 1 : -1)),
+          );
+          triangles = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+          ].flatMap((ids) =>
+            [
+              [0, 1, 2],
+              [0, 2, 3],
+            ].map((t) => ({ points: t.map((i) => v[ids[i]]), color: r.color })),
+          );
+        }
+      }
+      for (const t of triangles) {
+        const world = t.points.map((v) => this.transform(e, v)),
+          screen = world.map(project);
+        if (screen.some((v) => !v)) continue;
+        const normal = unit(
+            cross(sub(world[1], world[0]), sub(world[2], world[0])),
+          ),
+          light = unit(
+            mul(this.scene.lighting?.direction || [-0.4, -1, -0.5], -1),
+          );
+        let shade = 0.38 + 0.62 * Math.abs(dot(normal, light));
+        const center = mul(world.reduce(add, [0, 0, 0]), 1 / 3);
+        for (const l of this.scene.lights || []) {
+          const d = sub(l.position, center);
+          shade +=
+            Math.max(0, dot(normal, unit(d))) *
+            (l.intensity || 1) *
+            0.06 *
+            clamp(1 - Math.hypot(...d) / (l.range || 10));
+        }
+        const color = (e.tint || t.color || r.color || [0.8, 0.85, 0.9, 1]).map(
+          (v, i) =>
+            i < 3 ? clamp(v * shade + (r.emissive?.[i] || 0) * 0.2) : v,
+        );
+        faces.push({
+          screen,
+          color,
+          depth: screen.reduce((s, v) => s + v[3], 0) / 3,
+          texture: t.texture,
+          uv: t.uv,
+        });
+      }
+    }
+    faces.sort((a, b) => b.depth - a.depth);
+    for (const face of faces) {
+      const q = face.screen;
+      ctx.beginPath();
+      ctx.moveTo(q[0][0], q[0][1]);
+      ctx.lineTo(q[1][0], q[1][1]);
+      ctx.lineTo(q[2][0], q[2][1]);
+      ctx.closePath();
+      ctx.fillStyle = css(face.color);
+      ctx.fill();
+      if (face.texture && face.uv) {
+        const im = face.texture,
+          u = face.uv.map((v) => [v[0] * im.width, v[1] * im.height]);
+        const det =
+          u[0][0] * (u[1][1] - u[2][1]) +
+          u[1][0] * (u[2][1] - u[0][1]) +
+          u[2][0] * (u[0][1] - u[1][1]);
+        if (Math.abs(det) > 0.0001) {
+          const solve = (k) => [
+            (q[0][k] * (u[1][1] - u[2][1]) +
+              q[1][k] * (u[2][1] - u[0][1]) +
+              q[2][k] * (u[0][1] - u[1][1])) /
+              det,
+            (q[0][k] * (u[2][0] - u[1][0]) +
+              q[1][k] * (u[0][0] - u[2][0]) +
+              q[2][k] * (u[1][0] - u[0][0])) /
+              det,
+            (q[0][k] * (u[1][0] * u[2][1] - u[2][0] * u[1][1]) +
+              q[1][k] * (u[2][0] * u[0][1] - u[0][0] * u[2][1]) +
+              q[2][k] * (u[0][0] * u[1][1] - u[1][0] * u[0][1])) /
+              det,
+          ];
+          const x = solve(0),
+            y = solve(1);
+          ctx.save();
+          ctx.clip();
+          ctx.transform(x[0], y[0], x[1], y[1], x[2], y[2]);
+          ctx.globalAlpha = face.color[3] ?? 1;
+          ctx.drawImage(im, 0, 0);
+          ctx.restore();
         }
       }
     }
-    ctx.fillStyle = "rgba(240, 248, 255, 0.9)";
-    ctx.font = "11px ui-monospace, monospace";
-    ctx.fillText(ent.name, proj[0] + 6, proj[1] - 6);
-  }
-
-  // Visualize point lights and spotlight cones
-  for (const light of scene.lights || []) {
-    const p = light.position || [0, 2, 0];
-    const src = project(p);
-    if (!src) continue;
-    const col = light.color || [1, 0.9, 0.6];
-    ctx.fillStyle = rgbaCss([...col, 0.95]);
-    ctx.beginPath();
-    ctx.arc(src[0], src[1], 5, 0, Math.PI * 2);
-    ctx.fill();
-
-    if (light.direction) {
-      const sway = Math.sin(animTime * 1.4) * 0.22;
-      const d = normalize([
-        light.direction[0] + sway,
-        light.direction[1],
-        light.direction[2],
+    for (const particle of this.particles) {
+      const p = project(particle.p);
+      if (!p) continue;
+      ctx.fillStyle = css([
+        ...particle.color.slice(0, 3),
+        ((particle.color[3] ?? 1) * particle.life) / particle.total,
       ]);
-      const reach = Math.min(light.range || 8, 7.5);
-      const tip = project([p[0] + d[0] * reach, p[1] + d[1] * reach, p[2] + d[2] * reach]);
-      if (tip) {
-        ctx.strokeStyle = rgbaCss([...col, 0.78]);
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(src[0], src[1]);
-        ctx.lineTo(tip[0], tip[1]);
-        ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(p[0], p[1], Math.max(0.5, particle.size * p[2]), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (const [kind, a] of this.hud) {
+      const [x, y, w, h] = a;
+      if (kind === "text") {
+        ctx.fillStyle = css(a[4]);
+        ctx.textAlign = a[5] || "left";
+        ctx.textBaseline = "top";
+        ctx.font = `700 ${(a[3] ?? 1) * height * 0.026}px system-ui,sans-serif`;
+        ctx.fillText(String(w), x * width, y * height);
+        continue;
+      }
+      ctx.fillStyle = css(kind === "bar" ? a[5] : a[4]);
+      ctx.fillRect(x * width, y * height, w * width, h * height);
+      if (kind === "panel") {
+        ctx.strokeStyle = css(a[5]);
+        ctx.lineWidth = ((a[6] ?? 1) * height) / 720;
+        ctx.strokeRect(x * width, y * height, w * width, h * height);
+      }
+      if (kind === "bar") {
+        ctx.fillStyle = css(a[6]);
+        ctx.fillRect(
+          x * width,
+          y * height,
+          w * width * clamp(a[4]),
+          h * height,
+        );
       }
     }
   }
-}
-
-function dot(a, b) {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-function cross(a, b) {
-  return [
-    a[1] * b[2] - a[2] * b[1],
-    a[2] * b[0] - a[0] * b[2],
-    a[0] * b[1] - a[1] * b[0],
-  ];
-}
-function normalize(v) {
-  const len = Math.hypot(v[0], v[1], v[2]) || 1;
-  return [v[0] / len, v[1] / len, v[2] / len];
 }
 
 async function boot() {
-  const metaEl = document.getElementById("engine-meta");
-  const statusEl = document.getElementById("status-box");
-  const editorEl = document.getElementById("scene-editor");
-  const presetEl = document.getElementById("preset-select");
-  const canvas = document.getElementById("viewport");
-  const ctx = canvas.getContext("2d");
-
-  editorEl.value = PRESETS.arena3d;
-
-  try {
-    wasm = await loadKardynWasm();
-    const version = readUtf8(wasm.kardyn_version_ptr(), wasm.kardyn_version_len());
-    const rngCheck = wasm.kardyn_rng_u32(2026n, 10) >>> 0;
-    metaEl.textContent = `kardyn-wasm v${version} | deterministic rng(2026,10)=${rngCheck}`;
-  } catch (err) {
-    statusEl.className = "status err";
-    statusEl.textContent = String(err);
-    metaEl.textContent = "kardyn_wasm.wasm unavailable";
-    return;
+  const canvas = document.getElementById("viewport"),
+    status = document.getElementById("status");
+  let player,
+    accumulator = 0,
+    last = 0;
+  async function start(url = new URL("scene.json", import.meta.url)) {
+    player?.stopMusic();
+    if (player?.audio) void player.audio.close();
+    const scene = await (await fetchOK(url)).json();
+    player = new Player(scene, canvas, new URL("./", import.meta.url));
+    await player.load();
+    status.textContent = scene.scene.name;
+    canvas.focus();
+    accumulator = 0;
+    last = 0;
   }
-
-  function applyScene() {
-    const res = parseSceneToml(editorEl.value);
-    if (!res.ok) {
-      statusEl.className = "status err";
-      statusEl.textContent = `Schema error: ${res.error}`;
-      return;
+  const key = (k, down) => {
+    if (!player) return;
+    if (down) {
+      if (!player.down.has(k)) player.pressed.add(k);
+      player.down.add(k);
+    } else {
+      player.down.delete(k);
+      player.released.add(k);
     }
-    currentScene = res.scene;
-    const s = currentScene.scene;
-    const seed = Number(s.seed || 0) & 0xffffffff;
-    const sampleRng = wasm.kardyn_rng_u32(BigInt(seed), 1) >>> 0;
-    statusEl.className = "status ok";
-    statusEl.textContent =
-      `VALID "${s.name}" (${s.mode}) | entities=${currentScene.entities.length} ` +
-      `lights=${(currentScene.lights || []).length} tilemaps=${(currentScene.tilemaps || []).length} | ` +
-      `rng[0]=${sampleRng}`;
-  }
-
-  document.getElementById("btn-apply").addEventListener("click", applyScene);
-  document.getElementById("btn-reset").addEventListener("click", () => {
-    orbitYaw = 0.35;
-    orbitPitch = 0.36;
+  };
+  window.addEventListener("keydown", (e) => {
+    if (
+      ["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(
+        e.code,
+      )
+    )
+      e.preventDefault();
+    player?.unlockAudio();
+    key(e.code, true);
+    if (e.code === "KeyR" && !e.repeat) {
+      player?.hooks.forEach((h) => h.onInit?.(player.world));
+      player?.pressed.clear();
+    }
   });
-  document.getElementById("btn-audio-l").addEventListener("click", () => playStereoTone(392.0, -1.0));
-  document.getElementById("btn-audio-c").addEventListener("click", () => playStereoTone(523.25, 0.0));
-  document.getElementById("btn-audio-r").addEventListener("click", () => playStereoTone(659.25, 1.0));
-  presetEl.addEventListener("change", () => {
-    editorEl.value = PRESETS[presetEl.value] || PRESETS.arena3d;
-    applyScene();
-  });
-
-  let dragging = false;
-  let lastX = 0;
-  let lastY = 0;
+  window.addEventListener("keyup", (e) => key(e.code, false));
+  const button = (e) =>
+    ["MouseLeft", "MouseMiddle", "MouseRight"][e.button] || "MouseLeft";
   canvas.addEventListener("pointerdown", (e) => {
-    dragging = true;
-    lastX = e.clientX;
-    lastY = e.clientY;
+    e.preventDefault();
+    canvas.focus();
     canvas.setPointerCapture(e.pointerId);
+    player?.unlockAudio();
+    key(button(e), true);
   });
+  canvas.addEventListener("pointerup", (e) => key(button(e), false));
+  canvas.addEventListener("pointercancel", (e) => key(button(e), false));
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("pointermove", (e) => {
-    if (!dragging) return;
-    orbitYaw -= (e.clientX - lastX) * 0.008;
-    orbitPitch = Math.max(0.08, Math.min(1.35, orbitPitch + (e.clientY - lastY) * 0.008));
-    lastX = e.clientX;
-    lastY = e.clientY;
+    if (!player) return;
+    const r = canvas.getBoundingClientRect(),
+      next = {
+        x: (e.clientX - r.left) / r.width,
+        y: (e.clientY - r.top) / r.height,
+      };
+    player.delta = { x: next.x - player.mouse.x, y: next.y - player.mouse.y };
+    player.mouse = next;
   });
-  canvas.addEventListener("pointerup", () => {
-    dragging = false;
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      if (player) player.scroll = { x: e.deltaX, y: e.deltaY };
+    },
+    { passive: true },
+  );
+  window.addEventListener("blur", () => {
+    player?.down.clear();
+    player?.pressed.clear();
+    last = 0;
+    accumulator = 0;
   });
-
-  applyScene();
-
-  function frame(ts) {
-    animTime = ts * 0.001;
-    if (currentScene) {
-      drawBackground(ctx, canvas.width, canvas.height, currentScene);
-      if (currentScene.scene.mode === "2d") {
-        render2D(ctx, canvas.width, canvas.height, currentScene);
-      } else {
-        render3D(ctx, canvas.width, canvas.height, currentScene);
+  document.getElementById("restart").onclick = () => {
+    player?.unlockAudio();
+    player?.hooks.forEach((h) => h.onInit?.(player.world));
+    canvas.focus();
+  };
+  await start();
+  function frame(now) {
+    try {
+      accumulator += last ? Math.min(0.1, (now - last) / 1000) : 0;
+      last = now;
+      while (accumulator >= player.dt) {
+        player.step();
+        accumulator -= player.dt;
       }
+      player.render();
+      if (player.nextScene) {
+        const url = player.nextScene;
+        player.nextScene = null;
+        void start(url)
+          .then(() => requestAnimationFrame(frame))
+          .catch(fail);
+        return;
+      }
+      requestAnimationFrame(frame);
+    } catch (error) {
+      fail(error);
     }
-    requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
 }
-
-boot();
+function fail(error) {
+  console.error(error);
+  const status = document.getElementById("status");
+  if (status) status.textContent = error.message;
+}
+if (typeof document !== "undefined") boot().catch(fail);

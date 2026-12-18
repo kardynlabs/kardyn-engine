@@ -15,27 +15,29 @@ const FOOTER_LEN: u64 = 56;
 #[derive(Args)]
 pub(crate) struct ExportOptions {
     #[command(flatten)]
-    target: ExportTarget,
-    scene: PathBuf,
+    pub(crate) target: ExportTarget,
+    pub(crate) scene: PathBuf,
     #[arg(long)]
-    out: PathBuf,
+    pub(crate) out: PathBuf,
     #[arg(long, default_value = "game")]
     name: String,
     #[arg(long)]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     #[arg(long, default_value_t = 1024)]
     width: u32,
     #[arg(long, default_value_t = 768)]
     height: u32,
 }
 
-// Other export platforms can join this mutually exclusive target group.
 #[derive(Args)]
 #[group(id = "export_target", required = true, multiple = false)]
-struct ExportTarget {
+pub(crate) struct ExportTarget {
     /// Export a native executable for the current platform.
     #[arg(long)]
-    native: bool,
+    pub(crate) native: bool,
+    /// Export a playable, self-contained browser game.
+    #[arg(long)]
+    pub(crate) web: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]

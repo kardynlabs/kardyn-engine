@@ -32,3 +32,8 @@ pub use snapshot::{
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Load, resolve prefabs, and validate a scene descriptor from disk.
+pub fn load_scene_from_path(path: impl AsRef<std::path::Path>) -> Result<Scene, SceneError> {
+    Scene::from_file(path)
+}

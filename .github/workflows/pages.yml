@@ -1,0 +1,61 @@
+name: Playable web demos
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "examples/flappy-bird*/**"
+      - "crates/kardyn-cli/**"
+      - ".github/workflows/pages.yml"
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ pkg-config
+      - uses: actions/configure-pages@v5
+      - name: Build browser module and exporter
+        run: |
+          ./scripts/build-web.sh
+          cargo build --release --locked -p kardyn-cli
+      - name: Export playable games
+        run: |
+          target/release/kardyn export --web examples/flappy-bird/scene.toml --out site/flappy-2d --title 'Flappy Kardyn 2D'
+          target/release/kardyn export --web examples/flappy-bird-3d/scene.toml --out site/flappy-3d --title 'Flappy Kardyn 3D'
+          cp web/demo.html site/index.html
+          touch site/.nojekyll
+        env:
+          KARDYN_TELEMETRY: "0"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify exported gameplay
+        run: node --test web/tests/runtime.test.mjs
+        env:
+          KARDYN_WEB_EXPORTS: '["${{ github.workspace }}/site/flappy-2d", "${{ github.workspace }}/site/flappy-3d"]'
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy demos
+        id: deployment
+        uses: actions/deploy-pages@v4
