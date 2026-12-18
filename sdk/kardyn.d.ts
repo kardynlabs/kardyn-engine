@@ -117,7 +117,19 @@ export interface DebugApi {
   ): void;
 }
 
+export interface Decal {
+  position: [number, number, number];
+  normal: [number, number, number];
+  radius: number;
+  depth: number;
+  color: [number, number, number, number];
+}
+
 export interface PostProcessSpec {
+  /** Directional contact shadow strength in [0, 1]. */
+  contactShadows?: number;
+  /** Replace the active world projections, up to 16. Pass [] to clear. */
+  decals?: Decal[];
   tonemap?: boolean;
   exposure?: number;
   bloomIntensity?: number;
