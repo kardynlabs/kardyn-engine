@@ -332,7 +332,11 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
     name = h.entity;
   const bot = /^unit[0-4]$/.test(name),
     prop = name.startsWith("drum") || name.startsWith("case");
-  if (/^(slab|boundary|gate|freight|bunker)/.test(name)) {
+  // Browser exports have impact particles but no native decal pass.
+  if (
+    typeof w.setPostProcess === "function" &&
+    /^(slab|boundary|gate|freight|bunker)/.test(name)
+  ) {
     if (marks.length === 16) marks.shift();
     marks.push({
       position: point,
@@ -368,13 +372,15 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
     w.playSoundAt("clang", point, 0.71, 0.85 + w.rand() * 0.35, 40);
     if (down) breakApart(w, name, d, head);
     else if (prop) {
-      const p = w.getEntity(name)!.position;
+      const { position: p, linearVelocity } = w.getEntity(name)!;
       const dx = point[0] - p.x,
         dy = point[1] - p.y,
         dz = point[2] - p.z;
       const force = name.startsWith("case") ? 38 : 31;
+      // Give resting props a lift without stacking it on airborne hits.
+      const lift = Math.abs(linearVelocity.y) < 0.1 ? 14 : 0;
       const fx = d[0] * force,
-        fy = 14 + d[1] * force * 0.32,
+        fy = lift + d[1] * force * 0.32,
         fz = d[2] * force;
       w.applyImpulse(name, fx, fy, fz);
       // Off-center impacts transfer angular momentum about the center of mass.

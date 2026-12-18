@@ -300,6 +300,53 @@ for (const dir of JSON.parse(process.env.KARDYN_WEB_EXPORTS || "[]"))
         const [pitch, , roll] = prop.transform.rotation_deg;
         assert.ok(Math.hypot(pitch, roll) < 0.1, name + " must rest flat");
       }
+      // Shots that miss a moving prop can hit the slab. The web player has
+      // no native decal pass, but the impact must not stop the game.
+      const floorGame = new Player(desc, fakeCanvas(), base);
+      await floorGame.load("floor");
+      const raycast = floorGame.world.raycast;
+      let slabHits = 0;
+      floorGame.world.raycast = (...args) => {
+        const hit = raycast(...args);
+        if (hit?.entity === "slab") slabHits++;
+        return hit;
+      };
+      floorGame.look.y = 1;
+      floorGame.down.add("MouseLeft");
+      for (let i = 0; i < 20; i++) floorGame.step();
+      assert.ok(slabHits >= 2, "must keep firing after a floor impact");
+      // Track a moving drum for a full magazine. Repeated bonus lift used
+      // to throw it over the six-unit gate and out of the level.
+      const burst = new Player(desc, fakeCanvas(), base);
+      await burst.load("burst");
+      for (let i = 0; i < 30; i++) burst.step();
+      const drum = burst.entities.get("drum0");
+      const impulse = burst.world.applyImpulse;
+      let hits = 0;
+      burst.world.applyImpulse = (name, ...args) => {
+        if (name === "drum0") hits++;
+        return impulse(name, ...args);
+      };
+      for (let frame = 0; frame < 420; frame++) {
+        if (frame < 120 && frame % 10 === 0) {
+          const [x, y, z] = drum.transform.position;
+          const [cx, cy, cz] = burst.camera.position;
+          const [dx, dy, dz] = burst.camera.target.map(
+            (v, i) => v - burst.camera.position[i],
+          );
+          burst.look = {
+            x: Math.atan2(x - cx, cz - z) - Math.atan2(dx, -dz),
+            y: Math.atan2(cy - y - 0.1, Math.hypot(x - cx, cz - z)) +
+              Math.atan2(dy, Math.hypot(dx, dz)),
+          };
+          burst.down.add("MouseLeft");
+        }
+        burst.step();
+        burst.down.clear();
+      }
+      assert.ok(hits >= 3, "must hit a moving drum repeatedly");
+      assert.ok(Math.abs(drum.transform.position[1] - 0.52) < 0.01);
+      assert.ok(Math.hypot(...drum.w) < 0.01, "drum must settle after burst");
       // Exercise East Dock 07 FPS: move, fire while grounded at unit0, crouch, jump, reload, and render.
       const startZ = p.world.getEntity("player").position.z;
       p.down.add("KeyW");
