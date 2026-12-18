@@ -466,6 +466,106 @@ pub struct EntityDesc {
     pub render: Option<RenderDesc>,
     #[serde(default)]
     pub animation: Option<AnimationDesc>,
+    #[serde(default)]
+    pub emitter: Option<ParticleEmitterDesc>,
+    #[serde(default)]
+    pub trail: Option<TrailDesc>,
+}
+
+/// Continuous particles attached to an entity's world transform.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ParticleEmitterDesc {
+    pub rate: f32,
+    pub offset: [f32; 3],
+    pub velocity: [f32; 3],
+    pub spread: f32,
+    #[serde(alias = "colorStart")]
+    pub color_start: [f32; 4],
+    #[serde(alias = "colorEnd")]
+    pub color_end: [f32; 4],
+    #[serde(alias = "sizeStart")]
+    pub size_start: f32,
+    #[serde(alias = "sizeEnd")]
+    pub size_end: f32,
+    pub lifetime: f32,
+    #[serde(alias = "gravityScale")]
+    pub gravity_scale: f32,
+    pub enabled: bool,
+}
+impl Default for ParticleEmitterDesc {
+    fn default() -> Self {
+        Self {
+            rate: 30.0,
+            offset: [0.0; 3],
+            velocity: [0.0, 1.0, 0.0],
+            spread: 0.5,
+            color_start: [1.0, 0.7, 0.2, 1.0],
+            color_end: [1.0, 0.2, 0.0, 0.0],
+            size_start: 0.16,
+            size_end: 0.0,
+            lifetime: 1.0,
+            gravity_scale: 0.0,
+            enabled: true,
+        }
+    }
+}
+impl ParticleEmitterDesc {
+    pub fn is_valid(&self) -> bool {
+        all_finite(&self.offset)
+            && all_finite(&self.velocity)
+            && all_finite(&self.color_start)
+            && all_finite(&self.color_end)
+            && self.rate.is_finite()
+            && self.rate >= 0.0
+            && self.spread.is_finite()
+            && self.spread >= 0.0
+            && self.size_start.is_finite()
+            && self.size_start >= 0.0
+            && self.size_end.is_finite()
+            && self.size_end >= 0.0
+            && self.lifetime.is_finite()
+            && self.lifetime > 0.0
+            && self.gravity_scale.is_finite()
+    }
+}
+/// A world-space motion ribbon retained for a fixed lifetime.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrailDesc {
+    pub width: f32,
+    pub lifetime: f32,
+    #[serde(alias = "colorStart")]
+    pub color_start: [f32; 4],
+    #[serde(alias = "colorEnd")]
+    pub color_end: [f32; 4],
+    #[serde(alias = "minDistance")]
+    pub min_distance: f32,
+    pub enabled: bool,
+}
+impl Default for TrailDesc {
+    fn default() -> Self {
+        Self {
+            width: 0.2,
+            lifetime: 1.0,
+            color_start: [0.3, 0.8, 1.0, 1.0],
+            color_end: [0.1, 0.2, 1.0, 0.0],
+            min_distance: 0.02,
+            enabled: true,
+        }
+    }
+}
+impl TrailDesc {
+    pub fn is_valid(&self) -> bool {
+        self.width.is_finite()
+            && self.width >= 0.0
+            && self.lifetime.is_finite()
+            && self.lifetime > 0.0
+            && self.min_distance.is_finite()
+            && self.min_distance >= 0.0
+            && all_finite(&self.color_start)
+            && all_finite(&self.color_end)
+    }
 }
 
 /// Skeletal or node animation playback descriptor for glTF/GLB entities.
@@ -1288,6 +1388,18 @@ impl Scene {
 
         let mut seen_names = HashSet::new();
         for (idx, entity) in self.entities.iter().enumerate() {
+            if entity.emitter.as_ref().is_some_and(|d| !d.is_valid()) {
+                issues.push(ValidationIssue {
+                    path: format!("entities[{idx}].emitter"),
+                    message: "invalid emitter parameters".into(),
+                });
+            }
+            if entity.trail.as_ref().is_some_and(|d| !d.is_valid()) {
+                issues.push(ValidationIssue {
+                    path: format!("entities[{idx}].trail"),
+                    message: "invalid trail parameters".into(),
+                });
+            }
             let prefix = if entity.name.trim().is_empty() {
                 format!("entities[{idx}]")
             } else {
@@ -2586,5 +2698,37 @@ mod heightfield_tests {
                 .valid_heightfield()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::*;
+    #[test]
+    fn effect_defaults_round_trip_and_reject_invalid_parameters() {
+        let source = r#"[scene]
+name = "effects"
+mode = "3d"
+[[entities]]
+name = "torch"
+emitter = { rate = 20.0, color_start = [1.0, 0.0, 0.0, 1.0] }
+trail = { width = 0.4 }
+"#;
+        let scene = Scene::from_toml_str(source).unwrap();
+        assert!(scene.entities[0].emitter.as_ref().unwrap().enabled);
+        assert_eq!(scene.entities[0].trail.as_ref().unwrap().width, 0.4);
+        let encoded = serde_json::to_string(&scene).unwrap();
+        let decoded: Scene = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(scene.entities[0].emitter, decoded.entities[0].emitter);
+        assert_eq!(scene.entities[0].trail, decoded.entities[0].trail);
+        assert!(Scene::from_toml_str(&source.replace("rate = 20.0", "rate = -1.0")).is_err());
+        assert!(Scene::from_toml_str(&source.replace("width = 0.4", "lifetime = 0.0")).is_err());
+        assert!(
+            !ParticleEmitterDesc {
+                size_end: f32::NAN,
+                ..Default::default()
+            }
+            .is_valid()
+        );
     }
 }

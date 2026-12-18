@@ -4,7 +4,7 @@
 
 pub mod transpile;
 
-use kardyn_core::{CollisionEvent, DeterministicRng, RaycastHit};
+use kardyn_core::{CollisionEvent, DeterministicRng, ParticleEmitterDesc, RaycastHit, TrailDesc};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Runtime, Value};
@@ -377,6 +377,12 @@ pub trait ScriptHost {
         false
     }
     fn set_light(&mut self, _name: &str, _spec: PointLightUpdateSpec) -> bool {
+        false
+    }
+    fn set_emitter(&mut self, _name: &str, _spec: Option<ParticleEmitterDesc>) -> bool {
+        false
+    }
+    fn set_trail(&mut self, _name: &str, _spec: Option<TrailDesc>) -> bool {
         false
     }
     fn spawn_particles(&mut self, _spec: ParticleBurstSpec) -> bool {
@@ -901,6 +907,16 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .is_some_and(|h| h.borrow_mut().set_light(name, spec))
+    }
+    fn set_emitter(&mut self, name: &str, spec: Option<ParticleEmitterDesc>) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_emitter(name, spec))
+    }
+    fn set_trail(&mut self, name: &str, spec: Option<TrailDesc>) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_trail(name, spec))
     }
     fn spawn_particles(&mut self, spec: ParticleBurstSpec) -> bool {
         self.live
@@ -2185,6 +2201,28 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String, json: String| -> bool {
+            let Ok(spec) = serde_json::from_str::<Option<ParticleEmitterDesc>>(&json) else {
+                return false;
+            };
+            h.borrow_mut().set_emitter(&name, spec)
+        })
+        .map_err(js_err)?;
+        bridge.set("_setEmitterJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String, json: String| -> bool {
+            let Ok(spec) = serde_json::from_str::<Option<TrailDesc>>(&json) else {
+                return false;
+            };
+            h.borrow_mut().set_trail(&name, spec)
+        })
+        .map_err(js_err)?;
+        bridge.set("_setTrailJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
         let f = Function::new(ctx.clone(), move |json: String| -> bool {
             let Ok(spec) = serde_json::from_str::<ParticleBurstSpec>(&json) else {
                 return false;
@@ -2273,6 +2311,12 @@ fn install_in_ctx<'js>(
         };
         globalThis.__kardyn_world.setLight = function(name, spec) {
             return globalThis.__kardyn_bridge._setLightJson(name, JSON.stringify(spec || {}));
+        };
+        globalThis.__kardyn_world.setEmitter = function(name, spec) {
+            return globalThis.__kardyn_bridge._setEmitterJson(name, JSON.stringify(spec));
+        };
+        globalThis.__kardyn_world.setTrail = function(name, spec) {
+            return globalThis.__kardyn_bridge._setTrailJson(name, JSON.stringify(spec));
         };
         globalThis.__kardyn_world.spawnParticles = function(spec) {
             return globalThis.__kardyn_bridge._spawnParticlesJson(JSON.stringify(spec || {}));

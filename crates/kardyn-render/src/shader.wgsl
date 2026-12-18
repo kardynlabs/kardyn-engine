@@ -276,7 +276,7 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
     // Self-lit 3D glowing particle billboard path (roughness < 0.01 cannot occur on validated PBR materials).
     if (input.material.y < 0.01) {
         let centered = (input.uv - vec2<f32>(0.5, 0.5)) * 2.0;
-        let radial = 1.0 - dot(centered, centered);
+        let radial = select(1.0 - dot(centered, centered), 1.0 - centered.x * centered.x, input.material.x < -0.5);
         if (radial <= 0.0) {
             discard;
         }

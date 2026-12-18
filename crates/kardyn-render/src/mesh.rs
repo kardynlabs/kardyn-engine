@@ -637,6 +637,29 @@ impl MeshBatch {
         );
     }
 
+    /// Append an unlit ribbon quad with independent endpoint colors and widths.
+    pub fn append_ribbon(&mut self, segment: &kardyn_core::TrailSegment, view: Vec3) {
+        let a = Vec3::from_array(segment.start);
+        let b = Vec3::from_array(segment.end);
+        let tangent = (b - a).normalize_or(Vec3::Y);
+        let side = tangent.cross(view).normalize_or(Vec3::X);
+        let corners = [
+            a - side * segment.widths[0] * 0.5,
+            a + side * segment.widths[0] * 0.5,
+            b + side * segment.widths[1] * 0.5,
+            b - side * segment.widths[1] * 0.5,
+        ];
+        let vertices: [Vertex; 4] = std::array::from_fn(|i| Vertex {
+            position: corners[i].to_array(),
+            normal: (-view).to_array(),
+            uv: [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]][i],
+            color: segment.colors[usize::from(i >= 2)],
+            material: [-1.0, 0.0],
+            tangent: [side.x, side.y, side.z, 1.0],
+        });
+        self.push_quad(vertices[0], vertices[1], vertices[2], vertices[3]);
+    }
+
     /// Emit a camera-facing self-lit 3D glowing particle billboard (`material.y == 0.0`).
     pub fn append_billboard_3d(
         &mut self,

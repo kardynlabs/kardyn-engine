@@ -3,7 +3,7 @@
 
 use crate::gamepad::GamepadPoller;
 use crate::{RenderCore, RenderError, request_best_adapter};
-use glam::Vec3;
+use glam::{EulerRot, Quat, Vec3};
 use kardyn_core::{
     CameraDesc, DebugLine, HudItem, PhysicsMode, SimClock, TextAlign, WorldSnapshot,
 };
@@ -60,8 +60,73 @@ pub trait WindowHost {
     fn debug_stats_summary(&self) -> Option<String> {
         None
     }
+    fn inspect_entity(&self, snapshot: &mut WorldSnapshot, index: usize) {
+        append_entity_inspector(snapshot, index, "none", false, false);
+    }
     fn on_reset(&mut self) -> anyhow::Result<()>;
     fn on_exit(&mut self) -> anyhow::Result<()>;
+}
+
+/// Add the live entity inspector and gold world-space selection box.
+pub fn append_entity_inspector(
+    snapshot: &mut WorldSnapshot,
+    index: usize,
+    body: &str,
+    emitter: bool,
+    trail: bool,
+) {
+    let count = snapshot.entities.len();
+    let mut text = format!(
+        "ENTITY INSPECTOR [F4]\n{} / {count}  [ / ] or PgUp / PgDown",
+        if count == 0 { 0 } else { index % count + 1 }
+    );
+    if let Some(ent) = snapshot.entities.get(index.checked_rem(count).unwrap_or(0)) {
+        let (rx, ry, rz) = Quat::from_array(ent.rotation).to_euler(EulerRot::XYZ);
+        let vector = |v: [f32; 3]| format!("({:.2}, {:.2}, {:.2})", v[0], v[1], v[2]);
+        text.push_str(&format!("\n{}\nTags: {}\nBody: {body}\nPosition: {}\nRotation (rad): {}\nVelocity: {}\nAngular: {}\nEmitter: {}   Trail: {}",
+            ent.name, ent.tags.join(", "), vector(ent.position), vector([rx,ry,rz]),
+            vector(ent.linear_velocity), vector(ent.angular_velocity), if emitter { "ON" } else { "OFF" }, if trail { "ON" } else { "OFF" }));
+        let half = Vec3::from_array(ent.render_size) * Vec3::from_array(ent.scale).abs() * 0.5
+            + Vec3::splat(0.04);
+        let pos = Vec3::from_array(ent.position);
+        let rot = Quat::from_array(ent.rotation);
+        let corners: [Vec3; 8] = std::array::from_fn(|i| {
+            pos + rot
+                * Vec3::new(
+                    if i & 1 == 0 { -half.x } else { half.x },
+                    if i & 2 == 0 { -half.y } else { half.y },
+                    if i & 4 == 0 { -half.z } else { half.z },
+                )
+        });
+        for i in 0..8 {
+            for axis in [1, 2, 4] {
+                if i & axis == 0 {
+                    snapshot.debug_lines.push(DebugLine {
+                        start: corners[i].to_array(),
+                        end: corners[i | axis].to_array(),
+                        color: [1.0, 0.78, 0.08, 1.0],
+                    });
+                }
+            }
+        }
+    }
+    snapshot.hud.push(HudItem::Panel {
+        x: 0.015,
+        y: 0.12,
+        w: 0.49,
+        h: 0.44,
+        fill_color: [0.025, 0.035, 0.055, 0.92],
+        border_color: [1.0, 0.78, 0.08, 1.0],
+        border_px: 2.0,
+    });
+    snapshot.hud.push(HudItem::Text {
+        x: 0.027,
+        y: 0.135,
+        text,
+        scale: 0.75,
+        color: [1.0, 0.95, 0.8, 1.0],
+        align: TextAlign::Left,
+    });
 }
 
 /// Interactive free-fly debug camera toggled with `F1` in `--window` mode.
@@ -214,6 +279,8 @@ struct WindowRunner<H: WindowHost> {
     free_cam: Option<FreeFlyCamera>,
     show_colliders: bool,
     show_stats: bool,
+    show_inspector: bool,
+    inspector_index: usize,
     ema_frame_ms: f32,
     last_frame: Instant,
     last_reload_poll: Instant,
@@ -404,6 +471,10 @@ impl<H: WindowHost> WindowRunner<H> {
             .map(|fc| fc.to_camera_desc(snapshot.mode))
             .unwrap_or_else(|| snapshot.camera.clone());
 
+        if self.show_inspector {
+            self.host
+                .inspect_entity(&mut snapshot, self.inspector_index);
+        }
         if self.show_colliders {
             snapshot
                 .debug_lines
@@ -616,6 +687,28 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                             self.show_stats = !self.show_stats;
                             return;
                         }
+                        KeyCode::F4 => {
+                            self.show_inspector = !self.show_inspector;
+                            return;
+                        }
+                        KeyCode::BracketLeft | KeyCode::PageUp if self.show_inspector => {
+                            let count = self.host.snapshot().entities.len();
+                            self.inspector_index = if count == 0 {
+                                0
+                            } else {
+                                (self.inspector_index % count + count - 1) % count
+                            };
+                            return;
+                        }
+                        KeyCode::BracketRight | KeyCode::PageDown if self.show_inspector => {
+                            let count = self.host.snapshot().entities.len();
+                            self.inspector_index = if count == 0 {
+                                0
+                            } else {
+                                (self.inspector_index % count + 1) % count
+                            };
+                            return;
+                        }
                         KeyCode::F5 => {
                             self.user_paused = !self.user_paused;
                             println!(
@@ -686,6 +779,8 @@ pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), Ren
         free_cam: None,
         show_colliders: false,
         show_stats: false,
+        show_inspector: false,
+        inspector_index: 0,
         ema_frame_ms: 16.6,
         last_frame: Instant::now(),
         last_reload_poll: Instant::now(),

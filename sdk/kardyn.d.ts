@@ -1,5 +1,28 @@
 // Type definitions for the Kardyn scripting runtime.
 
+/** Continuous particles. Offset and velocity use entity local space; lifetimes use seconds. */
+export interface ParticleEmitterDesc {
+  /** Particles per second, accumulated on fixed simulation ticks. */
+  rate?: number;
+  offset?: [number, number, number];
+  velocity?: [number, number, number];
+  spread?: number;
+  colorStart?: [number, number, number, number];
+  colorEnd?: [number, number, number, number];
+  sizeStart?: number;
+  sizeEnd?: number;
+  lifetime?: number;
+  gravityScale?: number;
+  enabled?: boolean;
+}
+export interface TrailDesc {
+  width?: number;
+  lifetime?: number;
+  colorStart?: [number, number, number, number];
+  colorEnd?: [number, number, number, number];
+  minDistance?: number;
+  enabled?: boolean;
+}
 export interface Vec2 {
   x: number;
   y: number;
@@ -267,6 +290,10 @@ export interface WorldApi {
   loadSlot(slot: string): boolean;
   setAnimation(name: string, spec: AnimationControlSpec): boolean;
   setLight(name: string, spec: PointLightSpec): boolean;
+  /** Replace the emitter configuration, or remove it with null. */
+  setEmitter(name: string, spec: ParticleEmitterDesc | null): boolean;
+  /** Replace the trail configuration and clear its recorded points, or remove it with null. */
+  setTrail(name: string, spec: TrailDesc | null): boolean;
   spawnParticles(spec: ParticleBurstSpec): boolean;
 
   raycast(

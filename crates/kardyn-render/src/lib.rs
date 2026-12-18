@@ -21,7 +21,7 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 
 pub use assets::{AssetCache, LoadedMesh, MeshSection, RgbaImage, SkinnedMeshSection};
-pub use window::{WindowConfig, WindowHost, run_windowed};
+pub use window::{WindowConfig, WindowHost, append_entity_inspector, run_windowed};
 
 const SHADOW_MAP_SIZE: u32 = 2048;
 const MSAA_SAMPLES: u32 = 4;
@@ -4397,6 +4397,24 @@ fn build_scene_batches(
         }
     }
 
+    for segment in &snapshot.trails {
+        let key =
+            MaterialKey::with_alpha(None, None, None, 0.0, [0.0; 3], AlphaMode::Blend, 0.0, true);
+        let mut batch = MeshBatch::new(key, false);
+        let view = if snapshot.mode == PhysicsMode::Mode2D {
+            -Vec3::Z
+        } else {
+            (Vec3::from_array(camera.target) - Vec3::from_array(camera.position))
+                .normalize_or(-Vec3::Z)
+        };
+        batch.append_ribbon(segment, view);
+        let midpoint = (Vec3::from_array(segment.start) + Vec3::from_array(segment.end)) * 0.5;
+        transparent_batches.push((
+            midpoint.distance_squared(Vec3::from_array(camera.position)),
+            batch,
+        ));
+    }
+
     // Sort transparent 3D objects strictly back-to-front by squared distance from camera.
     transparent_batches.sort_by(|a, b| b.0.total_cmp(&a.0));
 
@@ -4674,6 +4692,7 @@ mod tests {
             entities: vec![terrain],
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
@@ -4700,6 +4719,83 @@ mod tests {
             changed > 300,
             "terrain should cover visible pixels: {changed}"
         );
+    }
+
+    #[test]
+    fn ribbon_and_inspector_each_render_visible_pixels() {
+        let mut renderer = HeadlessRenderer::new().unwrap();
+        let camera = CameraDesc {
+            position: [0.0, 0.0, 8.0],
+            target: [0.0; 3],
+            ..Default::default()
+        };
+        let mut snapshot = WorldSnapshot {
+            scene_name: "ribbon-inspector".into(),
+            mode: PhysicsMode::Mode3D,
+            tick: 0,
+            elapsed_secs: 0.0,
+            background: [0.0, 0.0, 0.0, 1.0],
+            camera: camera.clone(),
+            lighting: LightingDesc::default(),
+            post_process: Default::default(),
+            point_lights: vec![],
+            entities: vec![],
+            tile_visuals: vec![],
+            particles: vec![],
+            trails: vec![],
+            debug_lines: vec![],
+            hud: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            logs: vec![],
+        };
+        let baseline = renderer
+            .render_to_rgba(&snapshot, &camera, 320, 240, None)
+            .unwrap();
+        snapshot.trails.push(kardyn_core::TrailSegment {
+            start: [-2.0, 0.0, 0.0],
+            end: [2.0, 0.0, 0.0],
+            widths: [0.0, 0.7],
+            colors: [[0.1, 0.8, 1.0, 0.0], [0.1, 0.8, 1.0, 1.0]],
+        });
+        let ribbon = renderer
+            .render_to_rgba(&snapshot, &camera, 320, 240, None)
+            .unwrap();
+        let changed = |pixels: &[u8]| {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(baseline.as_chunks::<4>().0.iter())
+                .filter(|(a, b)| a[..3] != b[..3])
+                .count()
+        };
+        assert!(changed(&ribbon) > 150, "ribbon must be visible");
+        snapshot.trails.clear();
+        snapshot.entities.push(make_entity(
+            EntityId::new(0, 1),
+            "torch",
+            [0.0; 3],
+            RenderPrimitive::Box,
+            [0.0; 4],
+            [1.0; 3],
+        ));
+        append_entity_inspector(&mut snapshot, 0, "Dynamic", true, true);
+        let inspector = renderer
+            .render_to_rgba(&snapshot, &camera, 320, 240, None)
+            .unwrap();
+        assert!(
+            changed(&inspector) > 1000,
+            "inspector panel and text must be visible"
+        );
+        let gold = inspector
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 150 && p[1] > 100 && p[2] < 100)
+            .count();
+        assert!(gold > 50, "gold border and selection must be visible");
     }
 
     #[test]
@@ -4737,6 +4833,7 @@ mod tests {
             entities: vec![floor_2d, ball_2d],
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
@@ -4792,6 +4889,7 @@ mod tests {
             entities: vec![floor_3d, crate_3d],
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
@@ -4855,6 +4953,7 @@ mod tests {
             entities: vec![ent],
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
@@ -5076,6 +5175,7 @@ mod tests {
             entities,
             tile_visuals,
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
@@ -5137,6 +5237,7 @@ mod tests {
             entities: vec![floor.clone()],
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
@@ -5238,6 +5339,7 @@ mod tests {
             entities: vec![orb],
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![HudItem::Text {
                 x: 0.05,
@@ -5375,6 +5477,7 @@ mod tests {
             entities: vec![floor],
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![DebugLine {
                 start: [-2.0, 1.0, 0.0],
                 end: [2.0, 1.0, 0.0],
@@ -5471,6 +5574,7 @@ mod tests {
             entities,
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
@@ -5589,6 +5693,7 @@ mod tests {
             entities: vec![floor.clone(), blocker.clone()],
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
@@ -5674,6 +5779,7 @@ mod tests {
             entities: vec![floor.clone(), wall_back, mask_card, glass_pane],
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![],
             collisions: vec![],
@@ -5744,6 +5850,7 @@ mod tests {
             entities: vec![floor, arm],
             tile_visuals: vec![],
             particles: vec![],
+            trails: vec![],
             debug_lines: vec![],
             hud: vec![],
             collisions: vec![],

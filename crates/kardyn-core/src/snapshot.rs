@@ -120,6 +120,27 @@ impl ParticleSnapshot {
     }
 }
 
+/// Camera-facing ribbon segment with independently tapered endpoints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrailSegment {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub widths: [f32; 2],
+    pub colors: [[f32; 4]; 2],
+}
+impl TrailSegment {
+    pub fn bit_eq(&self, other: &Self) -> bool {
+        f32_slice_bit_eq(&self.start, &other.start)
+            && f32_slice_bit_eq(&self.end, &other.end)
+            && f32_slice_bit_eq(&self.widths, &other.widths)
+            && self
+                .colors
+                .iter()
+                .zip(&other.colors)
+                .all(|(a, b)| f32_slice_bit_eq(a, b))
+    }
+}
+
 /// World-space line segment for immediate-mode debug gizmos (colliders, raycasts, vision cones).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DebugLine {
@@ -404,6 +425,8 @@ pub struct WorldSnapshot {
     #[serde(default)]
     pub particles: Vec<ParticleSnapshot>,
     #[serde(default)]
+    pub trails: Vec<TrailSegment>,
+    #[serde(default)]
     pub debug_lines: Vec<DebugLine>,
     #[serde(default)]
     pub hud: Vec<HudItem>,
@@ -595,6 +618,19 @@ impl WorldSnapshot {
                     self.point_lights.len(),
                     other.point_lights.len()
                 ),
+            });
+        }
+        if self.trails.len() != other.trails.len()
+            || !self
+                .trails
+                .iter()
+                .zip(&other.trails)
+                .all(|(a, b)| a.bit_eq(b))
+        {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "trails".into(),
+                detail: "ribbon segments differ".into(),
             });
         }
         if self.entities.len() != other.entities.len() {
@@ -804,6 +840,7 @@ mod tests {
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
             }],
             particles: Vec::new(),
+            trails: Vec::new(),
             debug_lines: Vec::new(),
             hud: Vec::new(),
             collisions: Vec::new(),
