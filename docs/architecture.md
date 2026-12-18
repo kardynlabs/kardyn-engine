@@ -83,6 +83,8 @@ Scenes, prefabs, and input replay logs live in plain-text TOML or JSON files des
 
 ## Current Scope and Platform Notes
 
+- **Native graphics**. Windowed and headless rendering use Vulkan, Metal or Direct3D 12. On Linux without hardware Vulkan, install a software Vulkan driver such as Mesa Lavapipe. The desktop shaders require depth loads and sampler combinations unavailable through the OpenGL backend. Browser exports use a separate player.
+
 - **Live audio sink**: `kardyn-audio` dynamically loads PulseAudio/PipeWire (`libpulse-simple.so.0`) with ALSA (`libasound.so.2`) fallback on Linux for stereo playback without requiring native C audio dev headers at compile time. Headless Linux hosts and non-Linux targets fall back cleanly to a silent null backend; offline stereo WAV export and video audio muxing work identically on every platform.
 - **Gamepad input**: `kardyn-render` polls `/dev/input/js0..js3` non-blockingly on Linux with zero external dependencies and degrades to a no-op on non-Linux or headless hosts.
 - **3D glTF assets**: `kardyn-render` loads glTF/GLB hierarchies, triangle meshes, skins (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`), TRS node and skeletal animations (`Step`, `Linear`, `CubicSpline`) with smooth crossfade blending, base color, tangent-space normal maps, metallic-roughness/ORM occlusion maps, and emissive factors, while skipping `UCX_*` collision-hull helper nodes from visual rendering. `kardyn-physics` reads `UCX_*` nodes (or visual vertices as fallback) into Jolt convex/compound hull shapes. Morph targets are currently skipped.

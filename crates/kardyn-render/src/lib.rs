@@ -3775,7 +3775,7 @@ impl HeadlessRenderer {
     }
 
     async fn new_async() -> Result<Self, RenderError> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        let mut desc = native_instance_descriptor();
         // Avoid vkSetDebugUtilsObjectNameEXT races in the Linux Vulkan loader
         // during parallel headless rendering. Keep validation and wgpu labels.
         if cfg!(target_os = "linux") {
@@ -4002,6 +4002,15 @@ impl HeadlessRenderer {
         png_writer.write_image_data(&pixels)?;
         Ok(())
     }
+}
+
+// The 3D pipeline uses multisampled depth loads and two samplers for
+// albedo. The GLSL backend cannot translate those operations. Avoid picking
+// a hardware GL device over a compatible software Vulkan adapter.
+fn native_instance_descriptor() -> wgpu::InstanceDescriptor {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::PRIMARY;
+    desc
 }
 
 pub(crate) async fn request_best_adapter(

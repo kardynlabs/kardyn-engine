@@ -352,13 +352,20 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     let slice = u32(clamp(1.0 - log2(input.clip_position.w), 0.0, 7.0));
     let cell = (slice * 8u + tile.y) * 16u + tile.x;
     let pair = uniforms.clusters[cell / 2u];
-    var mask = select(pair.xy, pair.zw, (cell & 1u) != 0u);
+    let mask = select(pair.xy, pair.zw, (cell & 1u) != 0u);
     let spot_shadow_idx = i32(floor(uniforms.mode_flags.z + 0.5));
-    while (any(mask != vec2<u32>(0u))) {
-        let word = select(0u, 1u, mask.x == 0u);
-        let bits = mask[word];
-        let i = word * 32u + firstTrailingBit(bits);
-        mask[word] = bits & (bits - 1u);
+    // FXC cannot write through a dynamically indexed vector component.
+    var low = mask.x;
+    var high = mask.y;
+    while ((low | high) != 0u) {
+        var i: u32;
+        if (low != 0u) {
+            i = firstTrailingBit(low);
+            low &= low - 1u;
+        } else {
+            i = 32u + firstTrailingBit(high);
+            high &= high - 1u;
+        }
         let pl = uniforms.point_lights[i];
         let to_light = pl.pos_range.xyz - input.world_pos;
         let dist = length(to_light);

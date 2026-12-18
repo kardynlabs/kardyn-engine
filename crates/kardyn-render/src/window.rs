@@ -309,7 +309,7 @@ impl<H: WindowHost> WindowRunner<H> {
                 .map_err(|e| RenderError::Window(e.to_string()))?,
         );
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(crate::native_instance_descriptor());
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| RenderError::Window(e.to_string()))?;

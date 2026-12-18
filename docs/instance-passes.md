@@ -131,8 +131,8 @@ Median of three runs on integrated AMD Radeon graphics under Linux. Geometry and
 
 | Path | Median frame ms | p95 ms | Rigid camera triangles | Lights per cluster | Hidden sections |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Reference | 30.822 | 31.453 | 478,337 | 64.00 | 0 |
-| Clustered lighting and box occlusion | 15.308 | 16.558 | 229,422 | 5.72 | 574.4 |
+| Reference | 30.871 | 31.456 | 478,337 | 64.00 | 0 |
+| Clustered lighting and box occlusion | 15.147 | 16.164 | 229,422 | 5.72 | 574.4 |
 
 All 70 pairs of RGBA frames matched byte for byte in each run. The example fails if any channel differs by more than one level or if either work count fails to decrease. Frame times depend on the adapter and scene. This comparison isolates two features within v0.6.0. The older renderer could only shade eight local lights.
 
