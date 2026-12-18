@@ -44,7 +44,7 @@ fn vs_sky(@builtin(vertex_index) idx: u32) -> SkyOut {
     );
     let p = positions[idx];
     var out: SkyOut;
-    out.pos = vec4<f32>(p, 0.99999, 1.0);
+    out.pos = vec4<f32>(p, 1.0, 1.0);
     out.ndc = p;
     return out;
 }

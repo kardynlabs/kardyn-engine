@@ -107,6 +107,11 @@ impl AnimationState {
 /// Deterministic single particle captured in [`WorldSnapshot`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParticleSnapshot {
+    /// Tail relative to the particle head in the same coordinate space.
+    #[serde(default)]
+    pub tail_offset: [f32; 3],
+    #[serde(default)]
+    pub camera_space: bool,
     pub position: [f32; 3],
     pub color: [f32; 4],
     pub size: f32,
@@ -114,7 +119,9 @@ pub struct ParticleSnapshot {
 
 impl ParticleSnapshot {
     pub fn bit_eq(&self, other: &Self) -> bool {
-        f32_slice_bit_eq(&self.position, &other.position)
+        self.camera_space == other.camera_space
+            && f32_slice_bit_eq(&self.tail_offset, &other.tail_offset)
+            && f32_slice_bit_eq(&self.position, &other.position)
             && f32_slice_bit_eq(&self.color, &other.color)
             && self.size.to_bits() == other.size.to_bits()
     }
@@ -371,6 +378,8 @@ pub struct EntitySnapshot {
     #[serde(default = "default_cast_shadow")]
     pub cast_shadow: bool,
     #[serde(default)]
+    pub camera_space: bool,
+    #[serde(default)]
     pub alpha_mode: Option<AlphaMode>,
     #[serde(default = "default_alpha_cutoff")]
     pub alpha_cutoff: f32,
@@ -476,6 +485,7 @@ impl EntitySnapshot {
             && f32_slice_bit_eq(&self.uv_rect, &other.uv_rect)
             && self.metallic.to_bits() == other.metallic.to_bits()
             && self.roughness.to_bits() == other.roughness.to_bits()
+            && self.camera_space == other.camera_space
             && self.cast_shadow == other.cast_shadow
             && self.alpha_mode == other.alpha_mode
             && self.alpha_cutoff.to_bits() == other.alpha_cutoff.to_bits()
@@ -525,6 +535,7 @@ fn camera_bit_eq(a: &CameraDesc, b: &CameraDesc) -> bool {
         && f32_slice_bit_eq(&a.up, &b.up)
         && a.fov_deg.to_bits() == b.fov_deg.to_bits()
         && a.ortho_height.to_bits() == b.ortho_height.to_bits()
+        && a.pointer_lock == b.pointer_lock
         && a.follow == b.follow
         && opt_f32_3_bit_eq(a.follow_offset, b.follow_offset)
 }

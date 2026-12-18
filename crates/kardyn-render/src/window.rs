@@ -251,6 +251,7 @@ impl FreeFlyCamera {
             ortho_height: self.ortho_height,
             follow: None,
             follow_offset: None,
+            pointer_lock: false,
         }
     }
 }
@@ -271,6 +272,9 @@ struct WindowRunner<H: WindowHost> {
     buffered_presses: BTreeSet<String>,
     mouse_pos: [f32; 2],
     prev_mouse_pos: [f32; 2],
+    pointer_lock: bool,
+    captured: bool,
+    motion: [f32; 2],
     scroll_accum: [f32; 2],
     gamepad: GamepadPoller,
     paused_on_error: bool,
@@ -424,9 +428,21 @@ impl<H: WindowHost> WindowRunner<H> {
                 } else {
                     [0.0, 0.0]
                 };
+                let mut axes;
+                let input_axes = if self.captured && step_idx == 0 {
+                    let motion = std::mem::take(&mut self.motion);
+                    axes = self.gamepad.axes().clone();
+                    if !free_cam_active {
+                        axes.insert("lookX".into(), motion[0] * 0.002);
+                        axes.insert("lookY".into(), motion[1] * 0.002);
+                    }
+                    &axes
+                } else {
+                    self.gamepad.axes()
+                };
                 if let Err(err) = self.host.step_tick_with_input(
                     &effective_keys,
-                    self.gamepad.axes(),
+                    input_axes,
                     self.mouse_pos,
                     scroll,
                 ) {
@@ -567,6 +583,20 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _: &ActiveEventLoop,
+        _: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if self.captured
+            && let winit::event::DeviceEvent::MouseMotion { delta } = event
+        {
+            self.motion[0] += delta.0 as f32;
+            self.motion[1] += delta.1 as f32;
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
@@ -576,6 +606,16 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 event_loop.exit();
             }
             WindowEvent::Focused(false) => {
+                if self.captured
+                    && let Some(gpu) = &self.gpu
+                {
+                    let _ = gpu
+                        .window
+                        .set_cursor_grab(winit::window::CursorGrabMode::None);
+                    gpu.window.set_cursor_visible(true);
+                }
+                self.captured = false;
+                self.motion = [0.0; 2];
                 self.keys_down.clear();
                 self.buffered_presses.clear();
                 self.scroll_accum = [0.0, 0.0];
@@ -591,6 +631,22 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if self.pointer_lock
+                    && !self.captured
+                    && state == ElementState::Pressed
+                    && let Some(gpu) = &self.gpu
+                {
+                    use winit::window::CursorGrabMode;
+                    self.captured = gpu
+                        .window
+                        .set_cursor_grab(CursorGrabMode::Locked)
+                        .or_else(|_| gpu.window.set_cursor_grab(CursorGrabMode::Confined))
+                        .is_ok();
+                    gpu.window.set_cursor_visible(!self.captured);
+                    if self.captured {
+                        return;
+                    }
+                }
                 let name = match button {
                     MouseButton::Left => Some("MouseLeft"),
                     MouseButton::Right => Some("MouseRight"),
@@ -646,7 +702,10 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     event_loop.exit();
                     return;
                 }
-                if state == ElementState::Pressed && code == KeyCode::KeyR {
+                if state == ElementState::Pressed
+                    && (code == KeyCode::F8
+                        || (code == KeyCode::KeyR && (!self.pointer_lock || self.paused_on_error)))
+                {
                     match self.host.on_reset() {
                         Ok(()) => {
                             self.clock = SimClock::new(self.host.fixed_dt());
@@ -765,6 +824,9 @@ pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), Ren
 
     let mut runner = WindowRunner {
         cfg,
+        pointer_lock: host.snapshot().camera.pointer_lock,
+        captured: false,
+        motion: [0.0; 2],
         host,
         clock: SimClock::new(fixed_dt),
         keys_down: BTreeSet::new(),

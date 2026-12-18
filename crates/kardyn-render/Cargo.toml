@@ -12,7 +12,7 @@ anyhow.workspace = true
 bytemuck.workspace = true
 fontdue.workspace = true
 glam.workspace = true
-gltf.workspace = true
+gltf = { workspace = true, features = ["KHR_materials_emissive_strength"] }
 kardyn-core = { path = "../kardyn-core" }
 png.workspace = true
 pollster.workspace = true

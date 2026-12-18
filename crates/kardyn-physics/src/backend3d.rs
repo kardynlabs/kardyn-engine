@@ -521,15 +521,25 @@ impl Physics3D {
         origin: Vec3,
         direction: Vec3,
         max_distance: f32,
+        exclude: Option<EntityId>,
     ) -> Result<Option<RaycastHit>, PhysicsError> {
-        if direction.length_squared() < 1e-8 || max_distance <= 0.0 {
+        if !origin.is_finite()
+            || !direction.is_finite()
+            || !max_distance.is_finite()
+            || direction.length_squared() < 1e-8
+            || max_distance <= 0.0
+        {
             return Ok(None);
         }
         let dir = direction.normalize() * max_distance;
         let ray = RayCast::new(to_jrvec3(origin), to_jvec3(dir));
+        let filter = exclude
+            .and_then(|id| self.entity_to_body.get(&id))
+            .map(|id| QueryFilter::new().exclude_body(*id))
+            .unwrap_or_default();
         let Some(hit) = self
             .world
-            .cast_ray(&ray, &QueryFilter::default())
+            .cast_ray(&ray, &filter)
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?
         else {
             return Ok(None);
@@ -545,6 +555,40 @@ impl Physics3D {
             normal: [hit.normal.x, hit.normal.y, hit.normal.z],
             distance: hit.distance,
         }))
+    }
+
+    pub fn resize_capsule(
+        &mut self,
+        id: EntityId,
+        radius: f32,
+        previous: f32,
+        next: f32,
+    ) -> Result<bool, PhysicsError> {
+        let state = self.body_state(id).ok_or(PhysicsError::UnknownEntity(id))?;
+        let lift = next - previous;
+        // The top moves twice as far as the center. Sweep before standing up.
+        if lift > 0.0
+            && self
+                .sweep_entity(id, state.position, Vec3::Y * (lift * 2.0))?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let shape =
+            Shape::new_capsule(next, radius).map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        let mut body = self
+            .world
+            .body_mut(self.entity_to_body[&id])
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        body.set_shape(&shape, None, Activation::Activate)
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        body.set_position(
+            to_jrvec3(state.position + Vec3::Y * lift),
+            Activation::Activate,
+        )
+        .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        self.entity_shapes.insert(id, shape);
+        Ok(true)
     }
 
     pub fn sweep_entity(
@@ -572,11 +616,8 @@ impl Physics3D {
             .world
             .cast_shape_all(&cast, &filter)
             .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
-        let my_filter = self
-            .entity_filters
-            .read()
-            .ok()
-            .and_then(|f| f.get(&id.to_u64()).copied());
+        let filters = self.entity_filters.read().ok();
+        let my_filter = filters.as_ref().and_then(|f| f.get(&id.to_u64()).copied());
         let mut best: Option<SweepHit> = None;
         for h in hits {
             if h.body == body_id || self.sensor_bodies.contains(&h.body) {
@@ -584,10 +625,8 @@ impl Physics3D {
             }
             if let (Some((la, ma)), Some((other_id, _))) =
                 (my_filter, self.body_to_entity.get(&h.body))
-                && let Some((lb, mb)) = self
-                    .entity_filters
-                    .read()
-                    .ok()
+                && let Some((lb, mb)) = filters
+                    .as_ref()
                     .and_then(|f| f.get(&other_id.to_u64()).copied())
                 && ((la & mb) == 0 || (lb & ma) == 0)
             {

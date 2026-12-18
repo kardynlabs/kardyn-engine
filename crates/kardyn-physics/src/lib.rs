@@ -223,9 +223,38 @@ impl PhysicsWorld {
         direction: Vec3,
         max_distance: f32,
     ) -> Result<Option<RaycastHit>, PhysicsError> {
+        self.raycast_excluding(origin, direction, max_distance, None)
+    }
+
+    /// Ignore a 3D body, for example when firing from inside a player capsule.
+    pub fn raycast_excluding(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        exclude: Option<EntityId>,
+    ) -> Result<Option<RaycastHit>, PhysicsError> {
         match &self.backend {
             Backend::Mode2D(w) => Ok(w.raycast(origin, direction, max_distance)),
-            Backend::Mode3D(w) => w.raycast(origin, direction, max_distance),
+            Backend::Mode3D(w) => w.raycast(origin, direction, max_distance, exclude),
+        }
+    }
+
+    /// Resize an upright kinematic capsule while keeping its feet in place.
+    /// Returns false if overhead geometry blocks the requested stance.
+    pub fn resize_capsule(
+        &mut self,
+        id: EntityId,
+        radius: f32,
+        previous: f32,
+        next: f32,
+    ) -> Result<bool, PhysicsError> {
+        if !next.is_finite() || next <= 0.0 {
+            return Ok(false);
+        }
+        match &mut self.backend {
+            Backend::Mode3D(w) => w.resize_capsule(id, radius, previous, next),
+            Backend::Mode2D(_) => Ok(false),
         }
     }
 
@@ -258,7 +287,9 @@ impl PhysicsWorld {
                     Backend::Mode3D(w) => w.sweep_entity(id, orig, d),
                 },
             )?;
-        self.set_position(id, result.position)?;
+        if start != result.position {
+            self.set_position(id, result.position)?;
+        }
         Ok(result)
     }
 }

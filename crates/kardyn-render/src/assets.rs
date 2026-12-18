@@ -29,6 +29,7 @@ pub struct MeshSection {
     pub embedded_texture: Option<Arc<RgbaImage>>,
     pub embedded_normal_texture: Option<Arc<RgbaImage>>,
     pub embedded_mr_texture: Option<Arc<RgbaImage>>,
+    pub embedded_emissive_texture: Option<Arc<RgbaImage>>,
     pub normal_scale: f32,
     pub emissive_factor: [f32; 3],
     pub alpha_mode: AlphaMode,
@@ -45,6 +46,7 @@ pub struct SkinnedMeshSection {
     pub embedded_texture: Option<Arc<RgbaImage>>,
     pub embedded_normal_texture: Option<Arc<RgbaImage>>,
     pub embedded_mr_texture: Option<Arc<RgbaImage>>,
+    pub embedded_emissive_texture: Option<Arc<RgbaImage>>,
     pub normal_scale: f32,
     pub emissive_factor: [f32; 3],
     pub alpha_mode: AlphaMode,
@@ -66,6 +68,7 @@ struct RawPrimitive {
     embedded_texture: Option<Arc<RgbaImage>>,
     embedded_normal_texture: Option<Arc<RgbaImage>>,
     embedded_mr_texture: Option<Arc<RgbaImage>>,
+    embedded_emissive_texture: Option<Arc<RgbaImage>>,
     normal_scale: f32,
     emissive_factor: [f32; 3],
     alpha_mode: AlphaMode,
@@ -132,6 +135,8 @@ struct MeshInstance {
 pub struct LoadedMesh {
     /// Pre-evaluated bind/rest-pose sections used directly for static un-animated draws.
     pub sections: Vec<MeshSection>,
+    /// Rest-pose bounds per rigid section, in mesh coordinates.
+    pub(crate) bounds: Vec<(Vec3, f32)>,
     /// Bind-pose skinned sections used directly by the GPU skinning pipeline when all instances are skinned.
     pub skinned_sections: Vec<SkinnedMeshSection>,
     nodes: Vec<GltfNodeData>,
@@ -349,6 +354,7 @@ pub type AssetStamp = (PathBuf, u64);
 /// Updated files replace their previous cached generation in place.
 #[derive(Debug, Default)]
 pub struct AssetCache {
+    preloaded: HashMap<String, u64>,
     textures: HashMap<PathBuf, (u64, Arc<RgbaImage>)>,
     meshes: HashMap<PathBuf, (u64, Vec<PathBuf>, Arc<LoadedMesh>)>,
 }
@@ -356,6 +362,14 @@ pub struct AssetCache {
 impl AssetCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn needs_preload(&mut self, key: &str, stamp: u64) -> bool {
+        if self.preloaded.get(key) == Some(&stamp) {
+            return false;
+        }
+        self.preloaded.insert(key.to_owned(), stamp);
+        true
     }
 
     pub fn load_png(&mut self, path: &Path) -> Result<(AssetStamp, Arc<RgbaImage>), RenderError> {
@@ -890,6 +904,7 @@ fn decode_gltf_file_with_deps(path: &Path) -> Result<(LoadedMesh, Vec<PathBuf>),
                 embedded_texture: prim.embedded_texture.clone(),
                 embedded_normal_texture: prim.embedded_normal_texture.clone(),
                 embedded_mr_texture: prim.embedded_mr_texture.clone(),
+                embedded_emissive_texture: prim.embedded_emissive_texture.clone(),
                 normal_scale: prim.normal_scale,
                 emissive_factor: prim.emissive_factor,
                 alpha_mode: prim.alpha_mode,
@@ -907,6 +922,19 @@ fn decode_gltf_file_with_deps(path: &Path) -> Result<(LoadedMesh, Vec<PathBuf>),
 
     Ok((
         LoadedMesh {
+            bounds: sections
+                .iter()
+                .map(|section| {
+                    let mut min = Vec3::splat(f32::MAX);
+                    let mut max = Vec3::splat(f32::MIN);
+                    for vertex in &section.vertices {
+                        let p = Vec3::from_array(vertex.position);
+                        min = min.min(p);
+                        max = max.max(p);
+                    }
+                    ((min + max) * 0.5, (max - min).length() * 0.5)
+                })
+                .collect(),
             sections,
             skinned_sections,
             nodes,
@@ -1106,6 +1134,7 @@ fn evaluate_instances(
                     embedded_texture: prim.embedded_texture.clone(),
                     embedded_normal_texture: prim.embedded_normal_texture.clone(),
                     embedded_mr_texture: prim.embedded_mr_texture.clone(),
+                    embedded_emissive_texture: prim.embedded_emissive_texture.clone(),
                     normal_scale: prim.normal_scale,
                     emissive_factor: prim.emissive_factor,
                     alpha_mode: prim.alpha_mode,
@@ -1142,7 +1171,11 @@ fn decode_gltf_mesh(
         let normal_tex_info = mat.normal_texture();
         let mr_tex_info = pbr.metallic_roughness_texture();
         let occlusion_tex_info = mat.occlusion_texture();
-        let emissive_factor = mat.emissive_factor();
+        let strength = mat.emissive_strength().unwrap_or(1.0);
+        let emissive_factor = mat.emissive_factor().map(|v| v * strength);
+        let embedded_emissive_texture = mat
+            .emissive_texture()
+            .and_then(|ti| images.get(ti.texture().source().index()).cloned());
         let alpha_mode = match mat.alpha_mode() {
             gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
             gltf::material::AlphaMode::Mask => AlphaMode::Mask,
@@ -1157,6 +1190,7 @@ fn decode_gltf_mesh(
             .or_else(|| normal_tex_info.as_ref().map(|ti| ti.tex_coord()))
             .or_else(|| mr_tex_info.as_ref().map(|ti| ti.tex_coord()))
             .or_else(|| occlusion_tex_info.as_ref().map(|ti| ti.tex_coord()))
+            .or_else(|| mat.emissive_texture().map(|ti| ti.tex_coord()))
             .unwrap_or(0);
 
         let embedded_texture =
@@ -1420,6 +1454,7 @@ fn decode_gltf_mesh(
                 embedded_texture,
                 embedded_normal_texture,
                 embedded_mr_texture,
+                embedded_emissive_texture,
                 normal_scale,
                 emissive_factor,
                 alpha_mode,
@@ -2050,6 +2085,28 @@ mod tests {
         let path = dir.join(format!("{name}.gltf"));
         std::fs::write(&path, json).unwrap();
         path
+    }
+
+    #[test]
+    fn emissive_strength_scales_linear_radiance_and_shadow_indices_weld_seams() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/fps-3d/assets/helmet.glb");
+        let mesh = decode_gltf_file(&path).unwrap();
+        assert!(
+            mesh.sections
+                .iter()
+                .any(|s| s.emissive_factor[0] > 3.0 && s.embedded_emissive_texture.is_some())
+        );
+        let mut welded = false;
+        for section in &mesh.sections {
+            let (positions, indices) = crate::shadow_geometry(section);
+            welded |= positions.len() < section.vertices.len();
+            assert_eq!(indices.len(), section.indices.len());
+            for (&i, &j) in indices.iter().zip(&section.indices) {
+                assert_eq!(positions[i as usize], section.vertices[j as usize].position);
+            }
+        }
+        assert!(welded);
     }
 
     #[test]

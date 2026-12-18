@@ -50,6 +50,8 @@ var pbr_sampler: sampler;
 @group(1) @binding(5)
 var<uniform> material_u: MaterialUniforms;
 
+@group(1) @binding(6) var emissive_tex: texture_2d<f32>;
+
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -117,25 +119,6 @@ fn vs_main_instanced(input: VertexIn, inst: InstanceIn) -> VertexOut {
 
 const PI: f32 = 3.14159265359;
 
-const POISSON_DISK_16: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
-    vec2<f32>(-0.94201624, -0.39906216),
-    vec2<f32>(0.94558609, -0.76890725),
-    vec2<f32>(-0.09418410, -0.92938870),
-    vec2<f32>(0.34495938, 0.29387760),
-    vec2<f32>(-0.91588581, 0.45771432),
-    vec2<f32>(-0.81544232, -0.87912464),
-    vec2<f32>(-0.38277543, 0.27676845),
-    vec2<f32>(0.97484398, 0.75648379),
-    vec2<f32>(0.44323325, -0.97511554),
-    vec2<f32>(0.53742981, -0.47373420),
-    vec2<f32>(-0.26496911, -0.41893023),
-    vec2<f32>(0.79197514, 0.19090188),
-    vec2<f32>(-0.24188840, 0.99706507),
-    vec2<f32>(-0.81409955, 0.91437590),
-    vec2<f32>(0.19984126, 0.78641367),
-    vec2<f32>(0.14383161, -0.14100790),
-);
-
 fn sample_shadow_layer_pcf(
     light_vp: mat4x4<f32>,
     layer: i32,
@@ -154,15 +137,16 @@ fn sample_shadow_layer_pcf(
         return 1.0;
     }
 
-    let texel = vec2<f32>(1.0 / 2048.0, 1.0 / 2048.0);
-    // Deterministic 16-tap Poisson-disk PCF filter for soft penumbras without stair-stepping.
-    let spread = select(2.15, 2.55, layer == 1);
-    var sum: f32 = 0.0;
-    for (var i: i32 = 0; i < 16; i = i + 1) {
-        let sample_uv = clamp(uv + POISSON_DISK_16[i] * texel * spread, vec2<f32>(0.0), vec2<f32>(1.0));
-        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, sample_uv, layer, depth - bias);
-    }
-    return sum / 16.0;
+    // Each linear comparison averages four neighboring depths. A rotated
+    // four-point pattern gives a soft kernel without a dynamic tap loop.
+    let step = select(1.0, 1.25, layer == 1) / vec2<f32>(textureDimensions(shadow_map));
+    let a = vec2<f32>(0.55, 1.24) * step;
+    let b = vec2<f32>(1.24, -0.55) * step;
+    let z = depth - bias;
+    return 0.25 * (textureSampleCompareLevel(shadow_map, shadow_sampler, uv+a, layer, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv-a, layer, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv+b, layer, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv-b, layer, z));
 }
 
 fn sample_csm_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, l: vec3<f32>) -> f32 {
@@ -252,7 +236,12 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    let tex_sample = textureSample(albedo_tex, albedo_sampler, input.uv);
+    var tex_sample: vec4<f32>;
+    if (uniforms.mode_flags.x > 0.5) {
+        tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
+    } else {
+        tex_sample = textureSample(albedo_tex, albedo_sampler, input.uv);
+    }
     let base_color = tex_sample * input.color;
     let alpha_mode = material_u.alpha_params.y;
     let alpha_cutoff = material_u.alpha_params.x;
@@ -270,9 +259,6 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
         return base_color;
     }
 
-    let map_n_sample = textureSample(normal_tex, pbr_sampler, input.uv).xyz;
-    let mr_sample = textureSample(mr_tex, pbr_sampler, input.uv);
-
     // Self-lit 3D glowing particle billboard path (roughness < 0.01 cannot occur on validated PBR materials).
     if (input.material.y < 0.01) {
         let centered = (input.uv - vec2<f32>(0.5, 0.5)) * 2.0;
@@ -285,6 +271,20 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
         let out_rgb = select(aces_tonemap(raw_glow), raw_glow, uniforms.fog_params.z > 0.5);
         return vec4<f32>(out_rgb, base_color.a * glow);
     }
+
+    return shade_surface(input, is_front, base_color);
+}
+
+// Opaque glTF sections can use early depth testing, with no discard or blending.
+@fragment
+fn fs_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    return shade_surface(input, is_front, textureSample(albedo_tex, pbr_sampler, input.uv) * input.color);
+}
+
+fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec4<f32> {
+    let alpha_mode = material_u.alpha_params.y;
+    let map_n_sample = textureSample(normal_tex, pbr_sampler, input.uv).xyz;
+    let mr_sample = textureSample(mr_tex, pbr_sampler, input.uv);
 
     let is_double_sided = material_u.alpha_params.z > 0.5;
     let face_sign = select(1.0, select(-1.0, 1.0, is_front), is_double_sided);
@@ -384,7 +384,10 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
     let kd_fill = (1.0 - metallic) * albedo / PI;
     let fill = kd_fill * vec3<f32>(0.30, 0.38, 0.52) * fill_ndotl;
 
-    let emissive = material_u.emissive_and_normal_scale.xyz;
+    var emissive = material_u.emissive_and_normal_scale.xyz;
+    if (any(emissive > vec3<f32>(0.0))) {
+        emissive *= textureSampleLevel(emissive_tex, pbr_sampler, input.uv, 0.0).rgb;
+    }
     var linear_color = ambient + env_spec + direct + fill + emissive;
     if (uniforms.fog_color.w > 0.5) {
         let cam_dist = length(uniforms.camera_pos.xyz - input.world_pos);

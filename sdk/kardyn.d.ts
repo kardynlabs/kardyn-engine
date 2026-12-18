@@ -72,6 +72,8 @@ export interface RaycastHit {
 }
 
 export interface CharacterMoveOptions {
+  /** Resize a 3D kinematic capsule, retaining foot position and checking overhead clearance. */
+  capsuleHalfHeight?: number;
   maxSlopeDeg?: number;
   stepHeight?: number;
   skinWidth?: number;
@@ -79,6 +81,8 @@ export interface CharacterMoveOptions {
 }
 
 export interface CharacterMoveResult {
+  /** Actual half height after the clearance check. */
+  capsuleHalfHeight?: number;
   position: Vec3;
   grounded: boolean;
   hitWall: boolean;
@@ -131,6 +135,7 @@ export interface InputApi {
   isKeyDown(key: string): boolean;
   wasKeyPressed(key: string): boolean;
   wasKeyReleased(key: string): boolean;
+  /** With camera.pointer_lock, lookX and lookY give relative mouse motion in radians per tick. */
   axis(name: string): number;
   isMouseDown(button: MouseButton): boolean;
   wasMousePressed(button: MouseButton): boolean;
@@ -175,6 +180,8 @@ export interface HudApi {
 }
 
 export interface SpawnEntitySpec {
+  /** Reuse the mesh and size of a named 3D scene entity, including hidden templates. */
+  meshSource?: string;
   name: string;
   tags?: string[];
   position?: [number, number, number];
@@ -218,6 +225,12 @@ export interface PointLightSpec {
 }
 
 export interface ParticleBurstSpec {
+  /** Render a 3D ribbon from this offset to each particle. */
+  tailOffset?: [number, number, number];
+  /** Extend each 3D ribbon backwards along its velocity by this duration. */
+  streakSeconds?: number;
+  /** Use camera-relative positions and velocities with the foreground depth range. */
+  cameraSpace?: boolean;
   position?: [number, number, number];
   velocity?: [number, number, number];
   spread?: number;
@@ -304,6 +317,8 @@ export interface WorldApi {
     dy: number,
     dz: number,
     maxDistance: number,
+    /** 3D body to exclude, such as the shooter. */
+    exclude?: string,
   ): RaycastHit | null;
 
   rand(): number;
