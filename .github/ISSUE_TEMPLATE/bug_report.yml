@@ -13,7 +13,7 @@ body:
     id: version
     attributes:
       label: Kardyn version or commit SHA
-      placeholder: "v0.2.0 or 7-char git SHA"
+      placeholder: "v0.3.0 or 7-char git SHA"
     validations:
       required: true
   - type: dropdown
