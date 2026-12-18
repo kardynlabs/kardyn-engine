@@ -1,9 +1,3 @@
-struct PointLight {
-    pos_range: vec4<f32>,
-    color_intensity: vec4<f32>,
-    spot_dir_cos: vec4<f32>,
-};
-
 struct Uniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
@@ -11,14 +5,6 @@ struct Uniforms {
     light_view_proj_far: mat4x4<f32>,
     spot_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
-    light_dir: vec4<f32>,
-    light_color: vec4<f32>,
-    mode_flags: vec4<f32>,
-    fog_color: vec4<f32>,
-    fog_params: vec4<f32>,
-    sky_top_col: vec4<f32>,
-    sky_horizon_col: vec4<f32>,
-    point_lights: array<PointLight, 8>,
 };
 
 @group(0) @binding(0)

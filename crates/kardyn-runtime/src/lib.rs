@@ -32,7 +32,6 @@ const MAX_AUDIO_EVENT_HISTORY: usize = 4096;
 const MAX_PARTICLES: usize = 1024;
 const MAX_DEBUG_LINES: usize = 4096;
 const MAX_HUD_ITEMS: usize = 256;
-const MAX_POINT_LIGHTS: usize = 8;
 
 struct LiveParticle {
     tail_offset: Vec3,
@@ -883,7 +882,7 @@ impl SimCore {
             }
             return true;
         }
-        if self.point_lights.len() >= MAX_POINT_LIGHTS {
+        if self.point_lights.len() >= PointLightDesc::LIMIT {
             return false;
         }
         let direction = spec.direction.flatten();
@@ -3887,6 +3886,24 @@ render={primitive="box",size=[0.34,0.34,0.03],camera_space=true,color=[0,0,0,1],
             let item = snap.entities.iter().find(|e| e.name == name).unwrap();
             assert!(Vec3::from_array(item.position).distance(Vec3::from_array(start)) > 0.5);
         }
+    }
+
+    #[test]
+    fn light_capacity_still_allows_updates_at_the_limit() {
+        let sim = Simulation::from_scene(effect_scene(), Path::new(".")).unwrap();
+        let mut core = sim.core.borrow_mut();
+        for i in 0..64 {
+            assert!(core.set_light_control(&format!("light{i}"), Default::default()));
+        }
+        assert!(!core.set_light_control("extra", Default::default()));
+        assert!(core.set_light_control(
+            "light63",
+            PointLightUpdateSpec {
+                intensity: Some(2.5),
+                ..Default::default()
+            }
+        ));
+        assert_eq!(core.point_lights[63].intensity, 2.5);
     }
 
     fn effect_scene() -> Scene {

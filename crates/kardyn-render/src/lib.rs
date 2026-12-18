@@ -2,9 +2,11 @@
 //! 4x MSAA, textured 2D sprites/tilemaps, glTF 3D meshes, and persistent GPU buffers.
 
 pub mod assets;
+mod clusters;
 mod compressed;
 pub mod font;
 pub mod gamepad;
+mod occlusion;
 use compressed::MaterialImage;
 mod lod;
 pub mod mesh;
@@ -69,7 +71,7 @@ struct ShadowUniforms {
     light_view_proj: [[f32; 4]; 4],
 }
 
-const MAX_POINT_LIGHTS: usize = 8;
+const MAX_POINT_LIGHTS: usize = kardyn_core::PointLightDesc::LIMIT;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -104,6 +106,8 @@ struct MainUniforms {
     sky_horizon_col: [f32; 4],
     point_lights: [GpuPointLight; MAX_POINT_LIGHTS],
     decals: [[[f32; 4]; 3]; kardyn_core::scene::Decal::LIMIT],
+    cluster_scale: [f32; 4],
+    clusters: clusters::Masks,
 }
 
 #[repr(C)]
@@ -344,6 +348,7 @@ enum EnvCacheKey {
 /// caches, and canonical-path texture cache.
 pub(crate) struct RenderCore {
     instance_stats: InstanceStats,
+    reference_mode: bool,
     instance_scratch: Vec<InstanceRaw>,
     previous_instances: Vec<InstanceRaw>,
     samples: u32,
@@ -1957,6 +1962,7 @@ impl RenderCore {
             cached_heightfields: std::collections::HashSet::new(),
             instance_buf,
             instance_stats: InstanceStats::default(),
+            reference_mode: false,
             instance_scratch: Vec::new(),
             previous_instances: Vec::new(),
             instance_cap,
@@ -2583,7 +2589,17 @@ impl RenderCore {
             shadows.then(|| Frustum::from_view_proj(light_view_proj_far)),
             (spot_shadow_idx >= 0).then(|| Frustum::from_view_proj(spot_view_proj)),
         ];
+        let occluders = if is_3d && !self.reference_mode {
+            occlusion::collect(
+                snapshot,
+                Vec3::from_array(camera.position),
+                view_proj.row(3).truncate(),
+            )
+        } else {
+            Vec::new()
+        };
         let BuiltScene {
+            occluded_sections,
             opaque_batches,
             transparent_batches,
             instanced_batches,
@@ -2597,7 +2613,10 @@ impl RenderCore {
             snapshot,
             camera,
             [width, height],
-            &views,
+            FrameViews {
+                frusta: &views,
+                occluders: &occluders,
+            },
             asset_root,
             &mut self.assets,
             &self.cached_heightfields,
@@ -2679,6 +2698,13 @@ impl RenderCore {
             count as f32,
         ];
 
+        let clusters = clusters::build(
+            &gpu_lights[..active_lights],
+            view_proj,
+            proj_mat,
+            [width, height],
+            self.reference_mode,
+        );
         let main_uniforms = MainUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
@@ -2714,6 +2740,8 @@ impl RenderCore {
             sky_top_col,
             sky_horizon_col,
             point_lights: gpu_lights,
+            cluster_scale: [16. / width as f32, 8. / height as f32, 0., 0.],
+            clusters,
             decals,
         };
         self.queue
@@ -2857,6 +2885,13 @@ impl RenderCore {
         instanced_opaque_slots.sort_by_key(|s| !s.material_key.camera_space);
         self.instance_stats = InstanceStats {
             draws: [0; 4],
+            occluded_sections,
+            lights_per_cluster: clusters
+                .iter()
+                .flatten()
+                .map(|v| v.count_ones())
+                .sum::<u32>() as f32
+                / clusters::CELLS as f32,
             upload_bytes: 0,
             triangles,
         };
@@ -3692,6 +3727,10 @@ pub struct InstanceStats {
     pub upload_bytes: usize,
     /// Rigid triangles submitted to the camera pass.
     pub triangles: u64,
+    /// Rigid sections hidden behind opaque box faces in the camera pass.
+    pub occluded_sections: usize,
+    /// Mean number of candidate lights across the full cluster grid.
+    pub lights_per_cluster: f32,
 }
 
 /// Headless offscreen `wgpu` renderer with double-buffered reusable readback targets.
@@ -3702,6 +3741,11 @@ pub struct HeadlessRenderer {
 }
 
 impl HeadlessRenderer {
+    /// For visual and timing comparisons, test all lights and bypass box occlusion.
+    pub fn set_reference_mode(&mut self, enabled: bool) {
+        self.core.reference_mode = enabled;
+    }
+
     /// Logical bytes of cached material maps including mips, excluding sky and render targets.
     pub fn material_texture_bytes(&self) -> u64 {
         self.core
@@ -4360,7 +4404,13 @@ struct SkinnedBatch {
     instances: Vec<SkinnedInstanceRaw>,
 }
 
+struct FrameViews<'a> {
+    frusta: &'a [Option<Frustum>; 4],
+    occluders: &'a [occlusion::Occluder],
+}
+
 struct BuiltScene {
+    occluded_sections: usize,
     opaque_batches: Vec<MeshBatch>,
     transparent_batches: Vec<(f32, MeshBatch)>,
     instanced_batches: Vec<InstancedBatch>,
@@ -4414,12 +4464,14 @@ fn build_scene_batches(
     snapshot: &WorldSnapshot,
     camera: &CameraDesc,
     viewport: [u32; 2],
-    views: &[Option<Frustum>; 4],
+    frame: FrameViews<'_>,
     asset_root: Option<&Path>,
     assets: &mut AssetCache,
     cached_heightfields: &std::collections::HashSet<String>,
 ) -> Result<BuiltScene, RenderError> {
     let aspect = viewport[0] as f32 / viewport[1] as f32;
+    let views = frame.frusta;
+    let mut occluded_sections = 0;
     assets.lod.begin_frame();
     let mut opaque_batches: Vec<MeshBatch> = Vec::new();
     let mut batch_index: HashMap<(MaterialKey, bool), usize> = HashMap::new();
@@ -4814,7 +4866,7 @@ fn build_scene_batches(
                                         continue;
                                     }
                                     // Animated vertices can leave their rest bounds.
-                                    let visibility = if is_static {
+                                    let mut visibility = if is_static {
                                         let (center, radius) = loaded.bounds[sec_idx];
                                         Visibility::test(
                                             views,
@@ -4849,6 +4901,28 @@ fn build_scene_batches(
                                                 projection_scale,
                                             )
                                         };
+                                    if is_static
+                                        && !ent.camera_space
+                                        && !preload_only
+                                        && visibility.0 & 1 != 0
+                                        && !frame.occluders.is_empty()
+                                    {
+                                        let (center, radius) = loaded.bounds[sec_idx];
+                                        let offset =
+                                            pos + rot * (effective_scale * center) - cam_pos;
+                                        let radius = radius * effective_scale.abs().max_element();
+                                        if frame
+                                            .occluders
+                                            .iter()
+                                            .any(|face| face.hides(offset, radius))
+                                        {
+                                            occluded_sections += 1;
+                                            visibility.0 &= !1;
+                                            if visibility.0 == 0 {
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     let embedded = (is_static
                                         && !preload_only
                                         && explicit_albedo.is_none()
@@ -5346,6 +5420,7 @@ fn build_scene_batches(
     }
 
     Ok(BuiltScene {
+        occluded_sections,
         opaque_batches,
         transparent_batches,
         instanced_batches,
@@ -6146,6 +6221,22 @@ mod tests {
             cone_deg: None,
             shadow_caster: false,
         });
+        // Exercise the high bit of the second mask word with everything
+        // else behind the eye. A truncated table would leave the floor dark.
+        let mut dense = lit_snap.clone();
+        let mut behind = dense.point_lights[0].clone();
+        behind.position = [0., 0., 500.];
+        dense
+            .point_lights
+            .splice(0..0, std::iter::repeat_n(behind, 63));
+        let high = renderer
+            .render_to_rgba(&dense, &cam, 160, 120, None)
+            .unwrap();
+        let single = renderer
+            .render_to_rgba(&lit_snap, &cam, 160, 120, None)
+            .unwrap();
+        assert!(single != px_dark);
+        assert!(high == single);
         lit_snap.particles.push(ParticleSnapshot {
             tail_offset: [0.0; 3],
             camera_space: false,
@@ -6555,6 +6646,31 @@ mod tests {
         assert!(first.upload_bytes > 0);
         assert_eq!(renderer.instance_stats().upload_bytes, 0);
 
+        // A fully opaque wall can remove camera geometry, never its shadows.
+        let mut blocked = snap.clone();
+        blocked.entities.push(make_entity(
+            EntityId::new(99, 1),
+            "wall",
+            [0., 2.5, 5.],
+            RenderPrimitive::Box,
+            [1.; 4],
+            [4., 4., 0.1],
+        ));
+        let render = |r: &mut HeadlessRenderer, scene: &WorldSnapshot| {
+            r.render_to_rgba(scene, &cam, 240, 160, Some(&glb_root))
+                .unwrap()
+        };
+        let hidden = render(&mut renderer, &blocked);
+        let stats = renderer.instance_stats();
+        assert!(stats.occluded_sections > 0);
+        assert!(stats.triangles < first.triangles);
+        renderer.set_reference_mode(true);
+        assert!(render(&mut renderer, &blocked) == hidden);
+        renderer.set_reference_mode(false);
+        blocked.entities.last_mut().unwrap().alpha_mode = Some(AlphaMode::Mask);
+        render(&mut renderer, &blocked);
+        assert_eq!(renderer.instance_stats().occluded_sections, 0);
+
         // Different shadow flags may share a camera draw. Material overrides
         // and foreground depth must remain separate, and blends stay sorted.
         let mut mixed = snap.clone();
@@ -6575,7 +6691,10 @@ mod tests {
             &mixed,
             &cam,
             [960, 640],
-            &views,
+            FrameViews {
+                frusta: &views,
+                occluders: &[],
+            },
             Some(&glb_root),
             &mut AssetCache::new(),
             &Default::default(),

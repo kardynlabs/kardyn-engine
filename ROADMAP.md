@@ -6,9 +6,11 @@ Follow the [Rust and TypeScript boundary](docs/architecture.md#rust-and-typescri
 
 ## Track 1. GPU performance and rendering realism
 
-1. **Draw calls** [#16](https://github.com/youhanasheriff/kardyn/issues/16). Extend GPU instancing in `kardyn-render`. Batch compatible draws per camera and shadow pass, then compare draw counts and frame times on the same scene.
-2. **Detail at scale** [#21](https://github.com/youhanasheriff/kardyn/issues/21). Add automatic mesh LODs and KTX2 textures with BC7 compression where supported. Add decals and contact shadows, then tune existing SSAO against repeatable captures.
-3. **Dense scenes**. Add clustered forward lighting and occlusion culling. Measure how many lights and objects each frame actually processes.
+Completed in v0.6.0 for native rendering. See [measurements and limits](docs/instance-passes.md).
+
+1. **Draw calls** [#16](https://github.com/youhanasheriff/kardyn/issues/16). The renderer batches compatible instances independently for each camera and shadow pass.
+2. **Detail at scale** [#21](https://github.com/youhanasheriff/kardyn/issues/21). Rigid meshes support opt-in automatic LODs, and KTX2 textures use BC7 where supported. Decals and contact shadows complement SSAO.
+3. **Dense scenes**. Clustered forward lighting and box occlusion culling reduce shading and geometry work. The headless renderer reports lights per cluster and hidden sections.
 
 ## Track 2. Rust physics, ballistics and navigation
 
