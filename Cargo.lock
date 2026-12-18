@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "kardyn-audio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cpal",
  "kardyn-core",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "kardyn-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "kardyn-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam",
  "lewton",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "kardyn-physics"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "boxdd",
  "glam",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "kardyn-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "kardyn-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "glam",
@@ -1742,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "kardyn-script"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam",
  "kardyn-core",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "kardyn-wasm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "kardyn-audio",
  "kardyn-core",

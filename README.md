@@ -6,18 +6,20 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/release-v0.3.0-38BDF8?style=flat-square" alt="Release v0.3.0" /></a>
+  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/release-v0.4.0-38BDF8?style=flat-square" alt="Release v0.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-KCL%20v1.0-22C55E?style=flat-square" alt="Kardyn Community License" /></a>
   <a href="#core-capabilities"><img src="https://img.shields.io/badge/engine-wgpu%20%7C%20Box2D%20%7C%20Jolt-F97316?style=flat-square" alt="Engine Stack" /></a>
-  <a href="web/index.html"><img src="https://img.shields.io/badge/target-native%20%2B%20wasm32-8B5CF6?style=flat-square" alt="Native and WASM" /></a>
+  <a href="https://youhanasheriff.github.io/kardyn/"><img src="https://img.shields.io/badge/live%20demo-play%20in%20browser-8B5CF6?style=flat-square" alt="Playable Browser Demos" /></a>
 </p>
 
 <p align="center">
+  <a href="https://youhanasheriff.github.io/kardyn/">Live Browser Demo</a>
+  &nbsp;&middot;&nbsp;
   <a href="#install">Install</a>
   &nbsp;&middot;&nbsp;
   <a href="#showcase">Showcase</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.3.0">Releases</a>
+  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.4.0">Releases</a>
   &nbsp;&middot;&nbsp;
   <a href="#license">License</a>
 </p>
@@ -28,7 +30,7 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn decouples simulation from rendering so every scene can run headlessly in CI, render offscreen PNGs or 60 fps stereo videos, expose live state over JSON/MCP, or launch directly in an interactive desktop window with live hot reload.
 
-> **Status (`v0.3.0`):** Kardyn v0.3.0 ships Milestones 1 through 9 with 12 runnable 2D and 3D examples (including 2D and 3D Flappy Bird), 90 automated tests, signed prebuilt binaries for Linux, macOS, and Windows, and a WebAssembly bundle. See the [post-v0.3.0 roadmap](#roadmap-post-v030) for upcoming work toward `v0.5` and `v1.0`.
+> **Status (`v0.4.0`):** Kardyn v0.4.0 ships Milestones 1 through 11 with 12 runnable 2D and 3D examples (including playable [2D and 3D Flappy Bird browser demos](https://youhanasheriff.github.io/kardyn/)), `kardyn export --web` and `kardyn export --native`, 3D heightfield terrains, skeletal animation crossfades, persistent particle emitters and ribbon trails, the live `F4` entity inspector, 109 Rust tests + 3 web runtime tests, signed prebuilt binaries for Linux, macOS, and Windows, and a WebAssembly bundle. See the [post-v0.4.0 roadmap](#roadmap-post-v040) for upcoming work toward `v0.5` and `v1.0`.
 
 ## Install
 
@@ -56,9 +58,9 @@ kardyn run my-game/scene.toml --window
 ```
 
 Installer options:
-- `KARDYN_VERSION=latest` installs the newest published release tag (defaults to `v0.3.0`).
+- `KARDYN_VERSION=latest` installs the newest published release tag (defaults to `v0.4.0`).
 - `KARDYN_INSTALL_DIR=/custom/bin` changes the install location (defaults to `~/.local/bin` on Unix and `%USERPROFILE%\.kardyn\bin` on Windows).
-- Prebuilt signed binaries ship for **Linux `x86_64`**, **macOS `aarch64` and `x86_64`**, and **Windows `x86_64`** (plus a **`wasm32`** bundle) on the [v0.3.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.3.0) with SHA-256 checksums and Ed25519 signatures verifiable against [`keys/kardyn-release.pub`](keys/kardyn-release.pub) via `kardyn verify`.
+- Prebuilt signed binaries ship for **Linux `x86_64`**, **macOS `aarch64` and `x86_64`**, and **Windows `x86_64`** (plus a **`wasm32`** bundle) on the [v0.4.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.4.0) with SHA-256 checksums and Ed25519 signatures verifiable against [`keys/kardyn-release.pub`](keys/kardyn-release.pub) via `kardyn verify`.
 
 ### Development telemetry
 
@@ -120,7 +122,7 @@ Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`exampl
 - **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 3-layer 2048x2048 shadow array (2-cascade CSM directional shadows + primary spotlight perspective shadow map with 16-tap Poisson-disk PCF filtering), retained static GPU mesh cache with hardware instancing, GPU skeletal skinning via joint-matrix storage buffers, equirectangular skybox dome with 5-mip prefiltered diffuse/specular IBL and grounded hemisphere ambient attenuation, Screen-Space Ambient Occlusion (SSAO), back-to-front sorted `blend` alpha transparency and `mask` alpha cutoff, 6-plane 3D frustum culling, up to 8 dynamic Cook-Torrance PBR point and cone spotlights, atmospheric distance fog with solar in-scattering, `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive maps, billboard particles, world-space debug gizmos (`world.debug.*`), anti-aliased TrueType HUD text and framed panels (`world.ui.*`), and interactive `--window` debug tools (`F1` free-fly camera, `F2` collider wireframes, `F3` stats HUD, `F5`/`F6` pause and single-step).
 - **TypeScript Scripting on QuickJS-ng**: In-process TypeScript transpilation with relative imports, transactional hot reload, deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process/parent mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
 - **Spatial Stereo Audio**: WAV and OGG/Vorbis decoding, equal-power camera-oriented 3D panning (`world.playSoundAt`), looping music channel (`world.playMusic`), runtime `master`/`sfx`/`music` bus volumes (`world.setAudioBusVolume`), offline stereo WAV export and video audio muxing, plus live PulseAudio/PipeWire, ALSA, CoreAudio (macOS), and WASAPI (Windows) stereo output in `--window` mode.
-- **CLI, MCP, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package` with SHA-256 manifest), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.3.0-wasm32.tar.gz`).
+- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.4.0-wasm32.tar.gz`).
 
 ## Scene & Script Example
 
@@ -185,7 +187,7 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
 
 ## Running the Included Examples
 
-Clone this repository (or unpack the `v0.3.0` archive) and run any example directly with `kardyn`:
+Clone this repository (or unpack the `v0.4.0` archive) and run any example directly with `kardyn`:
 
 ```bash
 # Play 3D or 2D Flappy Bird interactively with live audio and hot reload
@@ -274,14 +276,14 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d"]' nod
 
 See [docs/architecture.md](docs/architecture.md) for deep technical details and completed Milestones 1 through 8.
 
-## Roadmap (Post-v0.3.0)
+## Roadmap (Post-v0.4.0)
 
-Planned work toward `v0.5` and `v1.0`:
+Planned work toward `v0.5` and `v1.0` (many tracked as `good first issue` tickets on GitHub):
 
-- **Playable Web Export (`kardyn export --web`)**: Full WebGPU/WebGL2 + WebAssembly browser export so 2D and 3D Kardyn games run directly in a browser and on static hosting (including GitHub Pages and itch.io).
-- **Standalone Native Game Export (`kardyn export --native`)**: Bundle a finished game's runtime and assets into a single executable for end players without installing the CLI.
-- **3D Scene Depth & Animation**: Skeletal animation state-machine transitions, terrain heightfield colliders, particle emitters and trail ribbons, and a live entity inspector in `--window` mode.
-- **Input & Platform Polish**: Gamepad rumble/haptics, custom TrueType font loading per scene, and expanded starter templates.
+- **Typography & Audio Polish**: Custom per-scene TrueType (`.ttf`) font paths ([#5](https://github.com/youhanasheriff/kardyn/issues/5)) and music fade-in/fade-out transitions ([#6](https://github.com/youhanasheriff/kardyn/issues/6)).
+- **Input & Starter Templates**: Gamepad rumble/haptics API ([#7](https://github.com/youhanasheriff/kardyn/issues/7)) and top-down 2D arcade starter template ([#8](https://github.com/youhanasheriff/kardyn/issues/8)).
+- **Diagnostics & Visual Regression Tooling**: Frame-time history graph in the `F3` stats HUD ([#9](https://github.com/youhanasheriff/kardyn/issues/9)) and `--compare` pixel-diff checks in `kardyn capture` ([#10](https://github.com/youhanasheriff/kardyn/issues/10)).
+- **Browser Runtime Fidelity**: Full WebGPU/WebAssembly physics and skeletal animation parity for `kardyn export --web`.
 
 ## License
 
