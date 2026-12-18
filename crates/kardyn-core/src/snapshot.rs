@@ -217,6 +217,9 @@ impl TextAlign {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum HudItem {
+    Menu {
+        state: Box<crate::menu::Menu>,
+    },
     Rect {
         x: f32,
         y: f32,
@@ -261,6 +264,7 @@ fn default_border_px() -> f32 {
 impl HudItem {
     pub fn bit_eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Menu { state: a }, Self::Menu { state: b }) => a == b,
             (
                 Self::Rect {
                     x: ax,

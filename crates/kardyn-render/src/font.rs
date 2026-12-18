@@ -1,7 +1,9 @@
 //! Anti-aliased TrueType font atlas (`fontdue`) and screen-space HUD geometry builders.
 
+mod menu;
 use bytemuck::{Pod, Zeroable};
 use fontdue::{Font, FontSettings};
+use kardyn_core::menu::Bounds;
 use kardyn_core::{HudItem, TextAlign};
 use std::collections::HashMap;
 
@@ -143,6 +145,34 @@ impl FontAtlas {
         })
     }
 
+    fn line(
+        &self,
+        text: &str,
+        mut x: f32,
+        top: f32,
+        scale: f32,
+        mut emit: impl FnMut(Bounds, &AtlasGlyph),
+    ) {
+        let baseline = top + self.ascent * scale;
+        for ch in text.chars() {
+            let Some(g) = self.glyphs.get(&ch).or_else(|| self.glyphs.get(&'?')) else {
+                continue;
+            };
+            if g.width > 0. && g.height > 0. {
+                emit(
+                    Bounds {
+                        x: x + g.xmin * scale,
+                        y: baseline - (g.height + g.ymin) * scale,
+                        w: g.width * scale,
+                        h: g.height * scale,
+                    },
+                    g,
+                );
+            }
+            x += g.advance_width * scale;
+        }
+    }
+
     /// Measure a single line's advance width in pixels at the given scale factor relative to `ATLAS_RASTER_PX`.
     fn measure_line_px(&self, line: &str, glyph_scale: f32) -> f32 {
         let mut width = 0.0f32;
@@ -251,6 +281,21 @@ pub fn build_hud_geometry(
 
     for item in items {
         match item {
+            HudItem::Menu { state } => {
+                menu::paint(state, width, height, atlas, |r, color, uv0, uv1| {
+                    push_quad(
+                        &mut verts,
+                        &mut indices,
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        color,
+                        uv0,
+                        uv1,
+                    );
+                })
+            }
             HudItem::Rect { x, y, w, h, color } => {
                 push_solid_rect(
                     &mut verts,
@@ -353,37 +398,24 @@ pub fn build_hud_geometry(
 
                 for line in text.split('\n') {
                     let line_w = atlas.measure_line_px(line, glyph_scale);
-                    let mut cursor_x = match align {
+                    let cursor_x = match align {
                         TextAlign::Left => base_x,
                         TextAlign::Center => (base_x - line_w * 0.5).round(),
                         TextAlign::Right => (base_x - line_w).round(),
                     };
-                    let baseline_y = line_top + atlas.ascent * glyph_scale;
-
-                    for ch in line.chars() {
-                        let Some(g) = atlas.glyphs.get(&ch).or_else(|| atlas.glyphs.get(&'?'))
-                        else {
-                            continue;
-                        };
-                        if g.width > 0.0 && g.height > 0.0 {
-                            let gx = cursor_x + g.xmin * glyph_scale;
-                            let gy = baseline_y - (g.height + g.ymin) * glyph_scale;
-                            let gw = g.width * glyph_scale;
-                            let gh = g.height * glyph_scale;
-                            push_quad(
-                                &mut verts,
-                                &mut indices,
-                                gx,
-                                gy,
-                                gw,
-                                gh,
-                                *color,
-                                [g.u0, g.v0],
-                                [g.u1, g.v1],
-                            );
-                        }
-                        cursor_x += g.advance_width * glyph_scale;
-                    }
+                    atlas.line(line, cursor_x, line_top, glyph_scale, |r, g| {
+                        push_quad(
+                            &mut verts,
+                            &mut indices,
+                            r.x,
+                            r.y,
+                            r.w,
+                            r.h,
+                            *color,
+                            [g.u0, g.v0],
+                            [g.u1, g.v1],
+                        );
+                    });
                     line_top += step_y;
                 }
             }

@@ -55,13 +55,75 @@ export function onInit(w: WorldApi) {
   );
 }
 
+let paused = false;
+let pausedTicks = 0;
+let lastPreview = -10;
+
+function openSettings(w: WorldApi) {
+  paused = w.ui.setMenu({
+    width: 440,
+    height: 334,
+    pause: true,
+    root: {
+      kind: "flex",
+      gap: 10,
+      weights: [2, 4, 8, 5, 2],
+      children: [
+        { kind: "label", text: "RELAY   /   07", size: 14 },
+        { kind: "label", text: "Game paused", size: 32 },
+        {
+          kind: "slider",
+          id: "volume",
+          text: "Master volume",
+          value: Math.round(w.getAudioBusVolume("master") * 100),
+          step: 10,
+        },
+        {
+          kind: "grid",
+          columns: 2,
+          children: [
+            { kind: "button", id: "resume", text: "Resume" },
+            { kind: "button", id: "reset", text: "Reset sound" },
+          ],
+        },
+        { kind: "label", text: "Tab to select    /    P to resume", size: 14 },
+      ],
+    },
+  });
+  w.assert(paused, "Open settings");
+}
+
 export function onFixedUpdate(w: WorldApi) {
-  const aim = (w.tick % 90) / 45 - 1;
+  const wasPaused = paused;
+  const toggle = w.input.wasKeyPressed("KeyP");
+  if (paused) {
+    const action = w.ui.menuAction();
+    if (toggle || action?.id === "resume") {
+      w.ui.setMenu(null);
+      paused = false;
+    } else if (action) {
+      const volume = action.kind === "change" ? action.value / 100 : 1;
+      w.setAudioBusVolume("master", volume);
+      if (action.id === "reset") openSettings(w);
+      if (w.tick - lastPreview >= 10) {
+        w.playSound("relay", 0.65, 1);
+        lastPreview = w.tick;
+      }
+    }
+  } else if (toggle) {
+    openSettings(w);
+  }
+  if (paused) {
+    pausedTicks++;
+    return;
+  }
+  const aim = ((w.tick - pausedTicks) % 90) / 45 - 1;
   if (cooldown > 0) cooldown--;
   if (
     !finished &&
     launched < 3 &&
     !cooldown &&
+    !wasPaused &&
     w.input.wasKeyPressed("Space")
   ) {
     cooldown = 15;
@@ -124,6 +186,7 @@ export function onFixedUpdate(w: WorldApi) {
     gold,
     "right",
   );
+  w.ui.text(0.063, 0.14, "P   /   PAUSE", 0.62, white);
   if (launched < 3) {
     w.ui.rect(0.31, 0.864, 0.38, 0.025, [0.01, 0.03, 0.055, 1]);
     w.ui.rect(0.443, 0.864, 0.114, 0.025, gold);

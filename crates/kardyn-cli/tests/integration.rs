@@ -2377,3 +2377,95 @@ export function onFixedUpdate(w) {
     frame.font = Some("score.ttf".into());
     assert!(render(&frame).is_err());
 }
+
+#[test]
+fn relay_settings_pause_physics_and_replay_volume_changes() {
+    use kardyn_core::{AudioBus, HudItem, InputLog};
+    use kardyn_runtime::Simulation;
+    let dir = workspace_root().join("examples/relay-3d");
+    let replay = InputLog::from_file(dir.join("replay-menu.json")).unwrap();
+    let play = || {
+        let mut sim = Simulation::from_scene_file_with_options(
+            dir.join("scene.toml"),
+            true,
+            Some(replay.clone()),
+        )
+        .unwrap();
+        sim.step_ticks(71).unwrap();
+        let moving = sim.snapshot();
+        sim.step_ticks(48).unwrap();
+        let paused = sim.snapshot();
+        assert_eq!(paused.entities, moving.entities);
+        assert!(paused.collisions.is_empty());
+        let Some(HudItem::Menu { state }) = paused.hud.last() else {
+            panic!("missing pause menu")
+        };
+        assert_eq!(state.focus.as_deref(), Some("resume"));
+        assert_eq!(state.value("volume", 100), 75);
+        let changes: Vec<_> = paused
+            .audio_events
+            .iter()
+            .filter_map(|evt| evt.bus_change)
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (AudioBus::Master, 0.9),
+                (AudioBus::Master, 0.5),
+                (AudioBus::Master, 0.75)
+            ]
+        );
+        sim.step_once().unwrap();
+        let resumed = sim.snapshot();
+        assert_ne!(resumed.entities, moving.entities);
+        assert!(
+            !resumed
+                .hud
+                .iter()
+                .any(|item| matches!(item, HudItem::Menu { .. }))
+        );
+        sim.step_ticks(480).unwrap();
+        let end = sim.snapshot();
+        assert!(
+            end.logs
+                .iter()
+                .any(|log| log.contains("Relay complete at tick 457"))
+        );
+        (paused, end)
+    };
+    assert_eq!(play(), play());
+}
+
+#[test]
+fn replacing_the_script_closes_its_pause_menu() {
+    use kardyn_core::{HudItem, InputLog};
+    use kardyn_runtime::Simulation;
+    let dir = workspace_root().join("examples/relay-3d");
+    let mut replay = InputLog::from_file(dir.join("replay-menu.json")).unwrap();
+    replay
+        .frames
+        .iter_mut()
+        .find(|f| f.tick == 72)
+        .unwrap()
+        .axes
+        .insert("uiScale".into(), 2.);
+    let mut sim =
+        Simulation::from_scene_file_with_options(dir.join("scene.toml"), true, Some(replay))
+            .unwrap();
+    sim.step_ticks(72).unwrap();
+    let paused = sim.snapshot();
+    let Some(HudItem::Menu { state }) = paused.hud.last() else {
+        panic!("missing menu")
+    };
+    assert_eq!(state.layout(1920, 1080).scale, 2.);
+    sim.reload_scripts().unwrap();
+    sim.step_once().unwrap();
+    let resumed = sim.snapshot();
+    assert_ne!(paused.entities, resumed.entities);
+    assert!(
+        !resumed
+            .hud
+            .iter()
+            .any(|item| matches!(item, HudItem::Menu { .. }))
+    );
+}

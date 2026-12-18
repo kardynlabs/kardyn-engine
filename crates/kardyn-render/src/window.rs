@@ -31,6 +31,10 @@ pub struct WindowConfig {
 
 /// Callback interface driving the simulation from the interactive window loop.
 pub trait WindowHost {
+    fn has_menu(&self) -> bool {
+        false
+    }
+
     /// Override the initial window root when a game switches scene directories.
     fn asset_root(&self) -> Option<&Path> {
         None
@@ -435,10 +439,26 @@ impl<H: WindowHost> WindowRunner<H> {
                     [0.0, 0.0]
                 };
                 let mut axes;
-                let input_axes = if self.captured && step_idx == 0 {
-                    let motion = std::mem::take(&mut self.motion);
+                let menu = self.host.has_menu();
+                let capture = self.captured && step_idx == 0;
+                let scale = gpu.window.scale_factor() as f32;
+                let input_axes = if capture || menu || scale != 1. {
                     axes = self.gamepad.axes().clone();
-                    if !free_cam_active {
+                    if menu {
+                        // Store viewport metrics with the pointer for deterministic replays.
+                        axes.insert("uiWidth".into(), gpu.config.width as f32);
+                        axes.insert("uiHeight".into(), gpu.config.height as f32);
+                    }
+                    // A script can open a new menu on this tick.
+                    if scale != 1. {
+                        axes.insert("uiScale".into(), scale);
+                    }
+                    let motion = if capture {
+                        std::mem::take(&mut self.motion)
+                    } else {
+                        [0.; 2]
+                    };
+                    if capture && !free_cam_active && !menu {
                         axes.insert("lookX".into(), motion[0] * 0.002);
                         axes.insert("lookY".into(), motion[1] * 0.002);
                     }
@@ -476,6 +496,14 @@ impl<H: WindowHost> WindowRunner<H> {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        if self.captured && self.host.has_menu() {
+            let _ = gpu
+                .window
+                .set_cursor_grab(winit::window::CursorGrabMode::None);
+            gpu.window.set_cursor_visible(true);
+            self.captured = false;
+            self.motion = [0.; 2];
+        }
         let mut snapshot = self.host.snapshot();
         if let Some(fc) = self.free_cam.as_mut() {
             let scroll_y = std::mem::take(&mut self.scroll_accum)[1];
@@ -638,6 +666,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.pointer_lock
+                    && !self.host.has_menu()
                     && !self.captured
                     && state == ElementState::Pressed
                     && let Some(gpu) = &self.gpu
@@ -900,6 +929,7 @@ fn keycode_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::Space => "Space",
         KeyCode::ShiftLeft | KeyCode::ShiftRight => "Shift",
         KeyCode::Enter => "Enter",
+        KeyCode::Tab => "Tab",
         KeyCode::Digit1 => "Digit1",
         KeyCode::Digit2 => "Digit2",
         KeyCode::Digit3 => "Digit3",

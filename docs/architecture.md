@@ -117,6 +117,16 @@ font = "assets/score.ttf"
 
 Native windows, PNG captures and video share one font per scene and the printable ASCII range. Omit `font` to use the embedded Liberation Sans. Changes to the file refresh the atlas. Missing and unreadable fonts report the file path when rendering. Keep the file inside the project so `kardyn package` and `kardyn export --native` can include it. List transition scenes in `scene.scenes` to bundle their fonts too. The standalone browser player uses its own text renderer.
 
+### Desktop menus
+
+Call `world.ui.setMenu(spec)` once to open a menu and `world.ui.setMenu(null)` to close it. The menu draws above the per-tick HUD. Clearing the HUD leaves the menu intact. A scene change or successful script reload closes it. See the [Relay settings menu](../examples/relay-3d/script.ts) and [typed controls](../sdk/kardyn.d.ts).
+
+Rust lays out a centered panel using its logical pixel `width` and `height`, the viewport and the display scale. The same rectangles drive drawing and hit testing. A `flex` node divides space vertically or horizontally (`row: true`). Supply one positive integer weight per child or omit `weights` for equal shares. A `grid` fills equal cells left to right. Both accept a pixel `gap`. Leaf controls use the scene font and clip text to their cells.
+
+Use unique IDs for buttons and sliders. Invalid specs return false and keep the current menu. Tab and Shift+Tab cycle focus in declaration order. Up and Down also move focus. Enter, Space or a click presses a button. Left and Right adjust a slider by its integer step (default 5). Dragging sets the nearest whole percent. The window records the physical `uiWidth` and `uiHeight` while the menu is open. It records non-default `uiScale` even on the opening tick. Handwritten frames default to 800 by 600 at scale 1.
+
+Read `world.ui.menuAction()` in the fixed update. It returns one press or change for that tick, or null. With `pause: true`, physics, navigation, animation and effects stop while the menu is open. Input, scripts, audio and the tick counter continue. Return early from gameplay code while paused and exclude those ticks from gameplay timers.
+
 ## Headless and Interactive CLI
 
 - `kardyn run <scene> [--ticks N] [--replay input.json] [--audio-out mix.wav]`: Run headlessly and optionally export an offline deterministic stereo WAV mixdown.

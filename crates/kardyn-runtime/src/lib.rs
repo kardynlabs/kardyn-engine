@@ -122,6 +122,8 @@ struct SimCore {
     particles: Vec<LiveParticle>,
     debug_lines: Vec<DebugLine>,
     hud: Vec<HudItem>,
+    menu: Option<kardyn_core::menu::Menu>,
+    menu_action: Option<kardyn_core::menu::Action>,
     default_follow_offset_3d: [f32; 3],
     clock: SimClock,
     rng: DeterministicRng,
@@ -1239,7 +1241,15 @@ impl SimCore {
             particles,
             trails: self.trail_segments(),
             debug_lines: self.debug_lines.clone(),
-            hud: self.hud.clone(),
+            hud: {
+                let mut items = self.hud.clone();
+                if let Some(menu) = &self.menu {
+                    items.push(HudItem::Menu {
+                        state: Box::new(menu.clone()),
+                    });
+                }
+                items
+            },
             collisions: if include_history {
                 self.last_collisions.clone()
             } else {
@@ -1836,6 +1846,19 @@ impl ScriptHost for SimCore {
         self.spawn_particle_burst(spec)
     }
 
+    fn set_menu(&mut self, mut menu: Option<kardyn_core::menu::Menu>) -> bool {
+        if let Some(state) = &mut menu {
+            state.sync_scale(&self.input);
+        }
+        self.menu = menu;
+        self.menu_action = None;
+        true
+    }
+
+    fn menu_action(&self) -> Option<kardyn_core::menu::Action> {
+        self.menu_action.clone()
+    }
+
     fn hud_clear(&mut self) {
         self.hud.clear();
     }
@@ -2416,6 +2439,8 @@ impl Simulation {
             particles: Vec::new(),
             debug_lines: Vec::new(),
             hud: Vec::new(),
+            menu: None,
+            menu_action: None,
             default_follow_offset_3d,
             clock,
             rng,
@@ -2624,6 +2649,7 @@ impl Simulation {
     pub fn reload_script_snapshot(&mut self, snapshot: ScriptSnapshot) -> Result<()> {
         if !snapshot.entry_paths.is_empty() {
             self.scripts.load_snapshot(snapshot)?;
+            self.core.borrow_mut().set_menu(None);
         }
         Ok(())
     }
@@ -2701,6 +2727,8 @@ impl Simulation {
     pub fn reload_scripts(&mut self) -> Result<()> {
         let t0 = Instant::now();
         self.scripts.reload_files(&self.script_paths)?;
+        // A replacement script may no longer handle the previous menu's actions.
+        self.core.borrow_mut().set_menu(None);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.core.borrow_mut().push_log(format!(
             "hot-reloaded {} script(s) in {:.2}ms",
@@ -2776,6 +2804,13 @@ impl Simulation {
                 .advance_full(keys_down, axes, mouse_pos, scroll_delta);
             core.pending_live_audio.clear();
             core.hud.clear();
+            let SimCore {
+                menu,
+                input,
+                menu_action,
+                ..
+            } = &mut *core;
+            *menu_action = menu.as_mut().and_then(|menu| menu.update(input));
             core.debug_lines.clear();
             (tick, core.clock.fixed_dt())
         };
@@ -2787,8 +2822,13 @@ impl Simulation {
         }
 
         let p0 = prof.is_some().then(Instant::now);
-        let collisions = {
+        let collisions = 'step: {
             let mut core = self.core.borrow_mut();
+            // Keep input, UI scripts and replay ticks alive while the world is paused.
+            if core.menu.as_ref().is_some_and(|menu| menu.paused()) {
+                core.last_collisions.clear();
+                break 'step Vec::new();
+            }
             core.step_navigation(dt);
             let events = core.physics.step(dt, tick)?;
             core.total_collisions += events.len();
@@ -3121,6 +3161,8 @@ impl Simulation {
             particles: Vec::new(),
             debug_lines: Vec::new(),
             hud: Vec::new(),
+            menu: None,
+            menu_action: None,
             default_follow_offset_3d,
             clock,
             rng,
@@ -3586,6 +3628,10 @@ impl InteractiveHost {
 }
 
 impl WindowHost for InteractiveHost {
+    fn has_menu(&self) -> bool {
+        self.sim.core.borrow().menu.is_some()
+    }
+
     fn asset_root(&self) -> Option<&Path> {
         Some(self.sim.base_dir())
     }
