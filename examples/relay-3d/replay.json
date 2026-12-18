@@ -1,0 +1,13 @@
+{
+  "scene": "relay-3d",
+  "seed": 730,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    {"tick":45,"keys_down":["Space"]},
+    {"tick":46,"keys_down":[]},
+    {"tick":135,"keys_down":["Space"]},
+    {"tick":136,"keys_down":[]},
+    {"tick":225,"keys_down":["Space"]},
+    {"tick":226,"keys_down":[]}
+  ]
+}
