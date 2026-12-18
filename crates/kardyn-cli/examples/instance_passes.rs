@@ -1,0 +1,72 @@
+//! Fixed-camera test for rigid draws crossing the two directional cascades.
+use kardyn_core::{AlphaMode, EntityId};
+use kardyn_render::HeadlessRenderer;
+use kardyn_runtime::Simulation;
+use std::time::Instant;
+
+fn main() -> anyhow::Result<()> {
+    let sim = Simulation::from_scene_file("examples/fps-3d/scene.toml")?;
+    let mut scene = sim.snapshot();
+    let mut camera = sim.camera();
+    camera.position = [0., 6., 10.];
+    camera.target = [0., 0., 0.];
+    let prop = scene
+        .entities
+        .iter()
+        .find(|e| e.name == "case0")
+        .unwrap()
+        .clone();
+    scene.entities.clear();
+    scene.hud.clear();
+    scene.point_lights.clear();
+    for row in 0..12 {
+        for col in 0..16 {
+            let mut e = prop.clone();
+            let id = row * 16 + col;
+            e.id = EntityId::new(id, 1);
+            e.name = format!("case{id}");
+            e.position = [(col as f32 - 7.5) * 1.8, 0., 6. - row as f32 * 2.5];
+            e.cast_shadow = id % 7 != 0;
+            if row == 1 && col == 7 {
+                e.alpha_mode = Some(AlphaMode::Mask);
+                e.color[3] = 0.25;
+            }
+            if row == 1 && col == 8 {
+                e.alpha_mode = Some(AlphaMode::Blend);
+                e.color[3] = 0.45;
+            }
+            scene.entities.push(e);
+        }
+    }
+    let mut renderer = HeadlessRenderer::new()?;
+    for shadows in [true, false] {
+        scene.lighting.shadows = shadows;
+        let mut total = 0.;
+        let mut submit = 0.;
+        let mut pixels = Vec::new();
+        for i in 0..140 {
+            // Invalidate both shadow caches without moving the camera.
+            scene.entities[8].position[1] = (i % 2) as f32 * 0.1;
+            let start = Instant::now();
+            let slot =
+                renderer.submit_rgba_frame(&scene, &camera, 1280, 720, Some(sim.base_dir()))?;
+            let encoded = start.elapsed();
+            renderer.read_submitted_frame(slot, &mut pixels)?;
+            if i >= 20 {
+                total += start.elapsed().as_secs_f64();
+                submit += encoded.as_secs_f64();
+            }
+        }
+        println!(
+            "shadows={shadows} {:?} submit={:.3}ms frame={:.3}ms",
+            renderer.instance_stats(),
+            submit * 1000. / 120.,
+            total * 1000. / 120.
+        );
+        if let Some(dir) = std::env::args_os().nth(1) {
+            let path = std::path::PathBuf::from(dir).join(format!("shadows-{shadows}.png"));
+            renderer.render_to_png(&scene, &camera, 1280, 720, Some(sim.base_dir()), path)?;
+        }
+    }
+    Ok(())
+}

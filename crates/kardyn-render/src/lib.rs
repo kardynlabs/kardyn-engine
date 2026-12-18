@@ -335,6 +335,9 @@ enum EnvCacheKey {
 /// equirectangular prefiltered IBL skybox, SSAO, MSAA targets, retained static + GPU-skinned mesh
 /// caches, and canonical-path texture cache.
 pub(crate) struct RenderCore {
+    instance_stats: InstanceStats,
+    instance_scratch: Vec<InstanceRaw>,
+    previous_instances: Vec<InstanceRaw>,
     samples: u32,
     shadow_signatures: [Option<u64>; 3],
     pub device: wgpu::Device,
@@ -1941,6 +1944,9 @@ impl RenderCore {
             static_skinned_meshes: HashMap::new(),
             cached_heightfields: std::collections::HashSet::new(),
             instance_buf,
+            instance_stats: InstanceStats::default(),
+            instance_scratch: Vec::new(),
+            previous_instances: Vec::new(),
             instance_cap,
             skinned_instance_buf,
             skinned_instance_cap,
@@ -2434,6 +2440,7 @@ impl RenderCore {
         }
         let bytes = bytemuck::cast_slice(instances);
         if bytes.len() as u64 > self.instance_cap {
+            self.previous_instances.clear();
             self.instance_cap = (bytes.len() as u64).next_power_of_two();
             self.instance_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("kardyn-instance-buf"),
@@ -2442,7 +2449,14 @@ impl RenderCore {
                 mapped_at_creation: false,
             });
         }
-        self.queue.write_buffer(&self.instance_buf, 0, bytes);
+        // Compare whole records in chunks so scattered changes do not require
+        // re-uploading the static portions of large instance lists.
+        let previous: &[u8] = bytemuck::cast_slice(&self.previous_instances);
+        for range in changed_ranges(previous, bytes) {
+            self.instance_stats.upload_bytes += range.len();
+            self.queue
+                .write_buffer(&self.instance_buf, range.start as u64, &bytes[range]);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2724,31 +2738,32 @@ impl RenderCore {
             kind: SurfaceKind,
             mesh_key: (String, usize),
             material_key: MaterialKey,
-            visibility: Visibility,
+            shadows: [std::ops::Range<u32>; 3],
             instance_range: std::ops::Range<u32>,
         }
 
-        let mut all_instances: Vec<InstanceRaw> = Vec::new();
+        let mut all_instances = std::mem::take(&mut self.instance_scratch);
+        all_instances.clear();
         let mut instanced_opaque_slots: Vec<InstancedDrawSlot> = Vec::new();
         let mut instanced_transparent_slots: Vec<InstancedDrawSlot> = Vec::new();
+        let mut previous_ranges = [0..0, 0..0, 0..0, 0..0];
         for ib in instanced_batches {
             if ib.instances.is_empty() || !self.static_meshes.contains_key(&ib.mesh_key) {
                 continue;
             }
             self.ensure_material_bg(&ib.material_key);
             let is_blend = ib.material_key.alpha_mode == AlphaMode::Blend;
-            let start = all_instances.len() as u32;
-            all_instances.extend_from_slice(&ib.instances);
-            let end = all_instances.len() as u32;
+            let [camera, near, far, spot] =
+                pack_passes(&ib.instances, &mut all_instances, &mut previous_ranges);
+            let visible = &all_instances[camera.start as usize..camera.end as usize];
             let slot = InstancedDrawSlot {
                 kind: if ib.material_key.alpha_mode != AlphaMode::Opaque
-                    || ib.instances.iter().any(|inst| inst.tint[3] < 0.02)
+                    || visible.iter().any(|inst| inst.tint[3] < 0.02)
                 {
                     SurfaceKind::General
                 } else if ib.material_key.double_sided {
                     SurfaceKind::TwoSidedSolid
-                } else if ib
-                    .instances
+                } else if visible
                     .iter()
                     .all(|inst| Mat4::from_cols_array_2d(&inst.model).determinant() > 0.0)
                 {
@@ -2759,8 +2774,8 @@ impl RenderCore {
                 },
                 mesh_key: ib.mesh_key,
                 material_key: ib.material_key,
-                visibility: ib.visibility,
-                instance_range: start..end,
+                shadows: [near, far, spot],
+                instance_range: camera,
             };
             if is_blend {
                 instanced_transparent_slots.push(slot);
@@ -2770,6 +2785,10 @@ impl RenderCore {
         }
         // Draw the foreground first so early-Z rejects hidden surface shading.
         instanced_opaque_slots.sort_by_key(|s| !s.material_key.camera_space);
+        self.instance_stats = InstanceStats {
+            draws: [0; 4],
+            upload_bytes: 0,
+        };
         self.upload_instances(&all_instances);
 
         struct SkinnedDrawSlot {
@@ -2816,11 +2835,11 @@ impl RenderCore {
                 let mut hash = std::collections::hash_map::DefaultHasher::new();
                 hash.write(bytemuck::bytes_of(&vp.to_cols_array()));
                 for slot in &instanced_opaque_slots {
-                    if slot.visibility.shadow(layer) {
+                    if !slot.shadows[layer].is_empty() {
                         slot.mesh_key.hash(&mut hash);
                         self.static_meshes[&slot.mesh_key].0.hash(&mut hash);
-                        slot.instance_range.len().hash(&mut hash);
-                        for i in slot.instance_range.clone() {
+                        slot.shadows[layer].len().hash(&mut hash);
+                        for i in slot.shadows[layer].clone() {
                             hash.write(bytemuck::bytes_of(&all_instances[i as usize].model));
                         }
                     }
@@ -2862,14 +2881,15 @@ impl RenderCore {
                 spass.set_bind_group(0, &self.shadow_bgs[layer], &[]);
                 spass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for slot in &instanced_opaque_slots {
-                    if !slot.visibility.shadow(layer) {
+                    if slot.shadows[layer].is_empty() {
                         continue;
                     }
                     if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                        self.instance_stats.draws[layer + 1] += 1;
                         let mesh = &mesh.shadow;
                         spass.set_vertex_buffer(0, mesh.vb.slice(..));
                         spass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
-                        spass.draw_indexed(0..mesh.index_count, 0, slot.instance_range.clone());
+                        spass.draw_indexed(0..mesh.index_count, 0, slot.shadows[layer].clone());
                     }
                 }
             }
@@ -2891,6 +2911,7 @@ impl RenderCore {
             }
         }
 
+        self.instance_scratch = std::mem::replace(&mut self.previous_instances, all_instances);
         let draw = |pass: &mut wgpu::RenderPass<'_>,
                     material: &MaterialKey,
                     count: u32,
@@ -3021,7 +3042,7 @@ impl RenderCore {
                     rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     let mut bound_kind = None;
                     for slot in &instanced_opaque_slots {
-                        if !slot.visibility.camera() {
+                        if slot.instance_range.is_empty() {
                             continue;
                         }
                         if bound_kind != Some(slot.kind) {
@@ -3034,6 +3055,7 @@ impl RenderCore {
                             rpass.set_pipeline(pipeline);
                         }
                         if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                            self.instance_stats.draws[0] += 1;
                             let mesh = &mesh.surface;
                             let mat_bg = self
                                 .material_bgs
@@ -3092,6 +3114,7 @@ impl RenderCore {
                     rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     for slot in &instanced_transparent_slots {
                         if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                            self.instance_stats.draws[0] += 1;
                             let mesh = &mesh.surface;
                             let mat_bg = self
                                 .material_bgs
@@ -3423,7 +3446,7 @@ impl RenderCore {
                 rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 let mut bound_kind = None;
                 for slot in &instanced_opaque_slots {
-                    if !slot.visibility.camera() {
+                    if slot.instance_range.is_empty() {
                         continue;
                     }
                     if bound_kind != Some(slot.kind) {
@@ -3436,6 +3459,7 @@ impl RenderCore {
                         rpass.set_pipeline(pipeline);
                     }
                     if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                        self.instance_stats.draws[0] += 1;
                         let mesh = &mesh.surface;
                         let mat_bg = self
                             .material_bgs
@@ -3492,6 +3516,7 @@ impl RenderCore {
                 rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for slot in &instanced_transparent_slots {
                     if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                        self.instance_stats.draws[0] += 1;
                         let mesh = &mesh.surface;
                         let mat_bg = self
                             .material_bgs
@@ -3582,6 +3607,15 @@ struct HeadlessTarget {
     staging_buf: wgpu::Buffer,
 }
 
+/// Rigid instancing work submitted in one frame. Cached shadow layers count as zero.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InstanceStats {
+    /// Camera, near cascade, far cascade and spotlight draws, in order.
+    pub draws: [usize; 4],
+    /// Bytes written to the rigid instance buffer.
+    pub upload_bytes: usize,
+}
+
 /// Headless offscreen `wgpu` renderer with double-buffered reusable readback targets.
 pub struct HeadlessRenderer {
     core: RenderCore,
@@ -3590,6 +3624,10 @@ pub struct HeadlessRenderer {
 }
 
 impl HeadlessRenderer {
+    pub fn instance_stats(&self) -> InstanceStats {
+        self.core.instance_stats
+    }
+
     pub fn new() -> Result<Self, RenderError> {
         pollster::block_on(Self::new_async())
     }
@@ -4134,19 +4172,79 @@ impl Visibility {
         }
         Self(mask)
     }
-    fn camera(self) -> bool {
-        self.0 & 1 != 0
+}
+
+// Adjacent dirty chunks share one queue write. Offsets are always record aligned.
+fn changed_ranges<'a>(
+    previous: &'a [u8],
+    bytes: &'a [u8],
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    const STEP: usize = 32 * std::mem::size_of::<InstanceRaw>();
+    let mut chunks = bytes.chunks(STEP).enumerate().peekable();
+    std::iter::from_fn(move || {
+        let dirty = |(i, chunk): &(usize, &[u8])| {
+            previous.get(i * STEP..i * STEP + chunk.len()) != Some(*chunk)
+        };
+        let (i, first) = chunks.find(dirty)?;
+        let mut end = i * STEP + first.len();
+        while let Some((_, chunk)) = chunks.next_if(dirty) {
+            end += chunk.len();
+        }
+        Some(i * STEP..end)
+    })
+}
+
+// Visibility belongs to an instance, not its material. Keep scene order in
+// each pass and alias the range whenever two passes select the same set.
+fn pack_passes(
+    instances: &[(Visibility, InstanceRaw)],
+    output: &mut Vec<InstanceRaw>,
+    previous: &mut [std::ops::Range<u32>; 4],
+) -> [std::ops::Range<u32>; 4] {
+    let mut ranges = [0..0, 0..0, 0..0, 0..0];
+    // Each bit represents one of the 16 possible visibility masks.
+    let mut sets = [0u16; 4];
+    for &(mask, _) in instances {
+        for (pass, set) in sets.iter_mut().enumerate() {
+            if mask.0 & (1 << pass) != 0 {
+                *set |= 1 << mask.0;
+            }
+        }
     }
-    fn shadow(self, layer: usize) -> bool {
-        self.0 & (2 << layer) != 0
+    for (pass, &set) in sets.iter().enumerate() {
+        if set == 0 {
+            continue;
+        }
+        if let Some(i) = sets[..pass].iter().position(|&s| s == set) {
+            ranges[pass] = ranges[i].clone();
+            continue;
+        }
+        let start = output.len() as u32;
+        output.extend(
+            instances
+                .iter()
+                .filter_map(|(mask, raw)| (set & (1 << mask.0) != 0).then_some(*raw)),
+        );
+        // Adjacent material sections often use identical transforms and tints.
+        // Share the stream only on an exact match, including instance order.
+        let last = &previous[pass];
+        let prior = &output[last.start as usize..last.end as usize];
+        let current = &output[start as usize..];
+        if bytemuck::cast_slice::<_, u8>(prior) == bytemuck::cast_slice::<_, u8>(current) {
+            output.truncate(start as usize);
+            ranges[pass] = last.clone();
+        } else {
+            ranges[pass] = start..output.len() as u32;
+        }
     }
+    previous.clone_from(&ranges);
+    ranges
 }
 
 struct InstancedBatch {
     mesh_key: (String, usize),
     material_key: MaterialKey,
-    visibility: Visibility,
-    instances: Vec<InstanceRaw>,
+    instances: Vec<(Visibility, InstanceRaw)>,
 }
 
 struct SkinnedBatch {
@@ -4219,8 +4317,21 @@ fn build_scene_batches(
     let mut batch_index: HashMap<(MaterialKey, bool), usize> = HashMap::new();
     let mut transparent_batches: Vec<(f32, MeshBatch)> = Vec::new();
     let mut instanced_batches: Vec<InstancedBatch> = Vec::new();
-    let mut instanced_index: HashMap<((String, usize), MaterialKey, Visibility), usize> =
-        HashMap::new();
+    let mut instanced_index: HashMap<((String, usize), MaterialKey), usize> = HashMap::new();
+    // Repeated props use the same embedded maps. Resolve their texture keys
+    // once per section and override set, before cloning strings or queuing maps.
+    #[derive(Hash, PartialEq, Eq)]
+    struct EmbeddedKey<'a> {
+        path: &'a str,
+        section: usize,
+        normal_scale: u32,
+        emissive: [u32; 3],
+        alpha: Option<AlphaMode>,
+        cutoff: u32,
+        double_sided: bool,
+        camera_space: bool,
+    }
+    let mut embedded_batches: HashMap<EmbeddedKey<'_>, usize> = HashMap::new();
     let mut skinned_batches: Vec<SkinnedBatch> = Vec::new();
     let mut skinned_index: HashMap<((String, usize), MaterialKey, bool), usize> = HashMap::new();
     let mut joint_mats: Vec<[[f32; 4]; 4]> = Vec::new();
@@ -4579,12 +4690,39 @@ fn build_scene_batches(
                                             views,
                                             pos + rot * (effective_scale * center),
                                             radius * effective_scale.abs().max_element(),
-                                            ent.cast_shadow,
+                                            ent.cast_shadow && !ent.camera_space,
                                         )
                                     } else {
                                         Visibility(if ent.cast_shadow { 15 } else { 1 })
                                     };
                                     if visibility.0 == 0 && !preload_only {
+                                        continue;
+                                    }
+                                    let embedded = (is_static
+                                        && !preload_only
+                                        && explicit_albedo.is_none()
+                                        && explicit_normal.is_none()
+                                        && explicit_mr.is_none())
+                                    .then(|| EmbeddedKey {
+                                        path: mesh_rel,
+                                        section: sec_idx,
+                                        normal_scale: ent.normal_scale.to_bits(),
+                                        emissive: ent.emissive.map(f32::to_bits),
+                                        alpha: ent.alpha_mode,
+                                        cutoff: ent.alpha_cutoff.to_bits(),
+                                        double_sided: ent.double_sided,
+                                        camera_space: ent.camera_space,
+                                    });
+                                    if let Some(&gi) =
+                                        embedded.as_ref().and_then(|key| embedded_batches.get(key))
+                                    {
+                                        instanced_batches[gi].instances.push((
+                                            visibility,
+                                            InstanceRaw {
+                                                model: model_mat,
+                                                tint: color,
+                                            },
+                                        ));
                                         continue;
                                     }
                                     let albedo_key = if let Some(et) = &explicit_albedo {
@@ -4650,8 +4788,7 @@ fn build_scene_batches(
                                     }
                                     if is_static && eff_alpha_mode != AlphaMode::Blend {
                                         let mesh_key = (canon_str.clone(), sec_idx);
-                                        let group_key =
-                                            (mesh_key.clone(), mat_key.clone(), visibility);
+                                        let group_key = (mesh_key.clone(), mat_key.clone());
                                         let gi = if let Some(&i) = instanced_index.get(&group_key) {
                                             i
                                         } else {
@@ -4659,16 +4796,21 @@ fn build_scene_batches(
                                             instanced_batches.push(InstancedBatch {
                                                 mesh_key,
                                                 material_key: mat_key,
-                                                visibility,
                                                 instances: Vec::new(),
                                             });
                                             instanced_index.insert(group_key, i);
                                             i
                                         };
-                                        instanced_batches[gi].instances.push(InstanceRaw {
-                                            model: model_mat,
-                                            tint: color,
-                                        });
+                                        if let Some(key) = embedded {
+                                            embedded_batches.insert(key, gi);
+                                        }
+                                        instanced_batches[gi].instances.push((
+                                            visibility,
+                                            InstanceRaw {
+                                                model: model_mat,
+                                                tint: color,
+                                            },
+                                        ));
                                     } else if eff_alpha_mode == AlphaMode::Blend {
                                         let mut tb = MeshBatch::new(mat_key, false);
                                         tb.append_mesh_section(
@@ -4879,7 +5021,7 @@ fn build_scene_batches(
                                 mat_key.camera_space = ent.camera_space;
                                 let visibility = Visibility(if ent.cast_shadow { 15 } else { 1 });
                                 let mesh_key = (hf_key, 0);
-                                let group_key = (mesh_key.clone(), mat_key.clone(), visibility);
+                                let group_key = (mesh_key.clone(), mat_key.clone());
                                 let gi = if let Some(&i) = instanced_index.get(&group_key) {
                                     i
                                 } else {
@@ -4887,7 +5029,6 @@ fn build_scene_batches(
                                     instanced_batches.push(InstancedBatch {
                                         mesh_key,
                                         material_key: mat_key,
-                                        visibility,
                                         instances: Vec::new(),
                                     });
                                     instanced_index.insert(group_key, i);
@@ -4896,10 +5037,13 @@ fn build_scene_batches(
                                 let model_mat =
                                     Mat4::from_scale_rotation_translation(scale, rot, pos)
                                         .to_cols_array_2d();
-                                instanced_batches[gi].instances.push(InstanceRaw {
-                                    model: model_mat,
-                                    tint: [1.0; 4],
-                                });
+                                instanced_batches[gi].instances.push((
+                                    visibility,
+                                    InstanceRaw {
+                                        model: model_mat,
+                                        tint: [1.0; 4],
+                                    },
+                                ));
                             }
                         }
                     }
@@ -6094,18 +6238,73 @@ mod tests {
     }
 
     #[test]
+    fn every_pass_gets_exactly_its_visible_transforms() {
+        let inputs: Vec<_> = (0..16)
+            .rev()
+            .map(|bits| {
+                let mut raw = InstanceRaw::zeroed();
+                raw.tint[0] = bits as f32;
+                (Visibility(bits), raw)
+            })
+            .collect();
+        let mut packed = vec![InstanceRaw::zeroed()];
+        for (pass, range) in pack_passes(&inputs, &mut packed, &mut Default::default())
+            .iter()
+            .enumerate()
+        {
+            let actual: Vec<_> = packed[range.start as usize..range.end as usize]
+                .iter()
+                .map(|r| r.tint[0] as u8)
+                .collect();
+            let expected: Vec<_> = (0..16)
+                .rev()
+                .filter(|bits| bits & (1 << pass) != 0)
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        packed.clear();
+        let mut previous = Default::default();
+        let shared = pack_passes(&inputs[8..9], &mut packed, &mut previous);
+        assert_eq!(
+            pack_passes(&inputs[8..9], &mut packed, &mut previous),
+            shared
+        );
+        assert_eq!(shared, [0..1, 0..1, 0..1, 0..0]);
+        assert_eq!(packed.len(), 1);
+    }
+
+    #[test]
+    fn instance_writes_skip_unchanged_chunks_and_merge_adjacent_changes() {
+        let step = 32 * std::mem::size_of::<InstanceRaw>();
+        let old = vec![0; 4 * step];
+        let mut next = old.clone();
+        assert_eq!(changed_ranges(&old, &next).count(), 0);
+        next[0] = 1;
+        next[step + 1] = 1;
+        next.push(2);
+        assert_eq!(
+            changed_ranges(&old, &next).collect::<Vec<_>>(),
+            vec![0..2 * step, 4 * step..next.len()]
+        );
+        assert_eq!(changed_ranges(&[], &next).next(), Some(0..next.len()));
+    }
+
+    #[test]
     fn pass_visibility_separates_offscreen_casters_from_camera_only_geometry() {
         let camera = Frustum::from_view_proj(Mat4::IDENTITY);
         let shadow = Frustum::from_view_proj(Mat4::from_translation(Vec3::X * 4.0));
         let views = [Some(camera), Some(shadow), None, None];
         let offscreen = Vec3::new(-4.0, 0.0, 0.5);
         let mask = Visibility::test(&views, offscreen, 0.3, true);
-        assert!(!mask.camera() && mask.shadow(0) && !mask.shadow(1));
+        assert_eq!(mask, Visibility(2));
         assert_eq!(
             Visibility::test(&views, offscreen, 0.3, false),
             Visibility(0)
         );
-        assert!(Visibility::test(&views, Vec3::ZERO, 0.3, false).camera());
+        assert_eq!(
+            Visibility::test(&views, Vec3::ZERO, 0.3, false),
+            Visibility(1)
+        );
     }
 
     #[test]
@@ -6175,6 +6374,62 @@ mod tests {
         assert!(
             !renderer.core.static_meshes.is_empty(),
             "static glTF mesh must be cached in retained GPU buffers"
+        );
+        let first = renderer.instance_stats();
+        let repeat = renderer
+            .render_to_rgba(&snap, &cam, 240, 160, Some(&glb_root))
+            .unwrap();
+        assert_eq!(repeat, px);
+        assert!(first.upload_bytes > 0);
+        assert_eq!(renderer.instance_stats().upload_bytes, 0);
+
+        // Different shadow flags may share a camera draw. Material overrides
+        // and foreground depth must remain separate, and blends stay sorted.
+        let mut mixed = snap.clone();
+        mixed.entities.remove(0);
+        mixed.entities.truncate(6);
+        mixed.entities[1].cast_shadow = false;
+        mixed.entities[2].alpha_mode = Some(AlphaMode::Mask);
+        mixed.entities[3].camera_space = true;
+        mixed.entities[3].cast_shadow = true;
+        mixed.entities[3].position = [0., 0., -2.];
+        for e in &mut mixed.entities[4..] {
+            e.alpha_mode = Some(AlphaMode::Blend);
+        }
+        let views = [Some(Frustum::from_view_proj(
+            Mat4::from_scale(Vec3::splat(0.01)) * Mat4::from_translation(Vec3::Z * 30.),
+        )); 4];
+        let scene = build_scene_batches(
+            &mixed,
+            &cam,
+            1.5,
+            &views,
+            Some(&glb_root),
+            &mut AssetCache::new(),
+            &Default::default(),
+        )
+        .unwrap();
+        let mut kinds = [0; 3];
+        for batch in scene.instanced_batches {
+            let kind = if batch.material_key.camera_space {
+                2
+            } else if batch.material_key.alpha_mode == AlphaMode::Mask {
+                1
+            } else {
+                0
+            };
+            kinds[kind] += 1;
+            let masks: Vec<_> = batch.instances.iter().map(|(mask, _)| mask.0).collect();
+            assert_eq!(masks, [vec![15, 1], vec![15], vec![1]][kind]);
+        }
+        assert!(kinds[0] > 0);
+        assert_eq!(kinds, [kinds[0]; 3]);
+        assert_eq!(scene.transparent_batches.len(), kinds[0] * 2);
+        assert!(
+            scene
+                .transparent_batches
+                .windows(2)
+                .all(|pair| pair[0].0 >= pair[1].0)
         );
         let cyan_capsule: usize = px
             .as_chunks::<4>()
