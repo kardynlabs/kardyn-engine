@@ -1,4 +1,4 @@
-//! Fixed-camera test for rigid draws crossing the two directional cascades.
+//! Fixed-camera or optional moving-camera test for rigid draws crossing the two directional cascades.
 use kardyn_core::{AlphaMode, EntityId};
 use kardyn_render::HeadlessRenderer;
 use kardyn_runtime::Simulation;
@@ -38,14 +38,19 @@ fn main() -> anyhow::Result<()> {
             scene.entities.push(e);
         }
     }
-    let mut renderer = HeadlessRenderer::new()?;
+    let moving = std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--move"));
     for shadows in [true, false] {
+        let mut renderer = HeadlessRenderer::new()?;
+        let mut triangles = 0;
         scene.lighting.shadows = shadows;
         let mut total = 0.;
         let mut submit = 0.;
         let mut pixels = Vec::new();
         for i in 0..140 {
-            // Invalidate both shadow caches without moving the camera.
+            if moving {
+                camera.position[2] = 10. + (i - 20).max(0) as f32 * 0.16;
+            }
+            // Invalidate both shadow caches.
             scene.entities[8].position[1] = (i % 2) as f32 * 0.1;
             let start = Instant::now();
             let slot =
@@ -55,10 +60,13 @@ fn main() -> anyhow::Result<()> {
             if i >= 20 {
                 total += start.elapsed().as_secs_f64();
                 submit += encoded.as_secs_f64();
+                triangles += renderer.instance_stats().triangles;
             }
         }
         println!(
-            "shadows={shadows} {:?} submit={:.3}ms frame={:.3}ms",
+            "shadows={shadows} mean_triangles={} texture_bytes={} {:?} submit={:.3}ms frame={:.3}ms",
+            triangles / 120,
+            renderer.material_texture_bytes(),
             renderer.instance_stats(),
             submit * 1000. / 120.,
             total * 1000. / 120.

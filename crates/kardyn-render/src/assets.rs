@@ -135,6 +135,7 @@ struct MeshInstance {
 pub struct LoadedMesh {
     /// Pre-evaluated bind/rest-pose sections used directly for static un-animated draws.
     pub sections: Vec<MeshSection>,
+    pub(crate) reduced: Vec<Option<MeshSection>>,
     /// Rest-pose bounds per rigid section, in mesh coordinates.
     pub(crate) bounds: Vec<(Vec3, f32)>,
     /// Bind-pose skinned sections used directly by the GPU skinning pipeline when all instances are skinned.
@@ -354,6 +355,7 @@ pub type AssetStamp = (PathBuf, u64);
 /// Updated files replace their previous cached generation in place.
 #[derive(Debug, Default)]
 pub struct AssetCache {
+    pub(crate) lod: super::lod::History,
     preloaded: HashMap<String, u64>,
     textures: HashMap<PathBuf, (u64, Arc<RgbaImage>)>,
     meshes: HashMap<PathBuf, (u64, Vec<PathBuf>, Arc<LoadedMesh>)>,
@@ -922,6 +924,14 @@ fn decode_gltf_file_with_deps(path: &Path) -> Result<(LoadedMesh, Vec<PathBuf>),
 
     Ok((
         LoadedMesh {
+            reduced: if std::env::var("KARDYN_LOD").as_deref() == Ok("1")
+                && skins.is_empty()
+                && animations.is_empty()
+            {
+                sections.iter().map(super::lod::reduce).collect()
+            } else {
+                Vec::new()
+            },
             bounds: sections
                 .iter()
                 .map(|section| {
