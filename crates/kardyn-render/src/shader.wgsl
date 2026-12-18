@@ -24,8 +24,10 @@ struct Uniforms {
     fog_params: vec4<f32>,      // x: fog_start, y: fog_end, z: hdr_mode (1.0 skips inline tonemap), w: csm_near_split
     sky_top_col: vec4<f32>,     // rgb: linear zenith sky tint, w: env_ibl_enabled (1.0/0.0)
     sky_horizon_col: vec4<f32>, // rgb: linear horizon sky tint, w: decal count
-    point_lights: array<PointLight, 8>,
+    point_lights: array<PointLight, 64>,
     decals: array<Decal, 16>,
+    cluster_scale: vec4<f32>,
+    clusters: array<vec4<u32>, 512>,
 };
 
 struct MaterialUniforms {
@@ -344,10 +346,26 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     let radiance = uniforms.light_color.rgb * uniforms.light_dir.w;
     var direct = cook_torrance_brdf(n, v, l, albedo, metallic, roughness, f0, ndotv) * radiance * shadow;
 
-    // Accumulate up to 8 dynamic point lights or cone spotlights (with perspective shadow map on primary shadow caster).
-    let point_count = min(u32(uniforms.mode_flags.y + 0.5), 8u);
+    // Fragment position.w is reciprocal eye depth. Each pair of tiles
+    // shares a uniform vec4, with two mask words per tile.
+    let tile = min(vec2<u32>(input.clip_position.xy * uniforms.cluster_scale.xy), vec2<u32>(15u,7u));
+    let slice = u32(clamp(1.0 - log2(input.clip_position.w), 0.0, 7.0));
+    let cell = (slice * 8u + tile.y) * 16u + tile.x;
+    let pair = uniforms.clusters[cell / 2u];
+    let mask = select(pair.xy, pair.zw, (cell & 1u) != 0u);
     let spot_shadow_idx = i32(floor(uniforms.mode_flags.z + 0.5));
-    for (var i: u32 = 0u; i < point_count; i = i + 1u) {
+    // FXC cannot write through a dynamically indexed vector component.
+    var low = mask.x;
+    var high = mask.y;
+    while ((low | high) != 0u) {
+        var i: u32;
+        if (low != 0u) {
+            i = firstTrailingBit(low);
+            low &= low - 1u;
+        } else {
+            i = 32u + firstTrailingBit(high);
+            high &= high - 1u;
+        }
         let pl = uniforms.point_lights[i];
         let to_light = pl.pos_range.xyz - input.world_pos;
         let dist = length(to_light);

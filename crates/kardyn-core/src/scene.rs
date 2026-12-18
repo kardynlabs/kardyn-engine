@@ -329,6 +329,11 @@ pub struct PointLightDesc {
     pub shadow_caster: bool,
 }
 
+impl PointLightDesc {
+    /// Shared capacity of the runtime and the native forward renderer.
+    pub const LIMIT: usize = 64;
+}
+
 fn default_point_light_color() -> [f32; 3] {
     [1.0, 0.92, 0.80]
 }
@@ -1243,6 +1248,12 @@ impl Scene {
             }
         }
 
+        if self.lights.len() > PointLightDesc::LIMIT {
+            issues.push(ValidationIssue {
+                path: "lights".into(),
+                message: format!("at most {} named lights per scene", PointLightDesc::LIMIT),
+            });
+        }
         let mut seen_light_names = HashSet::new();
         for (idx, pl) in self.lights.iter().enumerate() {
             let prefix = format!("lights[{idx}]");
@@ -2527,6 +2538,22 @@ fog_end = 10.0
         assert!(err.contains("post_process.bloom_intensity"));
         assert!(err.contains("post_process.fog_end"));
         assert!(err.contains("scene.scenes[0]"));
+    }
+
+    #[test]
+    fn validates_light_capacity() {
+        let mut src = String::from("[scene]\nname='lights'\nmode='3d'\n");
+        for i in 0..64 {
+            src.push_str(&format!("[[lights]]\nname='light{i}'\n"));
+        }
+        assert_eq!(Scene::from_toml_str(&src).unwrap().lights.len(), 64);
+        src.push_str("[[lights]]\nname='extra'\n");
+        assert!(
+            Scene::from_toml_str(&src)
+                .unwrap_err()
+                .to_string()
+                .contains("at most 64")
+        );
     }
 
     #[test]

@@ -63,7 +63,7 @@ Scenes are plain-text TOML (or JSON) validated at load time:
 - `[camera]`: `position`, `target`, `fov_deg` (3D), `ortho_height` (2D), `follow` (optional entity name), `follow_offset`.
 - `[lighting]`: `sun_direction`, `sun_color`, `sun_intensity`, `ambient_color`, `ambient_intensity`, `sky_top`, `sky_horizon`, `sky_ground`, `skybox` (optional equirectangular PNG/JPG/HDR path for dome + 5-mip prefiltered IBL).
 - `[post_process]`: `tonemap`, `exposure`, `bloom_intensity`, `bloom_threshold`, `fog_color`, `fog_start`, `fog_end`, `ssao_intensity`, `ssao_radius`.
-- `[[lights]]`: dynamic point lights and cone spotlights (`name`, `position`, `color`, `intensity`, `range`, optional `direction`, `cone_deg`, `shadow_caster`). Up to 8 active lights; primary `shadow_caster` spotlight gets a dedicated perspective shadow map alongside the 2-cascade sun CSM.
+- `[[lights]]`: dynamic point lights and cone spotlights (`name`, `position`, `color`, `intensity`, `range`, optional `direction`, `cone_deg`, `shadow_caster`). The native renderer supports 64 named lights. The first `shadow_caster` spotlight gets a dedicated perspective shadow map alongside the 2-cascade sun CSM.
 - `[[scripts]]`: `{ path = "script.ts" }`. Relative TypeScript imports (for example `import { SPEED } from "./constants.ts"`) are transpiled in-process and tracked for hot reload.
 - `[[audio]]`: declared clips (`name`, optional `path = "sound.wav"` or `"music.ogg"` for PCM WAV / OGG Vorbis, or synthesized `frequency_hz`, `duration_secs`, `gain`). Adjust mix levels at runtime with `world.setAudioBusVolume("master" | "sfx" | "music", volume)`.
 - `[[tilemaps]]` (2D): grid tilemaps with automatic merged Box2D colliders and sprite atlas support.

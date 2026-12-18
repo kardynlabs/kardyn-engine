@@ -116,3 +116,24 @@ The benchmark renders the same replay snapshot twice at 1280×720 and alternates
 | 139-0.png and 139-1.png | 93,260 | 41,163,148 |
 
 The suffix is 0 for disabled and 1 for enabled. Geometry and texture counts matched within each pair.
+
+## Dense scenes
+
+Run from the workspace root. The optional output directory receives a reference capture and an optimized capture of the same frame.
+
+```sh
+KARDYN_LOD=0 cargo run --locked --release -p kardyn-cli --example dense_scene -- /tmp/dense
+```
+
+The scene places 192 East Dock crates around two solid partitions. A moving camera looks across 64 point lights and spotlights. Both paths use the same build, assets, 1280×720 output, 4× MSAA and disabled shadows. Reference mode assigns all 64 lights to every cluster and disables box occlusion. Both paths retain frustum culling. Each renderer warms up for 10 frames, then the example times 60 frames per path, alternating which goes first. Times include GPU readback and exclude simulation and file writes.
+
+Median of three runs on integrated AMD Radeon graphics under Linux. Geometry and light counts are means across the timed frames.
+
+| Path | Median frame ms | p95 ms | Rigid camera triangles | Lights per cluster | Hidden sections |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reference | 30.871 | 31.456 | 478,337 | 64.00 | 0 |
+| Clustered lighting and box occlusion | 15.147 | 16.164 | 229,422 | 5.72 | 574.4 |
+
+All 70 pairs of RGBA frames matched byte for byte in each run. The example fails if any channel differs by more than one level or if either work count fails to decrease. Frame times depend on the adapter and scene. This comparison isolates two features within v0.6.0. The older renderer could only shade eight local lights.
+
+The 16 × 8 screen grid has eight logarithmic depth slices. Counts include empty space. A point light or spotlight can occupy many cells, and large overlapping lights reduce the benefit. Occlusion considers up to twelve opaque box faces per frame. Open scenes or levels built entirely from meshes may have no eligible occluders.

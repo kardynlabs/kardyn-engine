@@ -314,6 +314,7 @@ export interface WorldApi {
   saveSlot(slot: string): boolean;
   loadSlot(slot: string): boolean;
   setAnimation(name: string, spec: AnimationControlSpec): boolean;
+  /** Native scenes support 64 named lights. Existing lights can still be updated at capacity. */
   setLight(name: string, spec: PointLightSpec): boolean;
   /** Replace the emitter configuration, or remove it with null. */
   setEmitter(name: string, spec: ParticleEmitterDesc | null): boolean;
