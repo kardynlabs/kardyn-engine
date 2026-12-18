@@ -11,6 +11,14 @@ const cross = (a, b) => [
   a[0] * b[1] - a[1] * b[0],
 ];
 const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+// The browser uses axis-aligned boxes. Ease a tumbling box back onto the
+// nearer of its two horizontal faces with a critically damped correction.
+function settleTilt(degrees, rate, friction, dt) {
+  const tilt = degrees - 180 * Math.round(degrees / 180);
+  return (
+    rate * (1 - friction) - (((tilt * Math.PI) / 180) * friction ** 2) / dt
+  );
+}
 const css = (c = [1, 1, 1, 1]) =>
   `rgba(${c
     .slice(0, 3)
@@ -561,7 +569,10 @@ export class Player {
       setPosition: (n, x, y, z = 0) =>
         p.change(n, (e) => (e.transform.position = [x, y, z])),
       setRotation: (n, ...r) =>
-        p.change(n, (e) => (e.transform.rotation_deg = r)),
+        p.change(n, (e) => {
+          e.transform.rotation_deg = r;
+          e.restAngles = undefined;
+        }),
       setScale: (n, ...s) => p.change(n, (e) => (e.transform.scale = s)),
       setColor: (n, r, g, b, a = 1) =>
         p.change(n, (e) => {
@@ -1138,11 +1149,18 @@ export class Player {
           mul(this.scene.scene.gravity, this.dt * (a.body.gravity_scale ?? 1)),
         );
       a.transform.position = add(a.transform.position, mul(a.v, this.dt));
-      if (!a.body.fixed_rotation)
+      if (!a.body.fixed_rotation) {
+        if (
+          (a.w[0] || a.w[2]) &&
+          a.collider.shape === "box" &&
+          this.scene.scene.mode === "3d"
+        )
+          a.restAngles ??= a.transform.rotation_deg;
         a.transform.rotation_deg = add(
           a.transform.rotation_deg,
           mul(a.w, (this.dt * 180) / Math.PI),
         );
+      }
       a.v = mul(a.v, 1 / (1 + (a.body.linear_damping || 0) * this.dt));
       a.w = mul(a.w, 1 / (1 + (a.body.angular_damping || 0) * this.dt));
     }
@@ -1176,16 +1194,22 @@ export class Player {
                     Math.max(a.body.restitution || 0, b.body.restitution || 0)),
               ),
             );
-            if (!a.body.fixed_rotation)
-              a.w = add(a.w, mul(cross(hit.n, rel), 1.8));
-            const tangent = sub(a.v, mul(hit.n, dot(a.v, hit.n)));
-            a.v = sub(
-              a.v,
-              mul(
-                tangent,
-                Math.min(0.18, (a.body.friction || 0.5) * this.dt * 9),
-              ),
-            );
+            const tangent = sub(rel, mul(hit.n, speed)),
+              friction = clamp((a.body.friction ?? 0.5) * this.dt * 9, 0, 0.18);
+            a.v = sub(a.v, mul(tangent, friction));
+            if (!a.body.fixed_rotation && friction > 0) {
+              // A flat support resists spin. Only round shapes roll toward
+              // the surface speed. Never add the full slide speed every tick.
+              a.w = mul(a.w, 1 - friction);
+              if (["circle", "sphere"].includes(a.collider.shape)) {
+                const radius = Math.max(this.half(a)[0], 1e-6);
+                a.w = add(a.w, mul(cross(hit.n, tangent), friction / radius));
+              } else if (a.restAngles && hit.n[1] > 0.999) {
+                const tilt = sub(a.transform.rotation_deg, a.restAngles);
+                a.w[0] = settleTilt(tilt[0], a.w[0], friction, this.dt);
+                a.w[2] = settleTilt(tilt[2], a.w[2], friction, this.dt);
+              }
+            }
           }
         }
         if (!this.activeContacts.has(key)) {
