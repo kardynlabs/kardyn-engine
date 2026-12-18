@@ -37,8 +37,18 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 kardyn export --ios examples/platformer-2d/scene.toml --out out/platformer-ios
 cd out/platformer-ios
 xcodebuild -project Kardyn.xcodeproj -scheme Kardyn -configuration Debug \
-  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath build/xcode CODE_SIGNING_ALLOWED=NO build
 ```
+
+From a source checkout, run the simulator check on a Metal-capable Mac from the repository root after the build.
+
+```sh
+python3 scripts/check-ios-simulator.py \
+  out/platformer-ios/build/xcode/Build/Products/Debug-iphonesimulator/Kardyn.app \
+  out/ios-evidence
+```
+
+The check creates a disposable iPhone simulator, launches the game and waits for ticks to advance across two five-second frame samples on one Metal surface. It saves the console log and a screenshot, then removes that simulator. A CI warning about missing Metal leaves this check pending.
 
 The build produces `KardynMobile.xcframework` with ARM64 device and simulator libraries. The pinned Jolt wrapper supports Apple's C++ runtime but omits iOS from its target registry. The build registers both targets in a project-local copy and regenerates bindings for each SDK. The original Cargo cache and exported lockfile stay untouched.
 

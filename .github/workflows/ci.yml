@@ -124,3 +124,25 @@ jobs:
               CODE_SIGNING_ALLOWED=NO build
           done
           test -f "$RUNNER_TEMP/ios-build/Build/Products/Debug-iphonesimulator/Kardyn.app/Resources/game/assets/atlas.png"
+
+      - name: Check presentation on an iPhone simulator
+        if: runner.os == 'macOS'
+        run: |
+          metal=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() != nil)')
+          if [[ "$metal" == "false" ]]; then
+            echo "::warning::Metal unavailable on this Mac. Simulator run still required on a Metal-capable host."
+            echo "Simulator runtime verification pending. This Mac has no Metal device." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 scripts/check-ios-simulator.py \
+            "$RUNNER_TEMP/ios-build/Build/Products/Debug-iphonesimulator/Kardyn.app" \
+            "$RUNNER_TEMP/ios-evidence"
+          echo "Simulator presented Metal frames in two successive five-second intervals." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save simulator output
+        if: always() && runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator
+          path: ${{ runner.temp }}/ios-evidence/
+          if-no-files-found: ignore
