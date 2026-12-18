@@ -111,7 +111,7 @@ impl Physics2D {
                     "convex_hull is not supported in 2d mode".into(),
                 ));
             }
-            ColliderShape::TriMesh { .. } => {
+            ColliderShape::Heightfield { .. } | ColliderShape::TriMesh { .. } => {
                 return Err(PhysicsError::UnsupportedCollider(
                     "trimesh is not supported in 2d mode".into(),
                 ));
@@ -177,6 +177,7 @@ impl Physics2D {
             }
             ColliderShape::Sphere { .. }
             | ColliderShape::ConvexHull { .. }
+            | ColliderShape::Heightfield { .. }
             | ColliderShape::TriMesh { .. } => unreachable!(),
         };
 

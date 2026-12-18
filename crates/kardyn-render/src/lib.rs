@@ -3902,6 +3902,7 @@ fn build_scene_batches(
                             z,
                         );
                     }
+                    RenderPrimitive::Heightfield => {}
                     RenderPrimitive::Plane => {
                         batch.append_plane_2d(pos, size.x.max(10.0), color, -0.50);
                     }
@@ -3910,6 +3911,7 @@ fn build_scene_batches(
             PhysicsMode::Mode3D => {
                 // Conservative 3D frustum culling (keeps planes and anything inside camera or shadow frustum).
                 if prim != RenderPrimitive::Plane
+                    && prim != RenderPrimitive::Heightfield
                     && let Some((cam_frustum, shadow_frustum)) = frustum_3d
                 {
                     let max_extent = Vec3::new(
@@ -4345,6 +4347,32 @@ fn build_scene_batches(
                             );
                         }
                     }
+                    RenderPrimitive::Heightfield => {
+                        if let Some(section) = ent
+                            .heightfield
+                            .as_ref()
+                            .and_then(|grid| mesh::build_heightfield_mesh(grid, color, material))
+                        {
+                            let key = MaterialKey::with_alpha(
+                                explicit_albedo,
+                                explicit_normal,
+                                explicit_mr,
+                                ent.normal_scale,
+                                ent.emissive,
+                                ent.alpha_mode.unwrap_or(AlphaMode::Opaque),
+                                ent.alpha_cutoff,
+                                ent.double_sided,
+                            );
+                            let batch = get_batch(
+                                &mut opaque_batches,
+                                &mut batch_index,
+                                key,
+                                ent.cast_shadow,
+                            );
+                            opaque_batches[batch]
+                                .append_mesh_section(&section, pos, rot, scale, [1.0; 4]);
+                        }
+                    }
                     RenderPrimitive::Plane => {
                         let eff_ns = if explicit_normal.is_some() {
                             ent.normal_scale
@@ -4569,6 +4597,7 @@ mod tests {
             scale: [1.0; 3],
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
+            heightfield: None,
             primitive: Some(primitive),
             color,
             render_size,
@@ -4600,6 +4629,77 @@ mod tests {
             buf.extend_from_slice(&rgba);
         }
         w.write_image_data(&buf).unwrap();
+    }
+
+    #[test]
+    fn heightfield_renders_lit_surface_with_smooth_normals() {
+        let grid = kardyn_core::ColliderShape::Heightfield {
+            heights: vec![0.0, 0.2, 0.0, 0.1, 0.7, 0.1, 0.0, 0.2, 0.0],
+            rows: 3,
+            cols: 3,
+            scale: [2.0, 1.0, 2.0],
+        };
+        let mesh = mesh::build_heightfield_mesh(&grid, [0.2, 0.8, 0.3, 1.0], [0.0, 0.7]).unwrap();
+        assert_eq!(mesh.indices.len(), 24);
+        for v in &mesh.vertices {
+            let n = Vec3::from_array(v.normal);
+            let t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+            assert!(n.y > 0.0 && (n.length() - 1.0).abs() < 1e-5 && n.dot(t).abs() < 1e-5);
+        }
+        let mut terrain = make_entity(
+            EntityId::new(0, 1),
+            "terrain",
+            [0.0; 3],
+            RenderPrimitive::Heightfield,
+            [0.2, 0.8, 0.3, 1.0],
+            [1.0; 3],
+        );
+        terrain.heightfield = Some(grid);
+        terrain.cast_shadow = true;
+        let camera = CameraDesc {
+            position: [0.0, 4.0, 6.0],
+            target: [0.0; 3],
+            ..Default::default()
+        };
+        let mut snapshot = WorldSnapshot {
+            scene_name: "terrain".into(),
+            mode: PhysicsMode::Mode3D,
+            tick: 0,
+            elapsed_secs: 0.0,
+            background: [0.0, 0.0, 0.0, 1.0],
+            camera: camera.clone(),
+            lighting: LightingDesc::default(),
+            post_process: Default::default(),
+            point_lights: vec![],
+            entities: vec![terrain],
+            tile_visuals: vec![],
+            particles: vec![],
+            debug_lines: vec![],
+            hud: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            logs: vec![],
+        };
+        let mut renderer = HeadlessRenderer::new().unwrap();
+        let terrain = renderer
+            .render_to_rgba(&snapshot, &camera, 128, 96, None)
+            .unwrap();
+        snapshot.entities.clear();
+        let empty = renderer
+            .render_to_rgba(&snapshot, &camera, 128, 96, None)
+            .unwrap();
+        let changed = terrain
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(empty.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed > 300,
+            "terrain should cover visible pixels: {changed}"
+        );
     }
 
     #[test]

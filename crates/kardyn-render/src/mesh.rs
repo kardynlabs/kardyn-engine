@@ -664,3 +664,45 @@ impl MeshBatch {
         self.push_quad(vs[0], vs[1], vs[2], vs[3]);
     }
 }
+
+/// Build a smooth terrain surface with one UV tile per grid cell.
+pub fn build_heightfield_mesh(
+    shape: &kardyn_core::ColliderShape,
+    color: [f32; 4],
+    material: [f32; 2],
+) -> Option<MeshSection> {
+    let (positions, triangles) = shape.heightfield_geometry()?;
+    let kardyn_core::ColliderShape::Heightfield { rows, cols, .. } = shape else {
+        return None;
+    };
+    let point = |r: u32, c: u32| Vec3::from_array(positions[(r * cols + c) as usize]);
+    let mut vertices = Vec::with_capacity(positions.len());
+    for r in 0..*rows {
+        for c in 0..*cols {
+            let dx = point(r, (c + 1).min(cols - 1)) - point(r, c.saturating_sub(1));
+            let dz = point((r + 1).min(rows - 1), c) - point(r.saturating_sub(1), c);
+            let normal = dz.cross(dx).normalize_or(Vec3::Y);
+            let tangent = dx.normalize_or(Vec3::X);
+            vertices.push(Vertex {
+                position: point(r, c).to_array(),
+                normal: normal.to_array(),
+                uv: [c as f32, r as f32],
+                color,
+                material,
+                tangent: [tangent.x, tangent.y, tangent.z, -1.0],
+            });
+        }
+    }
+    Some(MeshSection {
+        vertices,
+        indices: triangles.into_iter().flatten().collect(),
+        embedded_texture: None,
+        embedded_normal_texture: None,
+        embedded_mr_texture: None,
+        normal_scale: 1.0,
+        emissive_factor: [0.0; 3],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+    })
+}

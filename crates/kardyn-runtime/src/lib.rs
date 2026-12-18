@@ -717,6 +717,7 @@ impl SimCore {
         let anim = self.entities[idx]
             .animation
             .get_or_insert_with(AnimationState::default);
+        let outgoing = anim.clone();
         let prev_clip = anim.clip.clone();
         let prev_time = anim.time;
         let prev_looping = anim.looping;
@@ -747,14 +748,15 @@ impl SimCore {
         if let Some(bd) = spec.blend_duration
             && bd > 0.0
             && (clip_changed || spec.reset_time)
-            && prev_clip.is_some()
         {
+            anim.previous_state = Some(Box::new(outgoing));
             anim.previous_clip = prev_clip;
             anim.previous_time = prev_time;
             anim.previous_looping = prev_looping;
             anim.blend_elapsed = 0.0;
             anim.blend_duration = bd;
-        } else if clip_changed && spec.blend_duration.unwrap_or(0.0) <= 0.0 {
+        } else if (clip_changed || spec.reset_time) && spec.blend_duration.unwrap_or(0.0) <= 0.0 {
+            anim.previous_state = None;
             anim.previous_clip = None;
             anim.blend_elapsed = 0.0;
             anim.blend_duration = 0.0;
@@ -982,6 +984,11 @@ impl SimCore {
                     scale: rec.scale.to_array(),
                     linear_velocity: lin,
                     angular_velocity: ang,
+                    heightfield: rec
+                        .collider
+                        .as_ref()
+                        .map(|c| c.shape.clone())
+                        .filter(|s| matches!(s, ColliderShape::Heightfield { .. })),
                     primitive: rec.primitive,
                     color: rec.color,
                     render_size: rec.render_size,
@@ -2406,10 +2413,13 @@ impl Simulation {
                 {
                     let delta = dt * anim.speed;
                     anim.time += delta;
-                    if anim.blend_duration > 0.0 && anim.previous_clip.is_some() {
+                    if anim.blend_duration > 0.0
+                        && (anim.previous_state.is_some() || anim.previous_clip.is_some())
+                    {
                         anim.blend_elapsed += dt;
-                        anim.previous_time += delta;
+
                         if anim.blend_elapsed >= anim.blend_duration {
+                            anim.previous_state = None;
                             anim.previous_clip = None;
                             anim.blend_elapsed = 0.0;
                             anim.blend_duration = 0.0;
@@ -3040,7 +3050,9 @@ impl Simulation {
                     push(&mut lines, pos - u * e, pos + u * e, color);
                     push(&mut lines, pos - v * e, pos + v * e, color);
                 }
-                ColliderShape::ConvexHull { .. } | ColliderShape::TriMesh { .. } => {
+                ColliderShape::Heightfield { .. }
+                | ColliderShape::ConvexHull { .. }
+                | ColliderShape::TriMesh { .. } => {
                     let he = Vec3::new(
                         (rec.render_size[0] * 0.5).max(0.25),
                         (rec.render_size[1] * 0.5).max(0.25),
@@ -3299,6 +3311,7 @@ struct DerivedRenderProps {
 
 fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProps {
     let collider_size = ent.collider.as_ref().map(|c| match &c.shape {
+        ColliderShape::Heightfield { .. } => [1.0; 3],
         ColliderShape::Box { half_extents } => *half_extents,
         ColliderShape::Sphere { radius } | ColliderShape::Circle { radius } => {
             [*radius, *radius, *radius]
@@ -3311,6 +3324,7 @@ fn derive_render_props(ent: &EntityDesc, mode: PhysicsMode) -> DerivedRenderProp
         ColliderShape::ConvexHull { .. } | ColliderShape::TriMesh { .. } => [1.0, 1.0, 1.0],
     });
     let collider_prim = ent.collider.as_ref().map(|c| match &c.shape {
+        ColliderShape::Heightfield { .. } => RenderPrimitive::Heightfield,
         ColliderShape::Box { .. } => RenderPrimitive::Box,
         ColliderShape::Sphere { .. } => RenderPrimitive::Sphere,
         ColliderShape::Circle { .. } => RenderPrimitive::Circle,
@@ -3382,6 +3396,63 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_transitions_capture_and_release_outgoing_states() {
+        let scene = Scene::from_toml_str(
+            r#"
+[scene]
+name = "crossfade"
+mode = "3d"
+[[entities]]
+name = "actor"
+animation = { playing = true, looping = false, speed = 1.0 }
+"#,
+        )
+        .unwrap();
+        let mut sim = Simulation::from_scene(scene, Path::new(".")).unwrap();
+        sim.step_ticks(12).unwrap();
+        let command = |clip: &str| AnimationControlSpec {
+            clip: Some(clip.into()),
+            blend_duration: Some(0.5),
+            reset_time: true,
+            ..Default::default()
+        };
+        let before = sim.snapshot().entities[0].animation.clone().unwrap();
+        assert!(
+            sim.core
+                .borrow_mut()
+                .set_animation_control("actor", command("walk"))
+        );
+        sim.step_ticks(6).unwrap();
+        let first = sim.snapshot().entities[0].animation.clone().unwrap();
+        assert_eq!(first.previous_state.as_deref(), Some(&before));
+        assert!(first.blend_elapsed > 0.0);
+        assert!(
+            sim.core
+                .borrow_mut()
+                .set_animation_control("actor", command("idle"))
+        );
+        let second = sim.snapshot().entities[0].animation.clone().unwrap();
+        assert_eq!(second.previous_state.as_deref(), Some(&first));
+        sim.step_ticks(40).unwrap();
+        let finished = sim.snapshot().entities[0].animation.clone().unwrap();
+        assert!(finished.previous_state.is_none() && finished.blend_duration == 0.0);
+        assert!(
+            sim.core
+                .borrow_mut()
+                .set_animation_control("actor", command("walk"))
+        );
+        assert_eq!(
+            sim.snapshot().entities[0]
+                .animation
+                .as_ref()
+                .unwrap()
+                .previous_state
+                .as_deref(),
+            Some(&finished)
+        );
+    }
 
     #[test]
     fn rejects_mismatched_replay_metadata_and_immovable_mutations() {

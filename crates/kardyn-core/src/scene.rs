@@ -601,9 +601,16 @@ fn default_gravity_scale() -> f32 {
     1.0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "shape", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ColliderShape {
+    /// Row-major samples, with columns along X and rows along Z. Scale is sample spacing.
+    Heightfield {
+        heights: Vec<f32>,
+        rows: u32,
+        cols: u32,
+        scale: [f32; 3],
+    },
     Box {
         half_extents: [f32; 3],
     },
@@ -634,6 +641,53 @@ pub enum ColliderShape {
     TriMesh {
         mesh: String,
     },
+}
+
+pub type HeightfieldGeometry = (Vec<[f32; 3]>, Vec<[u32; 3]>);
+
+impl ColliderShape {
+    pub fn valid_heightfield(&self) -> bool {
+        matches!(self, Self::Heightfield { heights, rows, cols, scale }
+            if *rows >= 2 && *cols >= 2
+                && rows.checked_mul(*cols).is_some_and(|n| n as usize == heights.len())
+                && heights.iter().all(|h| h.is_finite())
+                && scale.iter().all(|s| s.is_finite() && *s > 0.0))
+    }
+
+    /// Exact centered terrain vertices and upward-facing triangles shared by physics and rendering.
+    pub fn heightfield_geometry(&self) -> Option<HeightfieldGeometry> {
+        if !self.valid_heightfield() {
+            return None;
+        }
+        let Self::Heightfield {
+            heights,
+            rows,
+            cols,
+            scale,
+        } = self
+        else {
+            return None;
+        };
+        let mut vertices = Vec::with_capacity(heights.len());
+        for r in 0..*rows {
+            for c in 0..*cols {
+                vertices.push([
+                    (c as f32 - (*cols - 1) as f32 * 0.5) * scale[0],
+                    heights[(r * cols + c) as usize] * scale[1],
+                    (r as f32 - (*rows - 1) as f32 * 0.5) * scale[2],
+                ]);
+            }
+        }
+        let mut triangles = Vec::new();
+        for r in 0..rows - 1 {
+            for c in 0..cols - 1 {
+                let a = r * cols + c;
+                triangles.push([a, a + cols, a + 1]);
+                triangles.push([a + 1, a + cols, a + cols + 1]);
+            }
+        }
+        Some((vertices, triangles))
+    }
 }
 
 fn default_plane_normal() -> [f32; 3] {
@@ -670,6 +724,7 @@ fn default_collision_mask() -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RenderPrimitive {
+    Heightfield,
     Box,
     Sphere,
     Circle,
@@ -1317,8 +1372,34 @@ impl Scene {
                 }
             }
 
+            if entity
+                .render
+                .as_ref()
+                .is_some_and(|r| r.primitive == RenderPrimitive::Heightfield)
+                && !entity
+                    .collider
+                    .as_ref()
+                    .is_some_and(|c| c.shape.valid_heightfield())
+            {
+                issues.push(ValidationIssue {
+                    path: format!("{prefix}.render.primitive"),
+                    message: "heightfield rendering requires a heightfield collider grid".into(),
+                });
+            }
             if let Some(collider) = &entity.collider {
                 match &collider.shape {
+                    ColliderShape::Heightfield { .. } => {
+                        if !collider.shape.valid_heightfield()
+                            || self.scene.mode != PhysicsMode::Mode3D
+                            || collider.is_sensor
+                            || entity
+                                .body
+                                .as_ref()
+                                .is_some_and(|b| b.body_type != BodyType::Static)
+                        {
+                            issues.push(ValidationIssue { path: format!("{prefix}.collider"), message: "heightfield requires a valid finite grid, positive scale, 3d mode, and a static non-sensor body".into() });
+                        }
+                    }
                     ColliderShape::Box { half_extents } => {
                         let [hx, hy, hz] = *half_extents;
                         let valid_z = match self.scene.mode {
@@ -2466,5 +2547,44 @@ alpha_cutoff = 1.5
         assert!(err.contains("post_process.ssao_radius"));
         assert!(err.contains("shadow_caster requires a spotlight direction"));
         assert!(err.contains("render.alpha_cutoff"));
+    }
+}
+
+#[cfg(test)]
+mod heightfield_tests {
+    use super::*;
+    #[test]
+    fn heightfield_validation_and_centered_geometry() {
+        let mut grid = ColliderShape::Heightfield {
+            heights: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            rows: 2,
+            cols: 3,
+            scale: [2.0, 3.0, 4.0],
+        };
+        let (v, t) = grid.heightfield_geometry().unwrap();
+        assert_eq!(v[0], [-2.0, 0.0, -2.0]);
+        assert_eq!(v[5], [2.0, 15.0, 2.0]);
+        assert_eq!(t, vec![[0, 3, 1], [1, 3, 4], [1, 4, 2], [2, 4, 5]]);
+        if let ColliderShape::Heightfield { heights, .. } = &mut grid {
+            heights[0] = f32::NAN;
+        }
+        assert!(grid.heightfield_geometry().is_none());
+        for (rows, cols, scale) in [
+            (1, 3, [1.0; 3]),
+            (2, 2, [1.0; 3]),
+            (2, 3, [0.0; 3]),
+            (2, 3, [f32::INFINITY; 3]),
+            (u32::MAX, 2, [1.0; 3]),
+        ] {
+            assert!(
+                !ColliderShape::Heightfield {
+                    heights: vec![0.0; 6],
+                    rows,
+                    cols,
+                    scale
+                }
+                .valid_heightfield()
+            );
+        }
     }
 }

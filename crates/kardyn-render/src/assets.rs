@@ -158,13 +158,18 @@ impl LoadedMesh {
     }
 
     fn compute_pose_world_matrices(&self, anim: Option<&AnimationState>) -> Vec<Mat4> {
+        let locals = self.compute_pose_local_matrices(anim);
+        compute_world_matrices(&self.nodes, &self.root_nodes, &locals)
+    }
+
+    fn compute_pose_local_matrices(&self, anim: Option<&AnimationState>) -> Vec<Mat4> {
         let Some(state) = anim else {
             let local_mats: Vec<Mat4> = self.nodes.iter().map(|n| n.rest_local).collect();
-            return compute_world_matrices(&self.nodes, &self.root_nodes, &local_mats);
+            return local_mats;
         };
         if self.animations.is_empty() {
             let local_mats: Vec<Mat4> = self.nodes.iter().map(|n| n.rest_local).collect();
-            return compute_world_matrices(&self.nodes, &self.root_nodes, &local_mats);
+            return local_mats;
         }
         let clip = match &state.clip {
             Some(name) => self
@@ -175,7 +180,7 @@ impl LoadedMesh {
         };
         let Some(clip) = clip else {
             let local_mats: Vec<Mat4> = self.nodes.iter().map(|n| n.rest_local).collect();
-            return compute_world_matrices(&self.nodes, &self.root_nodes, &local_mats);
+            return local_mats;
         };
 
         let sample_clip = |c: &GltfAnimation, time: f32, looping: bool| {
@@ -216,7 +221,8 @@ impl LoadedMesh {
             sample_clip(clip, state.time, state.looping);
 
         // Smooth crossfade blending from previous_clip -> clip when blend_duration > 0.
-        if state.blend_duration > 1e-6
+        if state.previous_state.is_none()
+            && state.blend_duration > 1e-6
             && state.blend_elapsed < state.blend_duration
             && let Some(prev_name) = &state.previous_clip
             && let Some(prev_clip) = self
@@ -250,7 +256,24 @@ impl LoadedMesh {
                 local_mats.push(self.nodes[i].rest_local);
             }
         }
-        compute_world_matrices(&self.nodes, &self.root_nodes, &local_mats)
+        if state.blend_duration > 1e-6
+            && state.blend_elapsed < state.blend_duration
+            && let Some(previous) = &state.previous_state
+        {
+            let outgoing = self.compute_pose_local_matrices(Some(previous));
+            let t = (state.blend_elapsed / state.blend_duration).clamp(0.0, 1.0);
+            let t = t * t * (3.0 - 2.0 * t);
+            for (local, prev) in local_mats.iter_mut().zip(outgoing) {
+                let (s, r, p) = local.to_scale_rotation_translation();
+                let (ps, pr, pp) = prev.to_scale_rotation_translation();
+                *local = Mat4::from_scale_rotation_translation(
+                    ps.lerp(s, t),
+                    pr.slerp(r, t),
+                    pp.lerp(p, t),
+                );
+            }
+        }
+        local_mats
     }
 
     /// Evaluate the local-to-asset transform `(translation, rotation, scale)` of a named glTF node/bone
@@ -2161,6 +2184,7 @@ mod tests {
             previous_looping: false,
             blend_elapsed: 0.25,
             blend_duration: 0.5,
+            ..Default::default()
         }));
         let tip_blend = Vec3::from_array(s_blend[0].vertices[2].position);
         assert!(
@@ -2173,6 +2197,98 @@ mod tests {
         assert!(base1.length() < 1e-5);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crossfade_between_clips_and_interrupted_return_matches_gpu_skinning() {
+        let dir = std::env::temp_dir().join("kardyn_crossfade_return_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_skinned_test_gltf(&dir, "arm");
+        let mut loaded = decode_gltf_file(&path).unwrap();
+        let mut second = loaded.animations[0].clone();
+        second.name = Some("idle".into());
+        second.channels.clear();
+        loaded.animations.push(second);
+        let wave = AnimationState {
+            clip: Some("wave".into()),
+            time: 1.0,
+            looping: false,
+            ..Default::default()
+        };
+        let fade = AnimationState {
+            clip: Some("idle".into()),
+            previous_state: Some(Box::new(wave.clone())),
+            blend_duration: 1.0,
+            blend_elapsed: 0.5,
+            ..Default::default()
+        };
+        let tip = |state: &AnimationState| {
+            Vec3::from_array(loaded.evaluate(Some(state))[0].vertices[2].position)
+        };
+        let middle = tip(&fade);
+        assert!(
+            (middle
+                - Vec3::new(
+                    -std::f32::consts::FRAC_1_SQRT_2,
+                    1.0 + std::f32::consts::FRAC_1_SQRT_2,
+                    0.0
+                ))
+            .length()
+                < 1e-4
+        );
+        let mut back = AnimationState {
+            previous_state: Some(Box::new(fade)),
+            blend_duration: 1.0,
+            blend_elapsed: 0.0,
+            ..wave
+        };
+        assert!((tip(&back) - middle).length() < 1e-5);
+        for progress in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            back.blend_elapsed = progress;
+            let cpu = tip(&back);
+            let matrices = loaded.compute_skin_matrices(Some(&back));
+            let gpu = Mat4::from_cols_array_2d(&matrices[0][1])
+                .transform_point3(Vec3::new(0.0, 2.0, 0.0));
+            assert!((cpu - gpu).length() < 1e-5);
+            assert!(cpu.is_finite());
+        }
+        assert!((tip(&back) - Vec3::new(-1.0, 1.0, 0.0)).length() < 1e-4);
+        let rest = &loaded.nodes[1];
+        let expected_translation = rest.rest_translation.lerp(Vec3::new(4.0, 6.0, 8.0), 0.5);
+        let expected_scale = rest.rest_scale.lerp(Vec3::new(3.0, 5.0, 7.0), 0.5);
+        loaded.animations.push(GltfAnimation {
+            name: Some("stretch".into()),
+            duration: 1.0,
+            channels: vec![
+                GltfAnimChannel {
+                    node_idx: 1,
+                    interpolation: AnimInterpolation::Linear,
+                    times: vec![0.0],
+                    output: AnimChannelOutput::Translation(vec![Vec3::new(4.0, 6.0, 8.0)]),
+                },
+                GltfAnimChannel {
+                    node_idx: 1,
+                    interpolation: AnimInterpolation::Linear,
+                    times: vec![0.0],
+                    output: AnimChannelOutput::Scale(vec![Vec3::new(3.0, 5.0, 7.0)]),
+                },
+            ],
+        });
+        let stretch = AnimationState {
+            clip: Some("stretch".into()),
+            previous_state: Some(Box::new(AnimationState {
+                clip: Some("idle".into()),
+                ..Default::default()
+            })),
+            blend_duration: 1.0,
+            blend_elapsed: 0.5,
+            ..Default::default()
+        };
+        let locals = loaded.compute_pose_local_matrices(Some(&stretch));
+        let (scale, _, translation) = locals[1].to_scale_rotation_translation();
+        assert!((translation - expected_translation).length() < 1e-5);
+        assert!((scale - expected_scale).length() < 1e-5);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

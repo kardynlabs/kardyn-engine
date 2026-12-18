@@ -180,6 +180,7 @@ export interface AnimationControlSpec {
   looping?: boolean;
   speed?: number;
   resetTime?: boolean;
+  /** Crossfade seconds from the visible outgoing pose, including interrupted transitions. */
   blendDuration?: number;
 }
 
