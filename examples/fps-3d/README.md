@@ -33,23 +33,42 @@ target/release/kardyn video examples/fps-3d/scene.toml --replay examples/fps-3d/
 
 - Set `pointer_lock = true` under `[camera]` for native click capture. The input log records `lookX` and `lookY` as relative angles each tick. Positive values turn right and down in this example. The first click is consumed. Focus loss clears held inputs and releases capture.
 - Use a kinematic capsule with `render.hidden = true`. Pass the requested cylinder half height as `capsuleHalfHeight` to `moveCharacter`. Read the actual height from the result because an overhead sweep can block standing.
-- Supply the shooter's name as the eighth argument to `world.raycast` to exclude its 3D body. The result has a world-space point and normal, metric distance in this scene, and the hit entity name. Wardens use one rigid body each, with damage bands based on impact height. Drums and crates use box colliders.
+- Supply the shooter's name as the eighth argument to `world.raycast` to exclude its 3D body. The result has a world-space point and normal, metric distance in this scene, and the hit entity name. Wardens use damage bands based on impact height. On elimination the intact collider is removed. Six independent Jolt bodies take its place, with extra lift and spin on the helmet for a visor hit. The arms and legs break free without joint constraints. Crates and drums use box colliders and receive angular impulses from the hit offset crossed with the linear impulse.
+- Pass `meshSource` to `spawnEntity` to reuse the mesh and visual size of a named 3D scene entity. Hidden rigid meshes warm the geometry and embedded maps on first render. Physics dimensions come from the spawn request. The replay checks that all 30 pieces are present.
+- In `spawnParticles`, `tailOffset` adds a fixed ribbon from the offset to the particle. The tracer uses the muzzle position minus the hit position. Use `streakSeconds` for a ribbon that follows the velocity of each spark. Both fields work in camera space too.
 - Set `camera_space = true` on the weapon's render component. Its transform uses camera coordinates, with forward along negative Z. Foreground draws use an independent depth interval and never cast shadows into the world. The camera near plane still applies. Use `cameraSpace: true` on particle bursts for matching muzzle effects.
-- The seven GLBs were built in Blender 5.2 LTS. They contain albedo, tangent-space normal and packed occlusion, roughness and metallic textures. The lamps, visor and sight also use emissive textures. The sky panorama and six sound effects are local assets.
+- The twelve GLBs were built in Blender 5.2 LTS. They contain albedo, tangent-space normal and packed occlusion, roughness and metallic textures. The lamps, visor and sight also use emissive textures with `KHR_materials_emissive_strength`. The bolt travels separately from the carbine during firing and reload. The sky panorama and six sound effects are local assets.
 
-## Frame times
+## 720p frame times
 
 Release build on a Ryzen 9 9950X with integrated Radeon graphics, 1280×720, 20 warm-up ticks followed by 120 timed frames. Each frame includes one simulation step, snapshot, rendering, synchronization and a full RGBA readback. Each column shows the median of three runs. The render column includes readback. The shadows-off column gives total frame time in a second run with shadows disabled. These are CPU wall times and include driver overhead.
 
 | Scene and build | Mean ms | p95 ms | FPS | Render ms | Script ms | Physics ms | Shadows off ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Sentinel, a9658ea | 5.820 | 7.015 | 171.84 | 5.766 | 0.044 | 0.006 | 4.972 |
-| Sentinel, updated | 5.100 | 6.256 | 196.09 | 5.049 | 0.041 | 0.006 | 4.373 |
+| Sentinel, first FPS build | 5.100 | 6.256 | 196.09 | 5.049 | 0.041 | 0.006 | 4.373 |
 | East Dock, intermediate 4× | 21.078 | 21.819 | 47.44 | 20.877 | 0.144 | 0.034 | 17.996 |
-| East Dock, updated 4× | 18.034 | 19.159 | 55.45 | 17.845 | 0.132 | 0.034 | 15.341 |
-| East Dock, updated 1× | 14.248 | 15.587 | 70.18 | 14.087 | 0.112 | 0.029 | 11.597 |
+| East Dock, first FPS build 4× | 18.034 | 19.159 | 55.45 | 17.845 | 0.132 | 0.034 | 15.341 |
+| East Dock, first FPS build 1× | 14.248 | 15.587 | 70.18 | 14.087 | 0.112 | 0.029 | 11.597 |
 
-Sentinel runs on the original revision and the updated engine. East Dock requires the new camera, character and raycast APIs, so its first measurement uses a development build with those features and the same final assets, script and replay. That build already had mipmaps, opaque backface culling and the revised PCF filter. It predates independent camera and shadow culling per mesh section, rigid shadow reuse, foreground-first drawing, quarter-resolution bloom and SSAO, and camera-relative particle bursts. The GPU workload varies over the replay. Video export advances at fixed ticks independently of real-time throughput.
+The first FPS build is `58c6d17`. Sentinel also runs on the original revision. East Dock requires the new camera, character and raycast APIs, so the intermediate baseline used a development build with those features and the same original assets, script and replay. It predates independent camera and shadow culling, rigid shadow reuse, foreground-first drawing, quarter-resolution bloom and SSAO, and camera-relative particle bursts.
+
+### Breakaway physics and lighting update
+
+These runs repeat the comparison on the same machine. Each round alternated the original build, the new engine with the original scene, and the new engine with the upgraded scene. All use the same input log and timing window (ticks 21 through 140). This window includes the first elimination.
+
+| Engine and scene | Mean ms | p95 ms | FPS | Render ms | Script ms | Physics ms | Shadows off ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original engine and scene 4× | 17.810 | 19.019 | 56.15 | 17.623 | 0.130 | 0.033 | 15.038 |
+| New engine, original scene 4× | 12.919 | 14.194 | 77.40 | 12.785 | 0.094 | 0.024 | 10.982 |
+| New engine and scene 4× | 11.078 | 12.765 | 90.27 | 10.943 | 0.089 | 0.030 | 9.273 |
+| Original engine and scene 1× | 14.171 | 15.415 | 70.57 | 14.003 | 0.117 | 0.031 | 11.717 |
+| New engine, original scene 1× | 9.742 | 10.839 | 102.65 | 9.651 | 0.064 | 0.017 | 7.908 |
+| New engine and scene 1× | 8.188 | 8.919 | 122.13 | 8.108 | 0.051 | 0.018 | 6.840 |
+
+Opaque two-sided surfaces now use early depth testing without blending. Rigid shadow draws share positions across UV and normal seams. Cached sections use 16-bit indices when the index range fits, and consecutive draws reuse the bound pipeline. The new closed Blender meshes also enable backface culling. Startup includes the hidden breakaway parts to avoid decoding four GLBs on the first kill.
+
+A separate run covering ticks 21 through 780, including all five eliminations, averaged 11.118 ms (89.94 fps, p95 12.411 ms) at 4× and 8.341 ms (119.88 fps, p95 8.937 ms) at 1×. Set `KARDYN_BENCH_FRAMES=760` to time this longer window. Video export advances at fixed ticks independently of real-time throughput.
 
 The default samples each pixel four times for smoother edges. Set `KARDYN_MSAA=1` to skip multisample attachments and resolves. Both paths keep the same output resolution, PBR lighting, shadows and post-processing.
 

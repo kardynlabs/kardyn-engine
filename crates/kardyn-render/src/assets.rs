@@ -354,6 +354,7 @@ pub type AssetStamp = (PathBuf, u64);
 /// Updated files replace their previous cached generation in place.
 #[derive(Debug, Default)]
 pub struct AssetCache {
+    preloaded: HashMap<String, u64>,
     textures: HashMap<PathBuf, (u64, Arc<RgbaImage>)>,
     meshes: HashMap<PathBuf, (u64, Vec<PathBuf>, Arc<LoadedMesh>)>,
 }
@@ -361,6 +362,14 @@ pub struct AssetCache {
 impl AssetCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn needs_preload(&mut self, key: &str, stamp: u64) -> bool {
+        if self.preloaded.get(key) == Some(&stamp) {
+            return false;
+        }
+        self.preloaded.insert(key.to_owned(), stamp);
+        true
     }
 
     pub fn load_png(&mut self, path: &Path) -> Result<(AssetStamp, Arc<RgbaImage>), RenderError> {
@@ -1162,7 +1171,8 @@ fn decode_gltf_mesh(
         let normal_tex_info = mat.normal_texture();
         let mr_tex_info = pbr.metallic_roughness_texture();
         let occlusion_tex_info = mat.occlusion_texture();
-        let emissive_factor = mat.emissive_factor();
+        let strength = mat.emissive_strength().unwrap_or(1.0);
+        let emissive_factor = mat.emissive_factor().map(|v| v * strength);
         let embedded_emissive_texture = mat
             .emissive_texture()
             .and_then(|ti| images.get(ti.texture().source().index()).cloned());
@@ -2075,6 +2085,28 @@ mod tests {
         let path = dir.join(format!("{name}.gltf"));
         std::fs::write(&path, json).unwrap();
         path
+    }
+
+    #[test]
+    fn emissive_strength_scales_linear_radiance_and_shadow_indices_weld_seams() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/fps-3d/assets/helmet.glb");
+        let mesh = decode_gltf_file(&path).unwrap();
+        assert!(
+            mesh.sections
+                .iter()
+                .any(|s| s.emissive_factor[0] > 3.0 && s.embedded_emissive_texture.is_some())
+        );
+        let mut welded = false;
+        for section in &mesh.sections {
+            let (positions, indices) = crate::shadow_geometry(section);
+            welded |= positions.len() < section.vertices.len();
+            assert_eq!(indices.len(), section.indices.len());
+            for (&i, &j) in indices.iter().zip(&section.indices) {
+                assert_eq!(positions[i as usize], section.vertices[j as usize].position);
+            }
+        }
+        assert!(welded);
     }
 
     #[test]

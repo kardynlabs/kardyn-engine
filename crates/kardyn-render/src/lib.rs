@@ -239,6 +239,89 @@ struct StaticGpuMesh {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     index_count: u32,
+    index_format: wgpu::IndexFormat,
+}
+
+impl StaticGpuMesh {
+    fn upload(device: &wgpu::Device, label: &str, vertices: &[u8], indices: &[u32]) -> Self {
+        let upload = |contents, usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        };
+        let vb = upload(vertices, wgpu::BufferUsages::VERTEX);
+        let (ib, index_format) = if indices.iter().all(|&i| u16::try_from(i).is_ok()) {
+            let small: Vec<u16> = indices.iter().map(|&i| i as u16).collect();
+            (
+                upload(bytemuck::cast_slice(&small), wgpu::BufferUsages::INDEX),
+                wgpu::IndexFormat::Uint16,
+            )
+        } else {
+            (
+                upload(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX),
+                wgpu::IndexFormat::Uint32,
+            )
+        };
+        Self {
+            vb,
+            ib,
+            index_count: indices.len() as u32,
+            index_format,
+        }
+    }
+}
+
+// Depth passes need only positions. Weld the vertices split by UV seams,
+// tangent frames and hard normals once, when uploading a rigid section.
+fn shadow_geometry(section: &MeshSection) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let mut positions = Vec::new();
+    let mut remap = HashMap::new();
+    let indices = section
+        .indices
+        .iter()
+        .map(|&i| {
+            let p = section.vertices[i as usize].position;
+            *remap.entry(p.map(f32::to_bits)).or_insert_with(|| {
+                positions.push(p);
+                (positions.len() - 1) as u32
+            })
+        })
+        .collect();
+    (positions, indices)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceKind {
+    General,
+    Solid,
+    TwoSidedSolid,
+}
+
+struct RigidGpuMesh {
+    surface: StaticGpuMesh,
+    shadow: StaticGpuMesh,
+}
+
+impl RigidGpuMesh {
+    fn upload(device: &wgpu::Device, section: &MeshSection) -> Self {
+        let (positions, indices) = shadow_geometry(section);
+        Self {
+            surface: StaticGpuMesh::upload(
+                device,
+                "kardyn-surface",
+                bytemuck::cast_slice(&section.vertices),
+                &section.indices,
+            ),
+            shadow: StaticGpuMesh::upload(
+                device,
+                "kardyn-depth",
+                bytemuck::cast_slice(&positions),
+                &indices,
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +353,8 @@ pub(crate) struct RenderCore {
     transparent_hdr_pipeline: wgpu::RenderPipeline,
     instanced_main_pipeline: wgpu::RenderPipeline,
     instanced_hdr_pipeline: wgpu::RenderPipeline,
+    two_sided_hdr_pipeline: wgpu::RenderPipeline,
+    two_sided_pipeline: wgpu::RenderPipeline,
     solid_hdr_pipeline: wgpu::RenderPipeline,
     solid_pipeline: wgpu::RenderPipeline,
     instanced_transparent_main_pipeline: wgpu::RenderPipeline,
@@ -318,7 +403,7 @@ pub(crate) struct RenderCore {
     gpu_srgb_textures: HashMap<String, (u64, wgpu::TextureView)>,
     gpu_linear_textures: HashMap<String, (u64, wgpu::TextureView)>,
     material_bgs: HashMap<MaterialKey, (u64, wgpu::BindGroup)>,
-    static_meshes: HashMap<(String, usize), (u64, StaticGpuMesh)>,
+    static_meshes: HashMap<(String, usize), (u64, RigidGpuMesh)>,
     static_skinned_meshes: HashMap<(String, usize), (u64, StaticGpuMesh)>,
     cached_heightfields: std::collections::HashSet<String>,
     instance_buf: wgpu::Buffer,
@@ -894,7 +979,13 @@ impl RenderCore {
                 vertex: wgpu::VertexState {
                     module: &shadow_shader,
                     entry_point: Some("vs_shadow_instanced"),
-                    buffers: &[Some(shadow_vertex_layout), Some(shadow_instance_layout)],
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+                            ..shadow_vertex_layout
+                        }),
+                        Some(shadow_instance_layout),
+                    ],
                     compilation_options: Default::default(),
                 },
                 fragment: None,
@@ -992,7 +1083,8 @@ impl RenderCore {
                             target_fmt: wgpu::TextureFormat,
                             instanced: bool,
                             depth_write: bool,
-                            solid: bool| {
+                            kind: SurfaceKind| {
+            let solid = kind != SurfaceKind::General;
             let bufs: Vec<Option<wgpu::VertexBufferLayout<'_>>> = if instanced {
                 vec![Some(vertex_layout.clone()), Some(instance_layout.clone())]
             } else {
@@ -1025,7 +1117,7 @@ impl RenderCore {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     strip_index_format: None,
                     front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: solid.then_some(wgpu::Face::Back),
+                    cull_mode: (kind == SurfaceKind::Solid).then_some(wgpu::Face::Back),
                     polygon_mode: wgpu::PolygonMode::Fill,
                     unclipped_depth: false,
                     conservative: false,
@@ -1096,10 +1188,31 @@ impl RenderCore {
                 })
             };
         let hdr_format = wgpu::TextureFormat::Rgba16Float;
-        let solid_hdr_pipeline = make_surface("kardyn-solid-hdr", hdr_format, true, true, true);
-        let solid_pipeline = make_surface("kardyn-solid", color_format, true, true, true);
+        let solid_hdr_pipeline = make_surface(
+            "kardyn-solid-hdr",
+            hdr_format,
+            true,
+            true,
+            SurfaceKind::Solid,
+        );
+        let solid_pipeline =
+            make_surface("kardyn-solid", color_format, true, true, SurfaceKind::Solid);
+        let two_sided_hdr_pipeline = make_surface(
+            "kardyn-two-sided-hdr",
+            hdr_format,
+            true,
+            true,
+            SurfaceKind::TwoSidedSolid,
+        );
+        let two_sided_pipeline = make_surface(
+            "kardyn-two-sided",
+            color_format,
+            true,
+            true,
+            SurfaceKind::TwoSidedSolid,
+        );
         let make_main_pipeline = |label: &str, format, instanced, depth_write| {
-            make_surface(label, format, instanced, depth_write, false)
+            make_surface(label, format, instanced, depth_write, SurfaceKind::General)
         };
         let main_pipeline = make_main_pipeline("kardyn-main-pipeline", color_format, false, true);
         let main_hdr_pipeline =
@@ -1774,6 +1887,8 @@ impl RenderCore {
             transparent_hdr_pipeline,
             instanced_main_pipeline,
             instanced_hdr_pipeline,
+            two_sided_pipeline,
+            two_sided_hdr_pipeline,
             solid_hdr_pipeline,
             solid_pipeline,
             instanced_transparent_main_pipeline,
@@ -2229,31 +2344,13 @@ impl RenderCore {
             if up_to_date {
                 continue;
             }
-            let vb = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kardyn-static-skinned-vb"),
-                    contents: bytemuck::cast_slice(&section.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-            let ib = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kardyn-static-skinned-ib"),
-                    contents: bytemuck::cast_slice(&section.indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-            self.static_skinned_meshes.insert(
-                key,
-                (
-                    stamp,
-                    StaticGpuMesh {
-                        vb,
-                        ib,
-                        index_count: section.indices.len() as u32,
-                    },
-                ),
+            let mesh = StaticGpuMesh::upload(
+                &self.device,
+                "kardyn-skinned",
+                bytemuck::cast_slice(&section.vertices),
+                &section.indices,
             );
+            self.static_skinned_meshes.insert(key, (stamp, mesh));
         }
     }
 
@@ -2313,31 +2410,8 @@ impl RenderCore {
             if up_to_date {
                 continue;
             }
-            let vb = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kardyn-static-mesh-vb"),
-                    contents: bytemuck::cast_slice(&section.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-            let ib = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kardyn-static-mesh-ib"),
-                    contents: bytemuck::cast_slice(&section.indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-            self.static_meshes.insert(
-                key,
-                (
-                    stamp,
-                    StaticGpuMesh {
-                        vb,
-                        ib,
-                        index_count: section.indices.len() as u32,
-                    },
-                ),
-            );
+            let mesh = RigidGpuMesh::upload(&self.device, section);
+            self.static_meshes.insert(key, (stamp, mesh));
         }
     }
 
@@ -2349,31 +2423,8 @@ impl RenderCore {
         if self.static_meshes.contains_key(&map_key) {
             return;
         }
-        let vb = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kardyn-heightfield-vb"),
-                contents: bytemuck::cast_slice(&section.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-        let ib = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kardyn-heightfield-ib"),
-                contents: bytemuck::cast_slice(&section.indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-        self.static_meshes.insert(
-            map_key,
-            (
-                1,
-                StaticGpuMesh {
-                    vb,
-                    ib,
-                    index_count: section.indices.len() as u32,
-                },
-            ),
-        );
+        let mesh = RigidGpuMesh::upload(&self.device, section);
+        self.static_meshes.insert(map_key, (1, mesh));
         self.cached_heightfields.insert(key);
     }
 
@@ -2670,7 +2721,7 @@ impl RenderCore {
         }
 
         struct InstancedDrawSlot {
-            solid: bool,
+            kind: SurfaceKind,
             mesh_key: (String, usize),
             material_key: MaterialKey,
             visibility: Visibility,
@@ -2690,12 +2741,22 @@ impl RenderCore {
             all_instances.extend_from_slice(&ib.instances);
             let end = all_instances.len() as u32;
             let slot = InstancedDrawSlot {
-                solid: ib.material_key.alpha_mode == AlphaMode::Opaque
-                    && !ib.material_key.double_sided
-                    && ib.instances.iter().all(|inst| {
-                        inst.tint[3] >= 0.02
-                            && Mat4::from_cols_array_2d(&inst.model).determinant() > 0.0
-                    }),
+                kind: if ib.material_key.alpha_mode != AlphaMode::Opaque
+                    || ib.instances.iter().any(|inst| inst.tint[3] < 0.02)
+                {
+                    SurfaceKind::General
+                } else if ib.material_key.double_sided {
+                    SurfaceKind::TwoSidedSolid
+                } else if ib
+                    .instances
+                    .iter()
+                    .all(|inst| Mat4::from_cols_array_2d(&inst.model).determinant() > 0.0)
+                {
+                    SurfaceKind::Solid
+                } else {
+                    // Mirrored geometry has reversed winding.
+                    SurfaceKind::General
+                },
                 mesh_key: ib.mesh_key,
                 material_key: ib.material_key,
                 visibility: ib.visibility,
@@ -2805,8 +2866,9 @@ impl RenderCore {
                         continue;
                     }
                     if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                        let mesh = &mesh.shadow;
                         spass.set_vertex_buffer(0, mesh.vb.slice(..));
-                        spass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        spass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                         spass.draw_indexed(0..mesh.index_count, 0, slot.instance_range.clone());
                     }
                 }
@@ -2822,7 +2884,7 @@ impl RenderCore {
                     }
                     if let Some((_, mesh)) = self.static_skinned_meshes.get(&slot.mesh_key) {
                         spass.set_vertex_buffer(0, mesh.vb.slice(..));
-                        spass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        spass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                         spass.draw_indexed(0..mesh.index_count, 0, slot.instance_range.clone());
                     }
                 }
@@ -2957,16 +3019,22 @@ impl RenderCore {
                 if !instanced_opaque_slots.is_empty() {
                     rpass.set_bind_group(0, &self.main_frame_bg, &[]);
                     rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                    let mut bound_kind = None;
                     for slot in &instanced_opaque_slots {
                         if !slot.visibility.camera() {
                             continue;
                         }
-                        rpass.set_pipeline(if slot.solid {
-                            &self.solid_hdr_pipeline
-                        } else {
-                            &self.instanced_hdr_pipeline
-                        });
+                        if bound_kind != Some(slot.kind) {
+                            bound_kind = Some(slot.kind);
+                            let pipeline = match slot.kind {
+                                SurfaceKind::Solid => &self.solid_hdr_pipeline,
+                                SurfaceKind::TwoSidedSolid => &self.two_sided_hdr_pipeline,
+                                SurfaceKind::General => &self.instanced_hdr_pipeline,
+                            };
+                            rpass.set_pipeline(pipeline);
+                        }
                         if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                            let mesh = &mesh.surface;
                             let mat_bg = self
                                 .material_bgs
                                 .get(&slot.material_key)
@@ -2974,7 +3042,7 @@ impl RenderCore {
                                 .unwrap_or(&self.default_material_bg);
                             rpass.set_bind_group(1, mat_bg, &[]);
                             rpass.set_vertex_buffer(0, mesh.vb.slice(..));
-                            rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            rpass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                             draw(
                                 &mut rpass,
                                 &slot.material_key,
@@ -3000,7 +3068,7 @@ impl RenderCore {
                                 .unwrap_or(&self.default_material_bg);
                             rpass.set_bind_group(1, mat_bg, &[]);
                             rpass.set_vertex_buffer(0, mesh.vb.slice(..));
-                            rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            rpass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                             draw(
                                 &mut rpass,
                                 &slot.material_key,
@@ -3024,6 +3092,7 @@ impl RenderCore {
                     rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     for slot in &instanced_transparent_slots {
                         if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                            let mesh = &mesh.surface;
                             let mat_bg = self
                                 .material_bgs
                                 .get(&slot.material_key)
@@ -3031,7 +3100,7 @@ impl RenderCore {
                                 .unwrap_or(&self.default_material_bg);
                             rpass.set_bind_group(1, mat_bg, &[]);
                             rpass.set_vertex_buffer(0, mesh.vb.slice(..));
-                            rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            rpass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                             draw(
                                 &mut rpass,
                                 &slot.material_key,
@@ -3057,7 +3126,7 @@ impl RenderCore {
                                 .unwrap_or(&self.default_material_bg);
                             rpass.set_bind_group(1, mat_bg, &[]);
                             rpass.set_vertex_buffer(0, mesh.vb.slice(..));
-                            rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            rpass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                             draw(
                                 &mut rpass,
                                 &slot.material_key,
@@ -3352,16 +3421,22 @@ impl RenderCore {
             if !instanced_opaque_slots.is_empty() {
                 rpass.set_bind_group(0, &self.main_frame_bg, &[]);
                 rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                let mut bound_kind = None;
                 for slot in &instanced_opaque_slots {
                     if !slot.visibility.camera() {
                         continue;
                     }
-                    rpass.set_pipeline(if slot.solid {
-                        &self.solid_pipeline
-                    } else {
-                        &self.instanced_main_pipeline
-                    });
+                    if bound_kind != Some(slot.kind) {
+                        bound_kind = Some(slot.kind);
+                        let pipeline = match slot.kind {
+                            SurfaceKind::Solid => &self.solid_pipeline,
+                            SurfaceKind::TwoSidedSolid => &self.two_sided_pipeline,
+                            SurfaceKind::General => &self.instanced_main_pipeline,
+                        };
+                        rpass.set_pipeline(pipeline);
+                    }
                     if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                        let mesh = &mesh.surface;
                         let mat_bg = self
                             .material_bgs
                             .get(&slot.material_key)
@@ -3369,7 +3444,7 @@ impl RenderCore {
                             .unwrap_or(&self.default_material_bg);
                         rpass.set_bind_group(1, mat_bg, &[]);
                         rpass.set_vertex_buffer(0, mesh.vb.slice(..));
-                        rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                         draw(
                             &mut rpass,
                             &slot.material_key,
@@ -3394,7 +3469,7 @@ impl RenderCore {
                             .unwrap_or(&self.default_material_bg);
                         rpass.set_bind_group(1, mat_bg, &[]);
                         rpass.set_vertex_buffer(0, mesh.vb.slice(..));
-                        rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                         draw(
                             &mut rpass,
                             &slot.material_key,
@@ -3417,6 +3492,7 @@ impl RenderCore {
                 rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for slot in &instanced_transparent_slots {
                     if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                        let mesh = &mesh.surface;
                         let mat_bg = self
                             .material_bgs
                             .get(&slot.material_key)
@@ -3424,7 +3500,7 @@ impl RenderCore {
                             .unwrap_or(&self.default_material_bg);
                         rpass.set_bind_group(1, mat_bg, &[]);
                         rpass.set_vertex_buffer(0, mesh.vb.slice(..));
-                        rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                         draw(
                             &mut rpass,
                             &slot.material_key,
@@ -3449,7 +3525,7 @@ impl RenderCore {
                             .unwrap_or(&self.default_material_bg);
                         rpass.set_bind_group(1, mat_bg, &[]);
                         rpass.set_vertex_buffer(0, mesh.vb.slice(..));
-                        rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                         draw(
                             &mut rpass,
                             &slot.material_key,
@@ -4247,8 +4323,15 @@ fn build_scene_batches(
 
     let entity_count = snapshot.entities.len().max(1) as f32;
     for (idx, ent) in snapshot.entities.iter().enumerate() {
-        let Some(prim) = ent.primitive else {
-            continue;
+        // A hidden rigid mesh can be a spawn template. Warm its geometry and
+        // embedded maps without submitting any camera or shadow draws.
+        let preload_only = ent.primitive.is_none();
+        let prim = match ent.primitive {
+            Some(prim) => prim,
+            None if snapshot.mode == PhysicsMode::Mode3D && ent.mesh_path.is_some() => {
+                RenderPrimitive::Mesh
+            }
+            None => continue,
         };
         let pos = Vec3::from_array(ent.position);
         let rot = Quat::from_array(ent.rotation).normalize();
@@ -4354,6 +4437,12 @@ fn build_scene_batches(
                                     );
                                     (canon_str, stamp, loaded)
                                 };
+                            if preload_only
+                                && (!loaded.is_static(ent.animation.as_ref())
+                                    || !assets.needs_preload(&canon_str, stamp))
+                            {
+                                continue;
+                            }
                             let effective_scale =
                                 Vec3::new(scale.x * size.x, scale.y * size.y, scale.z * size.z);
                             let model_mat =
@@ -4495,7 +4584,7 @@ fn build_scene_batches(
                                     } else {
                                         Visibility(if ent.cast_shadow { 15 } else { 1 })
                                     };
-                                    if visibility.0 == 0 {
+                                    if visibility.0 == 0 && !preload_only {
                                         continue;
                                     }
                                     let albedo_key = if let Some(et) = &explicit_albedo {
@@ -4555,6 +4644,9 @@ fn build_scene_batches(
                                         );
                                         push_pending_tex(&k, true, stamp, emb);
                                         mat_key.emissive_key = Some(k);
+                                    }
+                                    if preload_only {
+                                        continue;
                                     }
                                     if is_static && eff_alpha_mode != AlphaMode::Blend {
                                         let mesh_key = (canon_str.clone(), sec_idx);
@@ -4908,12 +5000,27 @@ fn build_scene_batches(
                 for p in &snapshot.particles {
                     let hs = (p.size * 0.5).max(0.01);
                     let mut pos = Vec3::from_array(p.position);
+                    let mut tail = Vec3::from_array(p.tail_offset);
                     let batch = if p.camera_space {
                         pos = eye + camera_rot * pos;
+                        tail = camera_rot * tail;
                         &mut foreground
                     } else {
                         &mut pb
                     };
+                    if tail.length_squared() > 1e-12 {
+                        let mut faded = p.color;
+                        faded[3] *= 0.18;
+                        batch.append_ribbon(
+                            &kardyn_core::TrailSegment {
+                                start: (pos + tail).to_array(),
+                                end: pos.to_array(),
+                                widths: [p.size * 0.38, p.size],
+                                colors: [faded, p.color],
+                            },
+                            forward,
+                        );
+                    }
                     batch.append_billboard_3d(pos, right, cam_up, hs, p.color);
                 }
                 transparent_batches.push((0.0, pb));
@@ -5724,6 +5831,7 @@ mod tests {
             shadow_caster: false,
         });
         lit_snap.particles.push(ParticleSnapshot {
+            tail_offset: [0.0; 3],
             camera_space: false,
             position: [0.0, 1.4, 0.5],
             color: [0.2, 0.95, 1.0, 1.0],

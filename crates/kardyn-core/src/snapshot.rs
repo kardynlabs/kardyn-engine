@@ -107,6 +107,9 @@ impl AnimationState {
 /// Deterministic single particle captured in [`WorldSnapshot`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParticleSnapshot {
+    /// Tail relative to the particle head in the same coordinate space.
+    #[serde(default)]
+    pub tail_offset: [f32; 3],
     #[serde(default)]
     pub camera_space: bool,
     pub position: [f32; 3],
@@ -117,6 +120,7 @@ pub struct ParticleSnapshot {
 impl ParticleSnapshot {
     pub fn bit_eq(&self, other: &Self) -> bool {
         self.camera_space == other.camera_space
+            && f32_slice_bit_eq(&self.tail_offset, &other.tail_offset)
             && f32_slice_bit_eq(&self.position, &other.position)
             && f32_slice_bit_eq(&self.color, &other.color)
             && self.size.to_bits() == other.size.to_bits()

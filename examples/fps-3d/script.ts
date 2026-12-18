@@ -29,7 +29,11 @@ let aim = 0,
   hit = 0,
   hurt = 0,
   flash = 0;
+let critical = false,
+  headshots = 0,
+  arc = 0;
 let start = 0;
+const weapon = ["carbine", "mag", "bolt"];
 let message = "",
   receipt = 0,
   finished = 0;
@@ -112,22 +116,38 @@ function hud(w: WorldApi) {
       u.rect(0.5 + s * gap + (s < 0 ? -0.007 : 0), 0.4985, 0.007, 0.003, white);
     }
   }
-  u.rect(
-    0.4987,
-    0.4977,
-    0.0026,
-    0.0046,
-    aim > 0.75 ? [1, 0.09, 0.02, 1] : white,
-  );
+  if (aim > 0.75) {
+    // The projected dot stays on the ray as the sight recoils.
+    for (const [r, alpha] of [
+      [7, 0.13],
+      [5, 0.24],
+      [3, 1],
+    ]) {
+      u.rect(0.5 - r / 1280, 0.5 - r / 720, r / 640, r / 360, [
+        1,
+        0.045,
+        0.009,
+        alpha,
+      ]);
+    }
+    u.rect(0.4992, 0.4986, 0.0016, 0.0028, [1, 0.91, 0.64, 1]);
+  } else u.rect(0.4987, 0.4977, 0.0026, 0.0046, white);
   if (hit > 0)
     for (const sx of [-1, 1])
       for (const sy of [-1, 1])
-        for (let i = 0; i < 6; i++) {
-          const r = 0.007 + i * 0.0012;
-          u.rect(0.499 + r * sx, 0.498 + r * sy * 1.78, 0.002, 0.0036, amber);
+        for (let i = 0; i < (critical ? 9 : 6); i++) {
+          const r = (9 + hit * 0.35 + i * 1.4) / 1280;
+          u.rect(
+            0.499 + r * sx,
+            0.498 + r * sy * 1.78,
+            0.0023,
+            0.0041,
+            critical ? [1, 0.21, 0.04, 1] : white,
+          );
         }
   if (receipt > 0) {
-    u.rect(0.418, 0.624, 0.164, 0.04, ink);
+    u.rect(0.411, 0.624, 0.178, 0.04, ink);
+    if (critical) u.rect(0.411, 0.622, 0.178, 0.003, [1, 0.23, 0.04, 1]);
     u.text(0.5, 0.629, message, 0.68, amber, "center");
   }
   if (reload > 0 || !rounds) {
@@ -154,7 +174,103 @@ function hud(w: WorldApi) {
     );
 }
 
-function fire(w: WorldApi, eye: V, d: V, muzzle: V) {
+// Each piece is centered on its own collision volume in the Blender export.
+function breakApart(w: WorldApi, name: string, d: V, head: boolean) {
+  const unit = w.getEntity(name)!;
+  const p = unit.position,
+    v = unit.linearVelocity;
+  const side = shots % 2 ? 1 : -1;
+  if (!w.despawnEntity(name)) throw Error("Warden removal failed");
+  function release(
+    part: string,
+    offset: V,
+    half: V,
+    mass: number,
+    speed: number,
+    lift: number,
+    lateral: number,
+    spin: V,
+  ) {
+    const id =
+      name + "-" + part + (offset[0] === 0 ? "" : offset[0] < 0 ? "-L" : "-R");
+    if (
+      !w.spawnEntity({
+        name: id,
+        tags: ["wreckage"],
+        meshSource: "part-" + part,
+        bodyType: "dynamic",
+        mass,
+        friction: 0.68,
+        restitution: 0.24,
+        position: [p.x + offset[0], p.y + offset[1], p.z + offset[2]],
+        shape: "box",
+        halfExtents: half,
+        color: white,
+        linearVelocity: [
+          v.x + d[0] * speed - d[2] * lateral,
+          v.y + lift,
+          v.z + d[2] * speed + d[0] * lateral,
+        ],
+      }) ||
+      !w.setAngularVelocity(id, ...spin)
+    )
+      throw Error("Warden part failed: " + id);
+  }
+  release(
+    "helmet",
+    [0, 0.744, 0.067],
+    [0.197, 0.17, 0.181],
+    2.2,
+    head ? 5.7 : 2.9,
+    head ? 5.1 : 2.9,
+    side * (head ? 2.9 : 1.4),
+    [-11, side * 14, side * 8],
+  );
+  release(
+    "core",
+    [0, 0.22, 0.023],
+    [0.265, 0.325, 0.196],
+    10,
+    head ? 1.9 : 3.7,
+    1.6,
+    -side * 0.36,
+    [-5, 2, -side * 2],
+  );
+  for (const sign of [-1, 1]) {
+    release(
+      "arm",
+      [sign * 0.385, 0.18, 0.069],
+      [0.105, 0.337, 0.158],
+      2.4,
+      2.2,
+      1.45 + sign * 0.39,
+      sign * 2.14,
+      [6, sign * 4, -sign * 7],
+    );
+    release(
+      "leg",
+      [sign * 0.164, -0.526, 0.035],
+      [0.11, 0.396, 0.151],
+      3.5,
+      0.5,
+      0.43,
+      sign * 0.73,
+      [-3, -sign * 2, sign * 3],
+    );
+  }
+}
+
+function cameraPoint(eye: V, local: V, angle: number): V {
+  const [x, y, z] = local;
+  const depth = -z * Math.cos(angle) - y * Math.sin(angle);
+  return [
+    eye[0] + Math.sin(yaw) * depth + Math.cos(yaw) * x,
+    eye[1] - z * Math.sin(angle) + y * Math.cos(angle),
+    eye[2] - Math.cos(yaw) * depth + Math.sin(yaw) * x,
+  ];
+}
+
+function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
   rounds--;
   shots++;
   cooldown = 7;
@@ -165,32 +281,55 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V) {
     w.spawnParticles({
       cameraSpace: true,
       position: muzzle,
-      count: 10,
-      spread: 2.9,
-      velocity: [side * 2.8, 1.65, -1.2],
+      count: 9,
+      spread: 2.6,
+      streakSeconds: 0.021,
+      velocity: [side * 3.8, 1.17, -2.2],
       color: [5, 1.62, 0.14, 1],
-      size: 0.121,
-      lifetime: 0.066,
+      size: 0.032,
+      lifetime: 0.043,
       gravityScale: 0,
     });
   }
+  w.spawnParticles({
+    cameraSpace: true,
+    position: muzzle,
+    count: 5,
+    velocity: [0, 0.24, -5.4],
+    spread: 1.29,
+    color: [9, 3.6, 0.95, 1],
+    size: 0.074,
+    lifetime: 0.043,
+    streakSeconds: 0.016,
+    gravityScale: 0,
+  });
   const brass = "brass" + (shots % 4);
   const s = Math.sin(yaw),
     c = Math.cos(yaw);
-  const offset = 0.245 - 0.13 * aim;
-  w.setPosition(
-    brass,
-    eye[0] + 0.42 * s + offset * c,
-    eye[1] - 0.11,
-    eye[2] - 0.42 * c + offset * s,
-  );
-  w.setVelocity(brass, 2.42 * c, 1.75, 2.42 * s);
-  w.setAngularVelocity(brass, 11, 18, 6);
+  w.setPosition(brass, ...cameraPoint(eye, port, angle));
+  w.setRotation(brass, 65, (-yaw * 180) / Math.PI, 21);
+  w.setVelocity(brass, 1.94 * c - 0.32 * s, 1.49, 1.94 * s + 0.32 * c);
+  w.setAngularVelocity(brass, 23, 31, -17);
   const h = w.raycast(...eye, ...d, 65, "player");
+  const from = cameraPoint(eye, muzzle, angle);
+  const to: V = h
+    ? arr(h.point)
+    : [eye[0] + d[0] * 65, eye[1] + d[1] * 65, eye[2] + d[2] * 65];
+  if (!h || h.distance > 1.25)
+    w.spawnParticles({
+      count: 1,
+      position: to,
+      tailOffset: [from[0] - to[0], from[1] - to[1], from[2] - to[2]],
+      size: 0.029,
+      color: [7, 2.95, 0.31, 0.95],
+      spread: 0,
+      gravityScale: 0,
+      lifetime: 0.058,
+    });
   if (!h) return;
   const point = arr(h.point),
     name = h.entity;
-  const bot = name.startsWith("unit"),
+  const bot = /^unit[0-4]$/.test(name),
     prop = name.startsWith("drum") || name.startsWith("case");
   const idx = Number(name.slice(4));
   const zone = bot ? h.point.y - w.getEntity(name)!.position.y : 0;
@@ -200,6 +339,8 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V) {
     armor[idx] -= head ? 3 : zone > 0.15 ? 2 : 1;
     down = armor[idx] <= 0;
     if (down) kills++;
+    critical = head;
+    if (head) headshots++;
     hit = 10;
     receipt = 38;
     const points = down ? (head ? 250 : 150) : 25;
@@ -213,18 +354,54 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V) {
   if (bot || prop) {
     propHit ||= prop;
     w.playSoundAt("clang", point, 0.71, 0.85 + w.rand() * 0.35, 40);
-    const force = prop ? 39 : down ? 125 : 5;
-    w.applyImpulse(name, d[0] * force, down ? 53 : prop ? 23 : 1, d[2] * force);
-    if (down || prop)
-      w.applyAngularImpulse(name, down ? -43 : -4, prop ? 3 : 9, down ? 15 : 2);
-  }
+    if (down) breakApart(w, name, d, head);
+    else if (prop) {
+      const p = w.getEntity(name)!.position;
+      const dx = point[0] - p.x,
+        dy = point[1] - p.y,
+        dz = point[2] - p.z;
+      const force = name.startsWith("case") ? 38 : 31;
+      const fx = d[0] * force,
+        fy = 14 + d[1] * force * 0.32,
+        fz = d[2] * force;
+      w.applyImpulse(name, fx, fy, fz);
+      // Off-center impacts transfer angular momentum about the center of mass.
+      w.applyAngularImpulse(
+        name,
+        dy * fz - dz * fy,
+        dz * fx - dx * fz,
+        dx * fy - dy * fx,
+      );
+    } else w.applyImpulse(name, d[0] * 5, 1, d[2] * 5);
+  } else if (name.startsWith("unit"))
+    w.applyImpulse(name, d[0] * 6, 3, d[2] * 6);
+  arc = 4;
+  w.setLight("arc", {
+    position: [
+      point[0] + h.normal.x * 0.27,
+      point[1] + h.normal.y * 0.27,
+      point[2] + h.normal.z * 0.27,
+    ],
+    intensity: down ? 36 : 19,
+  });
+  w.spawnParticles({
+    position: point,
+    velocity: [h.normal.x * 2, 1 + h.normal.y * 2, h.normal.z * 2],
+    count: down ? 32 : 16,
+    spread: down ? 8 : 5.8,
+    color: [7, 2.61, 0.29, 1],
+    streakSeconds: 0.036,
+    size: 0.026,
+    lifetime: 0.26,
+    gravityScale: 1.5,
+  });
   w.spawnParticles({
     position: point,
     velocity: [h.normal.x * 1.4, 1.2 + h.normal.y, h.normal.z * 1.4],
-    count: down ? 58 : 21,
+    count: down ? 24 : 11,
     spread: down ? 6 : 3.4,
     color: [4, 1.43, 0.14, 1],
-    size: down ? 0.063 : 0.048,
+    size: down ? 0.043 : 0.034,
     lifetime: 0.38,
     gravityScale: 1,
   });
@@ -238,6 +415,10 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V) {
         score +
         " points",
     );
+}
+
+function boltTravel() {
+  return [0, 0, 0.008, 0.029, 0.058, 0.078, 0.051, 0.017][cooldown];
 }
 
 export function onInit(w: WorldApi) {
@@ -257,18 +438,35 @@ export function onFixedUpdate(w: WorldApi, dt: number) {
       input.isKeyDown("KeyF"))
   )
     start = w.tick;
+  if (arc > 0) w.setLight("arc", { intensity: Math.pow(--arc, 2) * 1.8 });
   if (flash > 0 && --flash === 0) w.setLight("flash", { intensity: 0 });
   if (w.tick === 780 && w.isTest && w.hasReplay) {
     w.assert(jumped && moved && ducked, "Movement and stance coverage");
     w.assert(
-      reloaded && propHit && kills === 5 && score >= 750,
+      reloaded &&
+        propHit &&
+        kills === 5 &&
+        headshots >= 2 &&
+        score >= 750 &&
+        w.findByTag("wreckage").length === 30,
       "Live fire, prop, reload and score coverage",
     );
   }
   if (finished) {
+    if (cooldown) cooldown--;
     kick *= 0.79;
-    for (const part of ["carbine", "mag"])
+    for (const part of weapon) {
       w.setRotation(part, 4 * kick, 7 * (1 - aim), 0);
+      w.setPosition(
+        part,
+        0.171 * (1 - aim),
+        -0.218 + 0.084 * aim,
+        -0.416 +
+          0.073 * aim +
+          0.056 * kick +
+          (part === "bolt" ? boltTravel() : 0),
+      );
+    }
     hud(w);
     return;
   }
@@ -341,7 +539,7 @@ export function onFixedUpdate(w: WorldApi, dt: number) {
       reloaded = true;
     }
   }
-  const tilt = Math.sin((reload * Math.PI) / reloadTime);
+  const tilt = Math.pow(Math.sin((reload * Math.PI) / reloadTime), 1.4);
   const x =
     (0.171 - sway * 0.45 + 0.007 * Math.sin(stride)) * (1 - aim) - tilt * 0.039;
   const y =
@@ -351,39 +549,42 @@ export function onFixedUpdate(w: WorldApi, dt: number) {
     -0.044 * tilt +
     0.002 * Math.sin(w.tick * 0.052);
   const z = -0.416 + 0.073 * aim + 0.034 * kick - 0.125 * tilt;
-  const muzzle: V = [x - 0.084 * (1 - aim), y + 0.05, z - 0.657];
+  const muzzle: V = [x - 0.084 * (1 - aim), y + 0.048, z - 0.69];
   if (
     rounds &&
     !reload &&
     !cooldown &&
     (input.isMouseDown("left") || input.isKeyDown("KeyF"))
   )
-    fire(w, eye, d, muzzle);
+    fire(w, eye, d, muzzle, a, [x + 0.073, y + 0.036, z - 0.005]);
   if (flash) {
-    const depth = -muzzle[2] * Math.cos(a) - muzzle[1] * Math.sin(a);
     w.setLight("flash", {
-      position: [
-        eye[0] + s * depth + c * muzzle[0],
-        eye[1] - muzzle[2] * Math.sin(a) + muzzle[1] * Math.cos(a),
-        eye[2] - c * depth + s * muzzle[0],
-      ],
-      intensity: flash * 5,
+      position: cameraPoint(
+        eye,
+        [muzzle[0] + 0.05, muzzle[1] + 0.1, muzzle[2] + 0.12],
+        a,
+      ),
+      intensity: flash * flash * 3.6,
     });
   }
-  for (const part of ["carbine", "mag"]) {
+  const rx = 4 * kick + tilt * 13,
+    ry = 7 * (1 - aim) + tilt * 22,
+    rz = -36 * tilt - sway * 24;
+  const ax = (rx * Math.PI) / 180,
+    ay = (ry * Math.PI) / 180;
+  for (const part of weapon) {
     const eject = part === "mag" ? Math.pow(tilt, 4) : 0;
+    const stroke =
+      part === "bolt"
+        ? boltTravel() + 0.068 * Math.max(0, 1 - Math.abs(reload - 10) / 5)
+        : 0;
     w.setPosition(
       part,
-      x - 0.1 * eject,
-      y - 0.22 * eject,
-      z + 0.04 * eject + 0.035 * kick,
+      x - 0.136 * eject + Math.sin(ay) * stroke,
+      y - 0.225 * eject - Math.sin(ax) * Math.cos(ay) * stroke,
+      z + 0.04 * eject + 0.026 * kick + Math.cos(ax) * Math.cos(ay) * stroke,
     );
-    w.setRotation(
-      part,
-      4 * kick + tilt * 13,
-      7 * (1 - aim) + tilt * 22,
-      -36 * tilt - sway * 24,
-    );
+    w.setRotation(part, rx, ry, rz);
   }
   // The nearest unobstructed warden returns fire every two seconds.
   if (start && (w.tick - start + 1) % 120 === 0) {

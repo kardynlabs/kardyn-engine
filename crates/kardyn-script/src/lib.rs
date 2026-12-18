@@ -55,6 +55,9 @@ pub struct ScriptEntityView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpawnEntitySpec {
+    /// Name of a scene mesh to reuse without exposing filesystem access to scripts.
+    #[serde(default)]
+    pub mesh_source: Option<String>,
     pub name: String,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -186,6 +189,10 @@ pub struct PostProcessUpdateSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParticleBurstSpec {
+    #[serde(default)]
+    pub tail_offset: [f32; 3],
+    #[serde(default)]
+    pub streak_seconds: f32,
     #[serde(default)]
     pub camera_space: bool,
     #[serde(default)]
@@ -2670,6 +2677,8 @@ fn parse_point_light_js(val: Option<Value<'_>>) -> Option<PointLightUpdateSpec> 
 
 fn parse_particle_burst_js(val: Option<Value<'_>>) -> Option<ParticleBurstSpec> {
     let mut spec = ParticleBurstSpec {
+        tail_offset: [0.0; 3],
+        streak_seconds: 0.0,
         camera_space: false,
         position: [0.0; 3],
         velocity: [0.0; 3],
@@ -2688,6 +2697,16 @@ fn parse_particle_burst_js(val: Option<Value<'_>>) -> Option<ParticleBurstSpec> 
     }
     let obj = v.as_object()?;
     spec.camera_space = obj.get("cameraSpace").unwrap_or(false);
+    if let Ok(v) = obj.get::<_, Value>("tailOffset")
+        && !v.is_undefined()
+    {
+        spec.tail_offset = js_val_to_vec3(&v)?;
+    }
+    if let Ok(v) = obj.get::<_, Value>("streakSeconds")
+        && !v.is_undefined()
+    {
+        spec.streak_seconds = js_val_to_f32(&v)?;
+    }
     if let Ok(pv) = obj.get::<_, Value>("position")
         && !pv.is_undefined()
     {

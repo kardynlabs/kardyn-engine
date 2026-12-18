@@ -180,6 +180,8 @@ export interface HudApi {
 }
 
 export interface SpawnEntitySpec {
+  /** Reuse the mesh and size of a named 3D scene entity, including hidden templates. */
+  meshSource?: string;
   name: string;
   tags?: string[];
   position?: [number, number, number];
@@ -223,6 +225,10 @@ export interface PointLightSpec {
 }
 
 export interface ParticleBurstSpec {
+  /** Render a 3D ribbon from this offset to each particle. */
+  tailOffset?: [number, number, number];
+  /** Extend each 3D ribbon backwards along its velocity by this duration. */
+  streakSeconds?: number;
   /** Use camera-relative positions and velocities with the foreground depth range. */
   cameraSpace?: boolean;
   position?: [number, number, number];

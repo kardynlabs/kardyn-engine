@@ -9,6 +9,8 @@ fn main() -> anyhow::Result<()> {
         .nth(2)
         .map(kardyn_core::InputLog::from_file)
         .transpose()?;
+    let count = std::env::var("KARDYN_BENCH_FRAMES").map_or(Ok(120), |s| s.parse::<usize>())?;
+    anyhow::ensure!((1..=1_000_000).contains(&count), "invalid frame count");
     let mut renderer = HeadlessRenderer::new()?;
     for shadows in [true, false] {
         let mut sim = Simulation::from_scene_file_with_options(&path, false, replay.clone())?;
@@ -16,8 +18,7 @@ fn main() -> anyhow::Result<()> {
         let mut script = 0.0;
         let mut physics = 0.0;
         let mut render = 0.0;
-        const N: usize = 120;
-        for i in 0..N + 20 {
+        for i in 0..count + 20 {
             let start = Instant::now();
             let profile = sim.profile_ticks(1)?;
             let mut snap = sim.snapshot();
@@ -32,15 +33,16 @@ fn main() -> anyhow::Result<()> {
             }
         }
         frames.sort_by(f64::total_cmp);
-        let n = N as f64;
+        let n = count as f64;
         let mean = frames.iter().sum::<f64>() / n;
         println!(
-            "shadows={shadows} mean={mean:.3}ms p95={:.3}ms {:.2}fps render+readback={:.3}ms script={:.4}ms physics={:.4}ms",
-            frames[N * 95 / 100 - 1],
+            "shadows={shadows} mean={mean:.3}ms p95={:.3}ms {:.2}fps render+readback={:.3}ms script={:.4}ms physics={:.4}ms max={:.3}ms",
+            frames[(count * 95).div_ceil(100) - 1],
             1000.0 / mean,
             render / n,
             script / n,
-            physics / n
+            physics / n,
+            frames[count - 1]
         );
     }
     Ok(())

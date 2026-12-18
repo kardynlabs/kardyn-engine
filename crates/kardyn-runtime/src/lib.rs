@@ -35,6 +35,8 @@ const MAX_HUD_ITEMS: usize = 256;
 const MAX_POINT_LIGHTS: usize = 8;
 
 struct LiveParticle {
+    tail_offset: Vec3,
+    streak_seconds: f32,
     camera_space: bool,
     position: Vec3,
     velocity: Vec3,
@@ -554,6 +556,25 @@ impl SimCore {
             return false;
         }
         let mode = self.scene.scene.mode;
+        let mesh = if let Some(source) = &spec.mesh_source {
+            let Some(render) = self
+                .scene
+                .entities
+                .iter()
+                .find(|entity| &entity.name == source)
+                .and_then(|entity| entity.render.as_ref())
+                .filter(|r| {
+                    mode == PhysicsMode::Mode3D
+                        && r.primitive == RenderPrimitive::Mesh
+                        && r.mesh.is_some()
+                })
+            else {
+                return false;
+            };
+            Some(render)
+        } else {
+            None
+        };
         let shape_kind = spec.shape.as_deref().unwrap_or(match mode {
             PhysicsMode::Mode2D => "circle",
             PhysicsMode::Mode3D => "box",
@@ -704,14 +725,18 @@ impl SimCore {
             scale: Vec3::ONE,
             body_type,
             collider: spawned_collider,
-            primitive: Some(render_prim),
+            primitive: Some(if mesh.is_some() {
+                RenderPrimitive::Mesh
+            } else {
+                render_prim
+            }),
             color: spec.color,
-            render_size,
-            mesh_path: None,
+            render_size: mesh.map_or(render_size, |r| r.size.unwrap_or([1.0; 3])),
+            mesh_path: mesh.and_then(|r| r.mesh.clone()),
             texture_path: None,
             normal_texture_path: None,
             metallic_roughness_texture_path: None,
-            normal_scale: 1.0,
+            normal_scale: mesh.map_or(1.0, |r| r.normal_scale),
             emissive: [0.0; 3],
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             metallic: 0.05,
@@ -931,6 +956,8 @@ impl SimCore {
                     self.particles.remove(0);
                 }
                 self.particles.push(LiveParticle {
+                    tail_offset: Vec3::ZERO,
+                    streak_seconds: 0.0,
                     camera_space: false,
                     position: pos + rot * (Vec3::from_array(desc.offset) * rec.scale),
                     velocity: rot * (Vec3::from_array(desc.velocity) + jitter * desc.spread),
@@ -978,7 +1005,10 @@ impl SimCore {
     }
 
     fn spawn_particle_burst(&mut self, spec: ParticleBurstSpec) -> bool {
-        if !spec.position.iter().all(|v| v.is_finite())
+        if !spec.tail_offset.iter().all(|v| v.is_finite())
+            || !spec.streak_seconds.is_finite()
+            || spec.streak_seconds < 0.0
+            || !spec.position.iter().all(|v| v.is_finite())
             || !spec.velocity.iter().all(|v| v.is_finite())
             || !spec.color.iter().all(|v| v.is_finite())
             || !spec.spread.is_finite()
@@ -1011,6 +1041,8 @@ impl SimCore {
             let jitter_mag = self.rng.next_f32() * spec.spread;
             let life_jitter = 0.75 + self.rng.next_f32() * 0.5;
             self.particles.push(LiveParticle {
+                tail_offset: Vec3::from_array(spec.tail_offset),
+                streak_seconds: spec.streak_seconds,
                 camera_space: spec.camera_space,
                 position: base_pos,
                 velocity: base_vel + jitter_dir * jitter_mag,
@@ -1163,6 +1195,7 @@ impl SimCore {
             .map(|p| {
                 let life_left = (1.0 - (p.age / p.lifetime).clamp(0.0, 1.0)).clamp(0.0, 1.0);
                 ParticleSnapshot {
+                    tail_offset: (p.tail_offset - p.velocity * p.streak_seconds).to_array(),
                     camera_space: p.camera_space,
                     position: p.position.to_array(),
                     color: std::array::from_fn(|i| {
@@ -3767,6 +3800,60 @@ render={primitive="box",size=[0.34,0.34,0.03],camera_space=true,color=[0,0,0,1],
             assert!(pixel(96, 2) > 170 && pixel(96, 1) < 90);
             assert!(pixel(127, 0) > 170 && pixel(127, 2) < 90);
         }
+    }
+
+    #[test]
+    fn east_dock_headshot_replaces_the_warden_with_spinning_meshes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/fps-3d");
+        let replay = InputLog::from_file(dir.join("replay.json")).unwrap();
+        let mut sim =
+            Simulation::from_scene_file_with_options(dir.join("scene.toml"), false, Some(replay))
+                .unwrap();
+        sim.step_ticks(243).unwrap();
+        let shot = sim.snapshot();
+        assert!(!shot.entities.iter().any(|e| e.name == "unit2"));
+        assert!(
+            shot.particles
+                .iter()
+                .any(|p| !p.camera_space && Vec3::from_array(p.tail_offset).length() > 5.0)
+        );
+        assert!(
+            shot.particles
+                .iter()
+                .any(|p| p.camera_space && p.tail_offset != [0.0; 3])
+        );
+        let helmet = shot
+            .entities
+            .iter()
+            .find(|e| e.name == "unit2-helmet")
+            .unwrap();
+        assert_eq!(helmet.mesh_path.as_deref(), Some("assets/helmet.glb"));
+        assert_eq!(helmet.render_size, [1.0; 3]);
+        assert!(helmet.linear_velocity[1] > 3.0);
+        assert!(Vec3::from_array(helmet.angular_velocity).length() > 5.0);
+        sim.step_ticks(20).unwrap();
+        let later = sim.snapshot();
+        let part = |name: &str| later.entities.iter().find(|e| e.name == name).unwrap();
+        let helmet_now = part("unit2-helmet");
+        assert_ne!(helmet_now.rotation, helmet.rotation);
+        assert!(
+            Vec3::from_array(helmet_now.position)
+                .distance(Vec3::from_array(part("unit2-core").position))
+                > 1.0
+        );
+    }
+
+    #[test]
+    fn invalid_mesh_source_does_not_allocate_a_body() {
+        let mut sim = Simulation::from_scene(effect_scene(), Path::new(".")).unwrap();
+        for source in ["torch", "missing", "../outside.glb"] {
+            let spec = serde_json::from_value(serde_json::json!({
+                "name":"fragment","bodyType":"dynamic","meshSource":source
+            }))
+            .unwrap();
+            assert!(!sim.spawn_entity(spec));
+        }
+        assert_eq!(sim.snapshot().entities.len(), 1);
     }
 
     #[test]

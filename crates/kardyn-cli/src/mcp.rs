@@ -318,7 +318,7 @@ enum SessionOp {
         entity: String,
         impulse: [f32; 3],
     },
-    SpawnEntity(SpawnEntitySpec),
+    SpawnEntity(Box<SpawnEntitySpec>),
     DespawnEntity(String),
     ReloadScripts(ScriptSnapshot),
 }
@@ -368,7 +368,7 @@ impl McpSession {
                 sim.apply_impulse(entity, *impulse)?;
             }
             SessionOp::SpawnEntity(spec) => {
-                if !sim.spawn_entity(spec.clone()) {
+                if !sim.spawn_entity(spec.as_ref().clone()) {
                     anyhow::bail!(
                         "failed to spawn entity (duplicate/invalid name, shape, or parameters)"
                     );
@@ -674,7 +674,7 @@ fn handle_tool_call(
                     let spec_val = args
                         .get("spec")
                         .ok_or_else(|| anyhow::anyhow!("missing 'spec' object"))?;
-                    let spec: SpawnEntitySpec = serde_json::from_value(spec_val.clone())?;
+                    let spec: Box<SpawnEntitySpec> = serde_json::from_value(spec_val.clone())?;
                     SessionOp::SpawnEntity(spec)
                 }
                 "despawn_entity" => {

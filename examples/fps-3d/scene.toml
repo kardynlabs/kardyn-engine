@@ -13,22 +13,22 @@ target = [0, 1.32, 0]
 fov_deg = 64
 
 [lighting]
-direction = [-0.51, 0.82, 0.31]
-color = [1.0, 0.89, 0.73]
-intensity = 3.55
+direction = [-0.62, 0.73, -0.42]
+color = [1.0, 0.76, 0.51]
+intensity = 2.91
 shadows = true
 skybox = "assets/sky.png"
-ibl_intensity = 0.81
+ibl_intensity = 0.94
 
 [post_process]
 tonemap = true
-exposure = 1.06
-bloom_intensity = 0.24
-bloom_threshold = 0.83
-fog_color = [0.76, 0.80, 0.82]
+exposure = 0.96
+bloom_intensity = 0.39
+bloom_threshold = 0.74
+fog_color = [0.39, 0.51, 0.64]
 fog_start = 6
-fog_end = 46
-ssao_intensity = 0.52
+fog_end = 54
+ssao_intensity = 0.81
 ssao_radius = 0.43
 
 [[scripts]]
@@ -39,7 +39,28 @@ name = "flash"
 position = [0, 1.5, 7]
 color = [1, 0.52, 0.16]
 intensity = 0
-range = 4
+range = 3.8
+
+[[lights]]
+name = "arc"
+position = [0, 1, 0]
+color = [1, 0.42, 0.07]
+intensity = 0
+range = 2.6
+
+[[lights]]
+name = "gantry"
+position = [0, 4.94, 1]
+color = [1, 0.52, 0.19]
+intensity = 16
+range = 7.5
+
+[[lights]]
+name = "shutter"
+position = [0, 4.94, -10]
+color = [1, 0.5, 0.18]
+intensity = 22
+range = 8
 
 [[audio]]
 name = "shot"
@@ -97,6 +118,16 @@ position = [0.18, -0.208, -0.416]
 primitive = "mesh"
 mesh = "assets/carbine.glb"
 normal_scale = 0.6
+color = [1, 1, 1, 1]
+camera_space = true
+
+[[entities]]
+name = "bolt"
+[entities.transform]
+position = [0.18, -0.208, -0.416]
+[entities.render]
+primitive = "mesh"
+mesh = "assets/bolt.glb"
 color = [1, 1, 1, 1]
 camera_space = true
 
@@ -602,3 +633,35 @@ primitive = "mesh"
 mesh = "assets/brass.glb"
 color = [1, 1, 1, 1]
 cast_shadow = false
+
+[[entities]]
+name = "part-helmet"
+[entities.render]
+primitive = "mesh"
+mesh = "assets/helmet.glb"
+normal_scale = 0.6
+hidden = true
+
+[[entities]]
+name = "part-core"
+[entities.render]
+primitive = "mesh"
+mesh = "assets/core.glb"
+normal_scale = 0.6
+hidden = true
+
+[[entities]]
+name = "part-arm"
+[entities.render]
+primitive = "mesh"
+mesh = "assets/arm.glb"
+normal_scale = 0.6
+hidden = true
+
+[[entities]]
+name = "part-leg"
+[entities.render]
+primitive = "mesh"
+mesh = "assets/leg.glb"
+normal_scale = 0.6
+hidden = true
