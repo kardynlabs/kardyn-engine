@@ -242,6 +242,7 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d"]' nod
 | `kardyn test --headless <scene> [--replay file]` | Step deterministically, run script assertions, and check bit-exact parity across two passes. |
 | `kardyn capture <scene> --ticks N --out frame.png` | Render a 4x MSAA offscreen PNG frame via `wgpu`. |
 | `kardyn export --web <scene> --out <dir> [--title <title>]` | Export a playable static browser site with assets and a SHA-256 manifest. |
+| `kardyn export --native <scene> --out <binary> [--title <title>]` | Export a standalone single-binary native game with an embedded SHA-256 verified payload. |
 | `kardyn video <scene> --out clip.mp4 [--ticks N] [--fps 60]` | Export deterministic MP4, WebM, MOV, MKV, GIF, or raw PNG sequences with stereo audio. |
 | `kardyn inspect <scene> --ticks N` | Output structured JSON state (entities, lights, post-process, debug lines, audio, logs). |
 | `kardyn profile <scene> --ticks N` | Measure script ms, physics ms, and simulation throughput (ticks/sec). |
@@ -259,10 +260,10 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d"]' nod
 | --- | --- |
 | [`crates/kardyn-core`](crates/kardyn-core) | Entity handles, `glam` math, fixed clock, seeded RNG, input replay logs, stereo WAV mixer, prefabs, tilemaps, and TOML/JSON schema validation. |
 | [`crates/kardyn-audio`](crates/kardyn-audio) | Pure-Rust 64-voice stereo polyphonic mixer with equal-power panning, looping music channel, and native Linux (PulseAudio/ALSA), macOS (CoreAudio), and Windows (WASAPI) output sinks. |
-| [`crates/kardyn-physics`](crates/kardyn-physics) | Unified 2D (Box2D v3) and 3D (Jolt Physics 5.7) physics layer with trimeshes, capsules, collision layers/masks, CCD, sensors, joints, convex hulls, and character sweeps. |
+| [`crates/kardyn-physics`](crates/kardyn-physics) | Unified 2D (Box2D v3) and 3D (Jolt Physics 5.7) physics layer with trimeshes, heightfield terrains, capsules, collision layers/masks, CCD, sensors, joints, convex hulls, and character sweeps. |
 | [`crates/kardyn-script`](crates/kardyn-script) | Embedded QuickJS-ng (`rquickjs`) runtime, in-process SWC TypeScript transpiler, relative imports, and transactional hot reload. |
-| [`crates/kardyn-render`](crates/kardyn-render) | Shared `wgpu` renderer (MSAA, 2-cascade CSM + spotlight shadows, retained GPU instancing, GPU skinning, equirectangular skybox IBL, SSAO, sorted alpha blend + mask, HDR bloom + ACES, fog, debug gizmos, HUD, gamepad). |
-| [`crates/kardyn-runtime`](crates/kardyn-runtime) | Simulation runtime library uniting physics, scripting, parent-child hierarchies + bone sockets, multi-scene transitions, save slots, camera shake, hot reload, recording/replay, and determinism checks. |
+| [`crates/kardyn-render`](crates/kardyn-render) | Shared `wgpu` renderer (MSAA, 2-cascade CSM + spotlight shadows, retained GPU instancing, GPU skinning with crossfades, heightfield terrain caching, ribbon trails, F4 entity inspector, equirectangular skybox IBL, SSAO, sorted alpha blend + mask, HDR bloom + ACES, fog, debug gizmos, HUD, gamepad). |
+| [`crates/kardyn-runtime`](crates/kardyn-runtime) | Simulation runtime library uniting physics, scripting, parent-child hierarchies + bone sockets, persistent particle emitters and motion trails, multi-scene transitions, save slots, camera shake, hot reload, recording/replay, and determinism checks. |
 | [`crates/kardyn-cli`](crates/kardyn-cli) | `kardyn` CLI binary, Ed25519 verification, and 7-tool stdio MCP server. |
 | [`crates/kardyn-wasm`](crates/kardyn-wasm) | `wasm32-unknown-unknown` C-ABI crate exposing scene parsing/validation, deterministic RNG, tilemap collider merging, and stereo audio synthesis. |
 | [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) | Strict TypeScript type definitions for gameplay scripts. |

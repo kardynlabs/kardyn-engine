@@ -122,6 +122,9 @@ struct SimCore {
     entities: Vec<EntityRecord>,
     name_to_idx: HashMap<String, usize>,
     tag_index: HashMap<String, Vec<usize>>,
+    parent_idx: Vec<Option<usize>>,
+    has_children: Vec<bool>,
+    hierarchy_order: Vec<usize>,
     tile_visuals: Vec<TileVisualQuad>,
     physics: PhysicsWorld,
     assets: AssetCache,
@@ -210,6 +213,74 @@ impl SimCore {
                 self.tag_index.entry(tag.clone()).or_default().push(i);
             }
         }
+        self.rebuild_hierarchy();
+    }
+
+    fn rebuild_hierarchy(&mut self) {
+        let count = self.entities.len();
+        self.parent_idx.clear();
+        self.parent_idx.resize(count, None);
+        self.has_children.clear();
+        self.has_children.resize(count, false);
+        self.hierarchy_order.clear();
+
+        let mut any_parent = false;
+        for (i, rec) in self.entities.iter().enumerate() {
+            if let Some(parent_name) = rec.parent.as_deref()
+                && let Some(&p_idx) = self.name_to_idx.get(parent_name)
+                && p_idx != i
+            {
+                self.parent_idx[i] = Some(p_idx);
+                self.has_children[p_idx] = true;
+                any_parent = true;
+            }
+        }
+        if !any_parent {
+            return;
+        }
+
+        fn visit(
+            idx: usize,
+            parent_idx: &[Option<usize>],
+            visited: &mut [bool],
+            visiting: &mut [bool],
+            order: &mut Vec<usize>,
+        ) {
+            if visited[idx] || visiting[idx] {
+                return;
+            }
+            visiting[idx] = true;
+            if let Some(p) = parent_idx[idx] {
+                visit(p, parent_idx, visited, visiting, order);
+                order.push(idx);
+            }
+            visiting[idx] = false;
+            visited[idx] = true;
+        }
+
+        let mut visited = vec![false; count];
+        let mut visiting = vec![false; count];
+        for i in 0..count {
+            if self.parent_idx[i].is_some() {
+                visit(
+                    i,
+                    &self.parent_idx,
+                    &mut visited,
+                    &mut visiting,
+                    &mut self.hierarchy_order,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn maybe_sync_hierarchy_for(&mut self, idx: usize) {
+        if !self.hierarchy_order.is_empty()
+            && (self.parent_idx.get(idx).copied().flatten().is_some()
+                || self.has_children.get(idx).copied().unwrap_or(false))
+        {
+            self.sync_hierarchy_transforms();
+        }
     }
 
     fn push_log(&mut self, message: String) {
@@ -254,87 +325,47 @@ impl SimCore {
             }
             rec.static_pos = v;
         }
-        self.sync_hierarchy_transforms();
+        self.maybe_sync_hierarchy_for(idx);
         Ok(())
     }
 
     fn sync_hierarchy_transforms(&mut self) {
-        if !self.entities.iter().any(|e| e.parent.is_some()) {
+        if self.hierarchy_order.is_empty() {
             return;
         }
-        let count = self.entities.len();
-        let mut resolved = vec![false; count];
-        let mut visiting = vec![false; count];
-        let mut world_trs: Vec<(Vec3, Quat, Vec3)> = self
-            .entities
-            .iter()
-            .map(|rec| {
-                let (p, r) = if rec.body_type.is_some()
-                    && let Some(state) = self.physics.body_state(rec.id)
+        for order_i in 0..self.hierarchy_order.len() {
+            let idx = self.hierarchy_order[order_i];
+            let Some(p_idx) = self.parent_idx[idx] else {
+                continue;
+            };
+            let (p_pos, p_rot, p_scale) = {
+                let p_rec = &self.entities[p_idx];
+                if p_rec.parent.is_none()
+                    && p_rec.body_type.is_some()
+                    && let Some(state) = self.physics.body_state(p_rec.id)
                 {
-                    (state.position, state.rotation)
+                    (state.position, state.rotation, p_rec.scale)
                 } else {
-                    (rec.static_pos, rec.static_rot)
-                };
-                (p, r, rec.scale)
-            })
-            .collect();
-
-        #[allow(clippy::too_many_arguments)]
-        fn resolve_idx(
-            idx: usize,
-            entities: &[EntityRecord],
-            name_to_idx: &HashMap<String, usize>,
-            base_dir: &Path,
-            assets: &mut AssetCache,
-            resolved: &mut [bool],
-            visiting: &mut [bool],
-            world_trs: &mut [(Vec3, Quat, Vec3)],
-        ) {
-            if resolved[idx] || visiting[idx] {
-                return;
-            }
-            visiting[idx] = true;
-            let Some(parent_name) = entities[idx].parent.as_deref() else {
-                visiting[idx] = false;
-                resolved[idx] = true;
-                return;
+                    (p_rec.static_pos, p_rec.static_rot, p_rec.scale)
+                }
             };
-            let Some(&p_idx) = name_to_idx.get(parent_name) else {
-                visiting[idx] = false;
-                resolved[idx] = true;
-                return;
-            };
-            if p_idx != idx {
-                resolve_idx(
-                    p_idx,
-                    entities,
-                    name_to_idx,
-                    base_dir,
-                    assets,
-                    resolved,
-                    visiting,
-                    world_trs,
-                );
-            }
-            let (p_pos, p_rot, p_scale) = world_trs[p_idx];
             let (anchor_pos, anchor_rot, anchor_scale) = if let Some(bone_name) =
-                entities[idx].parent_bone.as_deref()
-                && let Some(mesh_rel) = entities[p_idx].mesh_path.as_deref()
+                self.entities[idx].parent_bone.as_deref()
+                && let Some(mesh_rel) = self.entities[p_idx].mesh_path.as_deref()
             {
                 let full = {
                     let p = Path::new(mesh_rel);
                     if p.is_absolute() {
                         p.to_path_buf()
                     } else {
-                        base_dir.join(p)
+                        self.base_dir.join(p)
                     }
                 };
-                if let Ok((_, loaded)) = assets.load_gltf(&full)
+                if let Ok((_, loaded)) = self.assets.load_gltf(&full)
                     && let Some((b_pos, b_rot, b_scale)) = loaded
-                        .evaluate_node_transform(bone_name, entities[p_idx].animation.as_ref())
+                        .evaluate_node_transform(bone_name, self.entities[p_idx].animation.as_ref())
                 {
-                    let eff_p_scale = p_scale * Vec3::from_array(entities[p_idx].render_size);
+                    let eff_p_scale = p_scale * Vec3::from_array(self.entities[p_idx].render_size);
                     (
                         p_pos + p_rot * (b_pos * eff_p_scale),
                         (p_rot * b_rot).normalize(),
@@ -347,38 +378,16 @@ impl SimCore {
                 (p_pos, p_rot, p_scale)
             };
 
-            let rec = &entities[idx];
+            let rec = &mut self.entities[idx];
             let w_pos = anchor_pos + anchor_rot * (rec.local_pos * anchor_scale);
             let w_rot = (anchor_rot * rec.local_rot).normalize();
             let w_scale = anchor_scale * rec.local_scale;
-            world_trs[idx] = (w_pos, w_rot, w_scale);
-            visiting[idx] = false;
-            resolved[idx] = true;
-        }
-
-        for i in 0..count {
-            resolve_idx(
-                i,
-                &self.entities,
-                &self.name_to_idx,
-                &self.base_dir,
-                &mut self.assets,
-                &mut resolved,
-                &mut visiting,
-                &mut world_trs,
-            );
-        }
-
-        for (i, (w_pos, w_rot, w_scale)) in world_trs.into_iter().enumerate() {
-            if self.entities[i].parent.is_some() {
-                let rec = &mut self.entities[i];
-                rec.static_pos = w_pos;
-                rec.static_rot = w_rot;
-                rec.scale = w_scale;
-                if matches!(rec.body_type, Some(BodyType::Kinematic | BodyType::Static)) {
-                    let _ = self.physics.set_position(rec.id, w_pos);
-                    let _ = self.physics.set_rotation(rec.id, w_rot);
-                }
+            rec.static_pos = w_pos;
+            rec.static_rot = w_rot;
+            rec.scale = w_scale;
+            if matches!(rec.body_type, Some(BodyType::Kinematic | BodyType::Static)) {
+                let _ = self.physics.set_position(rec.id, w_pos);
+                let _ = self.physics.set_rotation(rec.id, w_rot);
             }
         }
     }
@@ -402,6 +411,7 @@ impl SimCore {
             rec.local_pos = rec.static_pos;
             rec.local_rot = rec.static_rot;
             rec.local_scale = rec.scale;
+            self.rebuild_hierarchy();
             return true;
         };
         if parent_name == child || !self.name_to_idx.contains_key(parent_name) {
@@ -428,6 +438,7 @@ impl SimCore {
         let rec = &mut self.entities[c_idx];
         rec.parent = Some(parent_name.to_string());
         rec.parent_bone = bone.map(|s| s.to_string());
+        self.rebuild_hierarchy();
         self.sync_hierarchy_transforms();
         true
     }
@@ -710,7 +721,11 @@ impl SimCore {
             animation: None,
         });
         if has_parent {
+            self.rebuild_hierarchy();
             self.sync_hierarchy_transforms();
+        } else {
+            self.parent_idx.push(None);
+            self.has_children.push(false);
         }
         true
     }
@@ -859,9 +874,24 @@ impl SimCore {
 
     fn advance_effects(&mut self, dt: f32) {
         for idx in 0..self.entities.len() {
-            let view = self.entity_view(&self.entities[idx]);
-            let pos = Vec3::from_array(view.position);
-            let rot = Quat::from_array(view.rotation);
+            let has_trail = self.entities[idx].trail.is_some();
+            let has_active_emitter = self.entities[idx]
+                .emitter
+                .as_ref()
+                .is_some_and(|d| d.enabled);
+            if !has_trail && !has_active_emitter {
+                continue;
+            }
+            let (pos, rot) = {
+                let rec = &self.entities[idx];
+                if rec.body_type.is_some()
+                    && let Some(state) = self.physics.body_state(rec.id)
+                {
+                    (state.position, state.rotation)
+                } else {
+                    (rec.static_pos, rec.static_rot)
+                }
+            };
             let rec = &mut self.entities[idx];
             if let Some(desc) = &rec.trail {
                 for point in &mut rec.trail_points {
@@ -1057,6 +1087,14 @@ impl SimCore {
     }
 
     fn snapshot(&self) -> WorldSnapshot {
+        self.build_snapshot(true)
+    }
+
+    fn render_snapshot(&self) -> WorldSnapshot {
+        self.build_snapshot(false)
+    }
+
+    fn build_snapshot(&self, include_history: bool) -> WorldSnapshot {
         let entities = self
             .entities
             .iter()
@@ -1152,10 +1190,26 @@ impl SimCore {
             trails: self.trail_segments(),
             debug_lines: self.debug_lines.clone(),
             hud: self.hud.clone(),
-            collisions: self.last_collisions.clone(),
-            audio_events: self.audio_events.clone(),
-            state: self.persistent_state.clone(),
-            logs: self.logs.clone(),
+            collisions: if include_history {
+                self.last_collisions.clone()
+            } else {
+                Vec::new()
+            },
+            audio_events: if include_history {
+                self.audio_events.clone()
+            } else {
+                Vec::new()
+            },
+            state: if include_history {
+                self.persistent_state.clone()
+            } else {
+                BTreeMap::new()
+            },
+            logs: if include_history {
+                self.logs.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -1226,7 +1280,7 @@ impl ScriptHost for SimCore {
                 let _ = self.physics.set_rotation(rec.id, q);
             }
         }
-        self.sync_hierarchy_transforms();
+        self.maybe_sync_hierarchy_for(idx);
         true
     }
 
@@ -1243,7 +1297,7 @@ impl ScriptHost for SimCore {
         if rec.parent.is_none() {
             rec.scale = sv;
         }
-        self.sync_hierarchy_transforms();
+        self.maybe_sync_hierarchy_for(idx);
         true
     }
 
@@ -1522,7 +1576,7 @@ impl ScriptHost for SimCore {
         if rec.parent.is_none() {
             rec.local_pos = res.position;
         }
-        self.sync_hierarchy_transforms();
+        self.maybe_sync_hierarchy_for(idx);
         Some(ScriptCharacterMoveResult {
             position: res.position.to_array(),
             grounded: res.grounded,
@@ -2179,6 +2233,9 @@ impl Simulation {
             entities,
             name_to_idx,
             tag_index,
+            parent_idx: Vec::new(),
+            has_children: Vec::new(),
+            hierarchy_order: Vec::new(),
             tile_visuals,
             physics,
             assets: AssetCache::new(),
@@ -2200,6 +2257,7 @@ impl Simulation {
         }));
         {
             let mut c = core.borrow_mut();
+            c.rebuild_hierarchy();
             c.sync_hierarchy_transforms();
             c.update_camera_follow();
         }
@@ -2515,17 +2573,16 @@ impl Simulation {
         let (tick, dt) = {
             let mut core = self.core.borrow_mut();
             let tick = core.clock.advance_tick();
+            if let Some(rec) = &mut self.recorder {
+                rec.record_full_if_changed(tick, &keys_down, &axes, mouse_pos, scroll_delta);
+            }
             core.input
-                .advance_full(keys_down.clone(), axes.clone(), mouse_pos, scroll_delta);
+                .advance_full(keys_down, axes, mouse_pos, scroll_delta);
             core.pending_live_audio.clear();
             core.hud.clear();
             core.debug_lines.clear();
             (tick, core.clock.fixed_dt())
         };
-
-        if let Some(rec) = &mut self.recorder {
-            rec.record_full_if_changed(tick, &keys_down, &axes, mouse_pos, scroll_delta);
-        }
 
         let s0 = prof.is_some().then(Instant::now);
         self.scripts.call_fixed_update(dt)?;
@@ -2873,6 +2930,9 @@ impl Simulation {
             entities,
             name_to_idx,
             tag_index,
+            parent_idx: Vec::new(),
+            has_children: Vec::new(),
+            hierarchy_order: Vec::new(),
             tile_visuals,
             physics,
             assets: AssetCache::new(),
@@ -2894,6 +2954,7 @@ impl Simulation {
         }));
         {
             let mut c = core.borrow_mut();
+            c.rebuild_hierarchy();
             c.sync_hierarchy_transforms();
             c.update_camera_follow();
         }
@@ -3049,6 +3110,11 @@ impl Simulation {
 
     pub fn snapshot(&self) -> WorldSnapshot {
         self.core.borrow().snapshot()
+    }
+
+    /// Lightweight snapshot for rendering frames (skips cloning audio/log/state history).
+    pub fn render_snapshot(&self) -> WorldSnapshot {
+        self.core.borrow().render_snapshot()
     }
 
     /// Append live inspector HUD fields and a selection box without advancing simulation.
@@ -3360,7 +3426,7 @@ impl WindowHost for InteractiveHost {
     }
 
     fn snapshot(&self) -> WorldSnapshot {
-        self.sim.snapshot()
+        self.sim.render_snapshot()
     }
 
     fn collider_debug_lines(&self) -> Vec<DebugLine> {
