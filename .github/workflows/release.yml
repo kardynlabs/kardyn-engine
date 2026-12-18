@@ -108,6 +108,7 @@ jobs:
           fi
           "$bin" --version
           "$bin" test --headless examples/sanctuary-3d/scene.toml
+          "$bin" test --headless examples/flappy-bird-3d/scene.toml --replay examples/flappy-bird-3d/replay.json
 
       - name: Upload native release artifact
         uses: actions/upload-artifact@v4

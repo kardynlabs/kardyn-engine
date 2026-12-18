@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-38BDF8?style=flat-square" alt="Release v0.2.0" /></a>
+  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/release-v0.3.0-38BDF8?style=flat-square" alt="Release v0.3.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-KCL%20v1.0-22C55E?style=flat-square" alt="Kardyn Community License" /></a>
   <a href="#core-capabilities"><img src="https://img.shields.io/badge/engine-wgpu%20%7C%20Box2D%20%7C%20Jolt-F97316?style=flat-square" alt="Engine Stack" /></a>
   <a href="web/index.html"><img src="https://img.shields.io/badge/target-native%20%2B%20wasm32-8B5CF6?style=flat-square" alt="Native and WASM" /></a>
@@ -17,7 +17,7 @@
   &nbsp;&middot;&nbsp;
   <a href="#showcase">Showcase</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.2.0">Releases</a>
+  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.3.0">Releases</a>
   &nbsp;&middot;&nbsp;
   <a href="#license">License</a>
 </p>
@@ -28,7 +28,7 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn decouples simulation from rendering so every scene can run headlessly in CI, render offscreen PNGs or 60 fps stereo videos, expose live state over JSON/MCP, or launch directly in an interactive desktop window with live hot reload.
 
-> **Status (`v0.2.0`):** Kardyn v0.2.0 completes Milestones 1 through 8 with 10 runnable examples, 84 automated tests, signed Linux x86_64 binaries, and a portable WebAssembly bundle. See the [post-v0.2.0 roadmap](#roadmap-post-v020) for upcoming platform and tooling work toward `v1.0`.
+> **Status (`v0.3.0`):** Kardyn v0.3.0 ships Milestones 1 through 9 with 12 runnable 2D and 3D examples (including 2D and 3D Flappy Bird), 90 automated tests, signed prebuilt binaries for Linux, macOS, and Windows, and a WebAssembly bundle. See the [post-v0.3.0 roadmap](#roadmap-post-v030) for upcoming work toward `v0.5` and `v1.0`.
 
 ## Install
 
@@ -56,9 +56,9 @@ kardyn run my-game/scene.toml --window
 ```
 
 Installer options:
-- `KARDYN_VERSION=latest` installs the newest published release tag (defaults to `v0.2.0`).
+- `KARDYN_VERSION=latest` installs the newest published release tag (defaults to `v0.3.0`).
 - `KARDYN_INSTALL_DIR=/custom/bin` changes the install location (defaults to `~/.local/bin` on Unix and `%USERPROFILE%\.kardyn\bin` on Windows).
-- Prebuilt signed binaries currently ship for **Linux x86_64** on the [v0.2.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.2.0) with SHA-256 checksums and Ed25519 signatures verifiable against [`keys/kardyn-release.pub`](keys/kardyn-release.pub) via `kardyn verify`.
+- Prebuilt signed binaries ship for **Linux `x86_64`**, **macOS `aarch64` and `x86_64`**, and **Windows `x86_64`** (plus a **`wasm32`** bundle) on the [v0.3.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.3.0) with SHA-256 checksums and Ed25519 signatures verifiable against [`keys/kardyn-release.pub`](keys/kardyn-release.pub) via `kardyn verify`.
 
 ### Development telemetry
 
@@ -86,6 +86,10 @@ Kardyn ships reusable Agent Skills (`SKILL.md`) for coding agents and contributo
 
 All previews below were rendered deterministically by `kardyn video` directly from plain-text TOML scenes and TypeScript scripts.
 
+| **Flappy Bird 3D** ([scene](examples/flappy-bird-3d/scene.toml) &middot; [script](examples/flappy-bird-3d/script.ts)) | **Flappy Bird 2D** ([scene](examples/flappy-bird/scene.toml) &middot; [script](examples/flappy-bird/script.ts)) |
+| :---: | :---: |
+| ![Flappy Bird 3D](docs/media/flappy-bird-3d.gif) | ![Flappy Bird 2D](docs/media/flappy-bird-2d.gif) |
+| PBR-textured glTF songbird with articulated flapping wings, bolted emerald pipes, milled gold coins, 16-tap Poisson PCF shadows, OGG music, and genuine 6-DOF Jolt3D `convex_hull` pipe deflection, bounce, tumble, and roll physics. | Box2D v3 flight physics, multi-layer parallax skies and hills, spinning collectible coins in every pipe gap, particle bursts, WAV audio buses, anti-aliased TrueType HUD, and bit-exact deterministic replay. |
 | **Sanctuary 3D** ([scene](examples/sanctuary-3d/scene.toml) &middot; [60 fps video](#60-fps-showcase-video)) | **Bastion 3D** ([scene](examples/bastion-3d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.2.0/kardyn-v0.2.0-bastion-3d.mp4)) |
 | :---: | :---: |
 | ![Sanctuary 3D](docs/media/sanctuary-3d.gif) | ![Bastion 3D](docs/media/bastion-3d.gif) |
@@ -111,12 +115,12 @@ Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`exampl
 ## Core Capabilities
 
 - **Deterministic Fixed-Timestep Core**: Simulation runs without a window or GPU, driven by a fixed clock, seeded PRNG, and sparse JSON keyboard/mouse/scroll/gamepad input logs. Re-running any scene verifies bit-exact parity across every tick, including across `world.loadScene` transitions and `world.saveSlot` / `world.loadSlot` checkpoints.
-- **Unified 2D & 3D Physics**: Box2D v3 (2D) and Jolt Physics 5.7 (3D, cross-platform deterministic mode) share one API covering rigid bodies, box/sphere/circle/capsule/plane colliders, 3D glTF/`UCX_*` convex hulls, static 3D glTF triangle-mesh (`trimesh`) level colliders, collision layers and bitmasks (`layer`, `mask`), continuous collision detection (`ccd`), trigger sensors (`is_sensor`), distance/revolute/fixed joints, collide-and-slide kinematic character movement (`world.moveCharacter`), merged tilemap colliders, collision events, and raycasts.
+- **Unified 2D & 3D Physics**: Box2D v3 (2D) and Jolt Physics 5.7 (3D, cross-platform deterministic mode) share one API covering 6-DOF rigid bodies (`world.setAngularVelocity`, `world.applyAngularImpulse`), box/sphere/circle/capsule/plane colliders, 3D glTF/`UCX_*` convex hulls, static 3D glTF triangle-mesh (`trimesh`) level colliders, collision layers and bitmasks (`layer`, `mask`), continuous collision detection (`ccd`), trigger sensors (`is_sensor`), distance/revolute/fixed joints, collide-and-slide kinematic character movement (`world.moveCharacter`), merged tilemap colliders, collision events, and raycasts.
 - **Scene Graph & Bone Sockets**: Parent-child transform hierarchies (`parent`, `world.setParent`) with topological world transform propagation and animated glTF skeletal bone sockets (`parent_bone`).
-- **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 3-layer 2048x2048 shadow array (2-cascade CSM directional shadows + primary spotlight perspective shadow map), retained static GPU mesh cache with hardware instancing, GPU skeletal skinning via joint-matrix storage buffers, equirectangular skybox dome with 5-mip prefiltered diffuse/specular IBL, Screen-Space Ambient Occlusion (SSAO), back-to-front sorted `blend` alpha transparency and `mask` alpha cutoff, 6-plane 3D frustum culling, up to 8 dynamic Cook-Torrance PBR point and cone spotlights, atmospheric distance fog, `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive maps, billboard particles, world-space debug gizmos (`world.debug.*`), anti-aliased TrueType HUD text and framed panels (`world.ui.*`), and interactive `--window` debug tools (`F1` free-fly camera, `F2` collider wireframes, `F3` stats HUD, `F5`/`F6` pause and single-step).
+- **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 3-layer 2048x2048 shadow array (2-cascade CSM directional shadows + primary spotlight perspective shadow map with 16-tap Poisson-disk PCF filtering), retained static GPU mesh cache with hardware instancing, GPU skeletal skinning via joint-matrix storage buffers, equirectangular skybox dome with 5-mip prefiltered diffuse/specular IBL and grounded hemisphere ambient attenuation, Screen-Space Ambient Occlusion (SSAO), back-to-front sorted `blend` alpha transparency and `mask` alpha cutoff, 6-plane 3D frustum culling, up to 8 dynamic Cook-Torrance PBR point and cone spotlights, atmospheric distance fog with solar in-scattering, `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive maps, billboard particles, world-space debug gizmos (`world.debug.*`), anti-aliased TrueType HUD text and framed panels (`world.ui.*`), and interactive `--window` debug tools (`F1` free-fly camera, `F2` collider wireframes, `F3` stats HUD, `F5`/`F6` pause and single-step).
 - **TypeScript Scripting on QuickJS-ng**: In-process TypeScript transpilation with relative imports, transactional hot reload, deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process/parent mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
 - **Spatial Stereo Audio**: WAV and OGG/Vorbis decoding, equal-power camera-oriented 3D panning (`world.playSoundAt`), looping music channel (`world.playMusic`), runtime `master`/`sfx`/`music` bus volumes (`world.setAudioBusVolume`), offline stereo WAV export and video audio muxing, plus live PulseAudio/PipeWire, ALSA, CoreAudio (macOS), and WASAPI (Windows) stereo output in `--window` mode.
-- **CLI, MCP, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package` with SHA-256 manifest), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.2.0-wasm32.tar.gz`).
+- **CLI, MCP, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package` with SHA-256 manifest), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.3.0-wasm32.tar.gz`).
 
 ## Scene & Script Example
 
@@ -181,10 +185,16 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
 
 ## Running the Included Examples
 
-Clone this repository (or unpack the `v0.2.0` archive) and run any example directly with `kardyn`:
+Clone this repository (or unpack the `v0.3.0` archive) and run any example directly with `kardyn`:
 
 ```bash
+# Play 3D or 2D Flappy Bird interactively with live audio and hot reload
+kardyn run examples/flappy-bird-3d/scene.toml --window
+kardyn run examples/flappy-bird/scene.toml --window
+
 # Headless deterministic verification
+kardyn test --headless examples/flappy-bird-3d/scene.toml --replay examples/flappy-bird-3d/replay.json
+kardyn test --headless examples/flappy-bird/scene.toml --replay examples/flappy-bird/replay.json
 kardyn test --headless examples/sanctuary-3d/scene.toml
 kardyn test --headless examples/bastion-3d/scene.toml
 kardyn test --headless examples/sentinel-3d/scene.toml
@@ -193,11 +203,8 @@ kardyn test --headless examples/foundry-3d/scene.toml
 kardyn test --headless examples/platformer-2d/scene.toml --replay examples/platformer-2d/replay.json
 
 # Capture an offscreen PNG or export a 60 fps stereo MP4
-kardyn capture examples/sanctuary-3d/scene.toml --ticks 40 --out sanctuary.png
-kardyn video examples/bastion-3d/scene.toml --ticks 210 --width 960 --height 540 --fps 60 --out bastion.mp4
-
-# Launch an interactive desktop window with live input, stereo audio, and hot reload
-kardyn run examples/sanctuary-3d/scene.toml --window --record run.json
+kardyn capture examples/flappy-bird-3d/scene.toml --ticks 206 --width 1280 --height 720 --out flappy3d.png
+kardyn video examples/flappy-bird-3d/scene.toml --replay examples/flappy-bird-3d/replay.json --ticks 840 --width 1280 --height 720 --fps 60 --out flappy3d.mp4
 
 # Package a standalone multi-scene project bundle and verify signature
 kardyn package examples/sanctuary-3d/scene.toml --verify --out dist/sanctuary-3d
@@ -205,11 +212,11 @@ kardyn package examples/sanctuary-3d/scene.toml --verify --out dist/sanctuary-3d
 
 ### WebAssembly Browser Runner
 
-Download `kardyn-v0.2.0-wasm32.tar.gz` from the [v0.2.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.2.0), unpack it, and serve `web/`:
+Download `kardyn-v0.3.0-wasm32.tar.gz` from the [v0.3.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.3.0), unpack it, and serve `web/`:
 
 ```bash
-tar -xzf kardyn-v0.2.0-wasm32.tar.gz
-python3 -m http.server -d kardyn-v0.2.0-wasm32/web 8080
+tar -xzf kardyn-v0.3.0-wasm32.tar.gz
+python3 -m http.server -d kardyn-v0.3.0-wasm32/web 8080
 ```
 
 ## CLI & MCP Reference
@@ -251,13 +258,14 @@ python3 -m http.server -d kardyn-v0.2.0-wasm32/web 8080
 
 See [docs/architecture.md](docs/architecture.md) for deep technical details and completed Milestones 1 through 8.
 
-## Roadmap (Post-v0.2.0)
+## Roadmap (Post-v0.3.0)
 
-Planned work toward `v0.5` / `v1.0`:
+Planned work toward `v0.5` and `v1.0`:
 
-- **Cross-Platform Prebuilt Releases**: Prebuilt signed macOS (`aarch64` / `x86_64`) and Windows (`x86_64-pc-windows-msvc`) release archives alongside Linux `x86_64`.
-- **Audio & Media**: OGG/Vorbis music streaming alongside WAV, and runtime audio bus volumes.
-- **Interactive Tooling**: Free-fly debug camera toggle and live collider wireframe overlay in `--window` mode.
+- **Playable Web Export (`kardyn export --web`)**: Full WebGPU/WebGL2 + WebAssembly browser export so 2D and 3D Kardyn games run directly in a browser and on static hosting (including GitHub Pages and itch.io).
+- **Standalone Native Game Export (`kardyn export --native`)**: Bundle a finished game's runtime and assets into a single executable for end players without installing the CLI.
+- **3D Scene Depth & Animation**: Skeletal animation state-machine transitions, terrain heightfield colliders, particle emitters and trail ribbons, and a live entity inspector in `--window` mode.
+- **Input & Platform Polish**: Gamepad rumble/haptics, custom TrueType font loading per scene, and expanded starter templates.
 
 ## License
 
