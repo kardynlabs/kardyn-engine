@@ -2,9 +2,13 @@
 //! relative module loading, transactional hot reload, deterministic JS globals,
 //! and strict `null` semantics matching `sdk/kardyn.d.ts`.
 
+pub mod navigation;
 pub mod transpile;
 
-use kardyn_core::{CollisionEvent, DeterministicRng, ParticleEmitterDesc, RaycastHit, TrailDesc};
+use kardyn_core::{
+    CollisionEvent, DeterministicRng, ParticleEmitterDesc, RaySpan, RaycastHit, RoundImpact,
+    RoundSpec, TrailDesc,
+};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Runtime, Value};
@@ -19,6 +23,19 @@ use std::time::Instant;
 use thiserror::Error;
 
 pub use transpile::transpile_typescript;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SpatialQuery {
+    pub origin: [f32; 3],
+    pub radius: Option<f32>,
+    pub direction: Option<[f32; 3]>,
+    pub half_angle_deg: Option<f32>,
+    pub layers: Option<u32>,
+    pub occluders: Option<u32>,
+    pub exclude: Option<String>,
+    pub target: Option<String>,
+}
 
 const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
@@ -478,6 +495,24 @@ pub trait ScriptHost {
         max_distance: f32,
         exclude: Option<&str>,
     ) -> Option<RaycastHit>;
+    fn navigation(&mut self, _request: navigation::Request) -> navigation::Reply {
+        navigation::Reply::Unavailable
+    }
+    fn spatial_query(&self, _spec: SpatialQuery) -> Vec<String> {
+        Vec::new()
+    }
+    fn raycast_all(
+        &self,
+        _origin: [f32; 3],
+        _dir: [f32; 3],
+        _range: f32,
+        _exclude: Option<&str>,
+    ) -> Vec<RaySpan> {
+        Vec::new()
+    }
+    fn fire_round(&mut self, _spec: RoundSpec) -> Vec<RoundImpact> {
+        Vec::new()
+    }
     fn next_rand(&mut self) -> f32;
     fn log(&mut self, message: String);
     fn record_assertion_failure(&mut self, message: String);
@@ -1054,6 +1089,36 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .and_then(|h| h.borrow().raycast(origin, dir, max_distance, exclude))
+    }
+    fn navigation(&mut self, request: navigation::Request) -> navigation::Reply {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow_mut().navigation(request))
+            .unwrap_or_default()
+    }
+    fn spatial_query(&self, spec: SpatialQuery) -> Vec<String> {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().spatial_query(spec))
+            .unwrap_or_default()
+    }
+    fn raycast_all(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        range: f32,
+        exclude: Option<&str>,
+    ) -> Vec<RaySpan> {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().raycast_all(origin, dir, range, exclude))
+            .unwrap_or_default()
+    }
+    fn fire_round(&mut self, spec: RoundSpec) -> Vec<RoundImpact> {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow_mut().fire_round(spec))
+            .unwrap_or_default()
     }
     fn next_rand(&mut self) -> f32 {
         match &self.live {
@@ -2251,21 +2316,49 @@ fn install_in_ctx<'js>(
         state_obj.set("clear", f).map_err(js_err)?;
     }
     bridge.set("state", state_obj).map_err(js_err)?;
-    // Strictly returns JS `null` (not `undefined`) when ray misses, matching sdk/kardyn.d.ts.
     {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| -> Vec<String> {
+            serde_json::from_str::<SpatialQuery>(&json)
+                .map(|spec| h.borrow().spatial_query(spec))
+                .unwrap_or_default()
+        })
+        .map_err(js_err)?;
+        bridge.set("_spatialQuery", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| -> String {
+            let result = serde_json::from_str::<navigation::Request>(&json)
+                .map(|request| h.borrow_mut().navigation(request))
+                .unwrap_or_default();
+            serde_json::to_string(&result).unwrap_or_else(|_| "null".to_owned())
+        })
+        .map_err(js_err)?;
+        bridge.set("_navigation", f).map_err(js_err)?;
+    }
+    // Strictly returns JS `null` (not `undefined`) when ray misses, matching sdk/kardyn.d.ts.
+    for all in [false, true] {
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>,
                   args: rquickjs::function::Rest<Value<'js>>|
                   -> rquickjs::Result<Value<'js>> {
+                let miss = || {
+                    if all {
+                        Ok(rquickjs::Array::new(ctx.clone())?.into_value())
+                    } else {
+                        Ok(Value::new_null(ctx.clone()))
+                    }
+                };
                 let mut values = [0.0f32; 7];
                 if args.0.len() < 7 {
-                    return Ok(Value::new_null(ctx));
+                    return miss();
                 }
                 for (dst, arg) in values.iter_mut().zip(&args.0) {
                     let Some(v) = arg.as_number() else {
-                        return Ok(Value::new_null(ctx));
+                        return miss();
                     };
                     *dst = v as f32;
                 }
@@ -2276,6 +2369,19 @@ fn install_in_ctx<'js>(
                     .and_then(Value::as_string)
                     .map(|s| s.to_string())
                     .transpose()?;
+                if all {
+                    let hits = h.borrow().raycast_all(
+                        [ox, oy, oz],
+                        [dx, dy, dz],
+                        range,
+                        exclude.as_deref(),
+                    );
+                    let array = rquickjs::Array::new(ctx.clone())?;
+                    for (index, span) in hits.iter().enumerate() {
+                        array.set(index, span_to_js(&ctx, span)?)?;
+                    }
+                    return Ok(array.into_value());
+                }
                 let hit = h
                     .borrow()
                     .raycast([ox, oy, oz], [dx, dy, dz], range, exclude.as_deref());
@@ -2286,7 +2392,30 @@ fn install_in_ctx<'js>(
             },
         )
         .map_err(js_err)?;
-        bridge.set("raycast", f).map_err(js_err)?;
+        bridge
+            .set(if all { "raycastAll" } else { "raycast" }, f)
+            .map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, json: String| -> rquickjs::Result<rquickjs::Array<'js>> {
+                let array = rquickjs::Array::new(ctx.clone())?;
+                if let Ok(spec) = serde_json::from_str::<RoundSpec>(&json) {
+                    for (index, impact) in h.borrow_mut().fire_round(spec).iter().enumerate() {
+                        let obj = span_to_js(&ctx, &impact.span)?;
+                        obj.set("energyIn", impact.energy_in)?;
+                        obj.set("energyOut", impact.energy_out)?;
+                        obj.set("impulse", impact.impulse)?;
+                        array.set(index, obj)?;
+                    }
+                }
+                Ok(array)
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_fireRoundJson", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -2416,6 +2545,28 @@ fn install_in_ctx<'js>(
         globalThis.__kardyn_world.elapsedSecs = 0;
         globalThis.__kardyn_world.hasReplay = false;
         globalThis.__kardyn_world.isTest = false;
+        {
+            const nav = spec => JSON.parse(globalThis.__kardyn_bridge._navigation(JSON.stringify(spec)));
+            const world = globalThis.__kardyn_world;
+            world.configureNavigation = surface => nav({ op: "configure", surface }) === true;
+            world.findPath = (start, goal, radius = 0) => nav({ op: "path", start, goal, radius });
+            world.setDestination = (name, goal, { speed, radius }) =>
+                nav({ op: "destination", name, goal, speed, radius }) === true;
+            world.stopNavigation = name => nav({ op: "stop", name }) === true;
+            world.navigationStatus = name => nav({ op: "status", name }) || "idle";
+        }
+        globalThis.__kardyn_world.overlapSphere = function(origin, radius, options) {
+            return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, radius }));
+        };
+        globalThis.__kardyn_world.visionCone = function(origin, direction, radius, halfAngleDeg, options) {
+            return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, direction, radius, halfAngleDeg }));
+        };
+        globalThis.__kardyn_world.hasLineOfSight = function(origin, target, options) {
+            return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, target })).length > 0;
+        };
+        globalThis.__kardyn_world.fireRound = function(spec) {
+            return globalThis.__kardyn_bridge._fireRoundJson(JSON.stringify(spec));
+        };
         globalThis.__kardyn_world.spawnEntity = function(spec) {
             return globalThis.__kardyn_bridge._spawnEntityJson(JSON.stringify(spec));
         };
@@ -2803,6 +2954,16 @@ fn collision_to_js<'js>(ctx: &Ctx<'js>, ev: &CollisionEvent) -> rquickjs::Result
     obj.set("point", vec3_to_js(ctx, ev.point)?)?;
     obj.set("normal", vec3_to_js(ctx, ev.normal)?)?;
     obj.set("isSensor", ev.is_sensor)?;
+    Ok(obj)
+}
+
+fn span_to_js<'js>(ctx: &Ctx<'js>, span: &RaySpan) -> rquickjs::Result<Object<'js>> {
+    let obj = raycast_to_js(ctx, &span.entry)?;
+    if let Some(exit) = &span.exit {
+        obj.set("exit", raycast_to_js(ctx, exit)?)?;
+    } else {
+        obj.set("exit", Value::new_null(ctx.clone()))?;
+    }
     Ok(obj)
 }
 

@@ -1,6 +1,6 @@
 # East Dock 07
 
-Clear five armored wardens in 45 seconds. A visor hit disables a warden in one shot. Chest and leg hits do less damage. An exposed player takes fire every two seconds. Use the containers and barricades to break line of sight while reloading.
+Clear five armored wardens in 45 seconds. A direct visor hit disables a warden in one shot. Chest and leg hits do less damage. An exposed player takes fire every two seconds. Use the containers and barricades to break line of sight while reloading.
 
 From the repository root, start the desktop build with
 
@@ -29,11 +29,26 @@ tsc --noEmit --strict examples/fps-3d/script.ts
 target/release/kardyn video examples/fps-3d/scene.toml --replay examples/fps-3d/replay.json --ticks 780 --width 1280 --height 720 --fps 60 --crf 16 --out showcase/fps-3d-showcase.mp4
 ```
 
+## Shooting through cover
+
+Native shots use `world.fireRound`. The game gives each shot 100 energy units. Rust measures the distance inside each solid, subtracts the resistance per scene unit and transfers the lost momentum to Jolt at the entry point. The script handles the effects and score. A crate costs 65 units per unit of wood, a drum costs 130 and concrete costs 400. Untagged surfaces stop the shot. The standalone web player keeps its first-hit behavior.
+
+Run both tests from the repository root.
+
+```sh
+kardyn test --headless examples/fps-3d/scene.toml --ticks 150 --replay examples/fps-3d/replay-crate.json
+kardyn test --headless examples/fps-3d/scene.toml --ticks 150 --replay examples/fps-3d/replay-bunker.json
+```
+
+The first shot passes through `case0`, moves the crate and deals about 0.235 damage to `unit1` instead of the usual 1. The second lines up with `unit2` but stops at `bunker3`. Only a through shot produces exit particles.
+
+For inspection without applying an impulse, call `world.raycastAll` with the same arguments as `world.raycast`. It returns native 3D solids in entry order and skips sensors. Each hit has an optional `exit` with its own point, normal and distance from the ray origin. A range ending inside cover, a plane or an open triangle surface has no known exit. A ray beginning inside a convex body has entry distance zero and no unique entry normal.
+
 ## Using the engine features
 
 - Set `pointer_lock = true` under `[camera]` for native click capture. The input log records `lookX` and `lookY` as relative angles each tick. Positive values turn right and down in this example. The first click is consumed. Focus loss clears held inputs and releases capture.
 - Use a kinematic capsule with `render.hidden = true`. Pass the requested cylinder half height as `capsuleHalfHeight` to `moveCharacter`. Read the actual height from the result because an overhead sweep can block standing.
-- Supply the shooter's name as the eighth argument to `world.raycast` to exclude its 3D body. The result has a world-space point and normal, metric distance in this scene, and the hit entity name. Wardens use damage bands based on impact height. On elimination the intact collider is removed. Six independent Jolt bodies take its place, with extra lift and spin on the helmet for a visor hit. The arms and legs break free without joint constraints. Crates and drums use box colliders and receive angular impulses from the hit offset crossed with the linear impulse.
+- Supply the shooter's name as the eighth argument to `world.raycast` to exclude its 3D body. The result has a world-space point and normal, metric distance in this scene, and the hit entity name. Wardens use damage bands based on impact height. On elimination the intact collider is removed. Six independent Jolt bodies take its place, with extra lift and spin on the helmet for a visor hit. The arms and legs break free without joint constraints. Crates and drums use box colliders. Off-center impacts transfer angular momentum.
 - Pass `meshSource` to `spawnEntity` to reuse the mesh and visual size of a named 3D scene entity. Hidden rigid meshes warm the geometry and embedded maps on first render. Physics dimensions come from the spawn request. The replay checks that all 30 pieces are present.
 - In `spawnParticles`, `tailOffset` adds a fixed ribbon from the offset to the particle. The tracer uses the muzzle position minus the hit position. Use `streakSeconds` for a ribbon that follows the velocity of each spark. Both fields work in camera space too.
 - Set `camera_space = true` on the weapon's render component. Its transform uses camera coordinates, with forward along negative Z. Foreground draws use an independent depth interval and never cast shadows into the world. The camera near plane still applies. Use `cameraSpace: true` on particle bursts for matching muzzle effects.

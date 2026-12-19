@@ -252,6 +252,11 @@ impl Physics2D {
                     .create_revolute_joint(def)
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?;
             }
+            JointKind::Cone | JointKind::SwingTwist => {
+                return Err(PhysicsError::Box2D(
+                    "cone and swing_twist require 3D physics".into(),
+                ));
+            }
             JointKind::Fixed => {
                 let def = WeldJointDef::from_world_anchor(&self.world, body_a, body_b, anchor_a)
                     .map_err(|e| PhysicsError::Box2D(e.to_string()))?
@@ -536,6 +541,35 @@ impl Physics2D {
             .ok_or(PhysicsError::UnknownEntity(id))?;
         body.apply_angular_impulse(impulse.z, true);
         Ok(())
+    }
+
+    pub fn overlap_sphere(&self, center: Vec3, radius: f32) -> Vec<EntityId> {
+        let probe = ShapeProxy::from_circle(&Circle::unit(radius));
+        self.world
+            .overlap_shape_all([center.x, center.y], &probe, QueryFilter::all())
+            .into_iter()
+            .filter_map(|id| {
+                let shape = self.world.shape(id)?;
+                self.body_to_entity
+                    .get(&shape.body_id())
+                    .map(|entry| entry.0)
+            })
+            .collect()
+    }
+
+    pub fn sight_hits(&self, origin: Vec3, delta: Vec3) -> Vec<(EntityId, f32)> {
+        self.world
+            .cast_ray_all([origin.x, origin.y], [delta.x, delta.y], QueryFilter::all())
+            .into_iter()
+            .filter_map(|hit| {
+                let shape = self.world.shape(hit.shape_id)?;
+                if shape.is_sensor() {
+                    return None;
+                }
+                let &(id, _) = self.body_to_entity.get(&shape.body_id())?;
+                Some((id, hit.fraction))
+            })
+            .collect()
     }
 
     pub fn raycast(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<RaycastHit> {

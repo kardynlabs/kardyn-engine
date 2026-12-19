@@ -1,4 +1,4 @@
-import type { WorldApi, Vec3, Decal } from "../../sdk/kardyn";
+import type { WorldApi, Vec3, Decal, RaycastHit, RoundImpact } from "../../sdk/kardyn";
 
 const marks: Decal[] = [];
 type V = [number, number, number];
@@ -311,7 +311,19 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
   w.setRotation(brass, 65, (-yaw * 180) / Math.PI, 21);
   w.setVelocity(brass, 1.94 * c - 0.32 * s, 1.49, 1.94 * s + 0.32 * c);
   w.setAngularVelocity(brass, 23, 31, -17);
-  const h = w.raycast(...eye, ...d, 65, "player");
+  // The standalone web player supports first-hit shots only.
+  const impacts = typeof w.fireRound === "function"
+    ? w.fireRound({
+        origin: eye,
+        direction: d,
+        maxDistance: 65,
+        exclude: "player",
+        energy: 100,
+        momentum: 41,
+        resistanceByTag: { wood: 65, sheet: 130, concrete: 400 },
+      })
+    : null;
+  const h = impacts ? impacts[impacts.length - 1] : w.raycast(...eye, ...d, 65, "player");
   const from = cameraPoint(eye, muzzle, angle);
   const to: V = h
     ? arr(h.point)
@@ -327,7 +339,25 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
       gravityScale: 0,
       lifetime: 0.058,
     });
-  if (!h) return;
+  if (impacts) {
+    for (const impact of impacts) onImpact(w, impact, d, impact);
+  } else if (h) onImpact(w, h, d);
+}
+
+function onImpact(w: WorldApi, h: RaycastHit, d: V, round?: RoundImpact) {
+  if (round?.exit) {
+    w.spawnParticles({
+      position: arr(round.exit.point),
+      velocity: arr(round.exit.normal),
+      color: [4, 2.5, 0.66, 1],
+      count: 12,
+      spread: 3,
+      size: 0.035,
+      lifetime: 0.21,
+      gravityScale: 1,
+    });
+    if (w.isTest) w.log("Exit " + h.entity + " at " + round.exit.distance.toFixed(2));
+  }
   const point = arr(h.point),
     name = h.entity;
   const bot = /^unit[0-4]$/.test(name),
@@ -352,7 +382,9 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
   const head = zone > 0.58;
   let down = false;
   if (bot && armor[idx] > 0) {
-    armor[idx] -= head ? 3 : zone > 0.15 ? 2 : 1;
+    const damage = (head ? 3 : zone > 0.15 ? 2 : 1) * (round ? round.energyIn / 100 : 1);
+    armor[idx] -= damage;
+    if (w.isTest) w.log("Damage " + name + " " + damage.toFixed(3));
     down = armor[idx] <= 0;
     if (down) kills++;
     critical = head;
@@ -371,7 +403,7 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
     propHit ||= prop;
     w.playSoundAt("clang", point, 0.71, 0.85 + w.rand() * 0.35, 40);
     if (down) breakApart(w, name, d, head);
-    else if (prop) {
+    else if (!round && prop) {
       const { position: p, linearVelocity } = w.getEntity(name)!;
       const dx = point[0] - p.x,
         dy = point[1] - p.y,
@@ -391,8 +423,8 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
         dz * fx - dx * fz,
         dx * fy - dy * fx,
       );
-    } else w.applyImpulse(name, d[0] * 5, 1, d[2] * 5);
-  } else if (name.startsWith("unit"))
+    } else if (!round) w.applyImpulse(name, d[0] * 5, 1, d[2] * 5);
+  } else if (!round && name.startsWith("unit"))
     w.applyImpulse(name, d[0] * 6, 3, d[2] * 6);
   arc = 4;
   w.setLight("arc", {

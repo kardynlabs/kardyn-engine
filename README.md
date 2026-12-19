@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.6.1"><img src="https://img.shields.io/badge/release-v0.6.1-38BDF8?style=flat-square" alt="Release v0.6.1" /></a>
+  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.7.0"><img src="https://img.shields.io/badge/release-v0.7.0-38BDF8?style=flat-square" alt="Release v0.7.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-KCL%20v1.0-22C55E?style=flat-square" alt="Kardyn Community License" /></a>
   <a href="#core-capabilities"><img src="https://img.shields.io/badge/engine-wgpu%20%7C%20Box2D%20%7C%20Jolt-F97316?style=flat-square" alt="Engine Stack" /></a>
   <a href="https://youhanasheriff.github.io/kardyn/"><img src="https://img.shields.io/badge/live%20demo-play%20in%20browser-8B5CF6?style=flat-square" alt="Playable Browser Demos" /></a>
@@ -19,7 +19,7 @@
   &nbsp;&middot;&nbsp;
   <a href="#showcase">Showcase</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.6.1">Releases</a>
+  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.7.0">Releases</a>
   &nbsp;&middot;&nbsp;
   <a href="#license">License</a>
 </p>
@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **Status (`v0.6.1`)** The browser player now lets crates and drums settle after impacts. Re-export existing web games to pick up the fix. The native renderer supports up to 64 local lights with clustered forward shading. It skips fully hidden rigid mesh sections behind solid boxes and batches camera and shadow draws separately. See the [rendering benchmarks](docs/instance-passes.md) for automatic mesh detail, KTX2/BC7 maps, decals and contact shadows. Try the [playable browser examples](https://youhanasheriff.github.io/kardyn/) or follow the [roadmap](ROADMAP.md).
+> **Status (`v0.7.0`)** Native games can shoot through cover, query visible targets, route crowds on grids and 3D navigation meshes, and build articulated bodies. Play [Relay 07](examples/relay-3d/README.md) or try the [East Dock cover replays](examples/fps-3d/README.md#shooting-through-cover). The native renderer supports up to 64 local lights with clustered forward shading. It skips fully hidden rigid mesh sections behind solid boxes and batches camera and shadow draws separately. See the [rendering benchmarks](docs/instance-passes.md) for automatic mesh detail, KTX2/BC7 maps, decals and contact shadows. Try the [playable browser examples](https://youhanasheriff.github.io/kardyn/) or follow the [roadmap](ROADMAP.md).
 
 ## Install
 
@@ -58,9 +58,9 @@ kardyn run my-game/scene.toml --window
 ```
 
 Installer options:
-- `KARDYN_VERSION=latest` installs the newest published release tag (defaults to `v0.6.1`).
+- `KARDYN_VERSION=latest` installs the newest published release tag (defaults to `v0.7.0`).
 - `KARDYN_INSTALL_DIR=/custom/bin` changes the install location (defaults to `~/.local/bin` on Unix and `%USERPROFILE%\.kardyn\bin` on Windows).
-- Prebuilt signed binaries ship for **Linux `x86_64`**, **macOS `aarch64` and `x86_64`**, and **Windows `x86_64`** (plus a **`wasm32`** bundle) on the [v0.6.1 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.6.1) with SHA-256 checksums and Ed25519 signatures verifiable against [`keys/kardyn-release.pub`](keys/kardyn-release.pub) via `kardyn verify`.
+- Prebuilt signed binaries ship for **Linux `x86_64`**, **macOS `aarch64` and `x86_64`**, and **Windows `x86_64`** (plus a **`wasm32`** bundle) on the [v0.7.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.7.0) with SHA-256 checksums and Ed25519 signatures verifiable against [`keys/kardyn-release.pub`](keys/kardyn-release.pub) via `kardyn verify`.
 
 ### Development telemetry
 
@@ -124,7 +124,7 @@ Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`exampl
 - **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 3-layer 2048x2048 shadow array (2-cascade CSM directional shadows + primary spotlight perspective shadow map with four bilinear PCF samples), retained static GPU mesh cache with hardware instancing, GPU skeletal skinning via joint-matrix storage buffers, equirectangular skybox dome with 5-mip prefiltered diffuse/specular IBL and grounded hemisphere ambient attenuation, Screen-Space Ambient Occlusion (SSAO), back-to-front sorted `blend` alpha transparency and `mask` alpha cutoff, 6-plane 3D frustum culling, up to 64 clustered Cook-Torrance PBR point and cone spotlights, atmospheric distance fog with solar in-scattering, `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive maps, billboard particles, world-space debug gizmos (`world.debug.*`), anti-aliased TrueType HUD text and framed panels (`world.ui.*`), and interactive `--window` debug tools (`F1` free-fly camera, `F2` collider wireframes, `F3` stats HUD, `F5`/`F6` pause and single-step).
 - **TypeScript Scripting on QuickJS-ng**: In-process TypeScript transpilation with relative imports, transactional hot reload, deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process/parent mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
 - **Spatial Stereo Audio**: WAV and OGG/Vorbis decoding, equal-power camera-oriented 3D panning (`world.playSoundAt`), looping music channel (`world.playMusic`), runtime `master`/`sfx`/`music` bus volumes (`world.setAudioBusVolume`), offline stereo WAV export and video audio muxing, plus live PulseAudio/PipeWire, ALSA, CoreAudio (macOS), and WASAPI (Windows) stereo output in `--window` mode.
-- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.6.1-wasm32.tar.gz`).
+- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.7.0-wasm32.tar.gz`).
 
 ## Scene & Script Example
 
@@ -189,12 +189,16 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
 
 ## Running the Included Examples
 
-Clone this repository (or unpack the `v0.6.1` archive) and run any example directly with `kardyn`:
+Clone this repository (or unpack the `v0.7.0` archive) and run any example directly with `kardyn`:
 
 ```bash
 # Play 3D or 2D Flappy Bird interactively with live audio and hot reload
 kardyn run examples/flappy-bird-3d/scene.toml --window
 kardyn run examples/flappy-bird/scene.toml --window
+
+# Native timing game with a jointed target and three couriers
+kardyn run examples/relay-3d/scene.toml --window
+kardyn test --headless examples/relay-3d/scene.toml --replay examples/relay-3d/replay.json
 
 # Headless deterministic verification
 kardyn test --headless examples/flappy-bird-3d/scene.toml --replay examples/flappy-bird-3d/replay.json
@@ -279,7 +283,7 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 
 See [docs/architecture.md](docs/architecture.md) for deep technical details and completed Milestones 1 through 8.
 
-## Roadmap (Post-v0.6.1)
+## Roadmap (Post-v0.7.0)
 
 The [ordered roadmap](ROADMAP.md) covers rendering, physics and navigation, Android and iOS, production game systems, and creator tooling. Each track links to the GitHub issues for upcoming work.
 

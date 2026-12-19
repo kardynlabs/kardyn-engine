@@ -34,6 +34,42 @@ Games select a 2D or 3D physics backend per scene:
 
 Both backends expose a uniform command and query surface to `kardyn-runtime` and `kardyn-script`.
 
+## Native queries, navigation and articulation
+
+`world.raycastAll` uses the same arguments as the first-hit `world.raycast`. It returns the 3D solid intersections in entry order, skipping sensors and the optional excluded body. Rust pairs forward and reverse Jolt hits by body and convex leaf. An open surface or a range ending inside a solid has no known exit. `world.fireRound` handles material loss and point impulses in Rust. The strongest matching resistance tag applies. A missing tag or exit stops the round. See [East Dock](../examples/fps-3d/README.md#shooting-through-cover) for two replays.
+
+### Perception
+
+`overlapSphere` tests colliders, including sensors, against a sphere in 3D or a circle in 2D. Results are unique entity names sorted by center distance then name. `visionCone` tests centers within the inclusive half angle and range, then checks visibility. `layers` selects candidates and `occluders` selects blocking layers. For `hasLineOfSight`, `layers` selects blockers. Sensors never block a sight ray. Use `exclude` for the observer.
+
+```ts
+const visible = world.visionCone([0, 1, 0], [0, 0, -1], 12, 40, {
+  exclude: "guard", layers: 2, occluders: 1,
+});
+```
+
+### Routing and steering
+
+Call `configureNavigation` once per scene. A 2D grid uses XY coordinates, a lower corner, cell size, dimensions and zero-based blocked cells. A 3D mesh uses authored world-space vertices and indexed triangles. Faces share a portal when they share an edge by index. Supply nondegenerate walkable faces and leave clearance around walls. The engine does not bake walkable surfaces from render geometry.
+
+```ts
+world.configureNavigation({
+  kind: "grid", origin: [0, 0], size: [5, 3], cellSize: 1,
+  blocked: [[2, 0], [2, 1]],
+});
+world.setDestination("runner", [4.5, 0.5, 0], { speed: 3, radius: 0.2 });
+```
+
+`findPath` returns waypoints or null. A* follows four-connected grid cells or traverses triangle centers and returns shared edge midpoints. On floors overlapping in XZ, the nearest surface in height wins. Movement preserves the starting offset above the floor. Radius rejects cells or portals narrower than the body diameter. This is a width check, so author margins for corners and steep terrain.
+
+`setDestination` requires an unparented kinematic body. Rust advances the route on fixed ticks using character sweeps. A spatial hash checks at most 16 entries in each of nine nearby buckets. Dense groups can miss neighbors beyond that cap. Inspect `navigationStatus` for idle, moving, arrived, unreachable or blocked. A mover that makes no progress for 120 consecutive ticks reports blocked. Assign a new destination to retry or call `stopNavigation`. Replacing the surface clears active routes.
+
+To measure steering alone, run `cargo test --release -p kardyn-runtime navigation::tests::steering_cost -- --ignored --nocapture`. On a Ryzen 9 9950X, seven batches of 200 ticks gave median costs of 5.93, 24.35, 114.18 and 400.69 microseconds per tick for 32, 128, 512 and 2,048 movers. This excludes path search, physics and rendering.
+
+### Jointed bodies
+
+For a Jolt `cone` or `swing_twist` joint, give one world-space `anchor_a` and a nonzero twist `axis`. The two `swing_deg` half angles default to 45 degrees and must be equal for a cone. A cone leaves twist free. A swing-twist joint takes a `limits_deg` range for twist, defaulting to -30 through 30 degrees. Use revolute joints for single-axis limbs. See [Relay 07](../examples/relay-3d/README.md) for a complete articulated rig and a playable navigation example.
+
 ## Rust and TypeScript Boundary
 
 **Rust owns every hot loop. TypeScript is thin gameplay glue.** Apply this rule to every new engine feature and game example in the [roadmap](../ROADMAP.md).

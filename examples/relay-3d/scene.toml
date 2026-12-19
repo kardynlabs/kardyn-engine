@@ -1,0 +1,579 @@
+[scene]
+name = "relay-3d"
+mode = "3d"
+seed = 730
+default_ticks = 600
+gravity = [0, -9.81, 0]
+background = [0.009, 0.017, 0.036, 1]
+
+[camera]
+position = [0, 10.5, 12]
+target = [0, 0.9, 0]
+fov_deg = 40
+
+[lighting]
+direction = [-0.38, 0.9, 0.36]
+color = [0.89, 0.92, 1.0]
+intensity = 2.1
+shadows = true
+
+[post_process]
+tonemap = true
+exposure = 1.08
+bloom_intensity = 0.24
+ssao_intensity = 0.9
+ssao_radius = 0.72
+contact_shadows = 0.45
+
+[[scripts]]
+path = "script.ts"
+
+[[lights]]
+name = "west"
+position = [-4.6, 1.7, 0]
+color = [0.02, 0.8, 1.0]
+intensity = 7
+range = 6
+
+[[lights]]
+name = "east"
+position = [4.6, 1.7, 0]
+color = [1, 0.31, 0.04]
+intensity = 7
+range = 6
+
+[[lights]]
+name = "rim"
+position = [0, 3, -1.5]
+color = [1, 0.25, 0.06]
+intensity = 12
+range = 5
+
+[[entities]]
+name = "deck"
+transform = { position = [0, -0.22, 0] }
+body = { body_type = "static", mass = 1, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [6.3, 0.22, 3.89], layer = 1 }
+render = { primitive = "box", size = [6.3, 0.22, 3.89], color = [0.08, 0.15, 0.21, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "keel"
+transform = { position = [0, -0.55, 0] }
+render = { primitive = "box", size = [6.16, 0.17, 3.71], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "rail-1"
+transform = { position = [0, 0.08, -3.79] }
+render = { primitive = "box", size = [6.24, 0.08, 0.1], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "strip-1"
+transform = { position = [0, 0.17, -3.79] }
+render = { primitive = "box", size = [5.9, 0.012, 0.025], color = [0.01, 0.83, 1, 1], metallic = 0.35, roughness = 0.42, emissive = [0.019, 1.577, 1.9] }
+
+[[entities]]
+name = "mark-1-0"
+transform = { position = [-3.4, 0.01, -2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark-1-1"
+transform = { position = [-2.55, 0.01, -2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark-1-2"
+transform = { position = [-1.7, 0.01, -2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark-1-3"
+transform = { position = [-0.85, 0.01, -2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark-1-4"
+transform = { position = [0.0, 0.01, -2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark-1-5"
+transform = { position = [0.85, 0.01, -2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark-1-6"
+transform = { position = [1.7, 0.01, -2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark-1-7"
+transform = { position = [2.55, 0.01, -2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark-1-8"
+transform = { position = [3.4, 0.01, -2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "pad-1-0"
+transform = { position = [-4.7, 0.015, -1.28] }
+render = { primitive = "box", size = [0.48, 0.015, 0.48], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "bar-1-0"
+transform = { position = [-5.16, 0.045, -1.28] }
+render = { primitive = "box", size = [0.035, 0.018, 0.42], color = [0.01, 0.83, 1, 1], metallic = 0.35, roughness = 0.42, emissive = [0.023, 1.909, 2.3] }
+
+[[entities]]
+name = "pad-1-1"
+transform = { position = [-4.7, 0.015, 0.0] }
+render = { primitive = "box", size = [0.48, 0.015, 0.48], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "bar-1-1"
+transform = { position = [-5.16, 0.045, 0.0] }
+render = { primitive = "box", size = [0.035, 0.018, 0.42], color = [0.01, 0.83, 1, 1], metallic = 0.35, roughness = 0.42, emissive = [0.023, 1.909, 2.3] }
+
+[[entities]]
+name = "pad-1-2"
+transform = { position = [-4.7, 0.015, 1.28] }
+render = { primitive = "box", size = [0.48, 0.015, 0.48], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "bar-1-2"
+transform = { position = [-5.16, 0.045, 1.28] }
+render = { primitive = "box", size = [0.035, 0.018, 0.42], color = [0.01, 0.83, 1, 1], metallic = 0.35, roughness = 0.42, emissive = [0.023, 1.909, 2.3] }
+
+[[entities]]
+name = "rail1"
+transform = { position = [0, 0.08, 3.79] }
+render = { primitive = "box", size = [6.24, 0.08, 0.1], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "strip1"
+transform = { position = [0, 0.17, 3.79] }
+render = { primitive = "box", size = [5.9, 0.012, 0.025], color = [0.01, 0.83, 1, 1], metallic = 0.35, roughness = 0.42, emissive = [0.019, 1.577, 1.9] }
+
+[[entities]]
+name = "mark1-0"
+transform = { position = [-3.4, 0.01, 2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark1-1"
+transform = { position = [-2.55, 0.01, 2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark1-2"
+transform = { position = [-1.7, 0.01, 2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark1-3"
+transform = { position = [-0.85, 0.01, 2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark1-4"
+transform = { position = [0.0, 0.01, 2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark1-5"
+transform = { position = [0.85, 0.01, 2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark1-6"
+transform = { position = [1.7, 0.01, 2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark1-7"
+transform = { position = [2.55, 0.01, 2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mark1-8"
+transform = { position = [3.4, 0.01, 2.35] }
+render = { primitive = "box", size = [0.21, 0.01, 0.028], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "pad1-0"
+transform = { position = [4.7, 0.015, -1.28] }
+render = { primitive = "box", size = [0.48, 0.015, 0.48], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "bar1-0"
+transform = { position = [5.16, 0.045, -1.28] }
+render = { primitive = "box", size = [0.035, 0.018, 0.42], color = [1, 0.26, 0.02, 1], metallic = 0.35, roughness = 0.42, emissive = [2.3, 0.598, 0.046] }
+
+[[entities]]
+name = "pad1-1"
+transform = { position = [4.7, 0.015, 0.0] }
+render = { primitive = "box", size = [0.48, 0.015, 0.48], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "bar1-1"
+transform = { position = [5.16, 0.045, 0.0] }
+render = { primitive = "box", size = [0.035, 0.018, 0.42], color = [1, 0.26, 0.02, 1], metallic = 0.35, roughness = 0.42, emissive = [2.3, 0.598, 0.046] }
+
+[[entities]]
+name = "pad1-2"
+transform = { position = [4.7, 0.015, 1.28] }
+render = { primitive = "box", size = [0.48, 0.015, 0.48], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "bar1-2"
+transform = { position = [5.16, 0.045, 1.28] }
+render = { primitive = "box", size = [0.035, 0.018, 0.42], color = [1, 0.26, 0.02, 1], metallic = 0.35, roughness = 0.42, emissive = [2.3, 0.598, 0.046] }
+
+[[entities]]
+name = "reactor"
+transform = { position = [0, 0.38, 0] }
+body = { body_type = "static", mass = 1, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [1.58, 0.38, 1.06], layer = 1 }
+render = { primitive = "box", size = [1.58, 0.38, 1.06], color = [0.025, 0.067, 0.111, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "plinth"
+transform = { position = [0, 0.8, 0] }
+render = { primitive = "box", size = [1.6, 0.04, 1.08], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "warning"
+transform = { position = [0, 0.73, 1.075] }
+render = { primitive = "box", size = [1.51, 0.035, 0.013], color = [1, 0.26, 0.02, 1], metallic = 0.35, roughness = 0.42, emissive = [2.6, 0.676, 0.052] }
+
+[[entities]]
+name = "vent0"
+transform = { position = [-1.02, 0.34, 1.08] }
+render = { primitive = "box", size = [0.105, 0.195, 0.014], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "vent1"
+transform = { position = [-0.68, 0.34, 1.08] }
+render = { primitive = "box", size = [0.105, 0.195, 0.014], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "vent2"
+transform = { position = [-0.34, 0.34, 1.08] }
+render = { primitive = "box", size = [0.105, 0.195, 0.014], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "vent3"
+transform = { position = [0.0, 0.34, 1.08] }
+render = { primitive = "box", size = [0.105, 0.195, 0.014], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "vent4"
+transform = { position = [0.34, 0.34, 1.08] }
+render = { primitive = "box", size = [0.105, 0.195, 0.014], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "vent5"
+transform = { position = [0.68, 0.34, 1.08] }
+render = { primitive = "box", size = [0.105, 0.195, 0.014], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "vent6"
+transform = { position = [1.02, 0.34, 1.08] }
+render = { primitive = "box", size = [0.105, 0.195, 0.014], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "post-1"
+transform = { position = [-1.32, 2.05, -0.27] }
+render = { primitive = "box", size = [0.074, 1.24, 0.088], color = [0.08, 0.15, 0.21, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "edge-1"
+transform = { position = [-1.32, 2.05, -0.17] }
+render = { primitive = "box", size = [0.019, 1.17, 0.016], color = [1, 0.26, 0.02, 1], metallic = 0.35, roughness = 0.42, emissive = [1.7, 0.442, 0.034] }
+
+[[entities]]
+name = "post1"
+transform = { position = [1.32, 2.05, -0.27] }
+render = { primitive = "box", size = [0.074, 1.24, 0.088], color = [0.08, 0.15, 0.21, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "edge1"
+transform = { position = [1.32, 2.05, -0.17] }
+render = { primitive = "box", size = [0.019, 1.17, 0.016], color = [1, 0.26, 0.02, 1], metallic = 0.35, roughness = 0.42, emissive = [1.7, 0.442, 0.034] }
+
+[[entities]]
+name = "beam"
+transform = { position = [0, 3.34, -0.27] }
+render = { primitive = "box", size = [1.42, 0.084, 0.1], color = [0.025, 0.067, 0.111, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "hook"
+transform = { position = [0, 3.22, 0] }
+body = { body_type = "static", mass = 1, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.072, 0.14, 0.104], layer = 1 }
+render = { primitive = "box", size = [0.072, 0.14, 0.104], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "bot0"
+transform = { position = [-4.7, 0.29, -1.28] }
+body = { body_type = "kinematic", mass = 1, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "sphere", radius = 0.245, layer = 2 }
+render = { primitive = "sphere", size = [0.245, 0.245, 0.245], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "visor0"
+parent = "bot0"
+transform = { position = [0, 0.065, 0.18] }
+render = { primitive = "box", size = [0.184, 0.057, 0.052], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "lamp0"
+parent = "bot0"
+transform = { position = [0, 0.065, 0.235] }
+render = { primitive = "box", size = [0.124, 0.024, 0.012], color = [0.01, 0.83, 1, 1], metallic = 0.35, roughness = 0.42, emissive = [0.03, 2.49, 3] }
+
+[[entities]]
+name = "bot1"
+transform = { position = [-4.7, 0.29, 0.0] }
+body = { body_type = "kinematic", mass = 1, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "sphere", radius = 0.245, layer = 2 }
+render = { primitive = "sphere", size = [0.245, 0.245, 0.245], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "visor1"
+parent = "bot1"
+transform = { position = [0, 0.065, 0.18] }
+render = { primitive = "box", size = [0.184, 0.057, 0.052], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "lamp1"
+parent = "bot1"
+transform = { position = [0, 0.065, 0.235] }
+render = { primitive = "box", size = [0.124, 0.024, 0.012], color = [0.01, 0.83, 1, 1], metallic = 0.35, roughness = 0.42, emissive = [0.03, 2.49, 3] }
+
+[[entities]]
+name = "bot2"
+transform = { position = [-4.7, 0.29, 1.28] }
+body = { body_type = "kinematic", mass = 1, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "sphere", radius = 0.245, layer = 2 }
+render = { primitive = "sphere", size = [0.245, 0.245, 0.245], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "visor2"
+parent = "bot2"
+transform = { position = [0, 0.065, 0.18] }
+render = { primitive = "box", size = [0.184, 0.057, 0.052], color = [0.014, 0.024, 0.041, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "lamp2"
+parent = "bot2"
+transform = { position = [0, 0.065, 0.235] }
+render = { primitive = "box", size = [0.124, 0.024, 0.012], color = [0.01, 0.83, 1, 1], metallic = 0.35, roughness = 0.42, emissive = [0.03, 2.49, 3] }
+
+[[entities]]
+name = "head"
+transform = { position = [0, 2.876, 0] }
+body = { body_type = "dynamic", mass = 2, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "sphere", radius = 0.18, layer = 4 }
+render = { primitive = "sphere", size = [0.18, 0.18, 0.18], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "mask"
+parent = "head"
+transform = { position = [0, 0.01, 0.147] }
+render = { primitive = "box", size = [0.14, 0.056, 0.038], color = [1, 0.26, 0.02, 1], metallic = 0.35, roughness = 0.42, emissive = [2, 0.52, 0.04] }
+
+[[entities]]
+name = "chest"
+transform = { position = [0, 2.36, 0] }
+body = { body_type = "dynamic", mass = 6, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.305, 0.293, 0.163], layer = 4 }
+render = { primitive = "box", size = [0.305, 0.293, 0.163], color = [1, 0.26, 0.02, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "core"
+parent = "chest"
+transform = { position = [0, 0, 0.172] }
+render = { primitive = "box", size = [0.13, 0.116, 0.013], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42, emissive = [0.938, 1.12, 1.176] }
+
+[[entities]]
+name = "hips"
+transform = { position = [0, 1.917, 0] }
+body = { body_type = "dynamic", mass = 4, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.24, 0.125, 0.14], layer = 4 }
+render = { primitive = "box", size = [0.24, 0.125, 0.14], color = [0.08, 0.15, 0.21, 1], metallic = 0.35, roughness = 0.42 }
+
+[[joints]]
+name = "head-joint"
+kind = "cone"
+entity_a = "hook"
+entity_b = "head"
+anchor_a = [0, 3.07, 0]
+axis = [0, 1, 0]
+swing_deg = [42, 42]
+
+[[joints]]
+name = "chest-joint"
+kind = "swing_twist"
+entity_a = "head"
+entity_b = "chest"
+anchor_a = [0, 2.674, 0]
+axis = [0, 1, 0]
+swing_deg = [32, 28]
+limits_deg = [-46, 46]
+
+[[joints]]
+name = "hips-joint"
+kind = "swing_twist"
+entity_a = "chest"
+entity_b = "hips"
+anchor_a = [0, 2.052, 0]
+axis = [0, 1, 0]
+swing_deg = [25, 20]
+limits_deg = [-28, 28]
+
+[[entities]]
+name = "upperL"
+transform = { position = [-0.432, 2.38, 0] }
+body = { body_type = "dynamic", mass = 1.5, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.093, 0.19, 0.108], layer = 4 }
+render = { primitive = "box", size = [0.093, 0.19, 0.108], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "armL"
+transform = { position = [-0.432, 1.983, 0] }
+body = { body_type = "dynamic", mass = 1, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.09, 0.18, 0.1], layer = 4 }
+render = { primitive = "box", size = [0.09, 0.18, 0.1], color = [0.08, 0.15, 0.21, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "thighL"
+transform = { position = [-0.143, 1.577, 0] }
+body = { body_type = "dynamic", mass = 2, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.106, 0.19, 0.117], layer = 4 }
+render = { primitive = "box", size = [0.106, 0.19, 0.117], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "shinL"
+transform = { position = [-0.143, 1.147, 0] }
+body = { body_type = "dynamic", mass = 1.3, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.104, 0.207, 0.112], layer = 4 }
+render = { primitive = "box", size = [0.104, 0.207, 0.112], color = [0.025, 0.067, 0.111, 1], metallic = 0.35, roughness = 0.42 }
+
+[[joints]]
+name = "upperL-joint"
+kind = "swing_twist"
+entity_a = "chest"
+entity_b = "upperL"
+anchor_a = [-0.375, 2.555, 0]
+axis = [0, 1, 0]
+swing_deg = [80, 65]
+limits_deg = [-55, 55]
+
+[[joints]]
+name = "armL-joint"
+kind = "revolute"
+entity_a = "upperL"
+entity_b = "armL"
+anchor_a = [-0.432, 2.18, 0]
+axis = [1, 0, 0]
+limits_deg = [-125, 5]
+
+[[joints]]
+name = "thighL-joint"
+kind = "swing_twist"
+entity_a = "hips"
+entity_b = "thighL"
+anchor_a = [-0.143, 1.779, 0]
+axis = [0, 1, 0]
+swing_deg = [42, 55]
+limits_deg = [-25, 25]
+
+[[joints]]
+name = "shinL-joint"
+kind = "revolute"
+entity_a = "thighL"
+entity_b = "shinL"
+anchor_a = [-0.143, 1.369, 0]
+axis = [1, 0, 0]
+limits_deg = [-3, 110]
+
+[[entities]]
+name = "upperR"
+transform = { position = [0.432, 2.38, 0] }
+body = { body_type = "dynamic", mass = 1.5, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.093, 0.19, 0.108], layer = 4 }
+render = { primitive = "box", size = [0.093, 0.19, 0.108], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "armR"
+transform = { position = [0.432, 1.983, 0] }
+body = { body_type = "dynamic", mass = 1, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.09, 0.18, 0.1], layer = 4 }
+render = { primitive = "box", size = [0.09, 0.18, 0.1], color = [0.08, 0.15, 0.21, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "thighR"
+transform = { position = [0.143, 1.577, 0] }
+body = { body_type = "dynamic", mass = 2, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.106, 0.19, 0.117], layer = 4 }
+render = { primitive = "box", size = [0.106, 0.19, 0.117], color = [0.67, 0.8, 0.84, 1], metallic = 0.35, roughness = 0.42 }
+
+[[entities]]
+name = "shinR"
+transform = { position = [0.143, 1.147, 0] }
+body = { body_type = "dynamic", mass = 1.3, angular_damping = 0.35, restitution = 0.02 }
+collider = { shape = "box", half_extents = [0.104, 0.207, 0.112], layer = 4 }
+render = { primitive = "box", size = [0.104, 0.207, 0.112], color = [0.025, 0.067, 0.111, 1], metallic = 0.35, roughness = 0.42 }
+
+[[joints]]
+name = "upperR-joint"
+kind = "swing_twist"
+entity_a = "chest"
+entity_b = "upperR"
+anchor_a = [0.375, 2.555, 0]
+axis = [0, 1, 0]
+swing_deg = [80, 65]
+limits_deg = [-55, 55]
+
+[[joints]]
+name = "armR-joint"
+kind = "revolute"
+entity_a = "upperR"
+entity_b = "armR"
+anchor_a = [0.432, 2.18, 0]
+axis = [1, 0, 0]
+limits_deg = [-125, 5]
+
+[[joints]]
+name = "thighR-joint"
+kind = "swing_twist"
+entity_a = "hips"
+entity_b = "thighR"
+anchor_a = [0.143, 1.779, 0]
+axis = [0, 1, 0]
+swing_deg = [42, 55]
+limits_deg = [-25, 25]
+
+[[joints]]
+name = "shinR-joint"
+kind = "revolute"
+entity_a = "thighR"
+entity_b = "shinR"
+anchor_a = [0.143, 1.369, 0]
+axis = [1, 0, 0]
+limits_deg = [-3, 110]
+
+[[audio]]
+name = "relay"
+frequency_hz = 523.25
+duration_secs = 0.18
+gain = 0.38
+
+[[audio]]
+name = "miss"
+frequency_hz = 98
+duration_secs = 0.12
+gain = 0.23

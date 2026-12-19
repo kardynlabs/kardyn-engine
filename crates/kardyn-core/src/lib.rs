@@ -27,8 +27,9 @@ pub use scene::{
     TilemapDesc, TrailDesc, TransformDesc, ValidationIssue,
 };
 pub use snapshot::{
-    AnimationState, CollisionEvent, DebugLine, EntitySnapshot, HudItem, ParticleSnapshot,
-    RaycastHit, SnapshotDiff, TextAlign, TileVisualQuad, TrailSegment, WorldSnapshot,
+    AnimationState, CollisionEvent, DebugLine, EntitySnapshot, HudItem, ParticleSnapshot, RaySpan,
+    RaycastHit, RoundImpact, RoundSpec, SnapshotDiff, TextAlign, TileVisualQuad, TrailSegment,
+    WorldSnapshot,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

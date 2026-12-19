@@ -5,7 +5,7 @@ mod backend3d;
 
 use glam::{Quat, Vec3};
 use kardyn_core::{
-    BodyDesc, ColliderDesc, CollisionEvent, EntityId, JointDesc, PhysicsMode, RaycastHit,
+    BodyDesc, ColliderDesc, CollisionEvent, EntityId, JointDesc, PhysicsMode, RaySpan, RaycastHit,
     TransformDesc,
 };
 use std::path::Path;
@@ -214,6 +214,72 @@ impl PhysicsWorld {
         match &mut self.backend {
             Backend::Mode2D(w) => w.apply_angular_impulse(id, impulse),
             Backend::Mode3D(w) => w.apply_angular_impulse(id, impulse),
+        }
+    }
+
+    /// Collider overlaps, including sensors, with one result per entity.
+    pub fn overlap_sphere(&self, center: Vec3, radius: f32) -> Result<Vec<EntityId>, PhysicsError> {
+        if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return Ok(Vec::new());
+        }
+        let mut ids = match &self.backend {
+            Backend::Mode3D(w) => w.overlap_sphere(center, radius)?,
+            Backend::Mode2D(w) => w.overlap_sphere(center, radius),
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Nearest solid on a finite segment that matches the caller's filter.
+    pub fn first_obstacle(
+        &self,
+        origin: Vec3,
+        end: Vec3,
+        mut accept: impl FnMut(EntityId) -> bool,
+    ) -> Result<Option<EntityId>, PhysicsError> {
+        let mut delta = end - origin;
+        if self.mode() == PhysicsMode::Mode2D {
+            delta.z = 0.0;
+        }
+        if !origin.is_finite() || !delta.is_finite() || delta.length_squared() < 1e-10 {
+            return Ok(None);
+        }
+        let hits = match &self.backend {
+            Backend::Mode3D(w) => w.sight_hits(origin, delta)?,
+            Backend::Mode2D(w) => w.sight_hits(origin, delta),
+        };
+        Ok(hits
+            .into_iter()
+            .filter(|&(id, _)| accept(id))
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+            .map(|h| h.0))
+    }
+
+    /// Nearest first, excluding sensors. Only the 3D backend has solid intervals.
+    pub fn raycast_all(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        exclude: Option<EntityId>,
+    ) -> Result<Vec<RaySpan>, PhysicsError> {
+        match &self.backend {
+            Backend::Mode3D(w) => w.raycast_all(origin, direction, max_distance, exclude),
+            Backend::Mode2D(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Apply linear and angular momentum together at a world-space point.
+    pub fn apply_impulse_at_point(
+        &mut self,
+        id: EntityId,
+        impulse: Vec3,
+        point: Vec3,
+    ) -> Result<(), PhysicsError> {
+        match &mut self.backend {
+            Backend::Mode3D(w) => w.apply_impulse_at_point(id, impulse, point),
+            Backend::Mode2D(_) => Err(PhysicsError::Box2D("point impulses require 3D".into())),
         }
     }
 
@@ -1240,6 +1306,7 @@ mod tests {
                 min_length: None,
                 max_length: None,
                 limits_deg: None,
+                swing_deg: None,
                 motor_speed: None,
                 max_motor_torque: None,
                 collide_connected: false,
