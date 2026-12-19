@@ -419,6 +419,12 @@ pub trait ScriptHost {
     fn spawn_particles(&mut self, _spec: ParticleBurstSpec) -> bool {
         false
     }
+    fn set_menu(&mut self, _menu: Option<kardyn_core::menu::Menu>) -> bool {
+        false
+    }
+    fn menu_action(&self) -> Option<kardyn_core::menu::Action> {
+        None
+    }
     fn hud_clear(&mut self) {}
     fn hud_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _color: [f32; 4]) {}
     #[allow(clippy::too_many_arguments)]
@@ -977,6 +983,14 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .is_some_and(|h| h.borrow_mut().spawn_particles(spec))
+    }
+    fn set_menu(&mut self, menu: Option<kardyn_core::menu::Menu>) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_menu(menu))
+    }
+    fn menu_action(&self) -> Option<kardyn_core::menu::Action> {
+        self.live.as_ref().and_then(|h| h.borrow().menu_action())
     }
     fn hud_clear(&mut self) {
         if let Some(h) = &self.live {
@@ -1654,6 +1668,30 @@ fn install_in_ctx<'js>(
     bridge.set("input", input_obj).map_err(js_err)?;
 
     let ui_obj = Object::new(ctx.clone()).map_err(js_err)?;
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| -> bool {
+            use kardyn_core::menu::{Menu, MenuSpec};
+            if json.len() > 65536 {
+                return false;
+            }
+            match serde_json::from_str::<Option<MenuSpec>>(&json) {
+                Ok(None) => h.borrow_mut().set_menu(None),
+                Ok(Some(spec)) => Menu::new(spec).is_some_and(|m| h.borrow_mut().set_menu(Some(m))),
+                Err(_) => false,
+            }
+        })
+        .map_err(js_err)?;
+        ui_obj.set("_setMenu", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move || {
+            serde_json::to_string(&h.borrow().menu_action()).unwrap_or_else(|_| "null".into())
+        })
+        .map_err(js_err)?;
+        ui_obj.set("_menuAction", f).map_err(js_err)?;
+    }
     {
         let h = host.clone();
         let f = Function::new(ctx.clone(), move || {
@@ -2646,6 +2684,8 @@ fn install_in_ctx<'js>(
             }
             globalThis.__kardyn_bridge.state._setJson(key, JSON.stringify(value));
         };
+        globalThis.__kardyn_bridge.ui.setMenu = spec => globalThis.__kardyn_bridge.ui._setMenu(JSON.stringify(spec));
+        globalThis.__kardyn_bridge.ui.menuAction = () => JSON.parse(globalThis.__kardyn_bridge.ui._menuAction());
         globalThis.__kardyn_bridge.ui.rect = function(x, y, w, h, color) {
             const c = color || [0.1, 0.12, 0.16, 0.8];
             globalThis.__kardyn_bridge.ui._rect(x, y, w, h, c[0], c[1], c[2], c[3]);

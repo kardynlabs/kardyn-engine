@@ -386,6 +386,8 @@ pub(crate) struct RenderCore {
     hud_pipeline: wgpu::RenderPipeline,
     hud_final_pipeline: wgpu::RenderPipeline,
     hud_atlas_bg: wgpu::BindGroup,
+    hud_atlas_tex: wgpu::Texture,
+    font_stamp: Option<assets::AssetStamp>,
     font_atlas: FontAtlas,
     ssao_bgl: wgpu::BindGroupLayout,
     ssao_pipeline: wgpu::RenderPipeline,
@@ -1419,25 +1421,7 @@ impl RenderCore {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &hud_atlas_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &font_atlas.pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(font_atlas.width),
-                rows_per_image: Some(font_atlas.height),
-            },
-            wgpu::Extent3d {
-                width: font_atlas.width,
-                height: font_atlas.height,
-                depth_or_array_layers: 1,
-            },
-        );
+        upload_font(&queue, &hud_atlas_tex, &font_atlas);
         let hud_atlas_view = hud_atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let hud_atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("kardyn-hud-atlas-sampler"),
@@ -1923,6 +1907,8 @@ impl RenderCore {
             hud_pipeline,
             hud_final_pipeline,
             hud_atlas_bg,
+            hud_atlas_tex,
+            font_stamp: None,
             font_atlas,
             ssao_bgl,
             ssao_pipeline,
@@ -2314,6 +2300,36 @@ impl RenderCore {
         self.material_bgs.insert(key.clone(), (combined_stamp, bg));
     }
 
+    fn ensure_font(
+        &mut self,
+        font: Option<&str>,
+        asset_root: Option<&Path>,
+    ) -> Result<(), RenderError> {
+        let stamp = font.map(|rel| {
+            let path = resolve_asset_path(rel, asset_root);
+            let fingerprint = assets::mtime_fingerprint(&[&path]);
+            (path, fingerprint)
+        });
+        if stamp == self.font_stamp {
+            return Ok(());
+        }
+        // Replace both glyph metrics and texture only after the new file decodes.
+        let atlas = if let Some((path, _)) = &stamp {
+            let bytes = std::fs::read(path).map_err(|source| RenderError::AssetIo {
+                path: path.display().to_string(),
+                source,
+            })?;
+            FontAtlas::from_ttf_bytes(&bytes)
+                .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", path.display())))?
+        } else {
+            FontAtlas::embedded_default()
+        };
+        upload_font(&self.queue, &self.hud_atlas_tex, &atlas);
+        self.font_atlas = atlas;
+        self.font_stamp = stamp;
+        Ok(())
+    }
+
     fn ensure_env_texture(
         &mut self,
         snapshot: &WorldSnapshot,
@@ -2516,6 +2532,7 @@ impl RenderCore {
         camera: &CameraDesc,
         asset_root: Option<&Path>,
     ) -> Result<(), RenderError> {
+        self.ensure_font(snapshot.font.as_deref(), asset_root)?;
         self.ensure_msaa_targets(width, height);
 
         let aspect = width as f32 / height as f32;
@@ -4306,6 +4323,28 @@ fn create_material_bg(
     })
 }
 
+fn upload_font(queue: &wgpu::Queue, hud_atlas_tex: &wgpu::Texture, font_atlas: &FontAtlas) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: hud_atlas_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &font_atlas.pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(font_atlas.width),
+            rows_per_image: Some(font_atlas.height),
+        },
+        wgpu::Extent3d {
+            width: font_atlas.width,
+            height: font_atlas.height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 fn resolve_asset_path(rel: &str, asset_root: Option<&Path>) -> PathBuf {
     let p = Path::new(rel);
     if p.is_absolute() {
@@ -5651,6 +5690,7 @@ mod tests {
         };
         let mut snapshot = WorldSnapshot {
             scene_name: "terrain".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 0,
             elapsed_secs: 0.0,
@@ -5701,6 +5741,7 @@ mod tests {
         };
         let mut snapshot = WorldSnapshot {
             scene_name: "ribbon-inspector".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 0,
             elapsed_secs: 0.0,
@@ -5792,6 +5833,7 @@ mod tests {
 
         let snap_2d = WorldSnapshot {
             scene_name: "test-2d".into(),
+            font: None,
             mode: PhysicsMode::Mode2D,
             tick: 10,
             elapsed_secs: 0.16,
@@ -5848,6 +5890,7 @@ mod tests {
 
         let snap_3d = WorldSnapshot {
             scene_name: "test-3d".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 10,
             elapsed_secs: 0.16,
@@ -5912,6 +5955,7 @@ mod tests {
 
         let make_snap = |ent: EntitySnapshot| WorldSnapshot {
             scene_name: "pbr-test".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 1,
             elapsed_secs: 0.016,
@@ -6134,6 +6178,7 @@ mod tests {
 
         let snap = WorldSnapshot {
             scene_name: "stress-2d".into(),
+            font: None,
             mode: PhysicsMode::Mode2D,
             tick: 1,
             elapsed_secs: 0.016,
@@ -6196,6 +6241,7 @@ mod tests {
 
         let base_snap = WorldSnapshot {
             scene_name: "m4-render".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 1,
             elapsed_secs: 0.016,
@@ -6312,6 +6358,7 @@ mod tests {
 
         let mut snap = WorldSnapshot {
             scene_name: "bloom-test".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 1,
             elapsed_secs: 0.016,
@@ -6441,6 +6488,7 @@ mod tests {
         );
         let mut snap = WorldSnapshot {
             scene_name: "spot-debug".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 1,
             elapsed_secs: 0.016,
@@ -6617,6 +6665,7 @@ mod tests {
         }
         let snap = WorldSnapshot {
             scene_name: "instancing-capsule".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 1,
             elapsed_secs: 0.016,
@@ -6811,6 +6860,7 @@ mod tests {
         blocker.cast_shadow = true;
         let mut spot_snap = WorldSnapshot {
             scene_name: "m8-spot-shadow".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 1,
             elapsed_secs: 0.016,
@@ -6898,6 +6948,7 @@ mod tests {
 
         let mut m8_snap = WorldSnapshot {
             scene_name: "m8-sky-alpha-ssao".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 1,
             elapsed_secs: 0.016,
@@ -7026,6 +7077,7 @@ mod tests {
         });
         let skin_snap = WorldSnapshot {
             scene_name: "m8-gpu-skinning".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 1,
             elapsed_secs: 0.45,

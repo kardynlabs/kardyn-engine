@@ -97,6 +97,9 @@ pub struct SceneMeta {
     pub background: [f32; 4],
     #[serde(default = "default_test_ticks")]
     pub default_ticks: u64,
+    /// Scene-relative TrueType file for the native HUD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
     /// Optional list of relative scene paths reachable via `world.loadScene(...)` (used by `kardyn package`).
     #[serde(default)]
     pub scenes: Vec<String>,
@@ -1041,6 +1044,14 @@ impl Scene {
             issues.push(ValidationIssue {
                 path: "scene.name".into(),
                 message: "must not be empty".into(),
+            });
+        }
+        if let Some(font) = &self.scene.font
+            && (font.trim().is_empty() || Path::new(font).is_absolute())
+        {
+            issues.push(ValidationIssue {
+                path: "scene.font".into(),
+                message: "expected a nonempty scene-relative font path".into(),
             });
         }
         if !self.scene.fixed_dt.is_finite()

@@ -307,6 +307,10 @@ pub(crate) fn collect_dependencies(
             pending_scenes.push(cur_base.join(linked));
         }
 
+        if let Some(font) = &cur_scene.scene.font {
+            add_under_root(&mut staged, &cur_base.join(font))?;
+        }
+
         for prefab in cur_scene.referenced_prefabs(&cur_base) {
             add_under_root(&mut staged, &prefab)?;
         }

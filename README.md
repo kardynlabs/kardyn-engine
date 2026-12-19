@@ -121,6 +121,7 @@ Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`exampl
 - **Deterministic Fixed-Timestep Core**: Simulation runs without a window or GPU, driven by a fixed clock, seeded PRNG, and sparse JSON keyboard/mouse/scroll/gamepad input logs. Re-running any scene verifies bit-exact parity across every tick, including across `world.loadScene` transitions and `world.saveSlot` / `world.loadSlot` checkpoints.
 - **Unified 2D & 3D Physics**: Box2D v3 (2D) and Jolt Physics 5.7 (3D, cross-platform deterministic mode) share one API covering 6-DOF rigid bodies (`world.setAngularVelocity`, `world.applyAngularImpulse`), box/sphere/circle/capsule/plane colliders, 3D glTF/`UCX_*` convex hulls, static 3D glTF triangle-mesh (`trimesh`) level colliders, collision layers and bitmasks (`layer`, `mask`), continuous collision detection (`ccd`), trigger sensors (`is_sensor`), distance/revolute/fixed joints, collide-and-slide kinematic character movement (`world.moveCharacter`), merged tilemap colliders, collision events, and raycasts.
 - **Scene Graph & Bone Sockets**: Parent-child transform hierarchies (`parent`, `world.setParent`) with topological world transform propagation and animated glTF skeletal bone sockets (`parent_bone`).
+- **[Desktop menus](docs/architecture.md#desktop-menus)**. Use flex and grid layouts, labels, buttons and sliders with keyboard focus, pointer input and [per-scene fonts](docs/architecture.md#native-hud-fonts). Try the pause menu in [Relay 07](examples/relay-3d/README.md).
 - **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 3-layer 2048x2048 shadow array (2-cascade CSM directional shadows + primary spotlight perspective shadow map with four bilinear PCF samples), retained static GPU mesh cache with hardware instancing, GPU skeletal skinning via joint-matrix storage buffers, equirectangular skybox dome with 5-mip prefiltered diffuse/specular IBL and grounded hemisphere ambient attenuation, Screen-Space Ambient Occlusion (SSAO), back-to-front sorted `blend` alpha transparency and `mask` alpha cutoff, 6-plane 3D frustum culling, up to 64 clustered Cook-Torrance PBR point and cone spotlights, atmospheric distance fog with solar in-scattering, `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive maps, billboard particles, world-space debug gizmos (`world.debug.*`), anti-aliased TrueType HUD text and framed panels (`world.ui.*`), and interactive `--window` debug tools (`F1` free-fly camera, `F2` collider wireframes, `F3` stats HUD, `F5`/`F6` pause and single-step).
 - **TypeScript Scripting on QuickJS-ng**: In-process TypeScript transpilation with relative imports, transactional hot reload, deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process/parent mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
 - **Spatial Stereo Audio**: WAV and OGG/Vorbis decoding, equal-power camera-oriented 3D panning (`world.playSoundAt`), looping music channel (`world.playMusic`), runtime `master`/`sfx`/`music` bus volumes (`world.setAudioBusVolume`), offline stereo WAV export and video audio muxing, plus live PulseAudio/PipeWire, ALSA, CoreAudio (macOS), and WASAPI (Windows) stereo output in `--window` mode.
@@ -197,6 +198,7 @@ kardyn run examples/flappy-bird-3d/scene.toml --window
 kardyn run examples/flappy-bird/scene.toml --window
 
 # Native timing game with a jointed target and three couriers
+# Press P to pause and adjust the volume by keyboard or mouse.
 kardyn run examples/relay-3d/scene.toml --window
 kardyn test --headless examples/relay-3d/scene.toml --replay examples/relay-3d/replay.json
 
@@ -249,7 +251,7 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | `kardyn run <scene> [--ticks N] [--audio-out mix.wav]` | Run headlessly and optionally export a deterministic stereo WAV mixdown. |
 | `kardyn run <scene> --window [--mute] [--replay\|--record file]` | Open a `winit` + `wgpu` interactive window with live audio and hot reload. |
 | `kardyn test --headless <scene> [--replay file]` | Step deterministically, run script assertions, and check bit-exact parity across two passes. |
-| `kardyn capture <scene> --ticks N --out frame.png` | Render a 4x MSAA offscreen PNG frame via `wgpu`. |
+| `kardyn capture <scene> --ticks N --out frame.png` | Render an offscreen PNG via `wgpu`. Add `--compare baseline.png` for a [visual regression check](#compare-captures). |
 | `kardyn export --web <scene> --out <dir> [--title <title>]` | Export a playable static browser site with assets and a SHA-256 manifest. |
 | `kardyn export --native <scene> --out <binary> [--title <title>]` | Export a standalone single-binary native game with an embedded SHA-256 verified payload. |
 | `kardyn video <scene> --out clip.mp4 [--ticks N] [--fps 60]` | Export deterministic MP4, WebM, MOV, MKV, GIF, or raw PNG sequences with stereo audio. |
@@ -262,6 +264,18 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | `kardyn verify <dir> [--signature file]` | Check bundle contents, compare the packaging executable, and verify Ed25519 release signatures. |
 | `kardyn telemetry <action>` | Show status, inspect pending events, enable or disable telemetry. |
 | `kardyn mcp` | Start a JSON-RPC stdio MCP server exposing `inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, and `determinism_diff`. |
+
+### Compare captures
+
+Use the same renderer, resolution, scene, tick and input replay for both frames. The first comparison below passes. The second intentionally fails because the ball has moved. Both save the new image for inspection.
+
+```sh
+kardyn capture examples/bounce-2d/scene.toml --ticks 1 --out captures/base.png
+kardyn capture examples/bounce-2d/scene.toml --ticks 1 --out captures/same.png --compare captures/base.png
+kardyn capture examples/bounce-2d/scene.toml --ticks 45 --out captures/moved.png --compare captures/base.png
+```
+
+A pixel counts once if any red, green, blue or alpha channel changes by more than `--pixel-threshold` (0 to 255). The command reports the changed pixel count, total and ratio. It exits with an error if that ratio exceeds `--max-diff-ratio` (0 to 1). Both thresholds default to zero and require `--compare`. For example, `--pixel-threshold 2 --max-diff-ratio 0.001` allows up to 0.1% of pixels to exceed a two-level channel difference. The baseline must be a separate PNG with matching dimensions.
 
 ## Workspace Layout
 

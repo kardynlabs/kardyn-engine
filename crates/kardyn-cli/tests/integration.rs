@@ -2264,3 +2264,208 @@ fn cli_web_export_resolves_imports_and_linked_scenes() {
             .unwrap();
     assert_eq!(next["asset_base"], "assets/next/");
 }
+
+#[test]
+fn scene_font_follows_the_active_scene_and_survives_packaging() {
+    use kardyn_render::{HeadlessRenderer, WindowHost};
+    use kardyn_runtime::{InteractiveHost, Simulation};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let level = root.join("level");
+    std::fs::create_dir(&level).unwrap();
+    let font = level.join("score.ttf");
+    let scene = root.join("scene.toml");
+    std::fs::write(
+        &scene,
+        r#"
+[scene]
+name = "start"
+mode = "2d"
+scenes = ["level/game.toml"]
+[[scripts]]
+path = "start.ts"
+[[entities]]
+name = "start"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("start.ts"),
+        r#"
+export function onFixedUpdate(w) {
+    if (w.tick === 2) w.loadScene("level/game.toml");
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        level.join("game.toml"),
+        r#"
+[scene]
+name = "game"
+mode = "2d"
+font = "score.ttf"
+[[scripts]]
+path = "game.ts"
+[[entities]]
+name = "runner"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        level.join("game.ts"),
+        r#"
+export function onFixedUpdate(w) {
+    w.ui.text(0.1, 0.1, "Score 100", 1, [1,1,1,1]);
+}
+"#,
+    )
+    .unwrap();
+
+    let mut sim = Simulation::from_scene_file(&scene).unwrap();
+    assert_eq!(sim.snapshot().font, None);
+    sim.step_ticks(3).unwrap();
+    let mut frame = sim.render_snapshot();
+    assert_eq!(frame.font.as_deref(), Some("score.ttf"));
+    assert!(!frame.hud.is_empty());
+    let host = InteractiveHost::new_with_audio(scene.clone(), sim, None, None, true);
+    let base = host.asset_root().unwrap();
+    assert_eq!(base, level.canonicalize().unwrap());
+
+    let mut renderer = HeadlessRenderer::new().unwrap();
+    let mut render = |frame: &kardyn_core::WorldSnapshot| {
+        renderer.render_to_rgba(frame, &frame.camera, 320, 180, Some(base))
+    };
+    let missing = render(&frame).unwrap_err().to_string();
+    assert!(missing.contains("score.ttf"), "{missing}");
+    std::fs::write(&font, b"invalid font").unwrap();
+    let invalid = render(&frame).unwrap_err().to_string();
+    assert!(
+        invalid.contains("score.ttf") && invalid.contains("parse"),
+        "{invalid}"
+    );
+    std::fs::copy(
+        workspace_root().join("crates/kardyn-render/assets/LiberationSans-Regular.ttf"),
+        &font,
+    )
+    .unwrap();
+    let custom = render(&frame).unwrap();
+    let bundle = root.join("bundle");
+    let out = test_cli()
+        .arg("package")
+        .arg(&scene)
+        .arg("--verify")
+        .arg("--out")
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(bundle.join("level/score.ttf")).unwrap(),
+        std::fs::read(&font).unwrap()
+    );
+    // The same path must reload on change. A scene without a font must
+    // still render after an unsuccessful replacement.
+    std::fs::write(&font, b"bad replacement").unwrap();
+    assert!(render(&frame).is_err());
+    frame.font = None;
+    assert!(render(&frame).unwrap() == custom);
+    frame.font = Some("score.ttf".into());
+    assert!(render(&frame).is_err());
+}
+
+#[test]
+fn relay_settings_pause_physics_and_replay_volume_changes() {
+    use kardyn_core::{AudioBus, HudItem, InputLog};
+    use kardyn_runtime::Simulation;
+    let dir = workspace_root().join("examples/relay-3d");
+    let replay = InputLog::from_file(dir.join("replay-menu.json")).unwrap();
+    let play = || {
+        let mut sim = Simulation::from_scene_file_with_options(
+            dir.join("scene.toml"),
+            true,
+            Some(replay.clone()),
+        )
+        .unwrap();
+        sim.step_ticks(71).unwrap();
+        let moving = sim.snapshot();
+        sim.step_ticks(48).unwrap();
+        let paused = sim.snapshot();
+        assert_eq!(paused.entities, moving.entities);
+        assert!(paused.collisions.is_empty());
+        let Some(HudItem::Menu { state }) = paused.hud.last() else {
+            panic!("missing pause menu")
+        };
+        assert_eq!(state.focus.as_deref(), Some("resume"));
+        assert_eq!(state.value("volume", 100), 75);
+        let changes: Vec<_> = paused
+            .audio_events
+            .iter()
+            .filter_map(|evt| evt.bus_change)
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (AudioBus::Master, 0.9),
+                (AudioBus::Master, 0.5),
+                (AudioBus::Master, 0.75)
+            ]
+        );
+        sim.step_once().unwrap();
+        let resumed = sim.snapshot();
+        assert_ne!(resumed.entities, moving.entities);
+        assert!(
+            !resumed
+                .hud
+                .iter()
+                .any(|item| matches!(item, HudItem::Menu { .. }))
+        );
+        sim.step_ticks(480).unwrap();
+        let end = sim.snapshot();
+        assert!(
+            end.logs
+                .iter()
+                .any(|log| log.contains("Relay complete at tick 457"))
+        );
+        (paused, end)
+    };
+    assert_eq!(play(), play());
+}
+
+#[test]
+fn replacing_the_script_closes_its_pause_menu() {
+    use kardyn_core::{HudItem, InputLog};
+    use kardyn_runtime::Simulation;
+    let dir = workspace_root().join("examples/relay-3d");
+    let mut replay = InputLog::from_file(dir.join("replay-menu.json")).unwrap();
+    replay
+        .frames
+        .iter_mut()
+        .find(|f| f.tick == 72)
+        .unwrap()
+        .axes
+        .insert("uiScale".into(), 2.);
+    let mut sim =
+        Simulation::from_scene_file_with_options(dir.join("scene.toml"), true, Some(replay))
+            .unwrap();
+    sim.step_ticks(72).unwrap();
+    let paused = sim.snapshot();
+    let Some(HudItem::Menu { state }) = paused.hud.last() else {
+        panic!("missing menu")
+    };
+    assert_eq!(state.layout(1920, 1080).scale, 2.);
+    sim.reload_scripts().unwrap();
+    sim.step_once().unwrap();
+    let resumed = sim.snapshot();
+    assert_ne!(paused.entities, resumed.entities);
+    assert!(
+        !resumed
+            .hud
+            .iter()
+            .any(|item| matches!(item, HudItem::Menu { .. }))
+    );
+}

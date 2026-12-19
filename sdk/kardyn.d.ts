@@ -196,7 +196,30 @@ export interface InputApi {
 export type TextAlign = "left" | "center" | "right";
 export type AudioBus = "master" | "sfx" | "music";
 
+export type MenuWidget =
+  | { kind: "flex"; row?: boolean; gap?: number; weights?: number[]; children: MenuWidget[] }
+  | { kind: "grid"; columns: number; gap?: number; children: MenuWidget[] }
+  | { kind: "label"; text: string; size?: number }
+  | { kind: "button"; id: string; text: string }
+  | { kind: "slider"; id: string; text: string; value: number; step?: number };
+
+export interface MenuSpec {
+  width: number;
+  height: number;
+  /** Freeze world simulation while input and script ticks continue. */
+  pause?: boolean;
+  root: MenuWidget;
+}
+
+export type MenuAction =
+  | { kind: "press"; id: string }
+  | { kind: "change"; id: string; value: number };
+
 export interface HudApi {
+  /** Native only. Set once when opening. Pass null to close. */
+  setMenu(spec: MenuSpec | null): boolean;
+  /** The action for this tick, with slider values in whole percent. */
+  menuAction(): MenuAction | null;
   clear(): void;
   rect(x: number, y: number, w: number, h: number, color?: [number, number, number, number]): void;
   panel(

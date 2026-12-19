@@ -1,5 +1,6 @@
 //! Kardyn headless and interactive CLI + MCP server entrypoint.
 
+mod compare;
 mod export_native;
 mod export_web;
 mod fingerprint;
@@ -119,6 +120,8 @@ enum Command {
         width: u32,
         #[arg(long, default_value_t = 600)]
         height: u32,
+        #[command(flatten)]
+        comparison: compare::Options,
     },
     /// Render a deterministic scene animation to video (.mp4, .webm, .mov, .mkv, .gif) or PNG sequence (.png).
     Video {
@@ -395,7 +398,9 @@ fn execute(command: Command) -> Result<()> {
             out,
             width,
             height,
+            comparison,
         } => {
+            let baseline = comparison.baseline(&out)?;
             let replay_log = load_replay(replay.as_ref())?;
             let mut sim = load_sim(&scene, false, replay_log)?;
             let n = ticks.unwrap_or_else(|| sim.default_ticks());
@@ -414,6 +419,9 @@ fn execute(command: Command) -> Result<()> {
                 snap.tick,
                 out.display()
             );
+            if let Some(image) = baseline {
+                comparison.check(&image, &out)?;
+            }
         }
         Command::Video {
             scene,

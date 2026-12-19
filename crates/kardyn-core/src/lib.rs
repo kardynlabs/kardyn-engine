@@ -4,6 +4,7 @@ pub mod audio;
 pub mod clock;
 pub mod entity;
 pub mod input;
+pub mod menu;
 pub mod rng;
 pub mod scene;
 pub mod snapshot;
