@@ -36,5 +36,5 @@ Completed for native games in v0.7.0. See [the native APIs](docs/architecture.md
 
 1. **Performance and assets** [#22](https://github.com/youhanasheriff/kardyn/issues/22). [Replay benchmarks](docs/benchmarks/README.md) report simulation timings and optional offscreen frame percentiles in v0.8.0. [Portable glTF import](docs/architecture.md#portable-gltf-import) keeps Blender and Sculta assets in separate revisions and protects edits on reimport.
 2. **Regression checks**. Native captures support pixel-diff thresholds [#10](https://github.com/youhanasheriff/kardyn/issues/10). Surface frame spikes in the F3 history graph [#9](https://github.com/youhanasheriff/kardyn/issues/9).
-3. **Scene editing**. Add a lightweight `--editor` mode with transform gizmos that write focused changes back to `scene.toml`.
+3. **Scene editing**. The [desktop scene editor](docs/architecture.md#desktop-scene-editor) previews local transforms and writes focused changes back to `scene.toml` on explicit save.
 4. **Playable projects**. Ship a top-down 2D starter [#8](https://github.com/youhanasheriff/kardyn/issues/8) and build original games in Kardyn. Use them to test the full workflow, including WebGPU and WebAssembly parity for browser physics and skeletal animation.

@@ -2,6 +2,7 @@
 
 mod bench;
 mod compare;
+mod editor;
 mod export_native;
 mod export_web;
 mod fingerprint;
@@ -74,6 +75,9 @@ enum Command {
         /// Open an interactive window with live input and hot reload.
         #[arg(long)]
         window: bool,
+        /// Edit scene transforms in a native window without running gameplay.
+        #[arg(long, conflicts_with_all = ["ticks", "replay", "record", "audio_out"])]
+        editor: bool,
         /// Override the OS window title.
         #[arg(long)]
         window_title: Option<String>,
@@ -259,6 +263,7 @@ fn execute(command: Command) -> Result<()> {
             scene,
             ticks,
             window,
+            editor,
             window_title,
             replay,
             record,
@@ -267,6 +272,9 @@ fn execute(command: Command) -> Result<()> {
             width,
             height,
         } => {
+            if editor {
+                return editor::open(scene, window_title, width, height);
+            }
             if window {
                 if ticks.is_some() {
                     bail!("--ticks cannot be combined with --window");

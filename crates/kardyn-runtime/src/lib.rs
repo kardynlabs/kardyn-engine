@@ -3341,6 +3341,23 @@ impl Simulation {
         })
     }
 
+    /// Update a paused preview using the same local transforms as script mutations.
+    /// Collider dimensions are rebuilt when the saved scene loads for play.
+    pub fn preview_transform(&mut self, name: &str, t: &TransformDesc) -> Result<()> {
+        anyhow::ensure!(
+            t.rotation_deg.iter().all(|a| a.is_finite())
+                && t.scale.iter().all(|s| s.is_finite() && *s > 0.0),
+            "invalid transform"
+        );
+        let mut core = self.core.borrow_mut();
+        core.set_position_checked(name, t.position)?;
+        anyhow::ensure!(
+            core.set_rotation_deg(name, t.rotation_deg) && core.set_scale(name, t.scale),
+            "cannot preview {name}"
+        );
+        Ok(())
+    }
+
     pub fn set_position(&mut self, name: &str, pos: [f32; 3]) -> Result<(), RuntimeError> {
         self.core.borrow_mut().set_position_checked(name, pos)
     }
