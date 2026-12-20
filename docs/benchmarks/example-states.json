@@ -1,0 +1,72 @@
+{
+  "animated-3d": {
+    "ticks_per_run": 180,
+    "replay_sha256": null,
+    "final_snapshot_sha256": "2c9d0f862c39aa8a8cd7903312e87f0ecdcf4bd8b843cda3c76eea7db877c7ec"
+  },
+  "bastion-3d": {
+    "ticks_per_run": 120,
+    "replay_sha256": null,
+    "final_snapshot_sha256": "7a5e009b3e7df6c1b1efac4a7ee00c61d0a57bd841d7955900fa7905d17ef553"
+  },
+  "bounce-2d": {
+    "ticks_per_run": 150,
+    "replay_sha256": null,
+    "final_snapshot_sha256": "e33957af411943f4cd8c49bbd49befa62cd592b5bbd646791f2cf099cc371538"
+  },
+  "citadel-3d": {
+    "ticks_per_run": 240,
+    "replay_sha256": null,
+    "final_snapshot_sha256": "492e14722efe73659dd551326671b09348170a450200690c36e7432da3ff07d1"
+  },
+  "flappy-bird-3d": {
+    "ticks_per_run": 900,
+    "replay_sha256": "89f69bb89a18c17cae0e7ba9e1e95aa524d213a3be86b08ec624b33f5f22d702",
+    "final_snapshot_sha256": "cdd25b21c6edad327c4de768dce39f5df1c433862d461785dbe065dae1263bf8"
+  },
+  "flappy-bird": {
+    "ticks_per_run": 900,
+    "replay_sha256": "1492618fa102a9240256e8b00566fa45999a0bb1850f002dce262a1ac9d084b6",
+    "final_snapshot_sha256": "631c82d63cb7ff71df1c28a635326c8b4955b9080f7a1d10b572782eebcc4de1"
+  },
+  "foundry-3d": {
+    "ticks_per_run": 240,
+    "replay_sha256": null,
+    "final_snapshot_sha256": "c14d10b16625e7c39e1e83b5e1a0b30d1f2ab3074be43ec378a6e5dc44ec8c76"
+  },
+  "fps-3d": {
+    "ticks_per_run": 780,
+    "replay_sha256": "f28fb9c4f029a63e1dfcbcd077321ac7f42bb77737b4ffaa13435cf27d5f8e65",
+    "final_snapshot_sha256": "c05f065c81d39ae3fb8fc49ebb0c807e25410ab29bb828f12966fc02672268a9"
+  },
+  "gltf-3d": {
+    "ticks_per_run": 120,
+    "replay_sha256": null,
+    "final_snapshot_sha256": "86834bcee380ac597ed5d245a42b51b08ad4c9d3d3cb16772e778f15267b9de1"
+  },
+  "platformer-2d": {
+    "ticks_per_run": 210,
+    "replay_sha256": "bc011acd38e0c18a26254fedb7da10f60d0774ddaeea1323d12e495d35f1b9d3",
+    "final_snapshot_sha256": "d94186119f6e098ff6765d0b38f7888a792b3169ecc4c0bf6a64b672c354d256"
+  },
+  "relay-3d": {
+    "ticks_per_run": 600,
+    "replay_sha256": "47def19660f53f6ad7c50240a7cb2b456e44151c46c5f351ff2f8cd8e436bdde",
+    "final_snapshot_sha256": "53895cf29a802bcf27b1a153605e9658907dbe0dcf7367bf2128aed388ccf4f7"
+  },
+  "sanctuary-3d": {
+    "ticks_per_run": 120,
+    "replay_sha256": null,
+    "final_snapshot_sha256": "5cce9e73ace5af4095f15e05226acac92c9599a310c47b36dbc2d5e5ef21b3ac"
+  },
+  "sentinel-3d": {
+    "ticks_per_run": 240,
+    "replay_sha256": null,
+    "final_snapshot_sha256": "f65c95800f6c565d56113e9d8b8b9181bd7d26380a65ce66f74b072583fd0dde"
+  },
+  "stack-3d": {
+    "ticks_per_run": 180,
+    "replay_sha256": null,
+    "final_snapshot_sha256": "32b1f0bc0f882e95be4a50ee89d54cac558edb4864609737dfa24075c18da196"
+  }
+}

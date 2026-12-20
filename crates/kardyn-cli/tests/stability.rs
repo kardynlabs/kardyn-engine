@@ -21,7 +21,9 @@ path = "start.ts"
         dir.path().join("start.ts"),
         r#"
 export function onInit(w) {
-    w.log(w.loadSlot("progress") ? "resume" : "fresh");
+    const loaded = w.loadSlot("progress");
+    w.log(loaded && w.state.get("checkpoint") === 42 ? "resume" : "fresh");
+    w.state.set("checkpoint", 42);
     w.log(w.saveSlot("progress") ? "saved" : "failed");
     w.log(w.loadSlot("progress") ? "loaded" : "empty");
 }
@@ -87,7 +89,6 @@ fn failed_save_does_not_create_an_in_memory_slot() {
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn exported_game_keeps_progress_across_cache_replacement_and_rebuilds() {
     let dir = fixture();
@@ -98,10 +99,12 @@ fn exported_game_keeps_progress_across_cache_replacement_and_rebuilds() {
     fs::create_dir(&cache).unwrap();
     let launch = |game: &str| {
         success(
-            Command::new(root.join(game))
+            Command::new(root.join(format!("{game}{}", std::env::consts::EXE_SUFFIX)))
                 .current_dir(root)
                 .env("TMPDIR", &cache)
-                .env("XDG_DATA_HOME", root.join("data"))
+                .env("TMP", &cache)
+                .env("TEMP", &cache)
+                .env("KARDYN_GAME_DATA_HOME", root.join("data"))
                 .env("KARDYN_TELEMETRY", "0")
                 .args(["--headless", "--ticks", "1"]),
         )
@@ -115,6 +118,13 @@ fn exported_game_keeps_progress_across_cache_replacement_and_rebuilds() {
             .is_file()
     );
     assert!(launch("first/game").contains("[script] resume"));
+    assert!(fs::read_dir(&cache).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("kardyn-app-")
+    }));
     fs::remove_dir_all(&cache).unwrap();
     fs::create_dir(&cache).unwrap();
     assert!(launch("first/game").contains("[script] resume"));
@@ -126,6 +136,14 @@ fn exported_game_keeps_progress_across_cache_replacement_and_rebuilds() {
     .unwrap();
     success(cli(root).args(["export", "--native", "scene.toml", "--out", "second"]));
     assert!(launch("second/game").contains("[script] resume"));
+    fs::write(
+        root.join("kardyn.project"),
+        uuid::Uuid::new_v4().to_string(),
+    )
+    .unwrap();
+    success(cli(root).args(["export", "--native", "scene.toml", "--out", "other"]));
+    assert!(launch("other/game").contains("[script] fresh"));
+    assert!(launch("first/game").contains("[script] resume"));
 }
 
 #[test]
