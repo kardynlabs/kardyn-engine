@@ -13,6 +13,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+gltf.workspace = true
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+urlencoding = "2"
 clap.workspace = true
 kardyn-core = { path = "../kardyn-core" }
 kardyn-render = { path = "../kardyn-render" }

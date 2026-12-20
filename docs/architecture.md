@@ -10,7 +10,7 @@ Kardyn separates deterministic simulation from rendering and exposes the engine 
 - `crates/kardyn-script`: Embedded QuickJS-ng runtime via `rquickjs` and in-process SWC TypeScript transpilation. Supports relative `.ts`/`.js`/`.mjs` module imports, transactional hot reload with candidate host isolation, deterministic `Math.random`/`Date`/`performance.now` overrides, memory and execution timeout guards, strict `null` return semantics, and gameplay hooks.
 - `crates/kardyn-render`: Rendering built on `wgpu`. Shares a single `RenderCore` (optional 4x MSAA, two cached directional shadow cascades and one spotlight layer with bilinear PCF, 6-plane Gribb-Hartmann 3D frustum culling across camera and shadow frustums, up to 64 clustered Cook-Torrance PBR point and cone spotlights, procedural 3D sky gradients driving sky-tinted hemisphere diffuse and metallic specular IBL, atmospheric linear distance fog, optional `Rgba16Float` HDR scene target with separable quarter-resolution Gaussian bloom and ACES filmic tone-mapping, tangent-space normal maps, ORM/metallic-roughness maps, emissive maps and factors, anisotropic primitive scaling, persistent dynamic GPU batch buffers, textured sprites/atlases, frustum-culled 2D tilemaps, glTF 2.0 skeletal skinning and crossfade animation blending with `Step`/`Linear`/`CubicSpline` interpolation, `UCX_*` visual filtering, glowing billboard particles, world-space `LineList` 3D debug gizmos, and a crisp unbloomed TrueType HUD overlay pass) across headless offscreen captures, video export, and an interactive `winit` swapchain window loop with live mouse, scroll, and non-blocking Linux gamepad polling.
 - `crates/kardyn-runtime`: Reusable simulation runtime library coordinating `kardyn-core`, `kardyn-audio`, `kardyn-physics`, `kardyn-script`, and the `winit` `WindowHost` adapter. Owns entity lifecycle, dynamic entity transform/material mutation (`setRotation`, `setScale`, `setColor`, `setEmissive`), deterministic decaying camera shake (`shakeCamera`), runtime post-process updates (`setPostProcess`), kinematic character controller bridging, multi-scene transitions (`world.loadScene`) with continuous clock, persistent key-value state (`world.state`), and named save slots (`saveSlot`/`loadSlot`), deterministic animation playback and crossfade transitions, deterministic particle stepping, per-tick world-space debug gizmos (`world.debug.*`), immediate-mode HUD state, dynamic point/spot lights, spatial audio and looping music routing, tag indexing, camera follow and camera-ray picking, replay validation, per-tick bit-exact determinism verification, profiling, and dependency-aware hot reload across scenes, prefabs, and imported TypeScript modules.
-- `crates/kardyn-cli`: Binary entrypoint (`kardyn`) exposing headless and interactive commands (`run`, `test`, `capture`, `video`, `inspect`, `profile`, `bench`, `init`, `project-id`, `package`, `verify`, `telemetry`, `mcp`) plus a 7-tool stdio MCP server.
+- `crates/kardyn-cli`: Binary entrypoint (`kardyn`) exposing headless and interactive commands (`run`, `test`, `capture`, `video`, `inspect`, `profile`, `bench`, `import`, `init`, `project-id`, `package`, `verify`, `telemetry`, `mcp`) plus a 7-tool stdio MCP server.
 - `crates/kardyn-wasm`: Portable `wasm32-unknown-unknown` (`cdylib` + `rlib`) C-ABI module compiling `kardyn-core` and `kardyn-audio` to WebAssembly with Native == WASM parity for scene TOML/JSON validation and parsing, deterministic RNG, tilemap collider span merging, and stereo PCM audio synthesis, paired with the browser web runner in `web/` and `scripts/build-web.sh`.
 
 ## Native visibility and lighting
@@ -103,6 +103,26 @@ Scenes, prefabs, and input replay logs live in plain-text TOML or JSON files des
 - Reusable prefab files (`prefab = "prefabs/item.toml"`) deep-merged field-by-field with per-instance overrides.
 - 2D grid tilemaps (`[[tilemaps]]`) supporting sprite atlases, separate visual rendering with camera frustum culling, and automatic horizontal run merging for static Box2D colliders.
 - Entities with explicit transforms, tags, rigid body settings, colliders (including `is_sensor` and 3D `convex_hull`), render primitives (box, sphere, circle, plane, sprite/atlas, glTF/GLB mesh, PBR albedo/normal/metallic-roughness textures, emissive factors), skeletal animation descriptors (`[entities.animation]`), and scripts.
+
+### Portable glTF import
+
+Build the native CLI from source after v0.8.0. Export glTF 2.0 or GLB from Blender or Sculta. Use an empty folder for the first import. These commands use two exports already in the repository.
+
+```sh
+kardyn import examples/fps-3d/assets/bolt.glb --out bolt
+kardyn import examples/animated-3d/assets/cad_pedestal.glb --out pedestal
+kardyn test --headless bolt/scene.toml
+kardyn capture pedestal/scene.toml --ticks 1 --out pedestal.png
+kardyn bench bolt/scene.toml --render --ticks 60 --samples 3 > bolt.json
+```
+
+The scene contains one mesh entity named `imported`. The first camera frames its rest pose. The original file retains its node hierarchy, transforms, materials, embedded images and clips. The native renderer applies its usual glTF feature limits. Mesh nodes named `UCX_*` in the active scene supply static convex collision hulls. Without those nodes the importer creates a visual entity only. The JSON result lists the generator, relative mesh path, image and external file counts, animation names, helper count and whether the scene changed.
+
+Keep external buffers and images below the source file's folder. Relative paths such as `maps/panel%20color.png` resolve to local files. Missing dependencies, parent traversal, absolute paths, remote URLs and links that escape the folder stop the import. Use GLB with embedded resources when the original layout spans several directories.
+
+**Reimport.** Export again and run the same import command. Kardyn checks the previous asset files, stages the new revision under `assets/<hash>/` and updates the first-line marker and owned mesh references in `scene.toml`. It preserves comments, camera settings, transforms, scripts and additional entities. It validates the scene and checks for intervening text changes before replacing the file. The importer never runs project scripts. Avoid simultaneous writers during a save.
+
+Keep the first-line marker and the `imported` name. If the asset files or managed mesh paths have local edits, or an export adds or removes hull support, import to a new folder and reconcile the changes manually. Prior asset folders are retained, including unused revisions. Use `kardyn package` to collect only the current scene's dependencies for distribution.
 
 ### Native HUD fonts
 
