@@ -25,6 +25,7 @@ pub(crate) fn export(scene: &Path, out: &Path, android: bool) -> Result<()> {
 }
 
 fn write_project(scene: &Path, out: &Path, android: bool) -> Result<()> {
+    crate::publication::recover(out)?;
     ensure!(
         !out.exists() || (out.is_dir() && fs::read_dir(out)?.next().is_none()),
         "output directory must be empty"
@@ -35,10 +36,12 @@ fn write_project(scene: &Path, out: &Path, android: bool) -> Result<()> {
         .and_then(|n| n.to_str())
         .context("invalid scene name")?;
     let (files, _) = crate::package::collect_dependencies(&scene, None)?;
+    let staging = crate::publication::staging_for(out)?;
+    let ready = staging.path().join("ready");
     let write = |name: &Path, bytes: &[u8]| -> Result<()> {
-        let path = out.join(name);
+        let path = ready.join(name);
         fs::create_dir_all(path.parent().context("missing parent")?)?;
-        fs::write(&path, bytes)?;
+        crate::publication::write_new(&path, bytes)?;
         #[cfg(unix)]
         if name.ends_with("gradlew") || name.extension().is_some_and(|ext| ext == "sh") {
             use std::os::unix::fs::PermissionsExt;
@@ -72,6 +75,7 @@ fn write_project(scene: &Path, out: &Path, android: bool) -> Result<()> {
     for (rel, source) in files {
         write(&assets.join("game").join(rel), &fs::read(source)?)?;
     }
+    crate::publication::publish(staging, out, false)?;
     println!(
         "Exported {} to {}",
         prefix.trim_end_matches('/'),

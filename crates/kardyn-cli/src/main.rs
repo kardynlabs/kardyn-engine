@@ -1,12 +1,18 @@
 //! Kardyn headless and interactive CLI + MCP server entrypoint.
 
+mod bench;
+mod compare;
+mod editor;
 mod export_mobile;
 mod export_native;
 mod export_web;
 mod fingerprint;
+mod import;
 mod init;
 mod mcp;
 mod package;
+mod publication;
+mod scene_write;
 mod telemetry;
 mod video;
 
@@ -14,7 +20,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use kardyn_core::{InputLog, PhysicsMode, mix_events_stereo_pcm, write_wav_stereo_i16};
 use kardyn_render::{HeadlessRenderer, WindowConfig, run_windowed};
-use kardyn_runtime::{InteractiveHost, Simulation, SimulationConfig};
+use kardyn_runtime::{InteractiveHost, SaveStorage, Simulation, SimulationConfig};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -71,6 +77,11 @@ enum Command {
         /// Open an interactive window with live input and hot reload.
         #[arg(long)]
         window: bool,
+        /// Edit scene transforms in a native window without running gameplay.
+        #[arg(long, conflicts_with_all = ["ticks", "replay", "record", "audio_out"])]
+        editor: bool,
+        #[arg(skip)]
+        save_dir: Option<PathBuf>,
         /// Override the OS window title.
         #[arg(long)]
         window_title: Option<String>,
@@ -120,6 +131,8 @@ enum Command {
         width: u32,
         #[arg(long, default_value_t = 600)]
         height: u32,
+        #[command(flatten)]
+        comparison: compare::Options,
     },
     /// Render a deterministic scene animation to video (.mp4, .webm, .mov, .mkv, .gif) or PNG sequence (.png).
     Video {
@@ -160,6 +173,14 @@ enum Command {
         ticks: Option<u64>,
         #[arg(long)]
         replay: Option<PathBuf>,
+    },
+    /// Benchmark repeated fixed-tick runs and print versioned JSON.
+    Bench(bench::Options),
+    /// Import a glTF or GLB into a portable 3D scene, preserving edits on repeat imports.
+    Import {
+        source: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Profile a scene for N ticks and report script vs physics timings.
     Profile {
@@ -212,7 +233,15 @@ fn load_replay(path: Option<&PathBuf>) -> Result<Option<InputLog>> {
 }
 
 fn load_sim(scene: &Path, is_test: bool, replay: Option<InputLog>) -> Result<Simulation> {
-    Simulation::from_scene_file_with_options(scene, is_test, replay)
+    Simulation::from_scene_file_with_storage(
+        scene,
+        SimulationConfig {
+            is_test,
+            replay,
+            ..Default::default()
+        },
+        SaveStorage::Memory,
+    )
 }
 
 fn main() -> Result<()> {
@@ -248,6 +277,8 @@ fn execute(command: Command) -> Result<()> {
             scene,
             ticks,
             window,
+            editor,
+            save_dir,
             window_title,
             replay,
             record,
@@ -256,6 +287,10 @@ fn execute(command: Command) -> Result<()> {
             width,
             height,
         } => {
+            if editor {
+                return editor::open(scene, window_title, width, height);
+            }
+            let storage = save_dir.map_or(SaveStorage::SceneLocal, SaveStorage::Directory);
             if window {
                 if ticks.is_some() {
                     bail!("--ticks cannot be combined with --window");
@@ -267,7 +302,14 @@ fn execute(command: Command) -> Result<()> {
                     bail!("--replay and --record cannot be combined in --window mode");
                 }
                 let replay_log = load_replay(replay.as_ref())?;
-                let mut sim = load_sim(&scene, false, replay_log.clone())?;
+                let mut sim = Simulation::from_scene_file_with_storage(
+                    &scene,
+                    SimulationConfig {
+                        replay: replay_log.clone(),
+                        ..Default::default()
+                    },
+                    storage,
+                )?;
                 if record.is_some() {
                     sim.enable_recording();
                 }
@@ -292,7 +334,7 @@ fn execute(command: Command) -> Result<()> {
                 bail!("--mute requires --window");
             }
             let replay_log = load_replay(replay.as_ref())?;
-            let mut sim = Simulation::from_scene_file_with_config(
+            let mut sim = Simulation::from_scene_file_with_storage(
                 &scene,
                 SimulationConfig {
                     is_test: false,
@@ -300,6 +342,7 @@ fn execute(command: Command) -> Result<()> {
                     record_full_audio: audio_out.is_some(),
                     script_snapshot: None,
                 },
+                storage,
             )?;
             let n = ticks.unwrap_or_else(|| sim.default_ticks());
             sim.step_ticks(n)?;
@@ -398,7 +441,9 @@ fn execute(command: Command) -> Result<()> {
             out,
             width,
             height,
+            comparison,
         } => {
+            let baseline = comparison.baseline(&out)?;
             let replay_log = load_replay(replay.as_ref())?;
             let mut sim = load_sim(&scene, false, replay_log)?;
             let n = ticks.unwrap_or_else(|| sim.default_ticks());
@@ -417,6 +462,9 @@ fn execute(command: Command) -> Result<()> {
                 snap.tick,
                 out.display()
             );
+            if let Some(image) = baseline {
+                comparison.check(&image, &out)?;
+            }
         }
         Command::Video {
             scene,
@@ -458,6 +506,8 @@ fn execute(command: Command) -> Result<()> {
             let snap = sim.snapshot();
             println!("{}", serde_json::to_string_pretty(&snap)?);
         }
+        Command::Bench(options) => bench::run(options)?,
+        Command::Import { source, out } => import::run(&source, &out)?,
         Command::Profile {
             scene,
             ticks,

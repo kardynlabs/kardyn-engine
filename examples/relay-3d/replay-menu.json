@@ -1,0 +1,24 @@
+{
+  "scene": "relay-3d",
+  "seed": 730,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    {"tick":45,"keys_down":["Space"]},
+    {"tick":46,"keys_down":[]},
+    {"tick":72,"keys_down":["KeyP"]},
+    {"tick":73,"keys_down":[]},
+    {"tick":78,"keys_down":["ArrowLeft"]},
+    {"tick":79,"keys_down":[]},
+    {"tick":90,"keys_down":["MouseLeft"],"mouse_pos":[0.5,0.53],"axes":{"uiWidth":1280,"uiHeight":720,"uiScale":1}},
+    {"tick":95,"keys_down":["MouseLeft"],"mouse_pos":[0.5703125,0.53],"axes":{"uiWidth":1280,"uiHeight":720,"uiScale":1}},
+    {"tick":96,"keys_down":[]},
+    {"tick":110,"keys_down":["Tab"]},
+    {"tick":111,"keys_down":[]},
+    {"tick":120,"keys_down":["Enter"]},
+    {"tick":121,"keys_down":[]},
+    {"tick":183,"keys_down":["Space"]},
+    {"tick":184,"keys_down":[]},
+    {"tick":273,"keys_down":["Space"]},
+    {"tick":274,"keys_down":[]}
+  ]
+}

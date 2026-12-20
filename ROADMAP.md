@@ -1,6 +1,12 @@
 # Kardyn roadmap
 
-Fix broken CI and reported bugs first. For feature work, follow the tracks and the numbered items within each track in order. Pick the first open issue with work remaining. For a large issue, ship one testable step at a time and keep the issue open until its acceptance criteria are met.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. Keep mobile support and further editor work on hold.
+
+1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
+2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
+3. Test clean installs, native launches and playable web exports. Check resource use with bounded runs and exercise regressions on Linux, macOS and Windows.
+
+For feature work, follow the tracks and numbered items in order. Pick the first eligible open issue with work remaining. For a large issue, ship one testable step at a time and keep the issue open until its acceptance criteria are met.
 
 Follow the [Rust and TypeScript boundary](docs/architecture.md#rust-and-typescript-boundary) throughout. Rust owns every hot loop. TypeScript connects game rules to native operations. The [completed milestones](docs/architecture.md#roadmap) describe the starting point.
 
@@ -29,14 +35,14 @@ See [mobile builds and device checks](docs/mobile.md). Verify the same game on b
 
 ## Track 4. Production game systems
 
-1. **Responsive UI** [#18](https://github.com/youhanasheriff/kardyn/issues/18). Build declarative flex and grid layout in Rust for menus, buttons and sliders across desktop and mobile. Support per-scene fonts [#5](https://github.com/youhanasheriff/kardyn/issues/5).
+1. **Responsive UI** [#18](https://github.com/youhanasheriff/kardyn/issues/18). [Desktop menus](docs/architecture.md#desktop-menus) use Rust flex and grid layouts, keyboard and pointer input and per-scene fonts [#5](https://github.com/youhanasheriff/kardyn/issues/5). Touch input and safe areas remain open.
 2. **Controls and persistence**. Map devices to named actions, add gamepad rumble [#7](https://github.com/youhanasheriff/kardyn/issues/7) and extend save/load beyond the existing named slots to preserve player settings.
 3. **Audio**. Add music fades [#6](https://github.com/youhanasheriff/kardyn/issues/6) and extend spatial audio DSP in the Rust mixer.
 4. **Multiplayer**. Build Rust networking primitives for input exchange and state snapshots. Keep packet processing out of scripts.
 
 ## Track 5. Agent-first creator tooling and original games
 
-1. **Performance and assets** [#22](https://github.com/youhanasheriff/kardyn/issues/22). Build `kardyn bench` on existing profiling with repeatable runs and JSON reports. Add `kardyn import` for Blender and Sculta glTF assets.
-2. **Regression checks**. Compare captures with pixel-diff thresholds [#10](https://github.com/youhanasheriff/kardyn/issues/10) and surface frame spikes in the F3 history graph [#9](https://github.com/youhanasheriff/kardyn/issues/9).
-3. **Scene editing**. Add a lightweight `--editor` mode with transform gizmos that write focused changes back to `scene.toml`.
+1. **Performance and assets** [#22](https://github.com/youhanasheriff/kardyn/issues/22). [Replay benchmarks](docs/benchmarks/README.md) report simulation timings and optional offscreen frame percentiles in v0.8.0. [Portable glTF import](docs/architecture.md#portable-gltf-import) keeps Blender and Sculta assets in separate revisions and protects edits on reimport.
+2. **Regression checks**. Native captures support pixel-diff thresholds [#10](https://github.com/youhanasheriff/kardyn/issues/10). Surface frame spikes in the F3 history graph [#9](https://github.com/youhanasheriff/kardyn/issues/9).
+3. **Scene editing**. The [desktop scene editor](docs/architecture.md#desktop-scene-editor) previews local transforms and writes focused changes back to `scene.toml` on explicit save.
 4. **Playable projects**. Ship a top-down 2D starter [#8](https://github.com/youhanasheriff/kardyn/issues/8) and build original games in Kardyn. Use them to test the full workflow, including WebGPU and WebAssembly parity for browser physics and skeletal animation.

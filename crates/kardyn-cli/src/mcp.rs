@@ -3,13 +3,16 @@
 use anyhow::Result;
 use kardyn_core::{InputLog, Scene};
 use kardyn_render::HeadlessRenderer;
-use kardyn_runtime::{Simulation, SimulationConfig};
+use kardyn_runtime::{SceneHistory, Simulation, SimulationConfig};
 use kardyn_script::{ScriptSnapshot, SpawnEntitySpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+
+mod archive;
+use archive::ArchivedOps;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -169,7 +172,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "inspect",
-            "description": "Non-destructively inspect the active session state of a Kardyn scene (or create/step a fresh ephemeral view when reset=true or ticks is supplied without altering an existing session).",
+            "description": "Inspect the active session. Explicit ticks use a temporary view. With reset=true, replace the session on success.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -198,7 +201,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "capture",
-            "description": "Render the active session (or an ephemeral stepped view when ticks is supplied) offscreen to a PNG file via wgpu.",
+            "description": "Render the active session to PNG. Explicit ticks use a temporary view. With reset=true, replace the session on success.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -206,8 +209,8 @@ fn tool_definitions() -> Value {
                     "out": { "type": "string" },
                     "ticks": { "type": "integer", "minimum": 0 },
                     "reset": { "type": "boolean", "default": false },
-                    "width": { "type": "integer", "default": 800 },
-                    "height": { "type": "integer", "default": 600 }
+                    "width": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 800 },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 600 }
                 },
                 "required": ["scene", "out"]
             }
@@ -273,6 +276,35 @@ fn tool_definitions() -> Value {
     ])
 }
 
+// Defaults apply only to omitted arguments. Reject malformed values before touching the session.
+fn optional<'a, T: Deserialize<'a>>(args: &'a Value, key: &str) -> Result<Option<T>> {
+    args.get(key)
+        .map(|v| T::deserialize(v).map_err(|e| anyhow::anyhow!("invalid '{key}': {e}")))
+        .transpose()
+}
+
+fn tick_count(args: &Value, minimum: u64) -> Result<Option<u64>> {
+    let ticks = optional::<u64>(args, "ticks")?;
+    if ticks.is_some_and(|n| n < minimum) {
+        anyhow::bail!("'ticks' must be at least {minimum}");
+    }
+    Ok(ticks)
+}
+
+fn dimension(args: &Value, key: &str, default: u32) -> Result<u32> {
+    let n = optional(args, key)?.unwrap_or(default);
+    anyhow::ensure!((1..=4096).contains(&n), "'{key}' must be in 1..=4096");
+    Ok(n)
+}
+
+fn finite_float(value: &Value, field: &str) -> Result<f32> {
+    value
+        .as_f64()
+        .map(|n| n as f32)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| anyhow::anyhow!("'{field}' must be a finite number"))
+}
+
 fn parse_vec3(val: Option<&Value>, field: &str) -> Result<[f32; 3]> {
     let arr = val
         .and_then(|v| v.as_array())
@@ -280,21 +312,13 @@ fn parse_vec3(val: Option<&Value>, field: &str) -> Result<[f32; 3]> {
     if arr.len() < 2 || arr.len() > 3 {
         anyhow::bail!("'{field}' must have 2 or 3 numbers");
     }
-    let x = arr[0]
-        .as_f64()
-        .filter(|n| n.is_finite())
-        .ok_or_else(|| anyhow::anyhow!("'{field}[0]' must be a finite number"))? as f32;
-    let y = arr[1]
-        .as_f64()
-        .filter(|n| n.is_finite())
-        .ok_or_else(|| anyhow::anyhow!("'{field}[1]' must be a finite number"))? as f32;
-    let z = if let Some(v) = arr.get(2) {
-        v.as_f64()
-            .filter(|n| n.is_finite())
-            .ok_or_else(|| anyhow::anyhow!("'{field}[2]' must be a finite number"))? as f32
-    } else {
-        0.0
-    };
+    let x = finite_float(&arr[0], &format!("{field}[0]"))?;
+    let y = finite_float(&arr[1], &format!("{field}[1]"))?;
+    let z = arr
+        .get(2)
+        .map(|v| finite_float(v, &format!("{field}[2]")))
+        .transpose()?
+        .unwrap_or(0.0);
     Ok([x, y, z])
 }
 
@@ -320,115 +344,236 @@ enum SessionOp {
     },
     SpawnEntity(Box<SpawnEntitySpec>),
     DespawnEntity(String),
-    ReloadScripts(ScriptSnapshot),
+    ReloadScripts(usize),
 }
 
+// Borrow live history or consume decoded spawns without copying a large spawn spec.
+enum SpawnRef<'a> {
+    Borrowed(&'a SpawnEntitySpec),
+    Owned(Box<SpawnEntitySpec>),
+}
+
+impl SpawnRef<'_> {
+    fn into_owned(self) -> SpawnEntitySpec {
+        match self {
+            Self::Borrowed(spec) => spec.clone(),
+            Self::Owned(spec) => *spec,
+        }
+    }
+}
+
+enum ReplayedOp<'a> {
+    StepTicks(u64),
+    StepWithInput {
+        ticks: u64,
+        keys: &'a BTreeSet<String>,
+        axes: &'a BTreeMap<String, f32>,
+    },
+    SetPosition {
+        entity: &'a str,
+        pos: [f32; 3],
+    },
+    SetVelocity {
+        entity: &'a str,
+        vel: [f32; 3],
+    },
+    ApplyImpulse {
+        entity: &'a str,
+        impulse: [f32; 3],
+    },
+    SpawnEntity(SpawnRef<'a>),
+    DespawnEntity(&'a str),
+    ReloadScripts(usize),
+}
+
+impl SessionOp {
+    fn as_replayed(&self) -> ReplayedOp<'_> {
+        match self {
+            SessionOp::StepTicks(ticks) => ReplayedOp::StepTicks(*ticks),
+            SessionOp::StepWithInput { ticks, keys, axes } => ReplayedOp::StepWithInput {
+                ticks: *ticks,
+                keys,
+                axes,
+            },
+            SessionOp::SetPosition { entity, pos } => ReplayedOp::SetPosition { entity, pos: *pos },
+            SessionOp::SetVelocity { entity, vel } => ReplayedOp::SetVelocity { entity, vel: *vel },
+            SessionOp::ApplyImpulse { entity, impulse } => ReplayedOp::ApplyImpulse {
+                entity,
+                impulse: *impulse,
+            },
+            SessionOp::SpawnEntity(spec) => ReplayedOp::SpawnEntity(SpawnRef::Borrowed(spec)),
+            SessionOp::DespawnEntity(entity) => ReplayedOp::DespawnEntity(entity),
+            SessionOp::ReloadScripts(index) => ReplayedOp::ReloadScripts(*index),
+        }
+    }
+}
+
+const RECENT_OPS: usize = 1024;
 struct McpSession {
+    history: SceneHistory,
     initial_scene: Scene,
     base_dir: PathBuf,
     replay: Option<InputLog>,
     initial_scripts: ScriptSnapshot,
     sim: Simulation,
     ops: Vec<SessionOp>,
+    needs_reset: bool,
+    archive: ArchivedOps,
+    reloads: Vec<ScriptSnapshot>,
 }
 
 impl McpSession {
     fn new(scene_path: &str, replay: Option<InputLog>) -> Result<Self> {
-        let sim = Simulation::from_scene_file_with_options(scene_path, false, replay.clone())?;
-        let initial_scene = sim.scene_clone();
-        let base_dir = sim.base_dir().to_path_buf();
+        let path = std::fs::canonicalize(scene_path)?;
+        let base_dir = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("scene path has no parent"))?
+            .to_owned();
+        let initial_scene = Scene::from_file(&path)?;
+        let history = SceneHistory::default();
+        let sim = Simulation::from_scene_with_history(
+            initial_scene.clone(),
+            &base_dir,
+            SimulationConfig {
+                replay: replay.clone(),
+                ..Default::default()
+            },
+            kardyn_runtime::SaveStorage::Memory,
+            Some(history.clone()),
+        )?;
+        history.commit();
         let initial_scripts = sim.script_snapshot();
         Ok(Self {
+            history,
             initial_scene,
             base_dir,
             replay,
             initial_scripts,
             sim,
             ops: Vec::new(),
+            needs_reset: false,
+            archive: ArchivedOps::default(),
+            reloads: Vec::new(),
         })
     }
 
-    fn apply_op(sim: &mut Simulation, op: &SessionOp) -> Result<()> {
+    fn apply_op(
+        sim: &mut Simulation,
+        op: ReplayedOp<'_>,
+        reloads: &[ScriptSnapshot],
+    ) -> Result<()> {
         match op {
-            SessionOp::StepTicks(ticks) => {
-                sim.step_ticks(*ticks)?;
+            ReplayedOp::StepTicks(ticks) => {
+                sim.step_ticks(ticks)?;
             }
-            SessionOp::StepWithInput { ticks, keys, axes } => {
-                for _ in 0..*ticks {
+            ReplayedOp::StepWithInput { ticks, keys, axes } => {
+                for _ in 0..ticks {
                     sim.step_once_with_input(keys.clone(), axes.clone())?;
                 }
             }
-            SessionOp::SetPosition { entity, pos } => {
-                sim.set_position(entity, *pos)?;
+            ReplayedOp::SetPosition { entity, pos } => {
+                sim.set_position(entity, pos)?;
             }
-            SessionOp::SetVelocity { entity, vel } => {
-                sim.set_velocity(entity, *vel)?;
+            ReplayedOp::SetVelocity { entity, vel } => {
+                sim.set_velocity(entity, vel)?;
             }
-            SessionOp::ApplyImpulse { entity, impulse } => {
-                sim.apply_impulse(entity, *impulse)?;
+            ReplayedOp::ApplyImpulse { entity, impulse } => {
+                sim.apply_impulse(entity, impulse)?;
             }
-            SessionOp::SpawnEntity(spec) => {
-                if !sim.spawn_entity(spec.as_ref().clone()) {
+            ReplayedOp::SpawnEntity(spec) => {
+                if !sim.spawn_entity(spec.into_owned()) {
                     anyhow::bail!(
                         "failed to spawn entity (duplicate/invalid name, shape, or parameters)"
                     );
                 }
             }
-            SessionOp::DespawnEntity(entity) => {
+            ReplayedOp::DespawnEntity(entity) => {
                 if !sim.despawn_entity(entity) {
                     anyhow::bail!("unknown entity '{entity}'");
                 }
             }
-            SessionOp::ReloadScripts(snapshot) => {
+            ReplayedOp::ReloadScripts(index) => {
+                let snapshot = reloads
+                    .get(index)
+                    .ok_or_else(|| anyhow::anyhow!("missing reload snapshot"))?;
                 sim.reload_script_snapshot(snapshot.clone())?;
             }
         }
         Ok(())
     }
 
+    fn ensure_usable(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.needs_reset,
+            "session recovery failed, use reset=true to start again"
+        );
+        Ok(())
+    }
+
     fn rollback(&mut self) -> Result<()> {
-        let mut fresh = Simulation::from_scene_with_config(
-            self.initial_scene.clone(),
-            &self.base_dir,
-            SimulationConfig {
-                is_test: false,
-                replay: self.replay.clone(),
-                record_full_audio: false,
-                script_snapshot: Some(self.initial_scripts.clone()),
-            },
-        )?;
-        for op in &self.ops {
-            Self::apply_op(&mut fresh, op)?;
-        }
-        self.sim = fresh;
+        self.sim = self.history.replay(|| {
+            let mut fresh = Simulation::from_scene_with_history(
+                self.initial_scene.clone(),
+                &self.base_dir,
+                SimulationConfig {
+                    is_test: false,
+                    replay: self.replay.clone(),
+                    record_full_audio: false,
+                    script_snapshot: Some(self.initial_scripts.clone()),
+                },
+                kardyn_runtime::SaveStorage::Memory,
+                Some(self.history.clone()),
+            )?;
+            self.archive
+                .replay(|op| Self::apply_op(&mut fresh, op, &self.reloads))?;
+            for op in &self.ops {
+                Self::apply_op(&mut fresh, op.as_replayed(), &self.reloads)?;
+            }
+            Ok(fresh)
+        })?;
         Ok(())
     }
 
     /// Execute a multi-tick step atomically: on mid-batch failure, reconstruct the exact
-    /// pre-call state from in-memory scene and script source snapshots without touching disk.
+    /// pre-call state from the session history without rereading edited scenes or scripts.
     fn execute_step_atomic(&mut self, op: SessionOp) -> Result<()> {
-        if let Err(err) = Self::apply_op(&mut self.sim, &op) {
+        self.archive.make_room(&mut self.ops)?;
+        if let Err(err) = Self::apply_op(&mut self.sim, op.as_replayed(), &self.reloads) {
             if let Err(rb_err) = self.rollback() {
-                return Err(anyhow::anyhow!("{err} (rollback also failed: {rb_err})"));
+                self.needs_reset = true;
+                return Err(anyhow::anyhow!(
+                    "{err} (rollback also failed: {rb_err}). Use reset=true to start again"
+                ));
             }
             return Err(err);
         }
-        self.ops.push(op);
+        self.history.commit();
+        // A stream of plain step calls needs just one rollback record per uninterrupted run.
+        if let (Some(SessionOp::StepTicks(prev)), SessionOp::StepTicks(n)) =
+            (self.ops.last_mut(), &op)
+            && let Some(total) = prev.checked_add(*n)
+        {
+            *prev = total;
+        } else {
+            self.ops.push(op);
+        }
         Ok(())
     }
 
     /// Execute a single-shot mutation op (already atomic on Simulation; never invokes rollback on Err).
     fn execute_mutate(&mut self, op: SessionOp) -> Result<()> {
-        Self::apply_op(&mut self.sim, &op)?;
+        self.archive.make_room(&mut self.ops)?;
+        Self::apply_op(&mut self.sim, op.as_replayed(), &self.reloads)?;
         self.ops.push(op);
         Ok(())
     }
 
     /// Transactionally reload scripts from disk, capturing their exact snapshot on commit.
     fn reload_scripts_from_disk(&mut self) -> Result<()> {
+        self.archive.make_room(&mut self.ops)?;
         self.sim.reload_scripts()?;
-        let snapshot = self.sim.script_snapshot();
-        self.ops.push(SessionOp::ReloadScripts(snapshot));
+        self.ops.push(SessionOp::ReloadScripts(self.reloads.len()));
+        self.reloads.push(self.sim.script_snapshot());
         Ok(())
     }
 }
@@ -441,7 +586,9 @@ fn ensure_session<'a>(
         let session = McpSession::new(scene_path, None)?;
         sessions.insert(scene_path.to_string(), session);
     }
-    Ok(sessions.get_mut(scene_path).unwrap())
+    let session = sessions.get_mut(scene_path).unwrap();
+    session.ensure_usable()?;
+    Ok(session)
 }
 
 fn handle_tool_call(
@@ -457,8 +604,8 @@ fn handle_tool_call(
 
     match name {
         "inspect" => {
-            let ticks = args.get("ticks").and_then(|v| v.as_u64());
-            let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ticks = tick_count(args, 0)?;
+            let reset = optional(args, "reset")?.unwrap_or(false);
 
             if reset {
                 let mut session = McpSession::new(scene_path, None)?;
@@ -474,7 +621,7 @@ fn handle_tool_call(
 
             // Never clobber an existing active session when inspecting with explicit `ticks`.
             if let Some(t) = ticks {
-                let mut ephemeral = Simulation::from_scene_file(scene_path)?;
+                let mut ephemeral = super::load_sim(scene_path.as_ref(), false, None)?;
                 ephemeral.step_ticks(t)?;
                 return Ok(serde_json::to_value(ephemeral.snapshot())?);
             }
@@ -483,10 +630,10 @@ fn handle_tool_call(
             Ok(serde_json::to_value(session.sim.snapshot())?)
         }
         "step" => {
-            let ticks = args.get("ticks").and_then(|v| v.as_u64()).unwrap_or(1);
-            let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ticks = tick_count(args, 1)?.unwrap_or(1);
+            let reset = optional(args, "reset")?.unwrap_or(false);
             let has_input = args.get("keys_down").is_some() || args.get("axes").is_some();
-            let replay_arg = args.get("replay").and_then(|v| v.as_str());
+            let replay_arg = optional::<&str>(args, "replay")?;
 
             // Validate incompatible arguments BEFORE touching or replacing any active session.
             if replay_arg.is_some() && has_input {
@@ -529,10 +676,7 @@ fn handle_tool_call(
                         })?;
                         let mut out = BTreeMap::new();
                         for (k, val) in map {
-                            let n = val.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
-                                anyhow::anyhow!("'axes.{k}' must be a finite number")
-                            })?;
-                            out.insert(k.clone(), n as f32);
+                            out.insert(k.clone(), finite_float(val, &format!("axes.{k}"))?);
                         }
                         out
                     }
@@ -545,18 +689,14 @@ fn handle_tool_call(
             let replay = replay_arg.map(InputLog::from_file).transpose()?;
             if reset || replay.is_some() || !sessions.contains_key(scene_path) {
                 let mut candidate = McpSession::new(scene_path, replay)?;
-                if ticks > 0 {
-                    candidate.execute_step_atomic(step_op)?;
-                }
+                candidate.execute_step_atomic(step_op)?;
                 let snap = candidate.sim.snapshot();
                 sessions.insert(scene_path.to_string(), candidate);
                 return Ok(serde_json::to_value(snap)?);
             }
 
-            let session = sessions.get_mut(scene_path).unwrap();
-            if ticks > 0 {
-                session.execute_step_atomic(step_op)?;
-            }
+            let session = ensure_session(sessions, scene_path)?;
+            session.execute_step_atomic(step_op)?;
             Ok(serde_json::to_value(session.sim.snapshot())?)
         }
         "capture" => {
@@ -564,53 +704,43 @@ fn handle_tool_call(
                 .get("out")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing required string argument 'out'"))?;
-            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
-            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(600) as u32;
-            let ticks = args.get("ticks").and_then(|v| v.as_u64());
-            let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            let width = dimension(args, "width", 800)?;
+            let height = dimension(args, "height", 600)?;
+            let ticks = tick_count(args, 0)?;
+            let reset = optional(args, "reset")?.unwrap_or(false);
 
-            let (snap, cam, asset_root) = if reset {
-                let mut session = McpSession::new(scene_path, None)?;
-                if let Some(t) = ticks
-                    && t > 0
-                {
-                    session.execute_step_atomic(SessionOp::StepTicks(t))?;
-                }
-                let res = (
-                    session.sim.snapshot(),
-                    session.sim.camera(),
-                    session.sim.base_dir().to_path_buf(),
-                );
-                sessions.insert(scene_path.to_string(), session);
-                res
-            } else if let Some(t) = ticks {
-                let mut ephemeral = Simulation::from_scene_file(scene_path)?;
-                ephemeral.step_ticks(t)?;
-                (
-                    ephemeral.snapshot(),
-                    ephemeral.camera(),
-                    ephemeral.base_dir().to_path_buf(),
-                )
+            // A failed render or write must leave the previous session intact.
+            let mut candidate = None;
+            let sim = if !reset
+                && ticks.is_none()
+                && let Some(active) = sessions.get(scene_path)
+            {
+                active.ensure_usable()?;
+                &active.sim
             } else {
-                let session = ensure_session(sessions, scene_path)?;
-                (
-                    session.sim.snapshot(),
-                    session.sim.camera(),
-                    session.sim.base_dir().to_path_buf(),
-                )
+                let fresh = candidate.insert(McpSession::new(scene_path, None)?);
+                if let Some(t) = ticks {
+                    fresh.execute_step_atomic(SessionOp::StepTicks(t))?;
+                }
+                &fresh.sim
             };
-
+            let snap = sim.snapshot();
             if renderer.is_none() {
                 *renderer = Some(HeadlessRenderer::new()?);
             }
             renderer.as_mut().unwrap().render_to_png(
                 &snap,
-                &cam,
+                &sim.camera(),
                 width,
                 height,
-                Some(&asset_root),
+                Some(sim.base_dir()),
                 out_path,
             )?;
+            if (reset || ticks.is_none())
+                && let Some(fresh) = candidate
+            {
+                sessions.insert(scene_path.to_string(), fresh);
+            }
 
             Ok(json!({
                 "path": out_path,
@@ -697,42 +827,453 @@ fn handle_tool_call(
             }))
         }
         "raycast" => {
-            let session = ensure_session(sessions, scene_path)?;
             let origin = parse_vec3(args.get("origin"), "origin")?;
             let dir = parse_vec3(args.get("direction"), "direction")?;
             let max_dist = args
                 .get("max_distance")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(50.0) as f32;
+                .map(|v| finite_float(v, "max_distance"))
+                .transpose()?
+                .unwrap_or(50.0);
+            let session = ensure_session(sessions, scene_path)?;
             let hit = session.sim.raycast(origin, dir, max_dist);
             Ok(json!({ "hit": hit }))
         }
         "profile" => {
-            let ticks = args.get("ticks").and_then(|v| v.as_u64()).unwrap_or(120);
-            let replay = args
-                .get("replay")
-                .and_then(|v| v.as_str())
+            let ticks = tick_count(args, 1)?.unwrap_or(120);
+            let replay = optional::<&str>(args, "replay")?
                 .map(InputLog::from_file)
                 .transpose()?;
-            let mut sim = Simulation::from_scene_file_with_options(scene_path, false, replay)?;
+            let mut sim = super::load_sim(scene_path.as_ref(), false, replay)?;
             let stats = sim.profile_ticks(ticks)?;
             Ok(serde_json::to_value(stats)?)
         }
         "determinism_diff" => {
-            let replay = args
-                .get("replay")
-                .and_then(|v| v.as_str())
+            let replay = optional::<&str>(args, "replay")?
                 .map(InputLog::from_file)
                 .transpose()?;
             let probe = Simulation::from_scene_file_with_options(scene_path, true, replay.clone())?;
-            let ticks = args
-                .get("ticks")
-                .and_then(|v| v.as_u64())
-                .unwrap_or_else(|| probe.default_ticks());
+            let ticks = tick_count(args, 1)?.unwrap_or_else(|| probe.default_ticks());
             drop(probe);
             let (_, _, report) = Simulation::verify_determinism(scene_path, ticks, replay, true)?;
             Ok(serde_json::to_value(report)?)
         }
         other => anyhow::bail!("unknown tool: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Seek;
+
+    fn scene() -> &'static str {
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/platformer-2d/scene.toml"
+        )
+    }
+
+    #[test]
+    fn plain_steps_compact_without_crossing_injected_input() {
+        let mut session = McpSession::new(scene(), None).unwrap();
+        for _ in 0..100 {
+            session
+                .execute_step_atomic(SessionOp::StepTicks(1))
+                .unwrap();
+        }
+        session
+            .execute_step_atomic(SessionOp::StepWithInput {
+                ticks: 2,
+                keys: BTreeSet::from(["ArrowRight".to_string()]),
+                axes: BTreeMap::new(),
+            })
+            .unwrap();
+        session
+            .execute_step_atomic(SessionOp::StepTicks(3))
+            .unwrap();
+        assert!(matches!(
+            session.ops.as_slice(),
+            [
+                SessionOp::StepTicks(100),
+                SessionOp::StepWithInput { .. },
+                SessionOp::StepTicks(3)
+            ]
+        ));
+        let before = serde_json::to_value(session.sim.snapshot()).unwrap();
+        session.rollback().unwrap();
+        assert_eq!(
+            before,
+            serde_json::to_value(session.sim.snapshot()).unwrap()
+        );
+    }
+
+    #[test]
+    fn rollback_reuses_each_transition_and_discards_failed_visits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let entry = root.join("scene.toml");
+        let level = root.join("level.toml");
+        let write_scene = |path: &std::path::Path, name: &str, script: &str| {
+            std::fs::write(
+                path,
+                format!(
+                    r#"
+[scene]
+mode = "2d"
+name = "{name}"
+[[scripts]]
+path = "{script}"
+[[entities]]
+name = "{name}"
+"#
+                ),
+            )
+            .unwrap();
+        };
+        write_scene(&entry, "start", "start.ts");
+        write_scene(&level, "first", "level.ts");
+        std::fs::write(
+            root.join("start.ts"),
+            r#"
+            export function onInit(w) {
+                if (w.loadScene("missing.toml")) throw new Error("unexpected file");
+                w.loadScene("level.toml");
+            }
+        "#,
+        )
+        .unwrap();
+        std::fs::write(root.join("value.ts"), "export const label = 'original';").unwrap();
+        std::fs::write(
+            root.join("level.ts"),
+            r#"
+            import {label} from "./value.ts";
+            export function onInit(w) { w.log(label); }
+            export function onFixedUpdate(w) {
+                if (w.tick === 3) w.loadScene("level.toml");
+                if (w.tick === 6) throw new Error("fixture failure");
+            }
+        "#,
+        )
+        .unwrap();
+        let mut session = McpSession::new(entry.to_str().unwrap(), None).unwrap();
+        session
+            .execute_step_atomic(SessionOp::StepTicks(2))
+            .unwrap();
+        let first = serde_json::to_value(session.sim.snapshot()).unwrap();
+        assert_eq!(first["scene_name"], "first");
+        write_scene(&level, "discarded", "level.ts");
+        assert!(
+            session
+                .execute_step_atomic(SessionOp::StepTicks(5))
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(session.sim.snapshot()).unwrap(), first);
+        write_scene(&level, "second", "level.ts");
+        std::fs::write(root.join("value.ts"), "export const label = 'second';").unwrap();
+        session
+            .execute_step_atomic(SessionOp::StepTicks(2))
+            .unwrap();
+        let second = serde_json::to_value(session.sim.snapshot()).unwrap();
+        assert_eq!(second["scene_name"], "second");
+        assert_eq!(second["logs"], json!(["original", "second"]));
+        write_scene(&root.join("missing.toml"), "later", "start.ts");
+        write_scene(&level, "edited", "start.ts");
+        std::fs::remove_file(root.join("value.ts")).unwrap();
+        for remove in [false, true] {
+            if remove {
+                std::fs::remove_file(&level).unwrap();
+                std::fs::remove_file(root.join("level.ts")).unwrap();
+            }
+            let error = session
+                .execute_step_atomic(SessionOp::StepTicks(3))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("fixture failure") && !error.contains("rollback also failed"),
+                "{error}"
+            );
+            assert_eq!(
+                serde_json::to_value(session.sim.snapshot()).unwrap(),
+                second
+            );
+        }
+        session
+            .execute_step_atomic(SessionOp::StepTicks(1))
+            .unwrap();
+        assert_eq!(session.sim.snapshot().tick, 5);
+    }
+
+    #[test]
+    fn mixed_commands_replay_across_multiple_archive_boundaries() {
+        let mut session = McpSession::new(scene(), None).unwrap();
+        session.reload_scripts_from_disk().unwrap();
+        for i in 0..RECENT_OPS + 7 {
+            session
+                .execute_mutate(SessionOp::SetPosition {
+                    entity: "player".into(),
+                    pos: [(i % 3) as f32, 3.0, 0.0],
+                })
+                .unwrap();
+            session
+                .execute_step_atomic(SessionOp::StepWithInput {
+                    ticks: 1,
+                    keys: BTreeSet::new(),
+                    axes: BTreeMap::from([("move".into(), 0.12345)]),
+                })
+                .unwrap();
+        }
+        assert!(session.archive.bytes > 0);
+        assert_eq!(session.ops.len(), 15);
+        let before = serde_json::to_value(session.sim.snapshot()).unwrap();
+        session.rollback().unwrap();
+        assert_eq!(
+            before,
+            serde_json::to_value(session.sim.snapshot()).unwrap()
+        );
+    }
+
+    #[test]
+    fn failed_script_batch_rolls_back_without_touching_player_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let scene = dir.path().join("scene.toml");
+        std::fs::write(&scene, "[scene]\nmode='2d'\nname='rollback'\n[[scripts]]\npath='test.ts'\n[[entities]]\nname='box'").unwrap();
+        std::fs::write(
+            dir.path().join("test.ts"),
+            r#"
+            let ticks = 0;
+            export function onFixedUpdate(w) {
+                ticks++;
+                w.saveSlot("progress");
+                if (ticks === 4) throw new Error("test failure");
+            }
+        "#,
+        )
+        .unwrap();
+        let mut session = McpSession::new(scene.to_str().unwrap(), None).unwrap();
+        session
+            .execute_step_atomic(SessionOp::StepTicks(2))
+            .unwrap();
+        let before = serde_json::to_value(session.sim.snapshot()).unwrap();
+        assert!(
+            session
+                .execute_step_atomic(SessionOp::StepTicks(3))
+                .is_err()
+        );
+        assert_eq!(
+            before,
+            serde_json::to_value(session.sim.snapshot()).unwrap()
+        );
+        session
+            .execute_step_atomic(SessionOp::StepTicks(1))
+            .unwrap();
+        assert_eq!(session.sim.snapshot().tick, 3);
+        assert!(!dir.path().join(".kardyn-saves").exists());
+
+        // Simulate an unreadable history. Never expose the partially advanced simulation.
+        session.archive.file = Some(tempfile::tempfile().unwrap());
+        session.archive.bytes = 1;
+        let key = scene.to_str().unwrap();
+        let mut sessions = HashMap::from([(key.to_owned(), session)]);
+        let mut call = |tool, args| handle_tool_call(tool, &args, &mut sessions, &mut None);
+        let err = call("step", json!({"scene":key})).unwrap_err();
+        assert!(err.to_string().contains("rollback also failed"));
+        assert!(call("inspect", json!({"scene":key})).is_err());
+        let fresh = call("inspect", json!({"scene":key,"reset":true})).unwrap();
+        assert_eq!(fresh["tick"], 0);
+    }
+
+    #[test]
+    fn invalid_requests_and_failed_capture_preserve_active_session() {
+        let root = tempfile::tempdir().unwrap();
+        let png = root.path().join("capture.png");
+        let mut sessions = HashMap::new();
+        let mut renderer = None;
+        let mut call = |tool, mut args: Value| {
+            args["scene"] = json!(scene());
+            handle_tool_call(tool, &args, &mut sessions, &mut renderer)
+        };
+        let before = call("step", json!({"ticks":12})).unwrap();
+        for (tool, args) in [
+            ("step", json!({"ticks":-2})),
+            ("step", json!({"ticks":0})),
+            ("step", json!({"reset":"false"})),
+            ("step", json!({"replay":false})),
+            ("step", json!({"axes":{"move":1e100}})),
+            (
+                "mutate",
+                json!({"op":"set_position", "entity":"player", "value":[1e100,0]}),
+            ),
+            ("inspect", json!({"ticks":null})),
+            ("profile", json!({"ticks":0})),
+            ("determinism_diff", json!({"ticks":0})),
+            (
+                "capture",
+                json!({"out":png,"width":4294967360u64,"height":64}),
+            ),
+            ("capture", json!({"out":png,"height":4097})),
+        ] {
+            assert!(call(tool, args.clone()).is_err(), "{tool} {args}");
+        }
+        assert!(!png.exists());
+        let err = call(
+            "capture",
+            json!({"out":root.path(),"width":64,"height":64,"reset":true}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("PNG"), "{err}");
+        assert_eq!(call("inspect", json!({})).unwrap(), before);
+        call(
+            "capture",
+            json!({"out":png,"width":64,"height":64,"reset":true,"ticks":2}),
+        )
+        .unwrap();
+        assert!(png.is_file());
+        assert_eq!(call("inspect", json!({})).unwrap()["tick"], 2);
+    }
+
+    #[test]
+    fn mixed_history_with_all_mutations_rolls_back_across_archive_without_source_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let scene_path = root.join("scene.toml");
+        let script_path = root.join("sim.ts");
+        std::fs::write(
+            &scene_path,
+            r#"
+[scene]
+mode = "2d"
+name = "mixed_archive"
+[[scripts]]
+path = "sim.ts"
+[[entities]]
+name = "hero"
+[entities.transform]
+position = [0.0, 2.0, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 1.0
+[entities.collider]
+shape = "box"
+half_extents = [0.5, 0.5, 0.5]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &script_path,
+            r#"
+export function onFixedUpdate(w) {
+    if (w.tick === 600) throw new Error("mid-batch boom");
+}
+"#,
+        )
+        .unwrap();
+
+        let mut session = McpSession::new(scene_path.to_str().unwrap(), None).unwrap();
+        session.reload_scripts_from_disk().unwrap();
+
+        // Exercise SpawnEntity, SetVelocity, ApplyImpulse, SetPosition, StepWithInput,
+        // StepTicks, and DespawnEntity across archive chunk boundaries.
+        session
+            .execute_mutate(SessionOp::SpawnEntity(Box::new(SpawnEntitySpec {
+                mesh_source: None,
+                name: "temp_box".into(),
+                tags: vec!["temp".into()],
+                position: [1.25_f32, 3.5_f32, -0.0_f32],
+                rotation_deg: [0.0, 0.0, 0.0],
+                body_type: Some("dynamic".into()),
+                mass: 2.0,
+                friction: 0.4,
+                restitution: 0.1,
+                fixed_rotation: true,
+                ccd: false,
+                shape: Some("box".into()),
+                half_extents: Some([0.5, 0.5, 0.5]),
+                radius: None,
+                half_height: None,
+                layer: 1,
+                mask: u32::MAX,
+                color: [0.2, 0.4, 0.6, 1.0],
+                linear_velocity: [0.12345_f32, 0.0, 0.0],
+                parent: None,
+                parent_bone: None,
+            })))
+            .unwrap();
+        session
+            .execute_mutate(SessionOp::SetVelocity {
+                entity: "hero".into(),
+                vel: [0.12345679_f32, -0.25_f32, 0.0],
+            })
+            .unwrap();
+        session
+            .execute_mutate(SessionOp::ApplyImpulse {
+                entity: "hero".into(),
+                impulse: [0.05_f32, 0.1_f32, 0.0],
+            })
+            .unwrap();
+        session
+            .execute_step_atomic(SessionOp::StepTicks(2))
+            .unwrap();
+        session
+            .execute_mutate(SessionOp::DespawnEntity("temp_box".into()))
+            .unwrap();
+
+        // Fill past one full archive chunk (596 ticks + 596 mutations > RECENT_OPS = 1024).
+        for i in 0..596 {
+            session
+                .execute_mutate(SessionOp::SetPosition {
+                    entity: "hero".into(),
+                    pos: [((i % 17) as f32) * 0.12345_f32, 2.0_f32, 0.0],
+                })
+                .unwrap();
+            session
+                .execute_step_atomic(SessionOp::StepWithInput {
+                    ticks: 1,
+                    keys: if i % 2 == 0 {
+                        BTreeSet::from(["Space".into()])
+                    } else {
+                        BTreeSet::new()
+                    },
+                    axes: BTreeMap::from([("move".into(), 0.12345_f32)]),
+                })
+                .unwrap();
+        }
+        assert!(session.archive.bytes > 0);
+        assert!(session.ops.len() < RECENT_OPS);
+        assert_eq!(session.sim.snapshot().tick, 598);
+
+        // Delete source files before triggering a failing batch to prove no disk dependency.
+        std::fs::remove_file(&scene_path).unwrap();
+        std::fs::remove_file(&script_path).unwrap();
+
+        let before = serde_json::to_value(session.sim.snapshot()).unwrap();
+        let err = session
+            .execute_step_atomic(SessionOp::StepTicks(5))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mid-batch boom") && !err.contains("rollback also failed"),
+            "{err}"
+        );
+        assert_eq!(
+            serde_json::to_value(session.sim.snapshot()).unwrap(),
+            before
+        );
+
+        // Session must remain usable after successful rollback.
+        session
+            .execute_step_atomic(SessionOp::StepTicks(1))
+            .unwrap();
+        assert_eq!(session.sim.snapshot().tick, 599);
+
+        // Corrupt the archived chunk header and verify the failed rollback locks the session.
+        let file = session.archive.file.as_mut().unwrap();
+        file.rewind().unwrap();
+        file.write_all(b"XXXX").unwrap();
+        let err = session
+            .execute_step_atomic(SessionOp::StepTicks(2))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rollback also failed"), "{err}");
+        assert!(session.ensure_usable().is_err());
     }
 }

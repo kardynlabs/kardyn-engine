@@ -3,6 +3,8 @@
 
 mod navigation;
 mod perception;
+mod scene_history;
+pub use scene_history::SceneHistory;
 
 use anyhow::{Context, Result};
 use glam::{Quat, Vec3};
@@ -125,6 +127,8 @@ struct SimCore {
     particles: Vec<LiveParticle>,
     debug_lines: Vec<DebugLine>,
     hud: Vec<HudItem>,
+    menu: Option<kardyn_core::menu::Menu>,
+    menu_action: Option<kardyn_core::menu::Action>,
     default_follow_offset_3d: [f32; 3],
     clock: SimClock,
     rng: DeterministicRng,
@@ -151,7 +155,9 @@ struct SimCore {
     record_full_audio: bool,
     recorded_audio_events: Vec<AudioEvent>,
     persistent_state: BTreeMap<String, String>,
+    storage: SaveStorage,
     save_slots: BTreeMap<String, BTreeMap<String, String>>,
+    scene_history: Option<SceneHistory>,
     pending_scene_transition: Option<String>,
     logs: Vec<String>,
     assertion_failure: Option<String>,
@@ -1227,6 +1233,7 @@ impl SimCore {
         }
 
         WorldSnapshot {
+            font: self.scene.scene.font.clone(),
             scene_name: self.scene.scene.name.clone(),
             mode: self.scene.scene.mode,
             tick: self.clock.tick(),
@@ -1241,7 +1248,15 @@ impl SimCore {
             particles,
             trails: self.trail_segments(),
             debug_lines: self.debug_lines.clone(),
-            hud: self.hud.clone(),
+            hud: {
+                let mut items = self.hud.clone();
+                if let Some(menu) = &self.menu {
+                    items.push(HudItem::Menu {
+                        state: Box::new(menu.clone()),
+                    });
+                }
+                items
+            },
             collisions: if include_history {
                 self.last_collisions.clone()
             } else {
@@ -1503,16 +1518,21 @@ impl ScriptHost for SimCore {
         let Some(clean) = sanitize_slot_name(slot) else {
             return false;
         };
-        self.save_slots
-            .insert(clean.clone(), self.persistent_state.clone());
-        if !self.is_test {
-            let dir = self.base_dir.join(".kardyn-saves");
-            if std::fs::create_dir_all(&dir).is_ok()
-                && let Ok(json) = serde_json::to_string_pretty(&self.persistent_state)
-            {
-                let _ = std::fs::write(dir.join(format!("{clean}.json")), json);
+        if let Some(dir) = self.storage.directory(&self.base_dir) {
+            let save = || -> Result<()> {
+                std::fs::create_dir_all(&dir)?;
+                let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
+                serde_json::to_writer_pretty(&mut staged, &self.persistent_state)?;
+                staged.as_file().sync_all()?;
+                staged.persist(dir.join(format!("{clean}.json")))?;
+                Ok(())
+            };
+            if let Err(error) = save() {
+                eprintln!("[save] failed to write slot {clean}: {error}");
+                return false;
             }
         }
+        self.save_slots.insert(clean, self.persistent_state.clone());
         true
     }
 
@@ -1524,11 +1544,8 @@ impl ScriptHost for SimCore {
             self.persistent_state = saved;
             return true;
         }
-        if !self.is_test {
-            let path = self
-                .base_dir
-                .join(".kardyn-saves")
-                .join(format!("{clean}.json"));
+        if let Some(dir) = self.storage.directory(&self.base_dir) {
+            let path = dir.join(format!("{clean}.json"));
             if let Ok(raw) = std::fs::read_to_string(path)
                 && let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
             {
@@ -1775,7 +1792,11 @@ impl ScriptHost for SimCore {
             return false;
         }
         let candidate = self.base_dir.join(&relative_path);
-        if !candidate.is_file() {
+        let exists = self.scene_history.as_ref().map_or_else(
+            || candidate.is_file(),
+            |history| history.request(&candidate),
+        );
+        if !exists {
             return false;
         }
         self.pending_scene_transition = Some(relative_path);
@@ -1836,6 +1857,19 @@ impl ScriptHost for SimCore {
     }
     fn spawn_particles(&mut self, spec: ParticleBurstSpec) -> bool {
         self.spawn_particle_burst(spec)
+    }
+
+    fn set_menu(&mut self, mut menu: Option<kardyn_core::menu::Menu>) -> bool {
+        if let Some(state) = &mut menu {
+            state.sync_scale(&self.input);
+        }
+        self.menu = menu;
+        self.menu_action = None;
+        true
+    }
+
+    fn menu_action(&self) -> Option<kardyn_core::menu::Action> {
+        self.menu_action.clone()
     }
 
     fn hud_clear(&mut self) {
@@ -2142,6 +2176,25 @@ struct ProfileAccum {
     physics_ns: u128,
 }
 
+/// Save destinations are independent of script test mode. Tooling can run normal
+/// gameplay callbacks without reading or writing a player's save files.
+#[derive(Clone, Debug)]
+pub enum SaveStorage {
+    SceneLocal,
+    Memory,
+    Directory(PathBuf),
+}
+
+impl SaveStorage {
+    fn directory(&self, base: &Path) -> Option<PathBuf> {
+        match self {
+            Self::SceneLocal => Some(base.join(".kardyn-saves")),
+            Self::Directory(path) => Some(path.clone()),
+            Self::Memory => None,
+        }
+    }
+}
+
 /// Configuration options for constructing a [`Simulation`].
 #[derive(Debug, Default, Clone)]
 pub struct SimulationConfig {
@@ -2193,6 +2246,14 @@ impl Simulation {
         path: impl AsRef<Path>,
         config: SimulationConfig,
     ) -> Result<Self> {
+        Self::from_scene_file_with_storage(path, config, SaveStorage::SceneLocal)
+    }
+
+    pub fn from_scene_file_with_storage(
+        path: impl AsRef<Path>,
+        config: SimulationConfig,
+        storage: SaveStorage,
+    ) -> Result<Self> {
         let path = path.as_ref();
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let scene = Scene::from_file(&canonical)
@@ -2201,7 +2262,7 @@ impl Simulation {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let mut sim = Self::from_scene_with_config(scene, &base_dir, config)?;
+        let mut sim = Self::from_scene_with_storage(scene, &base_dir, config, storage)?;
         sim.scene_path = Some(canonical);
         sim.refresh_watched_mtimes();
         Ok(sim)
@@ -2233,6 +2294,26 @@ impl Simulation {
         scene: Scene,
         base_dir: &Path,
         config: SimulationConfig,
+    ) -> Result<Self> {
+        Self::from_scene_with_storage(scene, base_dir, config, SaveStorage::SceneLocal)
+    }
+
+    pub fn from_scene_with_storage(
+        scene: Scene,
+        base_dir: &Path,
+        config: SimulationConfig,
+        storage: SaveStorage,
+    ) -> Result<Self> {
+        Self::from_scene_with_history(scene, base_dir, config, storage, None)
+    }
+
+    /// Install the journal before onInit so even requests made during startup are replayable.
+    pub fn from_scene_with_history(
+        scene: Scene,
+        base_dir: &Path,
+        config: SimulationConfig,
+        storage: SaveStorage,
+        scene_history: Option<SceneHistory>,
     ) -> Result<Self> {
         let SimulationConfig {
             is_test,
@@ -2418,6 +2499,8 @@ impl Simulation {
             particles: Vec::new(),
             debug_lines: Vec::new(),
             hud: Vec::new(),
+            menu: None,
+            menu_action: None,
             default_follow_offset_3d,
             clock,
             rng,
@@ -2448,7 +2531,13 @@ impl Simulation {
             record_full_audio,
             recorded_audio_events: Vec::new(),
             persistent_state: BTreeMap::new(),
+            storage: if is_test {
+                SaveStorage::Memory
+            } else {
+                storage
+            },
             save_slots: BTreeMap::new(),
+            scene_history,
             pending_scene_transition: None,
             logs: Vec::new(),
             assertion_failure: None,
@@ -2626,12 +2715,25 @@ impl Simulation {
     pub fn reload_script_snapshot(&mut self, snapshot: ScriptSnapshot) -> Result<()> {
         if !snapshot.entry_paths.is_empty() {
             self.scripts.load_snapshot(snapshot)?;
+            self.core.borrow_mut().set_menu(None);
+        }
+        let mut core = self.core.borrow_mut();
+        if core.scene_history.is_some() {
+            core.push_log(format!(
+                "hot-reloaded {} script(s)",
+                self.script_paths.len()
+            ));
         }
         Ok(())
     }
 
     pub fn fixed_dt(&self) -> f32 {
         self.core.borrow().clock.fixed_dt()
+    }
+
+    /// Seed declared by the active scene, before any random numbers are drawn.
+    pub fn scene_seed(&self) -> u64 {
+        self.core.borrow().scene.scene.seed
     }
 
     pub fn default_ticks(&self) -> u64 {
@@ -2703,12 +2805,24 @@ impl Simulation {
     pub fn reload_scripts(&mut self) -> Result<()> {
         let t0 = Instant::now();
         self.scripts.reload_files(&self.script_paths)?;
+        // A replacement script may no longer handle the previous menu's actions.
+        self.core.borrow_mut().set_menu(None);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        self.core.borrow_mut().push_log(format!(
-            "hot-reloaded {} script(s) in {:.2}ms",
-            self.script_paths.len(),
-            elapsed_ms
-        ));
+        // Session replay must reproduce the same log without measuring a second reload.
+        let mut core = self.core.borrow_mut();
+        if core.scene_history.is_some() {
+            core.push_log(format!(
+                "hot-reloaded {} script(s)",
+                self.script_paths.len()
+            ));
+        } else {
+            core.push_log(format!(
+                "hot-reloaded {} script(s) in {:.2}ms",
+                self.script_paths.len(),
+                elapsed_ms
+            ));
+        }
+        drop(core);
         self.refresh_watched_mtimes();
         Ok(())
     }
@@ -2736,9 +2850,15 @@ impl Simulation {
         };
 
         if scene_or_prefab_changed && let Some(scene_path) = self.scene_path.clone() {
-            let is_test = self.core.borrow().is_test;
-            let mut fresh =
-                Self::from_scene_file_with_options(&scene_path, is_test, self.replay.clone())?;
+            let mut fresh = Self::from_scene_file_with_storage(
+                &scene_path,
+                SimulationConfig {
+                    is_test: self.core.borrow().is_test,
+                    replay: self.replay.clone(),
+                    ..Default::default()
+                },
+                self.core.borrow().storage.clone(),
+            )?;
             // Keep recording active on a clean monotonic timeline after scene reload.
             if self.recorder.is_some() {
                 fresh.enable_recording();
@@ -2778,6 +2898,13 @@ impl Simulation {
                 .advance_full(keys_down, axes, mouse_pos, scroll_delta);
             core.pending_live_audio.clear();
             core.hud.clear();
+            let SimCore {
+                menu,
+                input,
+                menu_action,
+                ..
+            } = &mut *core;
+            *menu_action = menu.as_mut().and_then(|menu| menu.update(input));
             core.debug_lines.clear();
             (tick, core.clock.fixed_dt())
         };
@@ -2789,8 +2916,13 @@ impl Simulation {
         }
 
         let p0 = prof.is_some().then(Instant::now);
-        let collisions = {
+        let collisions = 'step: {
             let mut core = self.core.borrow_mut();
+            // Keep input, UI scripts and replay ticks alive while the world is paused.
+            if core.menu.as_ref().is_some_and(|menu| menu.paused()) {
+                core.last_collisions.clear();
+                break 'step Vec::new();
+            }
             core.step_navigation(dt);
             let events = core.physics.step(dt, tick)?;
             core.total_collisions += events.len();
@@ -2868,10 +3000,22 @@ impl Simulation {
     }
 
     fn apply_scene_transition(&mut self, relative_path: &str) -> Result<()> {
-        let target_raw = self.base_dir.join(relative_path);
-        let canonical = std::fs::canonicalize(&target_raw).unwrap_or_else(|_| target_raw.clone());
-        let next_scene = Scene::from_file(&canonical)
-            .with_context(|| format!("failed to load transition scene {}", canonical.display()))?;
+        let history = self.core.borrow().scene_history.clone();
+        let recorded = history
+            .as_ref()
+            .map(SceneHistory::next_visit)
+            .transpose()?
+            .flatten();
+        let restoring = recorded.is_some();
+        let (canonical, next_scene, scripts) = if let Some((path, scene, scripts)) = recorded {
+            (path, scene, Some(scripts))
+        } else {
+            let raw = self.base_dir.join(relative_path);
+            let path = std::fs::canonicalize(&raw).unwrap_or(raw);
+            let scene = Scene::from_file(&path)
+                .with_context(|| format!("failed to load transition scene {}", path.display()))?;
+            (path, scene, None)
+        };
         let next_base = canonical
             .parent()
             .map(Path::to_path_buf)
@@ -2917,7 +3061,13 @@ impl Simulation {
             prev_logs,
             prev_state,
             prev_saves,
+            self.core.borrow().storage.clone(),
+            history.clone(),
+            scripts,
         )?;
+        if !restoring && let Some(history) = history {
+            history.record_visit(&canonical, &next_sim);
+        }
         next_sim.scene_path = Some(canonical);
         next_sim.replay = self.replay.take();
         next_sim.recorder = self.recorder.take();
@@ -2956,6 +3106,9 @@ impl Simulation {
         prev_logs: Vec<String>,
         persistent_state: BTreeMap<String, String>,
         save_slots: BTreeMap<String, BTreeMap<String, String>>,
+        storage: SaveStorage,
+        scene_history: Option<SceneHistory>,
+        script_snapshot: Option<ScriptSnapshot>,
     ) -> Result<Self> {
         let clock = SimClock::new_at_tick(scene_owned.scene.fixed_dt, start_tick);
         let rng = DeterministicRng::from_seed(scene_owned.scene.seed.wrapping_add(start_tick));
@@ -3123,6 +3276,8 @@ impl Simulation {
             particles: Vec::new(),
             debug_lines: Vec::new(),
             hud: Vec::new(),
+            menu: None,
+            menu_action: None,
             default_follow_offset_3d,
             clock,
             rng,
@@ -3153,7 +3308,9 @@ impl Simulation {
             record_full_audio,
             recorded_audio_events: prev_recorded_audio,
             persistent_state,
+            storage,
             save_slots,
+            scene_history,
             pending_scene_transition: None,
             logs: prev_logs,
             assertion_failure: None,
@@ -3166,10 +3323,14 @@ impl Simulation {
         }
 
         let mut scripts = ScriptRuntime::new(core.clone())?;
-        for sp in &script_paths {
-            scripts
-                .load_file(sp)
-                .with_context(|| format!("failed to load script {}", sp.display()))?;
+        if let Some(snapshot) = script_snapshot {
+            scripts.load_snapshot(snapshot)?;
+        } else {
+            for sp in &script_paths {
+                scripts
+                    .load_file(sp)
+                    .with_context(|| format!("failed to load script {}", sp.display()))?;
+            }
         }
         scripts.call_init()?;
         core.borrow_mut().sync_hierarchy_transforms();
@@ -3243,6 +3404,16 @@ impl Simulation {
     }
 
     pub fn profile_ticks(&mut self, ticks: u64) -> Result<ProfileStats> {
+        self.profile_ticks_with(ticks, |_| Ok(()))
+    }
+
+    /// Visit each completed tick. Total wall time includes the observer, while
+    /// script and physics clocks measure only their respective simulation phases.
+    pub fn profile_ticks_with(
+        &mut self,
+        ticks: u64,
+        mut after_tick: impl FnMut(&Self) -> Result<()>,
+    ) -> Result<ProfileStats> {
         let total_t0 = Instant::now();
         let mut accum = ProfileAccum::default();
 
@@ -3262,6 +3433,7 @@ impl Simulation {
                 })
                 .unwrap_or_else(|| (BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0.0, 0.0]));
             self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, Some(&mut accum))?;
+            after_tick(self)?;
         }
 
         let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
@@ -3283,6 +3455,23 @@ impl Simulation {
             total_collisions: core.total_collisions,
             audio_events: core.audio_events.len(),
         })
+    }
+
+    /// Update a paused preview using the same local transforms as script mutations.
+    /// Collider dimensions are rebuilt when the saved scene loads for play.
+    pub fn preview_transform(&mut self, name: &str, t: &TransformDesc) -> Result<()> {
+        anyhow::ensure!(
+            t.rotation_deg.iter().all(|a| a.is_finite())
+                && t.scale.iter().all(|s| s.is_finite() && *s > 0.0),
+            "invalid transform"
+        );
+        let mut core = self.core.borrow_mut();
+        core.set_position_checked(name, t.position)?;
+        anyhow::ensure!(
+            core.set_rotation_deg(name, t.rotation_deg) && core.set_scale(name, t.scale),
+            "cannot preview {name}"
+        );
+        Ok(())
     }
 
     pub fn set_position(&mut self, name: &str, pos: [f32; 3]) -> Result<(), RuntimeError> {
@@ -3592,6 +3781,14 @@ impl InteractiveHost {
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl WindowHost for InteractiveHost {
+    fn has_menu(&self) -> bool {
+        self.sim.core.borrow().menu.is_some()
+    }
+
+    fn asset_root(&self) -> Option<&Path> {
+        Some(self.sim.base_dir())
+    }
+
     fn inspect_entity(&self, snapshot: &mut WorldSnapshot, index: usize) {
         self.sim.inspect_entity(snapshot, index);
     }
@@ -3668,8 +3865,14 @@ impl WindowHost for InteractiveHost {
     }
 
     fn on_reset(&mut self) -> Result<()> {
-        let mut fresh =
-            Simulation::from_scene_file_with_options(&self.scene_path, false, self.replay.clone())?;
+        let mut fresh = Simulation::from_scene_file_with_storage(
+            &self.scene_path,
+            SimulationConfig {
+                replay: self.replay.clone(),
+                ..Default::default()
+            },
+            self.sim.core.borrow().storage.clone(),
+        )?;
         if self.record_out.is_some() {
             fresh.enable_recording();
         }

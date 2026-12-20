@@ -10,7 +10,7 @@ Kardyn separates deterministic simulation from rendering and exposes the engine 
 - `crates/kardyn-script`: Embedded QuickJS-ng runtime via `rquickjs` and in-process SWC TypeScript transpilation. Supports relative `.ts`/`.js`/`.mjs` module imports, transactional hot reload with candidate host isolation, deterministic `Math.random`/`Date`/`performance.now` overrides, memory and execution timeout guards, strict `null` return semantics, and gameplay hooks.
 - `crates/kardyn-render`: Rendering built on `wgpu`. Shares a single `RenderCore` (optional 4x MSAA, two cached directional shadow cascades and one spotlight layer with bilinear PCF, 6-plane Gribb-Hartmann 3D frustum culling across camera and shadow frustums, up to 64 clustered Cook-Torrance PBR point and cone spotlights, procedural 3D sky gradients driving sky-tinted hemisphere diffuse and metallic specular IBL, atmospheric linear distance fog, optional `Rgba16Float` HDR scene target with separable quarter-resolution Gaussian bloom and ACES filmic tone-mapping, tangent-space normal maps, ORM/metallic-roughness maps, emissive maps and factors, anisotropic primitive scaling, persistent dynamic GPU batch buffers, textured sprites/atlases, frustum-culled 2D tilemaps, glTF 2.0 skeletal skinning and crossfade animation blending with `Step`/`Linear`/`CubicSpline` interpolation, `UCX_*` visual filtering, glowing billboard particles, world-space `LineList` 3D debug gizmos, and a crisp unbloomed TrueType HUD overlay pass) across headless offscreen captures, video export, and an interactive `winit` swapchain window loop with live mouse, scroll, and non-blocking Linux gamepad polling.
 - `crates/kardyn-runtime`: Reusable simulation runtime library coordinating `kardyn-core`, `kardyn-audio`, `kardyn-physics`, `kardyn-script`, and the `winit` `WindowHost` adapter. Owns entity lifecycle, dynamic entity transform/material mutation (`setRotation`, `setScale`, `setColor`, `setEmissive`), deterministic decaying camera shake (`shakeCamera`), runtime post-process updates (`setPostProcess`), kinematic character controller bridging, multi-scene transitions (`world.loadScene`) with continuous clock, persistent key-value state (`world.state`), and named save slots (`saveSlot`/`loadSlot`), deterministic animation playback and crossfade transitions, deterministic particle stepping, per-tick world-space debug gizmos (`world.debug.*`), immediate-mode HUD state, dynamic point/spot lights, spatial audio and looping music routing, tag indexing, camera follow and camera-ray picking, replay validation, per-tick bit-exact determinism verification, profiling, and dependency-aware hot reload across scenes, prefabs, and imported TypeScript modules.
-- `crates/kardyn-cli`: Binary entrypoint (`kardyn`) exposing headless and interactive commands (`run`, `test`, `capture`, `video`, `inspect`, `profile`, `init`, `project-id`, `package`, `verify`, `telemetry`, `mcp`) plus a 7-tool stdio MCP server.
+- `crates/kardyn-cli`: Binary entrypoint (`kardyn`) exposing headless and interactive commands (`run`, `test`, `capture`, `video`, `inspect`, `profile`, `bench`, `import`, `init`, `project-id`, `package`, `verify`, `telemetry`, `mcp`) plus a 7-tool stdio MCP server.
 - `crates/kardyn-wasm`: Portable `wasm32-unknown-unknown` (`cdylib` + `rlib`) C-ABI module compiling `kardyn-core` and `kardyn-audio` to WebAssembly with Native == WASM parity for scene TOML/JSON validation and parsing, deterministic RNG, tilemap collider span merging, and stereo PCM audio synthesis, paired with the browser web runner in `web/` and `scripts/build-web.sh`.
 
 ## Mobile runtime
@@ -112,6 +112,77 @@ Scenes, prefabs, and input replay logs live in plain-text TOML or JSON files des
 - 2D grid tilemaps (`[[tilemaps]]`) supporting sprite atlases, separate visual rendering with camera frustum culling, and automatic horizontal run merging for static Box2D colliders.
 - Entities with explicit transforms, tags, rigid body settings, colliders (including `is_sensor` and 3D `convex_hull`), render primitives (box, sphere, circle, plane, sprite/atlas, glTF/GLB mesh, PBR albedo/normal/metallic-roughness textures, emissive factors), skeletal animation descriptors (`[entities.animation]`), and scripts.
 
+### Portable glTF import
+
+Build the native CLI from source after v0.8.0. Export glTF 2.0 or GLB from Blender or Sculta. Use an empty folder for the first import. These commands use two exports already in the repository.
+
+```sh
+kardyn import examples/fps-3d/assets/bolt.glb --out bolt
+kardyn import examples/animated-3d/assets/cad_pedestal.glb --out pedestal
+kardyn test --headless bolt/scene.toml
+kardyn capture pedestal/scene.toml --ticks 1 --out pedestal.png
+kardyn bench bolt/scene.toml --render --ticks 60 --samples 3 > bolt.json
+```
+
+The scene contains one mesh entity named `imported`. The first camera frames its rest pose. The original file retains its node hierarchy, transforms, materials, embedded images and clips. The native renderer applies its usual glTF feature limits. Mesh nodes named `UCX_*` in the active scene supply static convex collision hulls. Without those nodes the importer creates a visual entity only. The JSON result lists the generator, relative mesh path, image and external file counts, animation names, helper count and whether the scene changed.
+
+Keep external buffers and images below the source file's folder. Relative paths such as `maps/panel%20color.png` resolve to local files. Missing dependencies, parent traversal, absolute paths, remote URLs and links that escape the folder stop the import. Use GLB with embedded resources when the original layout spans several directories.
+
+**Reimport.** Export again and run the same import command. Kardyn checks the previous asset files, stages the new revision under `assets/<hash>/` and updates the first-line marker and owned mesh references in `scene.toml`. It preserves comments, camera settings, transforms, scripts and additional entities. It validates the scene and checks for intervening text changes before replacing the file. The importer never runs project scripts. Avoid simultaneous writers during a save.
+
+Keep the first-line marker and the `imported` name. If the asset files or managed mesh paths have local edits, or an export adds or removes hull support, import to a new folder and reconcile the changes manually. Prior asset folders are retained, including unused revisions. Use `kardyn package` to collect only the current scene's dependencies for distribution.
+
+### Desktop scene editor
+
+Use the native CLI built from source after v0.8.0. Try a fresh import so your first edit stays in a separate project.
+
+```sh
+kardyn import examples/animated-3d/assets/cad_pedestal.glb --out pedestal
+kardyn run pedestal/scene.toml --editor --width 1280 --height 720
+kardyn test --headless pedestal/scene.toml
+```
+
+The editor loads the authored entities in a 2D or 3D TOML scene. Gameplay scripts, physics stepping, audio playback and hot reload stay off. The preview camera is temporary. Changes to a parent update the child preview. Run the saved scene separately to rebuild colliders and test gameplay.
+
+| Action | Control |
+| --- | --- |
+| Select | Click a name or a pivot marker. Tab cycles through the list. |
+| Move, rotate, scale | Choose a tool or press 1, 2 or 3. Drag a colored axis handle or drag a numeric row horizontally to adjust that local component. |
+| Snap | Hold Shift while dragging for 0.1 units or 15 degrees. |
+| Inspect | F centers the selected pivot. Use the wheel to zoom, middle drag to pan and right drag to orbit in 3D. |
+| Undo or redo | U or Y, or use the buttons. Each drag makes one change. |
+| Save | S or Save. An asterisk marks an edited entity. |
+| Close | Escape or the window close button. With unsaved changes, save or close a second time to discard. |
+
+Transform values are local to the parent. Rotation edits use Euler degrees. In 2D, drag X and Y to move or scale and Z to rotate. Use the numeric rows for a hidden axis, camera-space entity or bone attachment.
+
+The editor changes individual transform components and adds missing fields as needed. Editing an inherited transform writes an override on the scene entity and leaves its prefab intact. The save checks the resolved transforms before replacing the scene. If the scene text changed on disk, save stops. Keep the window open to note the intended changes, then reopen the updated scene before editing again. Use one writer at a time.
+
+This first version edits existing `[[entities]]` in regular TOML files. It supports explicit transform tables and inline tables. To add a missing property to a dotted transform definition, convert it to an explicit table first. Create entities, change assets and edit scripts in the project files.
+
+### Native HUD fonts
+
+Set `font` in the scene that displays the HUD. The path is relative to that scene, including after a transition to a different folder.
+
+```toml
+[scene]
+name = "scoreboard"
+mode = "2d"
+font = "assets/score.ttf"
+```
+
+Native windows, PNG captures and video share one font per scene and the printable ASCII range. Omit `font` to use the embedded Liberation Sans. Changes to the file refresh the atlas. Missing and unreadable fonts report the file path when rendering. Keep the file inside the project so `kardyn package` and `kardyn export --native` can include it. List transition scenes in `scene.scenes` to bundle their fonts too. The standalone browser player uses its own text renderer.
+
+### Desktop menus
+
+Call `world.ui.setMenu(spec)` once to open a menu and `world.ui.setMenu(null)` to close it. The menu draws above the per-tick HUD. Clearing the HUD leaves the menu intact. A scene change or successful script reload closes it. See the [Relay settings menu](../examples/relay-3d/script.ts) and [typed controls](../sdk/kardyn.d.ts).
+
+Rust lays out a centered panel using its logical pixel `width` and `height`, the viewport and the display scale. The same rectangles drive drawing and hit testing. A `flex` node divides space vertically or horizontally (`row: true`). Supply one positive integer weight per child or omit `weights` for equal shares. A `grid` fills equal cells left to right. Both accept a pixel `gap`. Leaf controls use the scene font and clip text to their cells.
+
+Use unique IDs for buttons and sliders. Invalid specs return false and keep the current menu. Tab and Shift+Tab cycle focus in declaration order. Up and Down also move focus. Enter, Space or a click presses a button. Left and Right adjust a slider by its integer step (default 5). Dragging sets the nearest whole percent. The window records the physical `uiWidth` and `uiHeight` while the menu is open. It records non-default `uiScale` even on the opening tick. Handwritten frames default to 800 by 600 at scale 1.
+
+Read `world.ui.menuAction()` in the fixed update. It returns one press or change for that tick, or null. With `pause: true`, physics, navigation, animation and effects stop while the menu is open. Input, scripts, audio and the tick counter continue. Return early from gameplay code while paused and exclude those ticks from gameplay timers.
+
 ## Headless and Interactive CLI
 
 - `kardyn run <scene> [--ticks N] [--replay input.json] [--audio-out mix.wav]`: Run headlessly and optionally export an offline deterministic stereo WAV mixdown.
@@ -120,10 +191,21 @@ Scenes, prefabs, and input replay logs live in plain-text TOML or JSON files des
 - `kardyn capture <scene> --ticks N [--replay input.json] --out frame.png`: Step the simulation and render a 4x MSAA offscreen PNG frame via `wgpu`.
 - `kardyn video <scene> --out clip.mp4 [--ticks N | --duration S] [--start-tick K] [--fps N] [--replay input.json] [--no-audio]`: Deterministically render a scene animation (including live multi-scene transitions) to `.mp4`, `.webm`, `.mov`, `.mkv`, or `.gif` via `ffmpeg` (with synchronized stereo muxed audio for video containers), or to a numbered `.png` frame sequence without external dependencies.
 - `kardyn inspect <scene> --ticks N [--replay input.json]`: Dump structured JSON state (tick count, camera, lighting, post-process, point lights, entity transforms, animation state, particles, HUD items, persistent `state`, velocities, contacts, stereo audio events, logs).
+- `kardyn bench <scene> [--replay input.json] [--render]` repeats the same workload using the runtime profiler. See [timing boundaries and reference reports](benchmarks/README.md).
 - `kardyn profile <scene> --ticks N [--replay input.json]`: Report per-subsystem timing breakdown (script ms, physics ms, ticks/sec).
 - `kardyn init <dir> --mode 2d|3d [--force]`: Scaffold a standalone project with `scene.toml`, `script.ts`, `tsconfig.json`, and `sdk/kardyn.d.ts` without overwriting existing files unless `--force` is passed.
 - `kardyn package <scene> --out <dir> [--replay input.json] [--verify] [--force]`: Bundle a scene, any linked transition scenes declared in `scene.scenes`, and all transitive prefabs, scripts, glTF meshes (visual and `convex_hull`) and external buffers/images, PBR textures, and WAV audio clips into a self-contained directory with a SHA-256 `kardyn-bundle.json` manifest.
 - `kardyn mcp`: Start a JSON-RPC stdio MCP server exposing `inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, and `determinism_diff`.
+
+### Saves and failed commands
+
+- `kardyn run` reads and writes `.kardyn-saves` beside the scene, including when run without a window. Tests, inspection, profiling, captures, video, packaging, export and MCP use in-memory slots. Scripts can save and reload within a simulation without changing player progress.
+- Native games store saves under `kardyn/games/<id>/saves` in the OS local data directory, separate from the temporary asset cache. Keep the same `kardyn.project` UUID across builds. Without one, the game uses the bundled data hash and changed content can start a new save directory. Use `kardyn project-id <dir>` before the first export. Existing cache files are not migrated. Set `KARDYN_GAME_DATA_HOME` to an absolute directory to isolate game data during native tests. The project ID still separates games within that directory.
+- `world.saveSlot` stages a file beside its destination and returns false on a write failure. Handle that result before telling the player their progress was saved.
+- Packages and web exports stage complete files before publication. On supported Linux and macOS filesystems, `package --force` swaps the directories atomically. Other filesystems keep the old tree under `.<output>.kardyn-recovery/previous` during replacement. If the process exits while the output is missing, retrying the same command restores the old tree before checking the inputs. If both copies survive, inspect them and move the backup to a safe location before retrying. Use a dedicated output directory. Successful replacement discards its previous contents.
+- MCP defaults apply to omitted values. A step requires at least one tick. Inspection and capture accept zero ticks for the initial state. Supplying ticks creates a temporary view unless `reset: true` requests a replacement. A failed PNG write leaves the active session intact.
+- After a script failure, MCP reconstructs the last committed state using recorded scene requests, resolved levels and script sources for each visit. Live transitions still see new edits. Keep external assets such as mesh colliders available. If reconstruction fails, use `reset: true` to start over.
+- Each session keeps up to 1,024 recent command records in memory. Earlier batches move to a private temporary file that closes with the session. Each binary batch stores repeated names and input combinations once and preserves the original floating-point bits. Recovery checks the batch length and checksum before replaying it. MCP requests and responses still use JSON. Scene visits and script reload snapshots stay in memory. Recovery time and temporary storage grow with the amount of work replayed. Reset between independent workloads.
 
 ## Current Scope and Platform Notes
 

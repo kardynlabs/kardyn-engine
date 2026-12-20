@@ -31,6 +31,25 @@ pub struct WindowConfig {
 
 /// Callback interface driving the simulation from the interactive window loop.
 pub trait WindowHost {
+    /// A tool can reserve the debug shortcuts and request viewport coordinates.
+    fn owns_shortcuts(&self) -> bool {
+        false
+    }
+
+    /// Allow a tool to prompt before discarding unsaved changes.
+    fn allow_close(&mut self) -> bool {
+        true
+    }
+
+    fn has_menu(&self) -> bool {
+        false
+    }
+
+    /// Override the initial window root when a game switches scene directories.
+    fn asset_root(&self) -> Option<&Path> {
+        None
+    }
+
     fn fixed_dt(&self) -> f32;
     fn step_tick(&mut self, keys_down: &BTreeSet<String>) -> anyhow::Result<()>;
     fn step_tick_with_mouse(
@@ -430,10 +449,26 @@ impl<H: WindowHost> WindowRunner<H> {
                     [0.0, 0.0]
                 };
                 let mut axes;
-                let input_axes = if self.captured && step_idx == 0 {
-                    let motion = std::mem::take(&mut self.motion);
+                let menu = self.host.has_menu() || self.host.owns_shortcuts();
+                let capture = self.captured && step_idx == 0;
+                let scale = gpu.window.scale_factor() as f32;
+                let input_axes = if capture || menu || scale != 1. {
                     axes = self.gamepad.axes().clone();
-                    if !free_cam_active {
+                    if menu {
+                        // Store viewport metrics with the pointer for deterministic replays.
+                        axes.insert("uiWidth".into(), gpu.config.width as f32);
+                        axes.insert("uiHeight".into(), gpu.config.height as f32);
+                    }
+                    // A script can open a new menu on this tick.
+                    if scale != 1. {
+                        axes.insert("uiScale".into(), scale);
+                    }
+                    let motion = if capture {
+                        std::mem::take(&mut self.motion)
+                    } else {
+                        [0.; 2]
+                    };
+                    if capture && !free_cam_active && !menu {
                         axes.insert("lookX".into(), motion[0] * 0.002);
                         axes.insert("lookY".into(), motion[1] * 0.002);
                     }
@@ -471,6 +506,14 @@ impl<H: WindowHost> WindowRunner<H> {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        if self.captured && self.host.has_menu() {
+            let _ = gpu
+                .window
+                .set_cursor_grab(winit::window::CursorGrabMode::None);
+            gpu.window.set_cursor_visible(true);
+            self.captured = false;
+            self.motion = [0.; 2];
+        }
         let mut snapshot = self.host.snapshot();
         if let Some(fc) = self.free_cam.as_mut() {
             let scroll_y = std::mem::take(&mut self.scroll_accum)[1];
@@ -547,7 +590,7 @@ impl<H: WindowHost> WindowRunner<H> {
                 align: TextAlign::Right,
             });
         }
-        let asset_root: Option<&Path> = self.cfg.asset_root.as_deref();
+        let asset_root = self.host.asset_root().or(self.cfg.asset_root.as_deref());
 
         let mut encoder = gpu
             .core
@@ -601,6 +644,9 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                if !self.host.allow_close() {
+                    return;
+                }
                 if let Err(err) = self.host.on_exit() {
                     self.error = Some(err.to_string());
                 }
@@ -633,6 +679,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.pointer_lock
+                    && !self.host.has_menu()
                     && !self.captured
                     && state == ElementState::Pressed
                     && let Some(gpu) = &self.gpu
@@ -697,6 +744,9 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 ..
             } => {
                 if state == ElementState::Pressed && code == KeyCode::Escape {
+                    if !self.host.allow_close() {
+                        return;
+                    }
                     if let Err(err) = self.host.on_exit() {
                         self.error = Some(err.to_string());
                     }
@@ -704,6 +754,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     return;
                 }
                 if state == ElementState::Pressed
+                    && !self.host.owns_shortcuts()
                     && (code == KeyCode::F8
                         || (code == KeyCode::KeyR && (!self.pointer_lock || self.paused_on_error)))
                 {
@@ -720,7 +771,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     }
                     return;
                 }
-                if state == ElementState::Pressed {
+                if state == ElementState::Pressed && !self.host.owns_shortcuts() {
                     match code {
                         KeyCode::F1 => {
                             if self.free_cam.is_some() {
@@ -895,6 +946,7 @@ fn keycode_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::Space => "Space",
         KeyCode::ShiftLeft | KeyCode::ShiftRight => "Shift",
         KeyCode::Enter => "Enter",
+        KeyCode::Tab => "Tab",
         KeyCode::Digit1 => "Digit1",
         KeyCode::Digit2 => "Digit2",
         KeyCode::Digit3 => "Digit3",

@@ -446,7 +446,7 @@ impl AssetCache {
     }
 }
 
-fn mtime_fingerprint(paths: &[&Path]) -> u64 {
+pub(crate) fn mtime_fingerprint(paths: &[&Path]) -> u64 {
     // FNV-1a 64-bit hash over each file's modified nanosecond timestamp + byte length.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for path in paths {
@@ -480,7 +480,9 @@ pub fn decode_png_file(path: &Path) -> Result<RgbaImage, RenderError> {
         source,
     })?;
     let mut decoder = png::Decoder::new(BufReader::new(file));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    decoder.set_transformations(
+        png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
+    );
     let mut reader = decoder
         .read_info()
         .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", path.display())))?;

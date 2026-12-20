@@ -52,6 +52,8 @@ impl Viewport {
         let sy = 1. - (t + b) / self.height as f32;
         for item in items {
             let (x, y) = match item {
+                // Retained menus lay out their own pixel bounds during rendering.
+                HudItem::Menu { .. } => continue,
                 HudItem::Rect { x, y, w, h, .. }
                 | HudItem::Panel { x, y, w, h, .. }
                 | HudItem::Bar { x, y, w, h, .. } => {
@@ -276,6 +278,40 @@ mod tests {
         assert!((log.frames[1].axes["horizontal"] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
         assert!(log.frames[2].keys_down.is_empty() && log.frames[2].axes["vertical"] > 0.7);
         assert_eq!(log.frames[3].axes["horizontal"], 0.);
+    }
+
+    #[test]
+    fn insets_preserve_menu_layout_and_adjust_adjacent_hud() {
+        use crate::menu::{Menu, MenuSpec, Widget};
+        let menu = Menu::new(MenuSpec {
+            width: 320,
+            height: 180,
+            pause: true,
+            root: Widget::Button {
+                id: "resume".into(),
+                text: "Resume".into(),
+            },
+        })
+        .unwrap();
+        let mut items = [
+            HudItem::Menu {
+                state: Box::new(menu.clone()),
+            },
+            HudItem::Rect {
+                x: 0.,
+                y: 0.,
+                w: 1.,
+                h: 1.,
+                color: [1.; 4],
+            },
+        ];
+        screen().inset_hud(&mut items);
+        assert!(matches!(&items[0], HudItem::Menu { state } if **state == menu));
+        let HudItem::Rect { x, y, w, h, .. } = items[1] else {
+            unreachable!()
+        };
+        assert_eq!((x, y), (100. / 1800., 30. / 900.));
+        assert_eq!((w, h), (1. - 160. / 1800., 1. - 70. / 900.));
     }
 
     #[test]

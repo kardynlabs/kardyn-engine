@@ -5,9 +5,8 @@ import shutil
 import subprocess
 
 engine = Path(__file__).resolve().parent / "engine"
-metadata = json.loads(subprocess.check_output(
-    ["cargo", "metadata", "--locked", "--filter-platform", "aarch64-apple-ios",
-     "--format-version", "1"], cwd=engine))
+query = ["cargo", "metadata", "--filter-platform", "aarch64-apple-ios", "--format-version", "1"]
+metadata = json.loads(subprocess.check_output([*query, "--locked"], cwd=engine))
 package = next(p for p in metadata["packages"] if p["name"] == "oxijolt-sys")
 if package["version"] != "2.0.1+jolt-5.7.0":
     raise RuntimeError("Review the iOS target registry for this Jolt version")
@@ -28,4 +27,5 @@ workspace = dest.parent / "runtime"
 shutil.copytree(engine, workspace, dirs_exist_ok=True, ignore=shutil.ignore_patterns("target"))
 with (workspace / "Cargo.toml").open("a") as manifest:
     manifest.write('\n[patch.crates-io]\noxijolt-sys = { path = "../oxijolt-sys" }\n')
-subprocess.run(["cargo", "update", "--offline", "-p", "oxijolt-sys"], cwd=workspace, check=True)
+# Resolve the path override without upgrading bindgen's locked syn dependency.
+subprocess.run([*query, "--offline"], cwd=workspace, stdout=subprocess.DEVNULL, check=True)

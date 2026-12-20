@@ -82,6 +82,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check installer checksum handling
+        if: runner.os != 'Windows'
+        run: sh scripts/test-install.sh
+
+      - name: Check Windows installer checksum handling
+        if: runner.os == 'Windows'
+        run: ./scripts/test-install.ps1
+
       - name: Run Clippy on macOS and Windows
         if: runner.os != 'Linux'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -101,10 +109,13 @@ jobs:
         if: runner.os == 'Linux'
         env:
           KARDYN_TELEMETRY: "0"
-          KARDYN_WEB_EXPORTS: '["target/web-test/fps-3d"]'
         run: |
-          cargo run --locked -p kardyn-cli --bin kardyn -- export --web examples/fps-3d/scene.toml --out target/web-test/fps-3d
-          node --test web/tests/runtime.test.mjs
+          set -euo pipefail
+          # The Rust cache can restore a previous export under target/.
+          out="$(mktemp -d "$RUNNER_TEMP/kardyn-web.XXXXXX")"
+          cargo run --locked -p kardyn-cli --bin kardyn -- export --web examples/fps-3d/scene.toml --out "$out"
+          exports="$(node -p 'JSON.stringify([process.argv[1]])' "$out")"
+          KARDYN_WEB_EXPORTS="$exports" node --test web/tests/runtime.test.mjs
 
       - name: Run workspace tests
         if: runner.os != 'Linux'

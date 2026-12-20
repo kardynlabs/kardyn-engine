@@ -217,6 +217,9 @@ impl TextAlign {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum HudItem {
+    Menu {
+        state: Box<crate::menu::Menu>,
+    },
     Rect {
         x: f32,
         y: f32,
@@ -261,6 +264,7 @@ fn default_border_px() -> f32 {
 impl HudItem {
     pub fn bit_eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Menu { state: a }, Self::Menu { state: b }) => a == b,
             (
                 Self::Rect {
                     x: ax,
@@ -444,6 +448,9 @@ fn default_cast_shadow() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldSnapshot {
+    /// Native HUD font relative to the current scene's asset root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
     pub scene_name: String,
     pub mode: PhysicsMode,
     pub tick: u64,
@@ -599,6 +606,13 @@ impl WorldSnapshot {
                 tick: self.tick,
                 field: "scene_name".into(),
                 detail: format!("run_a={} run_b={}", self.scene_name, other.scene_name),
+            });
+        }
+        if self.font != other.font {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "font".into(),
+                detail: format!("run_a={:?} run_b={:?}", self.font, other.font),
             });
         }
         if self.mode != other.mode {
@@ -878,6 +892,7 @@ mod tests {
     fn base_snapshot() -> WorldSnapshot {
         WorldSnapshot {
             scene_name: "demo".into(),
+            font: None,
             mode: PhysicsMode::Mode3D,
             tick: 5,
             elapsed_secs: 5.0 / 60.0,
@@ -913,6 +928,10 @@ mod tests {
         let mut b = a.clone();
         b.scene_name = "other".into();
         assert_eq!(a.first_bit_diff(&b).unwrap().field, "scene_name");
+
+        let mut font = a.clone();
+        font.font = Some("font.ttf".into());
+        assert_eq!(a.first_bit_diff(&font).unwrap().field, "font");
 
         let mut c = a.clone();
         c.mode = PhysicsMode::Mode2D;
