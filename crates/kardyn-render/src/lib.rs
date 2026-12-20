@@ -10,6 +10,8 @@ mod occlusion;
 use compressed::MaterialImage;
 mod lod;
 pub mod mesh;
+pub mod mobile;
+#[cfg(not(target_os = "android"))]
 pub mod window;
 
 use bytemuck::{Pod, Zeroable};
@@ -26,9 +28,14 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 
 pub use assets::{AssetCache, LoadedMesh, MeshSection, RgbaImage, SkinnedMeshSection};
+#[cfg(not(target_os = "android"))]
 pub use window::{WindowConfig, WindowHost, append_entity_inspector, run_windowed};
 
-const SHADOW_MAP_SIZE: u32 = 2048;
+const SHADOW_MAP_SIZE: u32 = if cfg!(target_os = "android") {
+    1024
+} else {
+    2048
+};
 
 const ENV_MIP_LEVELS: u32 = 5;
 const CSM_NEAR_EXTENT: f32 = 12.0;
@@ -462,11 +469,12 @@ impl RenderCore {
         color_format: wgpu::TextureFormat,
     ) -> Self {
         // Select once per device. Pipelines and targets must agree for every pass.
-        let samples = if std::env::var("KARDYN_MSAA").as_deref() == Ok("1") {
-            1
-        } else {
-            4
-        };
+        let samples =
+            if cfg!(target_os = "android") || std::env::var("KARDYN_MSAA").as_deref() == Ok("1") {
+                1
+            } else {
+                4
+            };
         let depth_format = wgpu::TextureFormat::Depth32Float;
 
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -2305,24 +2313,8 @@ impl RenderCore {
         font: Option<&str>,
         asset_root: Option<&Path>,
     ) -> Result<(), RenderError> {
-        let stamp = font.map(|rel| {
-            let path = resolve_asset_path(rel, asset_root);
-            let fingerprint = assets::mtime_fingerprint(&[&path]);
-            (path, fingerprint)
-        });
-        if stamp == self.font_stamp {
+        let Some((atlas, stamp)) = changed_font(font, asset_root, self.font_stamp.as_ref())? else {
             return Ok(());
-        }
-        // Replace both glyph metrics and texture only after the new file decodes.
-        let atlas = if let Some((path, _)) = &stamp {
-            let bytes = std::fs::read(path).map_err(|source| RenderError::AssetIo {
-                path: path.display().to_string(),
-                source,
-            })?;
-            FontAtlas::from_ttf_bytes(&bytes)
-                .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", path.display())))?
-        } else {
-            FontAtlas::embedded_default()
         };
         upload_font(&self.queue, &self.hud_atlas_tex, &atlas);
         self.font_atlas = atlas;
@@ -4332,6 +4324,33 @@ fn create_material_bg(
             },
         ],
     })
+}
+
+fn changed_font(
+    font: Option<&str>,
+    asset_root: Option<&Path>,
+    active: Option<&assets::AssetStamp>,
+) -> Result<Option<(FontAtlas, Option<assets::AssetStamp>)>, RenderError> {
+    let stamp = font.map(|rel| {
+        let path = resolve_asset_path(rel, asset_root);
+        let fingerprint = assets::mtime_fingerprint(&[&path]);
+        (path, fingerprint)
+    });
+    if stamp.as_ref() == active {
+        return Ok(None);
+    }
+    // Replace both glyph metrics and texture only after the new file decodes.
+    let atlas = if let Some((path, _)) = &stamp {
+        let bytes = std::fs::read(path).map_err(|source| RenderError::AssetIo {
+            path: path.display().to_string(),
+            source,
+        })?;
+        FontAtlas::from_ttf_bytes(&bytes)
+            .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", path.display())))?
+    } else {
+        FontAtlas::embedded_default()
+    };
+    Ok(Some((atlas, stamp)))
 }
 
 fn upload_font(queue: &wgpu::Queue, hud_atlas_tex: &wgpu::Texture, font_atlas: &FontAtlas) {

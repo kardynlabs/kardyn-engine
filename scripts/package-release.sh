@@ -62,7 +62,10 @@ fi
 cp "${ROOT_DIR}/LICENSE" "${PKG_DIR}/"
 cp "${ROOT_DIR}"/{README,ROADMAP,CLA,COMMERCIAL-USE,CONTRIBUTING,THIRD-PARTY-LICENSES}.md "${PKG_DIR}/"
 mkdir -p "${PKG_DIR}/docs" "${PKG_DIR}/keys"
-cp "${ROOT_DIR}"/docs/{architecture,fingerprints-and-telemetry,instance-passes}.md "${PKG_DIR}/docs/"
+cp "${ROOT_DIR}"/docs/{android,architecture,fingerprints-and-telemetry,instance-passes}.md "${PKG_DIR}/docs/"
+wrapper=crates/kardyn-cli/src/mobile/android/gradle/wrapper
+mkdir -p "${PKG_DIR}/${wrapper}"
+cp "${ROOT_DIR}/${wrapper}"/{LICENSE,NOTICE} "${PKG_DIR}/${wrapper}/"
 cp -R "${ROOT_DIR}/docs/benchmarks" "${PKG_DIR}/docs/"
 cp "${ROOT_DIR}/keys/kardyn-release.pub" "${PKG_DIR}/keys/"
 cp "${ROOT_DIR}/sdk/kardyn.d.ts" "${PKG_DIR}/sdk/"

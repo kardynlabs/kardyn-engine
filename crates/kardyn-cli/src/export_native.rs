@@ -38,6 +38,9 @@ pub(crate) struct ExportTarget {
     /// Export a playable, self-contained browser game.
     #[arg(long)]
     pub(crate) web: bool,
+    /// Export an ARM64 Android Gradle project.
+    #[arg(long)]
+    pub(crate) android: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]

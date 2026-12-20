@@ -16,3 +16,6 @@ serde_json.workspace = true
 swc_common = "28.0.0"
 swc_ts_fast_strip.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }

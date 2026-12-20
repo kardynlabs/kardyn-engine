@@ -8,6 +8,7 @@ pub use scene_history::SceneHistory;
 
 use anyhow::{Context, Result};
 use glam::{Quat, Vec3};
+#[cfg(not(target_os = "android"))]
 use kardyn_audio::LiveAudioSink;
 use kardyn_core::{
     AlphaMode, AnimationState, AudioBus, AudioBusVolumes, AudioClipDesc, AudioEvent, BodyDesc,
@@ -19,7 +20,9 @@ use kardyn_core::{
     compute_spatial_pan_and_gain,
 };
 use kardyn_physics::{CharacterMoveOptions, PhysicsWorld};
-use kardyn_render::{AssetCache, WindowHost};
+use kardyn_render::AssetCache;
+#[cfg(not(target_os = "android"))]
+use kardyn_render::WindowHost;
 use kardyn_script::{
     AnimationControlSpec, CharacterMoveOptionsSpec, ParticleBurstSpec, PointLightUpdateSpec,
     PostProcessUpdateSpec, ScriptCharacterMoveResult, ScriptEntityView, ScriptHost, ScriptRuntime,
@@ -3347,6 +3350,10 @@ impl Simulation {
         })
     }
 
+    pub fn has_menu(&self) -> bool {
+        self.core.borrow().menu.is_some()
+    }
+
     pub fn take_scene_transitioned(&mut self) -> bool {
         std::mem::replace(&mut self.scene_transitioned, false)
     }
@@ -3525,6 +3532,7 @@ impl Simulation {
         self.core.borrow().render_snapshot()
     }
 
+    #[cfg(not(target_os = "android"))]
     /// Append live inspector HUD fields and a selection box without advancing simulation.
     pub fn inspect_entity(&self, snapshot: &mut WorldSnapshot, index: usize) {
         let core = self.core.borrow();
@@ -3734,6 +3742,7 @@ impl Simulation {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 /// Adapter exposing [`Simulation`] to the `winit` interactive window loop with live audio output.
 pub struct InteractiveHost {
     scene_path: PathBuf,
@@ -3743,6 +3752,7 @@ pub struct InteractiveHost {
     audio: LiveAudioSink,
 }
 
+#[cfg(not(target_os = "android"))]
 impl InteractiveHost {
     pub fn new(
         scene_path: PathBuf,
@@ -3773,9 +3783,10 @@ impl InteractiveHost {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl WindowHost for InteractiveHost {
     fn has_menu(&self) -> bool {
-        self.sim.core.borrow().menu.is_some()
+        self.sim.has_menu()
     }
 
     fn asset_root(&self) -> Option<&Path> {
