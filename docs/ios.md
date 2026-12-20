@@ -22,6 +22,8 @@ The check creates a disposable iPhone simulator, launches the game and waits for
 
 The build produces `KardynMobile.xcframework` with ARM64 device and simulator libraries. The pinned Jolt wrapper supports Apple's C++ runtime but omits iOS from its target registry. The build registers both targets in a project-local copy and regenerates bindings for each SDK. The original Cargo cache and exported lockfile stay untouched.
 
+The simulator advertises indirect command buffers but aborts when Metal tries to allocate one. The export uses a local copy of `wgpu-hal` 31.0.1 to skip that probe on the simulator and use ordinary draws. Physical devices retain the normal Metal capability check.
+
 Open `Kardyn.xcodeproj` in Xcode. Choose a simulator, or select your own team and a unique bundle identifier for a paired iPhone or iPad. Run the game from Xcode. Keep signing local. Run `bash build-ios.sh` again after changing the engine.
 
 ## Recover from a game error
