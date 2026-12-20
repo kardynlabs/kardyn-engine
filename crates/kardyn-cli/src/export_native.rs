@@ -51,6 +51,8 @@ struct BundleFile {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<uuid::Uuid>,
     entry_scene: String,
     window_title: String,
     width: u32,
@@ -232,6 +234,9 @@ pub(crate) fn export(opts: ExportOptions) -> Result<()> {
     }
     let bundle = Bundle {
         metadata: Metadata {
+            project_id: crate::fingerprint::project(
+                scene.parent().context("missing project root")?,
+            )?,
             entry_scene: scene
                 .file_name()
                 .context("missing scene file name")?
@@ -351,12 +356,25 @@ pub(crate) fn try_run_embedded() -> Result<bool> {
         bail!("cannot export from an already bundled executable");
     }
     let opts = GameOptions::parse();
+    // The verified extraction cache is disposable. Keep progress outside it.
+    let id = bundle
+        .metadata
+        .project_id
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| bundle.metadata.bundle_sha256.clone());
+    let saves = dirs::data_local_dir()
+        .context("local game data directory unavailable")?
+        .join("kardyn")
+        .join("games")
+        .join(id)
+        .join("saves");
     let dir = extract(&bundle, &hex::encode(digest(&payload)))?;
     crate::execute(crate::Command::Run {
         scene: dir.join(&bundle.metadata.entry_scene),
         ticks: opts.ticks,
         window: !opts.headless,
         editor: false,
+        save_dir: Some(saves),
         window_title: Some(bundle.metadata.window_title),
         replay: opts.replay,
         record: None,
@@ -377,6 +395,7 @@ mod tests {
         let data = b"scene data".to_vec();
         Bundle {
             metadata: Metadata {
+                project_id: None,
                 entry_scene: "scene.toml".into(),
                 window_title: "Game".into(),
                 width: 800,

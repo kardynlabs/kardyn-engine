@@ -120,7 +120,7 @@ pub fn export_video(opts: VideoExportOptions) -> Result<()> {
     }
 
     let record_audio = opts.include_audio && format.supports_audio();
-    let mut sim = Simulation::from_scene_file_with_config(
+    let mut sim = Simulation::from_scene_file_with_storage(
         &opts.scene,
         SimulationConfig {
             is_test: false,
@@ -128,6 +128,7 @@ pub fn export_video(opts: VideoExportOptions) -> Result<()> {
             record_full_audio: record_audio,
             script_snapshot: None,
         },
+        kardyn_runtime::SaveStorage::Memory,
     )?;
 
     let fixed_dt = sim.fixed_dt() as f64;

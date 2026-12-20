@@ -82,6 +82,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check installer checksum handling
+        if: runner.os != 'Windows'
+        run: sh scripts/test-install.sh
+
+      - name: Check Windows installer checksum handling
+        if: runner.os == 'Windows'
+        run: ./scripts/test-install.ps1
+
       - name: Run Clippy on macOS and Windows
         if: runner.os != 'Linux'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

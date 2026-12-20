@@ -94,20 +94,17 @@ Install from source instead:
   cargo install --git https://github.com/${REPO} kardyn-cli"
 fi
 
-if fetch "$SHA_URL" "$SHA_PATH"; then
-  EXPECTED_SHA="$(awk '{print $1}' "$SHA_PATH" | head -n 1)"
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_SHA="$(sha256sum "$ARCHIVE_PATH" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print $1}')"
-  else
-    ACTUAL_SHA=""
-  fi
-  if [ -n "$ACTUAL_SHA" ]; then
-    [ "$EXPECTED_SHA" = "$ACTUAL_SHA" ] || err "SHA-256 checksum mismatch for ${ARCHIVE_NAME}"
-    say "Verified SHA-256 checksum."
-  fi
+fetch "$SHA_URL" "$SHA_PATH" || err "failed to download SHA-256 checksum for ${ARCHIVE_NAME}"
+EXPECTED_SHA="$(awk 'NR == 1 {print $1}' "$SHA_PATH")"
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(sha256sum "$ARCHIVE_PATH")" || err "failed to hash ${ARCHIVE_NAME}"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_PATH")" || err "failed to hash ${ARCHIVE_NAME}"
+else
+  err "sha256sum or shasum is required to verify ${ARCHIVE_NAME}"
 fi
+[ -n "$EXPECTED_SHA" ] && [ "$EXPECTED_SHA" = "${ACTUAL_SHA%% *}" ] || err "SHA-256 checksum mismatch for ${ARCHIVE_NAME}"
+say "Verified SHA-256 checksum."
 
 tar -xzf "$ARCHIVE_PATH" -C "$TMP_DIR"
 BIN_SRC="${TMP_DIR}/${ARCHIVE_BASE}/kardyn"

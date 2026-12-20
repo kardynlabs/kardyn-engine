@@ -150,6 +150,7 @@ struct SimCore {
     record_full_audio: bool,
     recorded_audio_events: Vec<AudioEvent>,
     persistent_state: BTreeMap<String, String>,
+    storage: SaveStorage,
     save_slots: BTreeMap<String, BTreeMap<String, String>>,
     pending_scene_transition: Option<String>,
     logs: Vec<String>,
@@ -1511,16 +1512,21 @@ impl ScriptHost for SimCore {
         let Some(clean) = sanitize_slot_name(slot) else {
             return false;
         };
-        self.save_slots
-            .insert(clean.clone(), self.persistent_state.clone());
-        if !self.is_test {
-            let dir = self.base_dir.join(".kardyn-saves");
-            if std::fs::create_dir_all(&dir).is_ok()
-                && let Ok(json) = serde_json::to_string_pretty(&self.persistent_state)
-            {
-                let _ = std::fs::write(dir.join(format!("{clean}.json")), json);
+        if let Some(dir) = self.storage.directory(&self.base_dir) {
+            let save = || -> Result<()> {
+                std::fs::create_dir_all(&dir)?;
+                let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
+                serde_json::to_writer_pretty(&mut staged, &self.persistent_state)?;
+                staged.as_file().sync_all()?;
+                staged.persist(dir.join(format!("{clean}.json")))?;
+                Ok(())
+            };
+            if let Err(error) = save() {
+                eprintln!("[save] failed to write slot {clean}: {error}");
+                return false;
             }
         }
+        self.save_slots.insert(clean, self.persistent_state.clone());
         true
     }
 
@@ -1532,11 +1538,8 @@ impl ScriptHost for SimCore {
             self.persistent_state = saved;
             return true;
         }
-        if !self.is_test {
-            let path = self
-                .base_dir
-                .join(".kardyn-saves")
-                .join(format!("{clean}.json"));
+        if let Some(dir) = self.storage.directory(&self.base_dir) {
+            let path = dir.join(format!("{clean}.json"));
             if let Ok(raw) = std::fs::read_to_string(path)
                 && let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
             {
@@ -2163,6 +2166,25 @@ struct ProfileAccum {
     physics_ns: u128,
 }
 
+/// Save destinations are independent of script test mode. Tooling can run normal
+/// gameplay callbacks without reading or writing a player's save files.
+#[derive(Clone, Debug)]
+pub enum SaveStorage {
+    SceneLocal,
+    Memory,
+    Directory(PathBuf),
+}
+
+impl SaveStorage {
+    fn directory(&self, base: &Path) -> Option<PathBuf> {
+        match self {
+            Self::SceneLocal => Some(base.join(".kardyn-saves")),
+            Self::Directory(path) => Some(path.clone()),
+            Self::Memory => None,
+        }
+    }
+}
+
 /// Configuration options for constructing a [`Simulation`].
 #[derive(Debug, Default, Clone)]
 pub struct SimulationConfig {
@@ -2214,6 +2236,14 @@ impl Simulation {
         path: impl AsRef<Path>,
         config: SimulationConfig,
     ) -> Result<Self> {
+        Self::from_scene_file_with_storage(path, config, SaveStorage::SceneLocal)
+    }
+
+    pub fn from_scene_file_with_storage(
+        path: impl AsRef<Path>,
+        config: SimulationConfig,
+        storage: SaveStorage,
+    ) -> Result<Self> {
         let path = path.as_ref();
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let scene = Scene::from_file(&canonical)
@@ -2222,7 +2252,7 @@ impl Simulation {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let mut sim = Self::from_scene_with_config(scene, &base_dir, config)?;
+        let mut sim = Self::from_scene_with_storage(scene, &base_dir, config, storage)?;
         sim.scene_path = Some(canonical);
         sim.refresh_watched_mtimes();
         Ok(sim)
@@ -2254,6 +2284,15 @@ impl Simulation {
         scene: Scene,
         base_dir: &Path,
         config: SimulationConfig,
+    ) -> Result<Self> {
+        Self::from_scene_with_storage(scene, base_dir, config, SaveStorage::SceneLocal)
+    }
+
+    pub fn from_scene_with_storage(
+        scene: Scene,
+        base_dir: &Path,
+        config: SimulationConfig,
+        storage: SaveStorage,
     ) -> Result<Self> {
         let SimulationConfig {
             is_test,
@@ -2471,6 +2510,11 @@ impl Simulation {
             record_full_audio,
             recorded_audio_events: Vec::new(),
             persistent_state: BTreeMap::new(),
+            storage: if is_test {
+                SaveStorage::Memory
+            } else {
+                storage
+            },
             save_slots: BTreeMap::new(),
             pending_scene_transition: None,
             logs: Vec::new(),
@@ -2767,9 +2811,15 @@ impl Simulation {
         };
 
         if scene_or_prefab_changed && let Some(scene_path) = self.scene_path.clone() {
-            let is_test = self.core.borrow().is_test;
-            let mut fresh =
-                Self::from_scene_file_with_options(&scene_path, is_test, self.replay.clone())?;
+            let mut fresh = Self::from_scene_file_with_storage(
+                &scene_path,
+                SimulationConfig {
+                    is_test: self.core.borrow().is_test,
+                    replay: self.replay.clone(),
+                    ..Default::default()
+                },
+                self.core.borrow().storage.clone(),
+            )?;
             // Keep recording active on a clean monotonic timeline after scene reload.
             if self.recorder.is_some() {
                 fresh.enable_recording();
@@ -2960,6 +3010,7 @@ impl Simulation {
             prev_logs,
             prev_state,
             prev_saves,
+            self.core.borrow().storage.clone(),
         )?;
         next_sim.scene_path = Some(canonical);
         next_sim.replay = self.replay.take();
@@ -2999,6 +3050,7 @@ impl Simulation {
         prev_logs: Vec<String>,
         persistent_state: BTreeMap<String, String>,
         save_slots: BTreeMap<String, BTreeMap<String, String>>,
+        storage: SaveStorage,
     ) -> Result<Self> {
         let clock = SimClock::new_at_tick(scene_owned.scene.fixed_dt, start_tick);
         let rng = DeterministicRng::from_seed(scene_owned.scene.seed.wrapping_add(start_tick));
@@ -3198,6 +3250,7 @@ impl Simulation {
             record_full_audio,
             recorded_audio_events: prev_recorded_audio,
             persistent_state,
+            storage,
             save_slots,
             pending_scene_transition: None,
             logs: prev_logs,
@@ -3745,8 +3798,14 @@ impl WindowHost for InteractiveHost {
     }
 
     fn on_reset(&mut self) -> Result<()> {
-        let mut fresh =
-            Simulation::from_scene_file_with_options(&self.scene_path, false, self.replay.clone())?;
+        let mut fresh = Simulation::from_scene_file_with_storage(
+            &self.scene_path,
+            SimulationConfig {
+                replay: self.replay.clone(),
+                ..Default::default()
+            },
+            self.sim.core.borrow().storage.clone(),
+        )?;
         if self.record_out.is_some() {
             fresh.enable_recording();
         }
