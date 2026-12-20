@@ -2,6 +2,12 @@
 
 Start with [the platformer](../examples/platformer-2d/scene.toml). Move with the lower-left stick and tap A with a second finger to jump. Tap the pause icon at the top right to stop the simulation, then tap Resume to continue. The host keeps your position when you rotate or switch apps while Android keeps the process alive.
 
+## Framing and touch prompts
+
+For a 3D scene with a fixed play area, set `fit_aspect = 1.55` under `[camera]` as in [Relay 07](../examples/relay-3d/scene.toml). Use the narrowest width divided by height that fits the play area at your chosen `fov_deg`. On narrower screens the camera shows more above and below while keeping the same horizontal view. Wider screens and scenes without this setting retain their vertical field of view. Pass the actual viewport aspect to `cameraRay` when picking.
+
+HUD text scales with the shorter screen edge. The mobile host fits gameplay labels and bars between the virtual controls or above them, accounting for system insets. Menus use their own safe bounds for both drawing and touch. Use `world.input.axis("touchControls") > 0` to show touch instructions. The A button still maps to `Space`.
+
 ## Export and build
 
 From a source checkout, run `cargo build --locked -p kardyn-cli` and use `target/debug/kardyn` for the export command. The export copies a matching Rust workspace and lockfile, the scene and its dependencies into a new or empty directory. The first Gradle build downloads dependencies.
@@ -35,6 +41,12 @@ rustup target add x86_64-linux-android
 ```
 
 For an Android 37 Pixel 7, install its x86-64 Google APIs image and replace the Gradle test task with `:app:kardynPhone37DebugAndroidTest`. The `:app:kardynTablet36DebugAndroidTest` task uses the Android 36 Pixel Tablet profile. It resizes the game surface from landscape to portrait inside the app window. It does not force the tablet display to rotate. Inspect both the Vulkan and GLES log entries in the Gradle report before comparing timing.
+
+## Measure 3D recovery
+
+Export [Relay 07](../examples/relay-3d/scene.toml) and [Animated 3D](../examples/animated-3d/scene.toml) separately. For each game, start in portrait, rotate to landscape, go Home and reopen the same session, then rotate back. Wait for a full five-second `Kardyn` log sample after each step. Verify that the process stays alive, ticks continue from the detached value and the scene is visible in both orientations.
+
+Compare the first `maxGapMs` sample after each reattachment on the same device and backend. It measures the longest interval between successful frame callbacks in that sample. It excludes time spent in the background and time before the first callback. Record cold startup separately.
 
 ## Test on hardware
 

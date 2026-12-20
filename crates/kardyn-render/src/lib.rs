@@ -4589,7 +4589,7 @@ fn build_scene_batches(
     let mut frame_maps: HashMap<String, (String, u64, MaterialImage)> = HashMap::new();
     let mut frame_meshes: HashMap<&str, (String, u64, Arc<LoadedMesh>)> = HashMap::new();
     let cam_pos = Vec3::from_array(camera.position);
-    let projection_scale = viewport[1] as f32 / (camera.fov_deg.to_radians() * 0.5).tan();
+    let projection_scale = viewport[1] as f32 / camera.tan_half_fov(aspect);
     let camera_rot = Quat::from_mat4(
         &look_at_rh(
             cam_pos,
@@ -5530,7 +5530,7 @@ fn build_spot_light_view_proj(pos: Vec3, dir: Vec3, cone_deg: f32, range: f32) -
     let up = if d.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
     let view = look_at_rh(pos, pos + d, up);
     let fov_rad = (cone_deg * 2.0).clamp(4.0, 170.0).to_radians();
-    let proj = perspective_rh(fov_rad, 1.0, 0.25, range.max(1.0));
+    let proj = perspective_rh((fov_rad * 0.5).tan(), 1.0, 0.25, range.max(1.0));
     proj * view
 }
 
@@ -5541,7 +5541,7 @@ fn build_projection_matrix(mode: PhysicsMode, cam: &CameraDesc, aspect: f32) -> 
             let half_w = half_h * aspect;
             orthographic_rh(-half_w, half_w, -half_h, half_h, -10.0, 10.0)
         }
-        PhysicsMode::Mode3D => perspective_rh(cam.fov_deg.to_radians(), aspect, 0.1, 200.0),
+        PhysicsMode::Mode3D => perspective_rh(cam.tan_half_fov(aspect), aspect, 0.1, 200.0),
     }
 }
 
@@ -5567,7 +5567,7 @@ pub fn build_view_proj(mode: PhysicsMode, cam: &CameraDesc, aspect: f32) -> Mat4
             let target = Vec3::from_array(cam.target);
             let up = Vec3::from_array(cam.up).normalize_or(Vec3::Y);
             let view = look_at_rh(eye, target, up);
-            let proj = perspective_rh(cam.fov_deg.to_radians(), aspect, 0.1, 200.0);
+            let proj = perspective_rh(cam.tan_half_fov(aspect), aspect, 0.1, 200.0);
             proj * view
         }
     }
@@ -5618,8 +5618,8 @@ fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
     ])
 }
 
-fn perspective_rh(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let h = 1.0 / (fov_y_rad * 0.5).tan();
+fn perspective_rh(tan_half_fov: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let h = 1.0 / tan_half_fov;
     let w = h / aspect;
     let r = far / (near - far);
     Mat4::from_cols_array_2d(&[

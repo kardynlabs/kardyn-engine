@@ -45,6 +45,41 @@ const fakeCanvas = () => ({
     ),
 });
 
+test("portrait framing keeps the horizontal view at the design aspect", () => {
+  const canvas = fakeCanvas();
+  let pixel;
+  canvas.getContext = () => ({
+    clearRect() {},
+    fillRect() {},
+    beginPath() {},
+    arc(x) { pixel = x; },
+    fill() {},
+  });
+  const source = scene([], "3d");
+  source.scene.background = [0, 0, 0, 1];
+  source.camera = {
+    position: [0, 0, 5],
+    target: [0, 0, 0],
+    fov_deg: 50,
+    fit_aspect: 1.5,
+  };
+  const player = new Player(source, canvas);
+  player.particles.push({
+    p: [2, 0, 0], size: 0.1, color: [1, 1, 1, 1], life: 1, total: 1,
+  });
+  const project = (width, height) => {
+    Object.assign(canvas, { width, height });
+    player.render();
+    return pixel / width;
+  };
+  const reference = project(900, 600);
+  assert.ok(reference > 0.5 && reference < 1);
+  assert.ok(Math.abs(project(360, 800) - reference) < 1e-6);
+  assert.ok(project(1200, 600) < reference);
+  delete player.camera.fit_aspect;
+  assert.ok(project(360, 800) > 1);
+});
+
 test("seeded RNG, state copies and missing entity contracts", () => {
   const a = new Player(scene(), fakeCanvas()),
     b = new Player(scene(), fakeCanvas());

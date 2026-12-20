@@ -184,7 +184,9 @@ The [iOS export](ios.md) bundles the entry scene and its dependencies in `GameDa
 
 The [Android export](android.md) runs a Rust `cdylib` from a Java activity. The activity sends surface dimensions, density, system insets and stable pointer IDs on the UI thread. Rust maps contacts to the normal fixed-tick input and uses the same safe bounds for menu drawing and hit testing. A scripted menu gets a single pointer for buttons and sliders. The host pause button freezes simulation ticks and the mixer until Resume.
 
-The activity drives frames through `Choreographer`. Rust processes at most six fixed steps per callback. Surface loss or suspension drops the GPU resources and clears contacts and elapsed time. Reattaching retains the simulation in memory. Process death starts a fresh game. Rust mixes stereo PCM at 48 kHz. The host feeds a nonblocking `AudioTrack` sized for the device and releases it on suspension.
+The activity drives frames through `Choreographer`. Rust processes at most six fixed steps per callback. Detaching releases the surface and native window and clears contacts and elapsed time. The game keeps its simulation, GPU device and renderer in memory during suspension. Reattaching reuses compatible pipelines and resizes render targets as needed. A lost device, incompatible surface or failed reuse triggers fresh graphics setup. Switching from downlevel 2D to 3D automatically requests a device with standard limits. Process death starts a fresh game.
+
+Rust mixes stereo PCM at 48 kHz. The host feeds a nonblocking `AudioTrack` sized for the device and releases it on suspension.
 
 When a script fails, its hook may already have changed the world. The activity stops callbacks, closes the native game handle and offers a manual restart through Android UI independent of the renderer. A surface change cannot resume the failed tick. JNI logs the original error for debugging.
 

@@ -4,6 +4,10 @@ const add = (a, b) => a.map((v, i) => v + b[i]);
 const sub = (a, b) => a.map((v, i) => v - b[i]);
 const dot = (a, b) => a.reduce((v, x, i) => v + x * b[i], 0);
 const mul = (a, s) => a.map((v) => v * s);
+const focalScale = (camera, aspect) => {
+  const tangent = Math.tan(((camera.fov_deg || 50) * Math.PI) / 360);
+  return Math.min(1, aspect / (camera.fit_aspect || aspect)) / tangent;
+};
 const unit = (a) => mul(a, 1 / (Math.hypot(...a) || 1));
 const cross = (a, b) => [
   a[1] * b[2] - a[2] * b[1],
@@ -292,11 +296,7 @@ class MeshRenderer {
       ),
     }))
       u(n, "uniform3fv", v);
-    u(
-      "focal",
-      "uniform1f",
-      1 / Math.tan(((camera.fov_deg || 50) * Math.PI) / 360),
-    );
+    u("focal", "uniform1f", focalScale(camera, width / height));
     u("aspect", "uniform1f", width / height);
     const lights = player.scene.lights.slice(0, 4);
     u(
@@ -1266,7 +1266,7 @@ export class Player {
       forward = unit(sub(camera.target, camera.position)),
       right = unit(cross(forward, [0, 1, 0])),
       up = cross(right, forward),
-      focal = height / (2 * Math.tan(((camera.fov_deg || 50) * Math.PI) / 360));
+      focal = (height / 2) * focalScale(camera, width / height);
     const offset =
       this.shake[1] > 0
         ? Math.sin(this.tick * 17) * this.shake[0] * height * 0.015
@@ -1503,7 +1503,7 @@ export class Player {
         ctx.fillStyle = css(a[4]);
         ctx.textAlign = a[5] || "left";
         ctx.textBaseline = "top";
-        ctx.font = `700 ${(a[3] ?? 1) * height * 0.026}px system-ui,sans-serif`;
+        ctx.font = `700 ${(a[3] ?? 1) * Math.min(width, height) * 0.026}px system-ui,sans-serif`;
         ctx.fillText(String(w), x * width, y * height);
         continue;
       }

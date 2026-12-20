@@ -139,6 +139,9 @@ pub struct CameraDesc {
     pub up: [f32; 3],
     #[serde(default = "default_fov_deg")]
     pub fov_deg: f32,
+    /// For 3D, preserve the horizontal framing at this aspect on narrower views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_aspect: Option<f32>,
     #[serde(default = "default_ortho_height")]
     pub ortho_height: f32,
     #[serde(default)]
@@ -163,6 +166,17 @@ fn default_ortho_height() -> f32 {
     12.0
 }
 
+impl CameraDesc {
+    /// Vertical half-extent at unit depth, shared by projection, picking and mesh LOD.
+    pub fn tan_half_fov(&self, aspect: f32) -> f32 {
+        let tangent = (self.fov_deg.to_radians() * 0.5).tan();
+        match self.fit_aspect {
+            Some(reference) if aspect > 0.0 && aspect < reference => tangent * (reference / aspect),
+            _ => tangent,
+        }
+    }
+}
+
 impl Default for CameraDesc {
     fn default() -> Self {
         Self {
@@ -171,6 +185,7 @@ impl Default for CameraDesc {
             target: [0.0, 0.0, 0.0],
             up: default_cam_up(),
             fov_deg: default_fov_deg(),
+            fit_aspect: None,
             ortho_height: default_ortho_height(),
             follow: None,
             follow_offset: None,
@@ -1133,6 +1148,15 @@ impl Scene {
                 issues.push(ValidationIssue {
                     path: "camera.fov_deg".into(),
                     message: "must be in (1.0, 179.0)".into(),
+                });
+            }
+            if cam
+                .fit_aspect
+                .is_some_and(|a| !a.is_finite() || a <= 0.0 || a > 32.0)
+            {
+                issues.push(ValidationIssue {
+                    path: "camera.fit_aspect".into(),
+                    message: "must be in (0, 32]".into(),
                 });
             }
             if !cam.ortho_height.is_finite() || cam.ortho_height <= 0.0 {
@@ -2239,6 +2263,23 @@ fn all_finite(arr: &[f32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perspective_fit_preserves_width_on_narrow_views_only() {
+        let mut cam = CameraDesc::default();
+        let wide = cam.tan_half_fov(2.0);
+        assert_eq!(cam.tan_half_fov(0.45), wide);
+        cam.fit_aspect = Some(1.5);
+        assert_eq!(cam.tan_half_fov(2.0), wide);
+        for aspect in [0.45, 0.75, 1.0, 1.5] {
+            assert!((cam.tan_half_fov(aspect) * aspect - wide * 1.5).abs() < 1e-6);
+        }
+        let source = "[scene]\nname='fit'\nmode='3d'\n[camera]\nfit_aspect=";
+        for bad in ["0.0", "-1.0", "nan", "inf"] {
+            let err = Scene::from_toml_str(&format!("{source}{bad}")).unwrap_err();
+            assert!(format!("{err:?}").contains("camera.fit_aspect"));
+        }
+    }
 
     #[test]
     fn parses_valid_toml_and_json_scenes() {

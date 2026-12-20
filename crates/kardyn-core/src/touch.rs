@@ -44,14 +44,29 @@ impl Viewport {
         })
     }
 
-    /// Map an edge-to-edge HUD into the visible area on a notched screen.
+    /// Keep a single continuous HUD area between the controls on wide
+    /// screens, or between pause and the bottom controls on narrow screens.
     pub fn inset_hud(self, items: &mut [HudItem]) {
-        if self.controls().is_none() {
-            return;
+        let Some(ui) = self.controls() else { return };
+        let [mut l, mut t, mut r, mut b] = self.insets;
+        let width = self.width as f32;
+        let height = self.height as f32;
+        let gap = ui.radius * 0.12;
+        // Pick the layout with the larger short edge, including in split screen.
+        let left = ui.stick.x + ui.radius + gap;
+        let right = ui.button.x - ui.radius - gap;
+        let top = ui.pause.y + ui.radius * 0.5 + gap;
+        let bottom = ui.button.y - ui.radius - gap;
+        if (right - left).min(height - t - b) > (bottom - top).min(width - l - r) {
+            l = left;
+            r = width - right;
+        } else {
+            t = top;
+            b = height - bottom;
         }
-        let [l, t, r, b] = self.insets;
-        let sx = 1. - (l + r) / self.width as f32;
-        let sy = 1. - (t + b) / self.height as f32;
+        let sx = (width - l - r) / width;
+        let sy = (height - t - b) / height;
+        let text_scale = (width - l - r).min(height - t - b) / width.min(height);
         for item in items {
             let (x, y) = match item {
                 HudItem::Menu { .. } => continue,
@@ -63,12 +78,12 @@ impl Viewport {
                     (x, y)
                 }
                 HudItem::Text { x, y, scale, .. } => {
-                    *scale *= sx.min(sy);
+                    *scale *= text_scale;
                     (x, y)
                 }
             };
-            *x = l / self.width as f32 + *x * sx;
-            *y = t / self.height as f32 + *y * sy;
+            *x = l / width + *x * sx;
+            *y = t / height + *y * sy;
         }
     }
 }
@@ -220,6 +235,7 @@ impl TouchInput {
             ("vertical".into(), self.axis.y),
         ]);
         if let Some(v) = self.viewport {
+            axes.insert("touchControls".into(), 1.);
             axes.insert("uiWidth".into(), v.width as f32);
             axes.insert("uiHeight".into(), v.height as f32);
             axes.insert("uiScale".into(), v.scale);
@@ -300,7 +316,7 @@ impl TouchInput {
             y: (ui.button.y - ui.radius * 0.25) / wh.y,
             text: "A".into(),
             color: [1.; 4],
-            scale: (ui.radius / wh.y * 11.).clamp(0.45, 1.6),
+            scale: (ui.radius / wh.min_element() * 11.).clamp(0.45, 1.6),
             align: TextAlign::Center,
         });
     }

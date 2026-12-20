@@ -1109,7 +1109,7 @@ impl SimCore {
                 let forward = (target - eye).normalize_or(-Vec3::Z);
                 let right = forward.cross(up).normalize_or(Vec3::X);
                 let cam_up = right.cross(forward).normalize_or(Vec3::Y);
-                let tan_half = (self.camera.fov_deg.to_radians() * 0.5).tan();
+                let tan_half = self.camera.tan_half_fov(asp);
                 let dir =
                     (forward + right * (ndc_x * asp * tan_half) + cam_up * (ndc_y * tan_half))
                         .normalize_or(forward);
@@ -4059,6 +4059,94 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_fits_phone_views_and_picking_matches_projection() {
+        use kardyn_core::touch::{TouchInput, Viewport};
+        use kardyn_render::font::{FontAtlas, build_hud_geometry};
+
+        let mut sim =
+            Simulation::from_scene_file(Path::new("../../examples/relay-3d/scene.toml")).unwrap();
+        let atlas = FontAtlas::embedded_default();
+        let mut input = TouchInput::default();
+        for (width, height, scale, insets) in [
+            (1080, 2400, 2.625, [0., 132., 0., 63.]),
+            (2400, 1080, 2.625, [132., 0., 0., 63.]),
+            (1600, 2560, 2., [0., 48., 0., 96.]),
+            (1280, 800, 2., [0., 0., 72., 32.]),
+            (610, 600, 2., [0.; 4]),
+        ] {
+            let view = Viewport {
+                width,
+                height,
+                scale,
+                insets,
+            };
+            input.resize(view);
+            let frame = input.frame(1);
+            sim.step_once_with_full_input(
+                frame.keys_down,
+                frame.axes,
+                frame.mouse_pos,
+                frame.scroll_delta,
+            )
+            .unwrap();
+            let mut snap = sim.render_snapshot();
+            let aspect = width as f32 / height as f32;
+            let vp = kardyn_render::build_view_proj(snap.mode, &snap.camera, aspect);
+            for x in [-6.3, 6.3] {
+                for z in [-3.89, 3.89] {
+                    let corner = vp.project_point3(Vec3::new(x, 0., z));
+                    assert!(
+                        corner.x.abs() < 1. && corner.y.abs() < 1.,
+                        "{view:?} {corner:?}"
+                    );
+                }
+            }
+            let (eye, dir) = sim.core.borrow().compute_camera_ray(0.17, 0.35, aspect);
+            let point = vp.project_point3(Vec3::from(eye) + 5. * Vec3::from(dir));
+            assert!((point.x + 0.66).abs() < 1e-5 && (point.y - 0.3).abs() < 1e-5);
+
+            let controls = view.controls().unwrap();
+            view.inset_hud(&mut snap.hud);
+            let mut last_right = -1.;
+            let mut labels = 0;
+            for item in &snap.hud {
+                let HudItem::Text { text, .. } = item else {
+                    continue;
+                };
+                let (vertices, _) =
+                    build_hud_geometry(std::slice::from_ref(item), width, height, &atlas);
+                assert!(!vertices.is_empty());
+                let mut right = 0.0_f32;
+                for v in vertices {
+                    let x = (1. + v.pos_ndc[0]) * 0.5 * width as f32;
+                    let y = (1. - v.pos_ndc[1]) * 0.5 * height as f32;
+                    assert!((insets[0]..width as f32 - insets[2]).contains(&x));
+                    assert!((insets[1]..height as f32 - insets[3]).contains(&y));
+                    if labels < 3 {
+                        assert!(
+                            x > last_right
+                                && (x < controls.pause.x - 0.5 * controls.radius
+                                    || y > controls.pause.y + 0.5 * controls.radius),
+                            "{view:?} {text}"
+                        );
+                    } else {
+                        assert!(text.contains("TAP A"));
+                        assert!(
+                            y < controls.button.y - controls.radius
+                                || (x > controls.stick.x + controls.radius
+                                    && x < controls.button.x - controls.radius)
+                        );
+                    }
+                    right = right.max(x);
+                }
+                last_right = right;
+                labels += 1;
+            }
+            assert_eq!(labels, 4);
+        }
+    }
 
     #[test]
     fn capsule_stances_respect_clearance_and_filtered_rays_hit_the_wall() {

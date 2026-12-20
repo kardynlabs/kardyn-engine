@@ -155,6 +155,7 @@ pub struct FreeFlyCamera {
     pub yaw: f32,
     pub pitch: f32,
     pub fov_deg: f32,
+    pub fit_aspect: Option<f32>,
     pub ortho_height: f32,
     pub speed: f32,
 }
@@ -171,6 +172,7 @@ impl FreeFlyCamera {
             yaw,
             pitch,
             fov_deg: cam.fov_deg,
+            fit_aspect: cam.fit_aspect,
             ortho_height: cam.ortho_height,
             speed: 8.0,
         }
@@ -267,6 +269,7 @@ impl FreeFlyCamera {
             target: target.to_array(),
             up: [0.0, 1.0, 0.0],
             fov_deg: self.fov_deg,
+            fit_aspect: self.fit_aspect,
             ortho_height: self.ortho_height,
             follow: None,
             follow_offset: None,

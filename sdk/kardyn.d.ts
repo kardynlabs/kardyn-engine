@@ -183,7 +183,7 @@ export interface InputApi {
   isKeyDown(key: string): boolean;
   wasKeyPressed(key: string): boolean;
   wasKeyReleased(key: string): boolean;
-  /** With camera.pointer_lock, lookX and lookY give relative mouse motion in radians per tick. */
+  /** touchControls is 1 on mobile hosts. With camera.pointer_lock, lookX and lookY give relative mouse motion in radians per tick. */
   axis(name: string): number;
   isMouseDown(button: MouseButton): boolean;
   wasMousePressed(button: MouseButton): boolean;

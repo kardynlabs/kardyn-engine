@@ -10,6 +10,7 @@ background = [0.009, 0.017, 0.036, 1]
 position = [0, 10.5, 12]
 target = [0, 0.9, 0]
 fov_deg = 40
+fit_aspect = 1.55
 
 [lighting]
 direction = [-0.38, 0.9, 0.36]

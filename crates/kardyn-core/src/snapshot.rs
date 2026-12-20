@@ -570,6 +570,7 @@ fn camera_bit_eq(a: &CameraDesc, b: &CameraDesc) -> bool {
         && f32_slice_bit_eq(&a.target, &b.target)
         && f32_slice_bit_eq(&a.up, &b.up)
         && a.fov_deg.to_bits() == b.fov_deg.to_bits()
+        && a.fit_aspect.map(f32::to_bits) == b.fit_aspect.map(f32::to_bits)
         && a.ortho_height.to_bits() == b.ortho_height.to_bits()
         && a.pointer_lock == b.pointer_lock
         && a.follow == b.follow

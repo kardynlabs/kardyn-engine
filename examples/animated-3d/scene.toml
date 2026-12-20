@@ -12,6 +12,7 @@ position = [4.8, 3.6, 5.8]
 target = [0.0, 1.75, 0.0]
 up = [0.0, 1.0, 0.0]
 fov_deg = 44.0
+fit_aspect = 1.35
 
 [lighting]
 direction = [0.60, 0.85, 0.42]

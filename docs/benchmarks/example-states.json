@@ -2,7 +2,7 @@
   "animated-3d": {
     "ticks_per_run": 180,
     "replay_sha256": null,
-    "final_snapshot_sha256": "2c9d0f862c39aa8a8cd7903312e87f0ecdcf4bd8b843cda3c76eea7db877c7ec"
+    "final_snapshot_sha256": "883ce12039a111b89826c1b5601e75f3fc9f36c2104569c4a5c0273ce9a01261"
   },
   "bastion-3d": {
     "ticks_per_run": 120,
@@ -52,7 +52,7 @@
   "relay-3d": {
     "ticks_per_run": 600,
     "replay_sha256": "47def19660f53f6ad7c50240a7cb2b456e44151c46c5f351ff2f8cd8e436bdde",
-    "final_snapshot_sha256": "53895cf29a802bcf27b1a153605e9658907dbe0dcf7367bf2128aed388ccf4f7"
+    "final_snapshot_sha256": "38a4f3fae851b4708ec03e87cb66d289c4cdb4b9db01e845a191da43b3e381b4"
   },
   "sanctuary-3d": {
     "ticks_per_run": 120,

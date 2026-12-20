@@ -390,7 +390,9 @@ pub fn build_hud_geometry(
                 color,
                 align,
             } => {
-                let target_px = scale.clamp(0.5, 12.0) * (h_f / 300.0).max(1.0) * 10.5;
+                // Size labels by the short edge so rotating a phone cannot
+                // enlarge text while reducing the width available for it.
+                let target_px = scale.clamp(0.5, 12.0) * (w_f.min(h_f) / 300.0).max(1.0) * 10.5;
                 let glyph_scale = target_px / ATLAS_RASTER_PX;
                 let base_x = (x * w_f).round();
                 let mut line_top = (y * h_f).round();

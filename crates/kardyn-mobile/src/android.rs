@@ -14,7 +14,7 @@ impl Drop for Window {
     }
 }
 
-fn log_error(error: anyhow::Error) {
+pub(super) fn log_error(error: anyhow::Error) {
     if let Ok(message) = std::ffi::CString::new(format!("{error:#}")) {
         unsafe {
             ndk_sys::__android_log_write(6, c"Kardyn".as_ptr(), message.as_ptr());
@@ -61,18 +61,21 @@ unsafe extern "system" fn Java_dev_kardyn_Game_attach(
     gles: jint,
 ) -> jint {
     let game = unsafe { &mut *(handle as *mut Game) };
+    let (Ok(width), Ok(height)) = (u32::try_from(w), u32::try_from(h)) else {
+        game.suspend();
+        return 0;
+    };
     let view = Viewport {
-        width: w as u32,
-        height: h as u32,
+        width,
+        height,
         scale,
         insets: [l, t, r, b],
     };
-    for (code, api) in [(1, wgpu::Backends::VULKAN), (2, wgpu::Backends::GL)] {
-        if gles != 0 && code == 1 {
-            continue;
-        }
+    let candidates = android_backend_candidates(gles != 0, game.retained_backend());
+    for &(code, api) in candidates {
         let Some(ptr) = NonNull::new(unsafe { ndk_sys::ANativeWindow_fromSurface(env, surface) })
         else {
+            game.suspend();
             return 0;
         };
         let target = wgpu::SurfaceTargetUnsafe::RawHandle {

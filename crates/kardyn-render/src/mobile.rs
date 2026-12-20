@@ -21,21 +21,21 @@ impl MobileRenderer {
         }
     }
 
-    pub fn render(
-        &mut self,
-        view: &wgpu::TextureView,
-        size: [u32; 2],
-        scene: &WorldSnapshot,
-        root: &Path,
-    ) -> Result<(), RenderError> {
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        match scene.mode {
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    /// Initialize or resize the active pipeline set ahead of the first frame so
+    /// reattaching a surface does not stall the frame loop on shader or target setup.
+    pub fn prepare(&mut self, mode: PhysicsMode, size: [u32; 2]) -> Result<(), RenderError> {
+        if size[0] == 0 || size[1] == 0 {
+            return Err(RenderError::InvalidDimensions(size[0], size[1]));
+        }
+        match mode {
             PhysicsMode::Mode2D => {
                 self.spatial = None;
-                let flat = self
-                    .flat
+                self.flat
                     .get_or_insert_with(|| Flat::new(&self.device, &self.queue, self.format));
-                flat.draw(&mut encoder, view, size, scene, root)?;
             }
             PhysicsMode::Mode3D => {
                 if !wgpu::Limits::default().check_limits(&self.device.limits()) {
@@ -51,7 +51,30 @@ impl MobileRenderer {
                         self.format,
                     ))
                 });
-                core.render_into_view(
+                core.ensure_msaa_targets(size[0], size[1]);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn render(
+        &mut self,
+        view: &wgpu::TextureView,
+        size: [u32; 2],
+        scene: &WorldSnapshot,
+        root: &Path,
+    ) -> Result<(), RenderError> {
+        self.prepare(scene.mode, size)?;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        match scene.mode {
+            PhysicsMode::Mode2D => {
+                self.flat
+                    .as_mut()
+                    .unwrap()
+                    .draw(&mut encoder, view, size, scene, root)?;
+            }
+            PhysicsMode::Mode3D => {
+                self.spatial.as_mut().unwrap().render_into_view(
                     &mut encoder,
                     view,
                     size[0],
@@ -311,5 +334,91 @@ impl Flat {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_device(limits: wgpu::Limits) -> Option<(wgpu::Device, wgpu::Queue)> {
+        let mut descriptor = native_instance_descriptor();
+        if cfg!(target_os = "linux") {
+            descriptor
+                .flags
+                .insert(wgpu::InstanceFlags::DISCARD_HAL_LABELS);
+        }
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let available = adapter.limits();
+        let required = limits
+            .using_resolution(available.clone())
+            .using_alignment(available.clone());
+        if !required.check_limits(&available) {
+            return None;
+        }
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: required,
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    #[test]
+    fn mobile_renderer_prepare_reuses_3d_core_across_resizes() {
+        let Some((device, queue)) = test_device(wgpu::Limits::default()) else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = MobileRenderer::new(device, queue, format);
+        assert_eq!(renderer.format(), format);
+
+        renderer.prepare(PhysicsMode::Mode3D, [320, 480]).unwrap();
+        let first_ptr = renderer.spatial.as_deref().map(std::ptr::from_ref);
+        assert!(first_ptr.is_some());
+        assert_eq!(renderer.spatial.as_ref().unwrap().cached_size, (320, 480));
+
+        // Rotating to landscape resizes targets while keeping compiled pipelines and caches.
+        renderer.prepare(PhysicsMode::Mode3D, [480, 320]).unwrap();
+        assert_eq!(
+            renderer.spatial.as_deref().map(std::ptr::from_ref),
+            first_ptr
+        );
+        assert_eq!(renderer.spatial.as_ref().unwrap().cached_size, (480, 320));
+
+        // Same-size resume keeps the same core and target size.
+        renderer.prepare(PhysicsMode::Mode3D, [480, 320]).unwrap();
+        assert_eq!(
+            renderer.spatial.as_deref().map(std::ptr::from_ref),
+            first_ptr
+        );
+        assert_eq!(renderer.spatial.as_ref().unwrap().cached_size, (480, 320));
+
+        assert!(matches!(
+            renderer.prepare(PhysicsMode::Mode3D, [0, 320]),
+            Err(RenderError::InvalidDimensions(0, 320))
+        ));
+        assert!(matches!(
+            renderer.prepare(PhysicsMode::Mode3D, [320, 0]),
+            Err(RenderError::InvalidDimensions(320, 0))
+        ));
+    }
+
+    #[test]
+    fn mobile_renderer_prepare_rejects_3d_at_downlevel_limits_and_reuses_2d_pipeline() {
+        let Some((device, queue)) = test_device(wgpu::Limits::downlevel_webgl2_defaults()) else {
+            return;
+        };
+        let mut renderer = MobileRenderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert!(matches!(
+            renderer.prepare(PhysicsMode::Mode3D, [320, 240]),
+            Err(RenderError::Device(_))
+        ));
+        renderer.prepare(PhysicsMode::Mode2D, [320, 240]).unwrap();
+        let first_ptr = renderer.flat.as_ref().map(std::ptr::from_ref);
+        assert!(first_ptr.is_some());
+
+        renderer.prepare(PhysicsMode::Mode2D, [240, 320]).unwrap();
+        assert_eq!(renderer.flat.as_ref().map(std::ptr::from_ref), first_ptr);
     }
 }
