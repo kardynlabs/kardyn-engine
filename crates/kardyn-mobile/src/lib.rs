@@ -6,7 +6,12 @@ mod android;
 mod ios;
 
 use anyhow::{Result, ensure};
+use kardyn_audio::LiveAudioMixer;
 use kardyn_core::touch::{Touch, TouchInput, Viewport};
+use kardyn_core::{
+    HudItem, InputState,
+    menu::{Action, Menu, MenuSpec, Widget},
+};
 use kardyn_render::mobile::MobileRenderer;
 use kardyn_runtime::Simulation;
 use std::path::Path;
@@ -26,6 +31,9 @@ impl Clock {
 
 pub struct Game {
     sim: Simulation,
+    mixer: LiveAudioMixer,
+    pause: Option<Menu>,
+    menu_input: InputState,
     display: Option<Display>,
     clock: Clock,
     controls: TouchInput,
@@ -45,11 +53,22 @@ struct Display {
 
 impl Game {
     pub fn load(scene: &Path) -> Result<Self> {
+        let mut sim = Simulation::from_scene_file(scene)?;
+        let mut mixer = LiveAudioMixer::new(48_000);
+        mixer.load_clips(&sim.audio_clips(), Some(sim.base_dir()))?;
+        for event in sim.drain_live_audio() {
+            mixer.trigger(&event);
+        }
+        let mut controls = TouchInput::default();
+        controls.set_menu(sim.has_menu());
         Ok(Self {
-            sim: Simulation::from_scene_file(scene)?,
+            sim,
+            mixer,
+            pause: None,
+            menu_input: InputState::new(),
             display: None,
             clock: Clock::default(),
-            controls: TouchInput::default(),
+            controls,
             tick: 0,
         })
     }
@@ -57,7 +76,15 @@ impl Game {
     pub fn suspend(&mut self) {
         self.display = None;
         self.clock = Clock::default();
-        self.controls.cancel_all();
+        self.cancel();
+    }
+
+    pub fn mix(&mut self, samples: &mut [i16]) {
+        if self.pause.is_some() {
+            samples.fill(0);
+        } else {
+            self.mixer.render_stereo_i16(samples);
+        }
     }
 
     pub fn touch(&mut self, touch: Touch) {
@@ -68,6 +95,7 @@ impl Game {
 
     pub fn cancel(&mut self) {
         self.controls.cancel_all();
+        self.menu_input = InputState::new();
     }
 
     /// # Safety
@@ -155,10 +183,52 @@ impl Game {
                 return Ok(());
             }
             self.clock.carry -= dt;
+            if self.controls.take_pause() {
+                self.controls.set_menu(true);
+                self.pause = Menu::new(MenuSpec {
+                    width: 288,
+                    height: 168,
+                    pause: true,
+                    root: Widget::Flex {
+                        row: false,
+                        gap: 12,
+                        weights: vec![],
+                        children: vec![
+                            Widget::Label {
+                                text: "Paused".into(),
+                                size: 24,
+                            },
+                            Widget::Button {
+                                id: "resume".into(),
+                                text: "Resume".into(),
+                            },
+                        ],
+                    },
+                });
+            }
             let f = self.controls.frame(self.tick + 1);
+            if let Some(menu) = &mut self.pause {
+                self.menu_input
+                    .advance_full(f.keys_down, f.axes, f.mouse_pos, f.scroll_delta);
+                if matches!(menu.update(&self.menu_input), Some(Action::Press { .. })) {
+                    self.pause = None;
+                    self.controls.set_menu(false);
+                    self.menu_input = InputState::new();
+                    self.clock.carry = 0.;
+                    return Ok(());
+                }
+                continue;
+            }
             self.sim
                 .step_once_with_full_input(f.keys_down, f.axes, f.mouse_pos, f.scroll_delta)?;
-            self.sim.drain_live_audio();
+            self.controls.set_menu(self.sim.has_menu());
+            if self.sim.take_scene_transitioned() {
+                self.mixer
+                    .load_clips(&self.sim.audio_clips(), Some(self.sim.base_dir()))?;
+            }
+            for event in self.sim.drain_live_audio() {
+                self.mixer.trigger(&event);
+            }
             self.tick += 1;
         }
         self.clock.carry %= f64::from(self.sim.fixed_dt());
@@ -186,6 +256,11 @@ impl Game {
         };
         let view = frame.texture.create_view(&Default::default());
         let mut scene = self.sim.render_snapshot();
+        if let Some(menu) = &self.pause {
+            scene.hud.push(HudItem::Menu {
+                state: Box::new(menu.clone()),
+            });
+        }
         self.controls.draw(&mut scene.hud);
         display
             .renderer
@@ -273,6 +348,9 @@ mod tests {
         });
         advance(&mut game, &mut now, 12);
         let mid = player(&game);
+        let mut pcm = [0; 4096];
+        game.mix(&mut pcm);
+        assert!(pcm.iter().any(|&x| x != 0), "jump sound");
         assert!(
             mid[0] > start[0] + 0.3 && mid[1] > start[1] + 0.5,
             "{start:?} {mid:?}"
@@ -284,6 +362,43 @@ mod tests {
             (start[1] - end[1]).abs() < 0.1 && end[0] < mid[0] + 0.6,
             "{end:?}"
         );
+    }
+
+    #[test]
+    fn quick_pause_freezes_ticks_and_resumes_inside_safe_area() {
+        use kardyn_core::touch::Phase;
+        let mut game = Game::load(Path::new("../../examples/platformer-2d/scene.toml")).unwrap();
+        let view = Viewport {
+            width: 1080,
+            height: 2160,
+            scale: 3.,
+            insets: [100., 240., 20., 0.],
+        };
+        game.controls.resize(view);
+        let tap = |game: &mut Game, position| {
+            for phase in [Phase::Down, Phase::Up] {
+                game.controls.event(Touch {
+                    id: 8,
+                    phase,
+                    position,
+                });
+            }
+        };
+        game.advance(0).unwrap();
+        tap(&mut game, view.controls().unwrap().pause.to_array());
+        game.advance(50_000_000).unwrap();
+        game.suspend();
+        game.advance(500_000_000).unwrap();
+        game.advance(550_000_000).unwrap();
+        assert_eq!(game.tick, 0);
+        let layout = game.pause.as_ref().unwrap().layout(view.width, view.height);
+        let button = layout.cells.last().unwrap().bounds;
+        assert_eq!(button.x + button.w / 2., 580.);
+        tap(&mut game, [580., 1299.]);
+        game.advance(580_000_000).unwrap();
+        assert!(game.pause.is_none());
+        game.advance(600_000_000).unwrap();
+        assert_eq!(game.tick, 1);
     }
 
     #[test]
@@ -365,7 +480,17 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
         };
-        assert!(unique(&image[2048 * 64..2048 * 160]) > 8, "sprite atlas");
+        // The middle strip contains the background and untinted, hard-edged atlas art.
+        // Interpolating between its texels creates hundreds of intermediate colors.
+        let (_, atlas) = kardyn_render::AssetCache::new()
+            .load_png(&game.sim.base_dir().join("assets/atlas.png"))
+            .unwrap();
+        let colors = unique(&image[2048 * 64..2048 * 160]);
+        assert!(colors > 8, "sprite atlas");
+        assert!(
+            colors <= unique(&atlas.pixels) + 1,
+            "blurred atlas ({colors} colors)"
+        );
         assert!(unique(&image[2048 * 160..]) > 8, "touch overlay");
     }
 }

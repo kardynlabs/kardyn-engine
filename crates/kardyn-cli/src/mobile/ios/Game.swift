@@ -25,7 +25,8 @@ final class App: UIResponder, UIApplicationDelegate {
 
 final class GameView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
-    private let handle: OpaquePointer
+    private var handle: OpaquePointer?
+    private let restart = UIButton(type: .system)
     private var link: CADisplayLink?
     private var attached = false
     private var ids: [ObjectIdentifier: UInt64] = [:]
@@ -35,18 +36,36 @@ final class GameView: UIView {
     private var geometry: [CGFloat] = []
 
     init() {
-        let root = Bundle.main.bundleURL.appendingPathComponent("GameData")
-        guard let entry = try? String(contentsOf: root.appendingPathComponent("entry.txt"), encoding: .utf8),
-              let scene = kardyn_open(root.appendingPathComponent("game").appendingPathComponent(entry).path)
-        else { fatalError("Cannot open bundled scene") }
-        handle = scene
         super.init(frame: .zero)
         isMultipleTouchEnabled = true
         isOpaque = true
+        restart.configuration = .filled()
+        restart.addTarget(self, action: #selector(retryGame), for: .touchUpInside)
+        restart.isHidden = true
+        restart.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(restart)
+        NSLayoutConstraint.activate([
+            restart.centerXAnchor.constraint(equalTo: safeAreaLayoutGuide.centerXAnchor),
+            restart.centerYAnchor.constraint(equalTo: safeAreaLayoutGuide.centerYAnchor),
+            restart.widthAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.widthAnchor)
+        ])
     }
 
-    required init?(coder: NSCoder) { fatalError("Use GameView()") }
-    deinit { kardyn_close(handle) }
+    required init?(coder: NSCoder) { return nil }
+    deinit { if let handle { kardyn_close(handle) } }
+
+    private func fail(_ reason: String) {
+        pause()
+        if let handle { kardyn_close(handle) }
+        handle = nil
+        restart.setTitle(reason + ". Tap to restart", for: .normal)
+        restart.isHidden = false
+    }
+
+    @objc private func retryGame() {
+        restart.isHidden = true
+        resume()
+    }
 
     func pause() {
         link?.invalidate()
@@ -55,7 +74,14 @@ final class GameView: UIView {
     }
 
     func resume() {
-        guard link == nil else { return }
+        guard link == nil, restart.isHidden else { return }
+        if handle == nil {
+            let root = Bundle.main.bundleURL.appendingPathComponent("GameData")
+            guard let entry = try? String(contentsOf: root.appendingPathComponent("entry.txt"), encoding: .utf8),
+                  let scene = kardyn_open(root.appendingPathComponent("game").appendingPathComponent(entry).path)
+            else { fail("Game could not start"); return }
+            handle = scene
+        }
         let timer = CADisplayLink(target: self, selector: #selector(frame(_:)))
         timer.preferredFramesPerSecond = 60
         link = timer
@@ -64,7 +90,7 @@ final class GameView: UIView {
     }
 
     private func detach() {
-        if attached { kardyn_detach(handle) }
+        if attached, let handle { kardyn_detach(handle) }
         ids.removeAll()
         attached = false
         start = 0
@@ -77,7 +103,7 @@ final class GameView: UIView {
     override func didMoveToWindow() { super.didMoveToWindow(); refresh() }
 
     private func refresh() {
-        guard link != nil, let window = window, bounds.width > 0, bounds.height > 0 else {
+        guard link != nil, let handle, let window = window, bounds.width > 0, bounds.height > 0 else {
             detach()
             return
         }
@@ -94,16 +120,16 @@ final class GameView: UIView {
         attached = kardyn_attach(handle, Unmanaged.passUnretained(metal).toOpaque(),
             UInt32(size.width), UInt32(size.height), Float(scale), Float(safe.left * scale),
             Float(safe.top * scale), Float(safe.right * scale), Float(safe.bottom * scale))
-        guard attached else { fatalError("Metal surface unavailable") }
+        guard attached else { fail("Metal unavailable"); return }
         print("Kardyn Metal viewport", next)
     }
 
     @objc private func frame(_ display: CADisplayLink) {
-        guard attached else { return }
+        guard attached, let handle else { return }
         let time = display.timestamp
         let tick = kardyn_step(handle, UInt64(time * 1e9))
         if tick == -1 { detach(); refresh(); return }
-        if tick == -2 { fatalError("Scene or renderer failed") }
+        if tick == -2 { fail("Game interrupted"); return }
         guard tick >= 0 else { return }
         if start == 0 { start = time; previous = time }
         longest = max(longest, time - previous)
@@ -118,7 +144,7 @@ final class GameView: UIView {
     }
 
     private func send(_ touches: Set<UITouch>, _ phase: Int32) {
-        guard attached else { return }
+        guard attached, let handle else { return }
         for touch in touches {
             let key = ObjectIdentifier(touch)
             if phase == 0 { serial &+= 1; ids[key] = serial }

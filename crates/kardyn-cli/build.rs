@@ -24,6 +24,7 @@ fn main() {
     let mut hash = Context::new(&SHA256);
     for entry in [
         "LICENSE",
+        "THIRD-PARTY-LICENSES.md",
         "crates/kardyn-render/assets/LiberationSans-Regular.ttf",
     ] {
         files.push(root.join(entry));
@@ -50,6 +51,7 @@ fn main() {
                     "android/app/build.gradle"
                         | "android/app/src/androidTest/java/dev/kardyn/GameTest.java"
                         | "android/app/src/main/AndroidManifest.xml"
+                        | "android/app/src/main/assets/LiberationSans-OFL.txt"
                         | "android/app/src/main/java/dev/kardyn/Game.java"
                         | "android/build-rust.sh"
                         | "android/gradle/wrapper/LICENSE"
@@ -70,7 +72,7 @@ fn main() {
             });
         let runtime = (!name.starts_with("crates/kardyn-cli/")
             || name == "crates/kardyn-cli/Cargo.toml")
-            && (name == "LICENSE"
+            && (matches!(name.as_str(), "LICENSE" | "THIRD-PARTY-LICENSES.md")
                 || name.ends_with("Cargo.toml")
                 || name == "Cargo.lock"
                 || name.ends_with(".rs")
@@ -83,7 +85,8 @@ fn main() {
             let source = path.canonicalize().unwrap();
             sources.push_str(&format!("({dest:?},include_bytes!({source:?})),"));
         }
-        if name == "LICENSE" || name.ends_with(".ttf") {
+        if matches!(name.as_str(), "LICENSE" | "THIRD-PARTY-LICENSES.md") || name.ends_with(".ttf")
+        {
             continue;
         }
         for bytes in [name.as_bytes(), &fs::read(&path).unwrap()] {

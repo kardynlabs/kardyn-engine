@@ -72,6 +72,7 @@ struct Flat {
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     atlas: FontAtlas,
+    font_stamp: Option<assets::AssetStamp>,
     font: wgpu::BindGroup,
     white: wgpu::BindGroup,
     textures: HashMap<String, (u64, wgpu::BindGroup)>,
@@ -83,10 +84,11 @@ fn binding(
     device: &wgpu::Device,
     pipeline: &wgpu::RenderPipeline,
     view: &wgpu::TextureView,
+    filter: wgpu::FilterMode,
 ) -> wgpu::BindGroup {
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
+        mag_filter: filter,
+        min_filter: filter,
         ..Default::default()
     });
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -103,6 +105,18 @@ fn binding(
             },
         ],
     })
+}
+
+fn font_image(atlas: &FontAtlas) -> RgbaImage {
+    RgbaImage {
+        width: atlas.width,
+        height: atlas.height,
+        pixels: atlas
+            .pixels
+            .iter()
+            .flat_map(|&a| [255, 255, 255, a])
+            .collect(),
+    }
 }
 
 impl Flat {
@@ -149,17 +163,10 @@ impl Flat {
                     &image,
                     wgpu::TextureFormat::Rgba8Unorm,
                 ),
+                wgpu::FilterMode::Linear,
             )
         };
-        let font = upload(RgbaImage {
-            width: atlas.width,
-            height: atlas.height,
-            pixels: atlas
-                .pixels
-                .iter()
-                .flat_map(|&a| [255, 255, 255, a])
-                .collect(),
-        });
+        let font = upload(font_image(&atlas));
         let white = upload(RgbaImage {
             width: 1,
             height: 1,
@@ -170,6 +177,7 @@ impl Flat {
             queue: queue.clone(),
             pipeline,
             atlas,
+            font_stamp: None,
             font,
             white,
             textures: HashMap::new(),
@@ -186,6 +194,25 @@ impl Flat {
         scene: &WorldSnapshot,
         root: &Path,
     ) -> Result<(), RenderError> {
+        if let Some((atlas, stamp)) =
+            changed_font(scene.font.as_deref(), Some(root), self.font_stamp.as_ref())?
+        {
+            let view = upload_texture_view(
+                &self.device,
+                &self.queue,
+                "mobile font",
+                &font_image(&atlas),
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            self.font = binding(
+                &self.device,
+                &self.pipeline,
+                &view,
+                wgpu::FilterMode::Linear,
+            );
+            self.atlas = atlas;
+            self.font_stamp = stamp;
+        }
         let [w, h] = size;
         let vp = build_view_proj(scene.mode, &scene.camera, w as f32 / h as f32);
         let built = build_scene_batches(
@@ -214,8 +241,14 @@ impl Flat {
                 ),
                 MaterialImage::Bc7(img) => img.upload(&self.device, &self.queue, &key)?,
             };
-            self.textures
-                .insert(key, (stamp, binding(&self.device, &self.pipeline, &tex)));
+            // Match desktop sprite sampling. Blending neighbors also leaks adjacent atlas cells.
+            let group = binding(
+                &self.device,
+                &self.pipeline,
+                &tex,
+                wgpu::FilterMode::Nearest,
+            );
+            self.textures.insert(key, (stamp, group));
         }
         let mut vertices = Vec::new();
         let mut indices = Vec::new();

@@ -18,6 +18,7 @@ pub struct Controls {
     pub stick: Vec2,
     pub button: Vec2,
     pub radius: f32,
+    pub pause: Vec2,
 }
 
 impl Viewport {
@@ -39,6 +40,7 @@ impl Viewport {
             stick: Vec2::new(left + pad, top + h - pad),
             button: Vec2::new(left + w - pad, top + h - pad),
             radius,
+            pause: Vec2::new(left + w - radius * 0.8, top + radius * 0.8),
         })
     }
 
@@ -52,7 +54,6 @@ impl Viewport {
         let sy = 1. - (t + b) / self.height as f32;
         for item in items {
             let (x, y) = match item {
-                // Retained menus lay out their own pixel bounds during rendering.
                 HudItem::Menu { .. } => continue,
                 HudItem::Rect { x, y, w, h, .. }
                 | HudItem::Panel { x, y, w, h, .. }
@@ -95,6 +96,12 @@ pub struct TouchInput {
     axis: Vec2,
     held: BTreeSet<u64>,
     tap: bool,
+    menu: bool,
+    pointer: Option<u64>,
+    cursor: [f32; 2],
+    click: bool,
+    pause: Option<u64>,
+    pause_request: bool,
     contacts: BTreeMap<u64, Vec2>,
 }
 
@@ -112,6 +119,21 @@ impl TouchInput {
         self.held.clear();
         self.contacts.clear();
         self.tap = false;
+        self.pointer = None;
+        self.click = false;
+        self.pause = None;
+        self.pause_request = false;
+    }
+
+    pub fn set_menu(&mut self, active: bool) {
+        if self.menu != active {
+            self.cancel_all();
+            self.menu = active;
+        }
+    }
+
+    pub fn take_pause(&mut self) -> bool {
+        std::mem::take(&mut self.pause_request)
     }
 
     pub fn event(&mut self, event: Touch) {
@@ -120,9 +142,32 @@ impl TouchInput {
         };
         let id = event.id;
         let p = Vec2::from(event.position);
+        let over_pause = (p - ui.pause).abs().max_element() <= ui.radius * 0.5;
+        if self.menu {
+            if event.phase == Phase::Down && self.pointer.is_none() && p.is_finite() {
+                self.pointer = Some(id);
+                self.click = true;
+            }
+            if self.pointer == Some(id) {
+                if p.is_finite() {
+                    self.cursor = event.position;
+                }
+                if matches!(event.phase, Phase::Cancel | Phase::Up) {
+                    self.pointer = None;
+                    if event.phase == Phase::Cancel {
+                        self.click = false;
+                    }
+                }
+            }
+            return;
+        }
         match event.phase {
             Phase::Up | Phase::Cancel => {
                 self.contacts.remove(&id);
+                if self.pause == Some(id) {
+                    self.pause = None;
+                    self.pause_request = event.phase == Phase::Up && over_pause;
+                }
                 if self.held.remove(&id) && event.phase == Phase::Cancel && self.held.is_empty() {
                     self.tap = false;
                 }
@@ -136,7 +181,9 @@ impl TouchInput {
                 if !p.is_finite() || self.contacts.contains_key(&id) || self.contacts.len() >= 32 {
                     return;
                 }
-                if (p - ui.stick).abs().max_element() <= ui.radius && self.stick.is_none() {
+                if over_pause && self.pause.is_none() {
+                    self.pause = Some(id);
+                } else if (p - ui.stick).abs().max_element() <= ui.radius && self.stick.is_none() {
                     self.stick = Some(id);
                 } else if (p - ui.button).abs().max_element() <= ui.radius {
                     self.held.insert(id);
@@ -167,15 +214,36 @@ impl TouchInput {
         if std::mem::take(&mut self.tap) || !self.held.is_empty() {
             keys_down.insert("Space".into());
         }
-        let axes = BTreeMap::from([
+        let mut mouse_pos = [0.5; 2];
+        let mut axes = BTreeMap::from([
             ("horizontal".into(), self.axis.x),
             ("vertical".into(), self.axis.y),
         ]);
+        if let Some(v) = self.viewport {
+            axes.insert("uiWidth".into(), v.width as f32);
+            axes.insert("uiHeight".into(), v.height as f32);
+            axes.insert("uiScale".into(), v.scale);
+            for (name, n) in ["uiInsetLeft", "uiInsetTop", "uiInsetRight", "uiInsetBottom"]
+                .into_iter()
+                .zip(v.insets)
+            {
+                axes.insert(name.into(), n);
+            }
+            if self.menu {
+                mouse_pos = [
+                    self.cursor[0] / v.width as f32,
+                    self.cursor[1] / v.height as f32,
+                ];
+                if std::mem::take(&mut self.click) || self.pointer.is_some() {
+                    keys_down.insert("MouseLeft".into());
+                }
+            }
+        }
         InputFrame {
             tick,
             keys_down,
             axes,
-            mouse_pos: [0.5; 2],
+            mouse_pos,
             scroll_delta: [0.; 2],
         }
     }
@@ -184,6 +252,9 @@ impl TouchInput {
         let Some(view) = self.viewport else { return };
         let Some(ui) = view.controls() else { return };
         view.inset_hud(hud);
+        if self.menu {
+            return;
+        }
         let wh = Vec2::new(view.width as f32, view.height as f32);
         let mut panel = |center: Vec2, size: f32, fill_color| {
             let origin = (center - Vec2::splat(size)) / wh;
@@ -214,6 +285,16 @@ impl TouchInput {
                 [0.95, 0.31, 0.04, 0.9]
             },
         );
+        panel(ui.pause, ui.radius * 0.5, dark);
+        for dx in [-0.18, 0.06] {
+            hud.push(HudItem::Rect {
+                x: (ui.pause.x + dx * ui.radius) / wh.x,
+                y: (ui.pause.y - 0.22 * ui.radius) / wh.y,
+                w: 0.12 * ui.radius / wh.x,
+                h: 0.44 * ui.radius / wh.y,
+                color: [1.; 4],
+            });
+        }
         hud.push(HudItem::Text {
             x: ui.button.x / wh.x,
             y: (ui.button.y - ui.radius * 0.25) / wh.y,
@@ -281,37 +362,80 @@ mod tests {
     }
 
     #[test]
-    fn insets_preserve_menu_layout_and_adjust_adjacent_hud() {
-        use crate::menu::{Menu, MenuSpec, Widget};
-        let menu = Menu::new(MenuSpec {
-            width: 320,
-            height: 180,
-            pause: true,
-            root: Widget::Button {
-                id: "resume".into(),
-                text: "Resume".into(),
+    fn touch_menu_captures_one_pointer_and_cancels_without_gameplay() {
+        use crate::{
+            InputState,
+            menu::{Action, Menu, MenuSpec, Widget},
+        };
+        let mut menu = Menu::new(MenuSpec {
+            width: 280,
+            height: 144,
+            pause: false,
+            root: Widget::Slider {
+                id: "music".into(),
+                text: "Music".into(),
+                value: 0,
+                step: 5,
             },
         })
         .unwrap();
-        let mut items = [
-            HudItem::Menu {
-                state: Box::new(menu.clone()),
-            },
-            HudItem::Rect {
-                x: 0.,
-                y: 0.,
-                w: 1.,
-                h: 1.,
-                color: [1.; 4],
-            },
-        ];
-        screen().inset_hud(&mut items);
-        assert!(matches!(&items[0], HudItem::Menu { state } if **state == menu));
-        let HudItem::Rect { x, y, w, h, .. } = items[1] else {
-            unreachable!()
+        let mut touch = TouchInput::default();
+        let view = screen();
+        touch.resize(view);
+        let button = view.controls().unwrap().button.to_array();
+        touch.event(Touch {
+            id: 1,
+            phase: Phase::Down,
+            position: button,
+        });
+        touch.set_menu(true);
+        let mut input = InputState::new();
+        let mut advance = |touch: &mut TouchInput, menu: &mut Menu| {
+            let frame = touch.frame(1);
+            assert!(!frame.keys_down.contains("Space"));
+            input.advance_full(
+                frame.keys_down,
+                frame.axes,
+                frame.mouse_pos,
+                frame.scroll_delta,
+            );
+            menu.update(&input)
         };
-        assert_eq!((x, y), (100. / 1800., 30. / 900.));
-        assert_eq!((w, h), (1. - 160. / 1800., 1. - 70. / 900.));
+        let pointer = |id, phase, x| Touch {
+            id,
+            phase,
+            position: [x, 445.],
+        };
+        touch.event(pointer(5, Phase::Down, 920.));
+        touch.event(pointer(6, Phase::Down, 1000.));
+        assert_eq!(
+            advance(&mut touch, &mut menu),
+            Some(Action::Change {
+                id: "music".into(),
+                value: 50
+            })
+        );
+        touch.event(pointer(5, Phase::Move, 1020.));
+        assert_eq!(
+            advance(&mut touch, &mut menu),
+            Some(Action::Change {
+                id: "music".into(),
+                value: 75
+            })
+        );
+        touch.event(pointer(5, Phase::Cancel, 1020.));
+        touch.event(pointer(6, Phase::Move, 800.));
+        assert_eq!(advance(&mut touch, &mut menu), None);
+        touch.event(pointer(7, Phase::Down, 800.));
+        touch.cancel_all();
+        assert_eq!(advance(&mut touch, &mut menu), None);
+        touch.set_menu(false);
+        touch.event(Touch {
+            id: 1,
+            phase: Phase::Move,
+            position: button,
+        });
+        assert!(touch.frame(6).keys_down.is_empty());
     }
 
     #[test]

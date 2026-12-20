@@ -11,6 +11,7 @@ description = "Native mobile surface, lifecycle and touch integration for Kardyn
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+kardyn-audio = { path = "../kardyn-audio" }
 kardyn-core = { path = "../kardyn-core" }
 kardyn-render = { path = "../kardyn-render" }
 kardyn-runtime = { path = "../kardyn-runtime" }

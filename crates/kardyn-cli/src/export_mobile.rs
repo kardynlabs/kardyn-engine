@@ -70,6 +70,10 @@ fn write_project(scene: &Path, out: &Path, android: bool) -> Result<()> {
         Path::new("app/src/main/assets")
     } else {
         // A top-level Resources folder is reserved by the iOS bundle loader.
+        write(
+            Path::new("GameData/LiberationSans-OFL.txt"),
+            include_bytes!("mobile/android/app/src/main/assets/LiberationSans-OFL.txt"),
+        )?;
         Path::new("GameData")
     };
     write(&assets.join("entry.txt"), entry.as_bytes())?;
@@ -99,24 +103,40 @@ mod tests {
         write_project(scene, &ios, false).unwrap();
         assert!(write_project(scene, &android, true).is_err());
         let android_root = android.join("app/src/main/assets");
+        assert!(android_root.join("LiberationSans-OFL.txt").is_file());
+        assert_eq!(
+            fs::read_to_string(android_root.join("entry.txt")).unwrap(),
+            "scene.toml"
+        );
+        assert!(write_project(scene, &ios, false).is_err());
         assert!(
             !ios.join("Resources").exists(),
             "iOS reserves the Resources folder"
         );
         for file in [
             "entry.txt",
+            "LiberationSans-OFL.txt",
             "game/scene.toml",
             "game/assets/atlas.png",
             "game/script.ts",
             "game/constants.ts",
             "game/prefabs/coin.toml",
         ] {
-            assert_eq!(
-                fs::read(android_root.join(file)).unwrap(),
-                fs::read(ios.join("GameData").join(file)).unwrap()
-            );
+            let exported = fs::read(android_root.join(file)).unwrap();
+            if let Some(path) = file.strip_prefix("game/") {
+                assert_eq!(
+                    exported,
+                    fs::read(scene.parent().unwrap().join(path)).unwrap()
+                );
+            }
+            assert_eq!(exported, fs::read(ios.join("GameData").join(file)).unwrap());
         }
         for root in [&ios, &android] {
+            assert!(root.join("engine/THIRD-PARTY-LICENSES.md").is_file());
+            assert!(
+                root.join("engine/crates/kardyn-render/assets/LiberationSans-Regular.ttf")
+                    .is_file()
+            );
             assert_eq!(
                 fs::read(root.join("engine/Cargo.lock")).unwrap(),
                 include_bytes!("../../../Cargo.lock")

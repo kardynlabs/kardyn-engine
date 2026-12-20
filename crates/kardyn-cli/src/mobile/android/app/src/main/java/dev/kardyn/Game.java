@@ -1,7 +1,11 @@
 package dev.kardyn;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.res.AssetManager;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -19,15 +23,23 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     private static native void detach(long handle);
     private static native long step(long handle, long nanos);
     private static native void touch(long handle, int id, int phase, float x, float y);
+    private static native void mix(long handle, short[] samples, int frames);
     private static native int contacts(long handle);
-    int activeControls() { return contacts(handle); }
+    int activeControls() { return attached ? contacts(handle) : 0; }
     private static native void close(long handle);
 
     private long handle, start, previous, longest, frames;
     long lastTick;
     SurfaceView view;
+    AlertDialog failure;
+    private File entryScene;
     private int width, height;
-    private int[] geometry;
+    int[] geometry;
+    private AudioTrack audio;
+    private final short[] pcm = new short[8192];
+    private long written;
+    long played;
+    private int head;
     int backend;
     private boolean active, attached;
     private final Choreographer display = Choreographer.getInstance();
@@ -47,16 +59,6 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        File root = new File(getFilesDir(), "game");
-        try {
-            unpack("game", root);
-            unpack("entry.txt", new File(getFilesDir(), "entry.txt"));
-            String entry = new String(Files.readAllBytes(new File(getFilesDir(), "entry.txt").toPath()), StandardCharsets.UTF_8);
-            handle = open(new File(root, entry).getAbsolutePath());
-        } catch (IOException error) {
-            throw new IllegalStateException("Cannot unpack game", error);
-        }
-        if (handle == 0) throw new IllegalStateException("Cannot open scene");
         view = new SurfaceView(this);
         view.getHolder().addCallback(this);
         view.setOnTouchListener((v, e) -> input(e));
@@ -65,6 +67,60 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
             return insets;
         });
         setContentView(view);
+        startGame();
+    }
+
+    private void startGame() {
+        if (entryScene == null) {
+            File root = new File(getFilesDir(), "game");
+            File index = new File(getFilesDir(), "entry.txt");
+            try {
+                unpack("game", root);
+                unpack("entry.txt", index);
+                entryScene = new File(root, new String(Files.readAllBytes(index.toPath()), StandardCharsets.UTF_8));
+            } catch (IOException error) {
+                Log.e("Kardyn", "Cannot unpack game", error);
+                showFailure("Couldn’t load the game files");
+                return;
+            }
+        }
+        loadScene(entryScene);
+    }
+
+    void loadScene(File scene) {
+        releaseGame();
+        lastTick = 0;
+        handle = open(scene.getAbsolutePath());
+        if (handle == 0) {
+            showFailure("The game couldn’t start");
+            return;
+        }
+        refresh();
+    }
+
+    private void releaseGame() {
+        stop();
+        if (handle != 0) {
+            close(handle);
+            handle = 0;
+        }
+    }
+
+    // A hook can fail after mutating the world. Never resume a partially completed tick.
+    // Use the platform UI so recovery works even if no scene or surface was created.
+    private void showFailure(String title) {
+        releaseGame();
+        if (failure != null || isFinishing() || isDestroyed()) return;
+        failure = new AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage("Restart the game from the beginning or exit.")
+            .setCancelable(false)
+            .setPositiveButton("Restart", (dialog, which) -> {
+                failure = null;
+                startGame();
+            })
+            .setNegativeButton("Exit", (dialog, which) -> finish())
+            .show();
     }
 
     private boolean input(MotionEvent event) {
@@ -87,7 +143,52 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
               event.getY(i) * height / view.getHeight());
     }
 
+    private void startAudio() {
+        int minBytes = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT);
+        if (minBytes <= 0) return;
+        try {
+            audio = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).build())
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(48000)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(Math.max(minBytes, pcm.length * 2)).build();
+            written = played = head = 0;
+            audio.play();
+        } catch (UnsupportedOperationException | IllegalStateException e) {
+            Log.w("Kardyn", "Audio unavailable", e);
+            stopAudio();
+        }
+    }
+
+    // Keep a short queue without blocking the render thread. Playback head wraps at 32 bits.
+    private void pumpAudio() {
+        if (audio == null) return;
+        int next = audio.getPlaybackHeadPosition();
+        played += Integer.toUnsignedLong(next - head);
+        head = next;
+        int frames = (int)Math.min(pcm.length / 2, audio.getBufferSizeInFrames() - (written - played));
+        if (frames <= 0) return;
+        mix(handle, pcm, frames);
+        int count = audio.write(pcm, 0, frames * 2, AudioTrack.WRITE_NON_BLOCKING);
+        if (count < 0) {
+            Log.w("Kardyn", "Audio write failed " + count);
+            stopAudio();
+        } else {
+            written += count / 2;
+        }
+    }
+
+    private void stopAudio() {
+        if (audio != null) {
+            audio.release();
+            audio = null;
+        }
+    }
+
     private void stop() {
+        stopAudio();
         display.removeFrameCallback(this);
         if (attached) {
             detach(handle);
@@ -126,8 +227,12 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         geometry = next;
         backend = attach(handle, surface, width, height, density, l, t, r, b,
                              getIntent().getBooleanExtra("gles", false) ? 1 : 0);
-        if (backend == 0) throw new IllegalStateException("No compatible graphics backend");
+        if (backend == 0) {
+            showFailure("Graphics couldn’t start");
+            return;
+        }
         attached = true;
+        startAudio();
         Log.i("Kardyn", (backend == 1 ? "Vulkan" : "GLES") + " " + width + "x" + height
               + " scale=" + density + " insets=" + l + "," + t + "," + r + "," + b);
         display.postFrameCallback(this);
@@ -137,7 +242,11 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         if (!attached) return;
         long tick = step(handle, nanos);
         if (tick == -1) { stop(); refresh(); return; }
-        if (tick == -2) throw new IllegalStateException("Scene or renderer failed");
+        if (tick == -2) {
+            showFailure("A game error interrupted play");
+            return;
+        }
+        pumpAudio();
         if (tick >= 0) {
             lastTick = tick;
             if (start == 0) start = previous = nanos;
@@ -167,5 +276,9 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     }
     @Override protected void onPause() { active = false; stop(); super.onPause(); }
     @Override protected void onResume() { super.onResume(); active = true; refresh(); }
-    @Override protected void onDestroy() { stop(); close(handle); handle = 0; super.onDestroy(); }
+    @Override protected void onDestroy() {
+        if (failure != null) failure.dismiss();
+        releaseGame();
+        super.onDestroy();
+    }
 }

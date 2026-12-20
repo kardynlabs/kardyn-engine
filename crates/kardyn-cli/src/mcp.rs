@@ -12,7 +12,9 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 mod archive;
+mod reloads;
 use archive::ArchivedOps;
+use reloads::ReloadHistory;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -419,7 +421,7 @@ struct McpSession {
     ops: Vec<SessionOp>,
     needs_reset: bool,
     archive: ArchivedOps,
-    reloads: Vec<ScriptSnapshot>,
+    reloads: ReloadHistory,
 }
 
 impl McpSession {
@@ -453,15 +455,11 @@ impl McpSession {
             ops: Vec::new(),
             needs_reset: false,
             archive: ArchivedOps::default(),
-            reloads: Vec::new(),
+            reloads: ReloadHistory::default(),
         })
     }
 
-    fn apply_op(
-        sim: &mut Simulation,
-        op: ReplayedOp<'_>,
-        reloads: &[ScriptSnapshot],
-    ) -> Result<()> {
+    fn apply_op(sim: &mut Simulation, op: ReplayedOp<'_>, reloads: &ReloadHistory) -> Result<()> {
         match op {
             ReplayedOp::StepTicks(ticks) => {
                 sim.step_ticks(ticks)?;
@@ -493,10 +491,7 @@ impl McpSession {
                 }
             }
             ReplayedOp::ReloadScripts(index) => {
-                let snapshot = reloads
-                    .get(index)
-                    .ok_or_else(|| anyhow::anyhow!("missing reload snapshot"))?;
-                sim.reload_script_snapshot(snapshot.clone())?;
+                sim.reload_script_snapshot(reloads.load(index)?)?;
             }
         }
         Ok(())
@@ -571,9 +566,10 @@ impl McpSession {
     /// Transactionally reload scripts from disk, capturing their exact snapshot on commit.
     fn reload_scripts_from_disk(&mut self) -> Result<()> {
         self.archive.make_room(&mut self.ops)?;
+        self.reloads.prepare()?;
         self.sim.reload_scripts()?;
-        self.ops.push(SessionOp::ReloadScripts(self.reloads.len()));
-        self.reloads.push(self.sim.script_snapshot());
+        let index = self.reloads.commit(self.sim.script_snapshot());
+        self.ops.push(SessionOp::ReloadScripts(index));
         Ok(())
     }
 }
@@ -1001,6 +997,67 @@ name = "{name}"
             .execute_step_atomic(SessionOp::StepTicks(1))
             .unwrap();
         assert_eq!(session.sim.snapshot().tick, 5);
+    }
+
+    #[test]
+    fn archived_reloads_keep_each_import_after_a_failed_edit_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let scene = dir.path().join("scene.toml");
+        let game = dir.path().join("game.ts");
+        let value = dir.path().join("value.ts");
+        std::fs::write(
+            &scene,
+            r#"
+[scene]
+mode = "2d"
+name = "edits"
+[[scripts]]
+path = "game.ts"
+[[entities]]
+name = "hero"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &game,
+            r#"
+            import {label} from "./value.ts";
+            export function onFixedUpdate(w) {
+                if (w.tick === 5) throw new Error("stop");
+                w.log(label);
+            }
+        "#,
+        )
+        .unwrap();
+        std::fs::write(&value, "export const label = 'initial';").unwrap();
+        let mut session = McpSession::new(scene.to_str().unwrap(), None).unwrap();
+        for label in ["first", "second", "first"] {
+            std::fs::write(&value, format!("export const label = '{label}';")).unwrap();
+            session.reload_scripts_from_disk().unwrap();
+            session
+                .execute_step_atomic(SessionOp::StepTicks(1))
+                .unwrap();
+        }
+        let before = serde_json::to_value(session.sim.snapshot()).unwrap();
+        std::fs::write(&value, "export const label = ;").unwrap();
+        assert!(session.reload_scripts_from_disk().is_err());
+        std::fs::remove_file(&game).unwrap();
+        std::fs::remove_file(&value).unwrap();
+        for _ in 0..2 {
+            let err = session
+                .execute_step_atomic(SessionOp::StepTicks(2))
+                .unwrap_err();
+            assert!(err.to_string().contains("stop"));
+            session.ensure_usable().unwrap();
+            assert_eq!(
+                serde_json::to_value(session.sim.snapshot()).unwrap(),
+                before
+            );
+        }
+        session
+            .execute_step_atomic(SessionOp::StepTicks(1))
+            .unwrap();
+        assert_eq!(session.sim.snapshot().tick, 4);
     }
 
     #[test]

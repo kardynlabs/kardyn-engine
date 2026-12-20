@@ -139,3 +139,25 @@ unsafe extern "system" fn Java_dev_kardyn_Game_contacts(
     let (stick, button) = unsafe { &*(handle as *const Game) }.controls.active();
     i32::from(stick) | (i32::from(button) << 1)
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_dev_kardyn_Game_mix(
+    env: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+    buffer: jni_sys::jshortArray,
+    frames: jint,
+) {
+    let mut samples = [0_i16; 8192];
+    if !(1..=4096).contains(&frames)
+        || buffer.is_null()
+        || unsafe { ((**env).GetArrayLength.unwrap())(env, buffer) } < frames * 2
+    {
+        return;
+    }
+    let out = &mut samples[..frames as usize * 2];
+    unsafe { &mut *(handle as *mut Game) }.mix(out);
+    unsafe {
+        ((**env).SetShortArrayRegion.unwrap())(env, buffer, 0, frames * 2, out.as_ptr());
+    }
+}

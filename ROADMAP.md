@@ -1,6 +1,6 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. Keep mobile support and further editor work on hold.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. For v0.9.0, verify Android and iOS exports, script recovery and long editing sessions. Keep further editor work on hold.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
@@ -26,16 +26,14 @@ Completed for native games in v0.7.0. See [the native APIs](docs/architecture.md
 2. **Navigation and perception** [#17](https://github.com/youhanasheriff/kardyn/issues/17). Rust handles sphere overlaps, vision cones, sight rays, 3D NavMesh paths, 2D A* and crowd steering.
 3. **Articulated bodies**. Cone and swing-twist joints work alongside hinges for articulated ragdolls.
 
-## Track 3. First-class Android and iOS support
+## Track 3. Android and iOS support
 
-See [mobile builds and device checks](docs/mobile.md). Verify the same game on both physical platforms before closing this track.
-
-1. **Shared controls and Android** [#19](https://github.com/youhanasheriff/kardyn/issues/19). Unify multi-touch, virtual joysticks and buttons in Rust. Account for safe areas and DPI. Tune mobile `wgpu` presets for Vulkan and GLES. Have `kardyn export --android` generate an NDK `cdylib` build and Gradle wrapper for APK and AAB output.
-2. **iOS** [#20](https://github.com/youhanasheriff/kardyn/issues/20). Reuse the same input and scaling rules with a mobile Metal preset. Have `kardyn export --ios` generate an XCFramework and an Xcode project with a Swift and Metal host.
+1. **Android** [#19](https://github.com/youhanasheriff/kardyn/issues/19). The [Android export](docs/android.md) builds APKs and app bundles with native touch controls, a safe-area layout and Vulkan or GLES for 2D. Verify gameplay, audio, frame timing and lifecycle recovery on physical devices.
+2. **iOS** [#20](https://github.com/youhanasheriff/kardyn/issues/20). Verify the [Swift Metal host and XCFramework](docs/ios.md) on a simulator and hardware. Add stereo output.
 
 ## Track 4. Production game systems
 
-1. **Responsive UI** [#18](https://github.com/youhanasheriff/kardyn/issues/18). [Desktop menus](docs/architecture.md#desktop-menus) use Rust flex and grid layouts, keyboard and pointer input and per-scene fonts [#5](https://github.com/youhanasheriff/kardyn/issues/5). Touch input and safe areas remain open.
+1. **Responsive UI** [#18](https://github.com/youhanasheriff/kardyn/issues/18). [Desktop menus](docs/architecture.md#desktop-menus) use Rust flex and grid layouts, keyboard and pointer input and per-scene fonts [#5](https://github.com/youhanasheriff/kardyn/issues/5). Android routes touch through the same layout using the safe area.
 2. **Controls and persistence**. Map devices to named actions, add gamepad rumble [#7](https://github.com/youhanasheriff/kardyn/issues/7) and extend save/load beyond the existing named slots to preserve player settings.
 3. **Audio**. Add music fades [#6](https://github.com/youhanasheriff/kardyn/issues/6) and extend spatial audio DSP in the Rust mixer.
 4. **Multiplayer**. Build Rust networking primitives for input exchange and state snapshots. Keep packet processing out of scripts.
