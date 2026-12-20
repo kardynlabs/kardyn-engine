@@ -1,0 +1,118 @@
+{
+  "engine_source_sha256": "4cfcea853f31d0398627a5313d745e8d19d5ab0a537e7391bac4a2f068075173",
+  "engine_version": "0.8.0",
+  "final_snapshot_sha256": "53895cf29a802bcf27b1a153605e9658907dbe0dcf7367bf2128aed388ccf4f7",
+  "fixed_dt_seconds": 0.01666666753590107,
+  "host": {
+    "arch": "x86_64",
+    "debug_assertions": false,
+    "os": "linux"
+  },
+  "render": {
+    "adapter": "AMD Ryzen 9 9950X 16-Core Processor (RADV RAPHAEL_MENDOCINO)",
+    "backend": "Vulkan",
+    "frame_ms": {
+      "count": 1800,
+      "max": 2.935842,
+      "min": 1.79447,
+      "p50": 1.827439,
+      "p95": 1.965331,
+      "p99": 2.235494
+    },
+    "height": 360,
+    "msaa_samples": 1,
+    "width": 640
+  },
+  "replay_sha256": "47def19660f53f6ad7c50240a7cb2b456e44151c46c5f351ff2f8cd8e436bdde",
+  "sample_count": 3,
+  "samples": [
+    {
+      "audio_events": 4,
+      "entity_count": 74,
+      "mode": "3d",
+      "physics_ms": 17.728548,
+      "scene_name": "relay-3d",
+      "script_ms": 17.923837,
+      "ticks": 600,
+      "ticks_per_sec": 523.9791600248851,
+      "tile_visual_count": 0,
+      "total_collisions": 17,
+      "total_ms": 1145.0837090000002
+    },
+    {
+      "audio_events": 4,
+      "entity_count": 74,
+      "mode": "3d",
+      "physics_ms": 18.90651,
+      "scene_name": "relay-3d",
+      "script_ms": 20.129371,
+      "ticks": 600,
+      "ticks_per_sec": 517.9710656908154,
+      "tile_visual_count": 0,
+      "total_collisions": 17,
+      "total_ms": 1158.3658619999999
+    },
+    {
+      "audio_events": 4,
+      "entity_count": 74,
+      "mode": "3d",
+      "physics_ms": 17.490546,
+      "scene_name": "relay-3d",
+      "script_ms": 18.250432,
+      "ticks": 600,
+      "ticks_per_sec": 524.6759323363646,
+      "tile_visual_count": 0,
+      "total_collisions": 17,
+      "total_ms": 1143.563032
+    }
+  ],
+  "scene": "relay-3d",
+  "schema_version": 1,
+  "seed": 730,
+  "summary": {
+    "physics_ms": {
+      "count": 3,
+      "max": 18.90651,
+      "min": 17.490546,
+      "p50": 17.728548,
+      "p95": 18.90651,
+      "p99": 18.90651
+    },
+    "script_ms": {
+      "count": 3,
+      "max": 20.129371,
+      "min": 17.923837,
+      "p50": 18.250432,
+      "p95": 20.129371,
+      "p99": 20.129371
+    },
+    "ticks_per_sec": {
+      "count": 3,
+      "max": 524.6759323363646,
+      "min": 517.9710656908154,
+      "p50": 523.9791600248851,
+      "p95": 524.6759323363646,
+      "p99": 524.6759323363646
+    },
+    "total_ms": {
+      "count": 3,
+      "max": 1158.3658619999999,
+      "min": 1143.563032,
+      "p50": 1145.0837090000002,
+      "p95": 1158.3658619999999,
+      "p99": 1158.3658619999999
+    }
+  },
+  "ticks_per_run": 600,
+  "units": {
+    "throughput": "ticks/s",
+    "time": "ms"
+  },
+  "verification": {
+    "deterministic": true,
+    "first_diff": null,
+    "scene": "relay-3d",
+    "ticks_checked": 600
+  },
+  "warmup_runs": 1
+}

@@ -1,5 +1,6 @@
 //! Kardyn headless and interactive CLI + MCP server entrypoint.
 
+mod bench;
 mod compare;
 mod export_native;
 mod export_web;
@@ -163,6 +164,8 @@ enum Command {
         #[arg(long)]
         replay: Option<PathBuf>,
     },
+    /// Benchmark repeated fixed-tick runs and print versioned JSON.
+    Bench(bench::Options),
     /// Profile a scene for N ticks and report script vs physics timings.
     Profile {
         scene: PathBuf,
@@ -463,6 +466,7 @@ fn execute(command: Command) -> Result<()> {
             let snap = sim.snapshot();
             println!("{}", serde_json::to_string_pretty(&snap)?);
         }
+        Command::Bench(options) => bench::run(options)?,
         Command::Profile {
             scene,
             ticks,
