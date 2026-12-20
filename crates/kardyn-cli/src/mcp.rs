@@ -8,8 +8,11 @@ use kardyn_script::{ScriptSnapshot, SpawnEntitySpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+
+mod archive;
+use archive::ArchivedOps;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -319,7 +322,7 @@ fn parse_vec3(val: Option<&Value>, field: &str) -> Result<[f32; 3]> {
     Ok([x, y, z])
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 enum SessionOp {
     StepTicks(u64),
     StepWithInput {
@@ -344,56 +347,68 @@ enum SessionOp {
     ReloadScripts(usize),
 }
 
+// Borrow live history or consume decoded spawns without copying a large spawn spec.
+enum SpawnRef<'a> {
+    Borrowed(&'a SpawnEntitySpec),
+    Owned(Box<SpawnEntitySpec>),
+}
+
+impl SpawnRef<'_> {
+    fn into_owned(self) -> SpawnEntitySpec {
+        match self {
+            Self::Borrowed(spec) => spec.clone(),
+            Self::Owned(spec) => *spec,
+        }
+    }
+}
+
+enum ReplayedOp<'a> {
+    StepTicks(u64),
+    StepWithInput {
+        ticks: u64,
+        keys: &'a BTreeSet<String>,
+        axes: &'a BTreeMap<String, f32>,
+    },
+    SetPosition {
+        entity: &'a str,
+        pos: [f32; 3],
+    },
+    SetVelocity {
+        entity: &'a str,
+        vel: [f32; 3],
+    },
+    ApplyImpulse {
+        entity: &'a str,
+        impulse: [f32; 3],
+    },
+    SpawnEntity(SpawnRef<'a>),
+    DespawnEntity(&'a str),
+    ReloadScripts(usize),
+}
+
+impl SessionOp {
+    fn as_replayed(&self) -> ReplayedOp<'_> {
+        match self {
+            SessionOp::StepTicks(ticks) => ReplayedOp::StepTicks(*ticks),
+            SessionOp::StepWithInput { ticks, keys, axes } => ReplayedOp::StepWithInput {
+                ticks: *ticks,
+                keys,
+                axes,
+            },
+            SessionOp::SetPosition { entity, pos } => ReplayedOp::SetPosition { entity, pos: *pos },
+            SessionOp::SetVelocity { entity, vel } => ReplayedOp::SetVelocity { entity, vel: *vel },
+            SessionOp::ApplyImpulse { entity, impulse } => ReplayedOp::ApplyImpulse {
+                entity,
+                impulse: *impulse,
+            },
+            SessionOp::SpawnEntity(spec) => ReplayedOp::SpawnEntity(SpawnRef::Borrowed(spec)),
+            SessionOp::DespawnEntity(entity) => ReplayedOp::DespawnEntity(entity),
+            SessionOp::ReloadScripts(index) => ReplayedOp::ReloadScripts(*index),
+        }
+    }
+}
+
 const RECENT_OPS: usize = 1024;
-
-#[derive(Default)]
-struct ArchivedOps {
-    file: Option<std::fs::File>,
-    bytes: u64,
-}
-
-impl ArchivedOps {
-    // Spill only committed operations, before touching the next command. A partial
-    // write leaves the previous byte boundary and the entire in-memory tail intact.
-    fn make_room(&mut self, recent: &mut Vec<SessionOp>) -> Result<()> {
-        if recent.len() < RECENT_OPS {
-            return Ok(());
-        }
-        if self.file.is_none() {
-            self.file = Some(tempfile::tempfile()?);
-        }
-        let file = self.file.as_mut().unwrap();
-        file.seek(SeekFrom::Start(self.bytes))?;
-        let mut encoded = serde_json::to_vec(recent)?;
-        encoded.push(b'\n');
-        file.write_all(&encoded)?;
-        self.bytes += encoded.len() as u64;
-        recent.clear();
-        Ok(())
-    }
-
-    fn replay(&mut self, mut apply: impl FnMut(&SessionOp) -> Result<()>) -> Result<()> {
-        if let Some(file) = &mut self.file {
-            file.rewind()?;
-            let mut input = BufReader::new(file.take(self.bytes));
-            let mut buf = Vec::new();
-            while input.read_until(b'\n', &mut buf)? != 0 {
-                let chunk: Vec<SessionOp> = serde_json::from_slice(&buf)?;
-                buf.clear();
-                anyhow::ensure!(chunk.len() == RECENT_OPS, "incomplete rollback history");
-                for op in &chunk {
-                    apply(op)?;
-                }
-            }
-            anyhow::ensure!(
-                input.into_inner().limit() == 0,
-                "truncated rollback history"
-            );
-        }
-        Ok(())
-    }
-}
-
 struct McpSession {
     history: SceneHistory,
     initial_scene: Scene,
@@ -442,40 +457,44 @@ impl McpSession {
         })
     }
 
-    fn apply_op(sim: &mut Simulation, op: &SessionOp, reloads: &[ScriptSnapshot]) -> Result<()> {
+    fn apply_op(
+        sim: &mut Simulation,
+        op: ReplayedOp<'_>,
+        reloads: &[ScriptSnapshot],
+    ) -> Result<()> {
         match op {
-            SessionOp::StepTicks(ticks) => {
-                sim.step_ticks(*ticks)?;
+            ReplayedOp::StepTicks(ticks) => {
+                sim.step_ticks(ticks)?;
             }
-            SessionOp::StepWithInput { ticks, keys, axes } => {
-                for _ in 0..*ticks {
+            ReplayedOp::StepWithInput { ticks, keys, axes } => {
+                for _ in 0..ticks {
                     sim.step_once_with_input(keys.clone(), axes.clone())?;
                 }
             }
-            SessionOp::SetPosition { entity, pos } => {
-                sim.set_position(entity, *pos)?;
+            ReplayedOp::SetPosition { entity, pos } => {
+                sim.set_position(entity, pos)?;
             }
-            SessionOp::SetVelocity { entity, vel } => {
-                sim.set_velocity(entity, *vel)?;
+            ReplayedOp::SetVelocity { entity, vel } => {
+                sim.set_velocity(entity, vel)?;
             }
-            SessionOp::ApplyImpulse { entity, impulse } => {
-                sim.apply_impulse(entity, *impulse)?;
+            ReplayedOp::ApplyImpulse { entity, impulse } => {
+                sim.apply_impulse(entity, impulse)?;
             }
-            SessionOp::SpawnEntity(spec) => {
-                if !sim.spawn_entity(spec.as_ref().clone()) {
+            ReplayedOp::SpawnEntity(spec) => {
+                if !sim.spawn_entity(spec.into_owned()) {
                     anyhow::bail!(
                         "failed to spawn entity (duplicate/invalid name, shape, or parameters)"
                     );
                 }
             }
-            SessionOp::DespawnEntity(entity) => {
+            ReplayedOp::DespawnEntity(entity) => {
                 if !sim.despawn_entity(entity) {
                     anyhow::bail!("unknown entity '{entity}'");
                 }
             }
-            SessionOp::ReloadScripts(index) => {
+            ReplayedOp::ReloadScripts(index) => {
                 let snapshot = reloads
-                    .get(*index)
+                    .get(index)
                     .ok_or_else(|| anyhow::anyhow!("missing reload snapshot"))?;
                 sim.reload_script_snapshot(snapshot.clone())?;
             }
@@ -508,7 +527,7 @@ impl McpSession {
             self.archive
                 .replay(|op| Self::apply_op(&mut fresh, op, &self.reloads))?;
             for op in &self.ops {
-                Self::apply_op(&mut fresh, op, &self.reloads)?;
+                Self::apply_op(&mut fresh, op.as_replayed(), &self.reloads)?;
             }
             Ok(fresh)
         })?;
@@ -519,7 +538,7 @@ impl McpSession {
     /// pre-call state from the session history without rereading edited scenes or scripts.
     fn execute_step_atomic(&mut self, op: SessionOp) -> Result<()> {
         self.archive.make_room(&mut self.ops)?;
-        if let Err(err) = Self::apply_op(&mut self.sim, &op, &self.reloads) {
+        if let Err(err) = Self::apply_op(&mut self.sim, op.as_replayed(), &self.reloads) {
             if let Err(rb_err) = self.rollback() {
                 self.needs_reset = true;
                 return Err(anyhow::anyhow!(
@@ -544,7 +563,7 @@ impl McpSession {
     /// Execute a single-shot mutation op (already atomic on Simulation; never invokes rollback on Err).
     fn execute_mutate(&mut self, op: SessionOp) -> Result<()> {
         self.archive.make_room(&mut self.ops)?;
-        Self::apply_op(&mut self.sim, &op, &self.reloads)?;
+        Self::apply_op(&mut self.sim, op.as_replayed(), &self.reloads)?;
         self.ops.push(op);
         Ok(())
     }
@@ -845,6 +864,7 @@ fn handle_tool_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Seek;
 
     fn scene() -> &'static str {
         concat!(
@@ -1109,5 +1129,151 @@ name = "{name}"
         .unwrap();
         assert!(png.is_file());
         assert_eq!(call("inspect", json!({})).unwrap()["tick"], 2);
+    }
+
+    #[test]
+    fn mixed_history_with_all_mutations_rolls_back_across_archive_without_source_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let scene_path = root.join("scene.toml");
+        let script_path = root.join("sim.ts");
+        std::fs::write(
+            &scene_path,
+            r#"
+[scene]
+mode = "2d"
+name = "mixed_archive"
+[[scripts]]
+path = "sim.ts"
+[[entities]]
+name = "hero"
+[entities.transform]
+position = [0.0, 2.0, 0.0]
+[entities.body]
+body_type = "dynamic"
+mass = 1.0
+[entities.collider]
+shape = "box"
+half_extents = [0.5, 0.5, 0.5]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &script_path,
+            r#"
+export function onFixedUpdate(w) {
+    if (w.tick === 600) throw new Error("mid-batch boom");
+}
+"#,
+        )
+        .unwrap();
+
+        let mut session = McpSession::new(scene_path.to_str().unwrap(), None).unwrap();
+        session.reload_scripts_from_disk().unwrap();
+
+        // Exercise SpawnEntity, SetVelocity, ApplyImpulse, SetPosition, StepWithInput,
+        // StepTicks, and DespawnEntity across archive chunk boundaries.
+        session
+            .execute_mutate(SessionOp::SpawnEntity(Box::new(SpawnEntitySpec {
+                mesh_source: None,
+                name: "temp_box".into(),
+                tags: vec!["temp".into()],
+                position: [1.25_f32, 3.5_f32, -0.0_f32],
+                rotation_deg: [0.0, 0.0, 0.0],
+                body_type: Some("dynamic".into()),
+                mass: 2.0,
+                friction: 0.4,
+                restitution: 0.1,
+                fixed_rotation: true,
+                ccd: false,
+                shape: Some("box".into()),
+                half_extents: Some([0.5, 0.5, 0.5]),
+                radius: None,
+                half_height: None,
+                layer: 1,
+                mask: u32::MAX,
+                color: [0.2, 0.4, 0.6, 1.0],
+                linear_velocity: [0.12345_f32, 0.0, 0.0],
+                parent: None,
+                parent_bone: None,
+            })))
+            .unwrap();
+        session
+            .execute_mutate(SessionOp::SetVelocity {
+                entity: "hero".into(),
+                vel: [0.12345679_f32, -0.25_f32, 0.0],
+            })
+            .unwrap();
+        session
+            .execute_mutate(SessionOp::ApplyImpulse {
+                entity: "hero".into(),
+                impulse: [0.05_f32, 0.1_f32, 0.0],
+            })
+            .unwrap();
+        session
+            .execute_step_atomic(SessionOp::StepTicks(2))
+            .unwrap();
+        session
+            .execute_mutate(SessionOp::DespawnEntity("temp_box".into()))
+            .unwrap();
+
+        // Fill past one full archive chunk (596 ticks + 596 mutations > RECENT_OPS = 1024).
+        for i in 0..596 {
+            session
+                .execute_mutate(SessionOp::SetPosition {
+                    entity: "hero".into(),
+                    pos: [((i % 17) as f32) * 0.12345_f32, 2.0_f32, 0.0],
+                })
+                .unwrap();
+            session
+                .execute_step_atomic(SessionOp::StepWithInput {
+                    ticks: 1,
+                    keys: if i % 2 == 0 {
+                        BTreeSet::from(["Space".into()])
+                    } else {
+                        BTreeSet::new()
+                    },
+                    axes: BTreeMap::from([("move".into(), 0.12345_f32)]),
+                })
+                .unwrap();
+        }
+        assert!(session.archive.bytes > 0);
+        assert!(session.ops.len() < RECENT_OPS);
+        assert_eq!(session.sim.snapshot().tick, 598);
+
+        // Delete source files before triggering a failing batch to prove no disk dependency.
+        std::fs::remove_file(&scene_path).unwrap();
+        std::fs::remove_file(&script_path).unwrap();
+
+        let before = serde_json::to_value(session.sim.snapshot()).unwrap();
+        let err = session
+            .execute_step_atomic(SessionOp::StepTicks(5))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mid-batch boom") && !err.contains("rollback also failed"),
+            "{err}"
+        );
+        assert_eq!(
+            serde_json::to_value(session.sim.snapshot()).unwrap(),
+            before
+        );
+
+        // Session must remain usable after successful rollback.
+        session
+            .execute_step_atomic(SessionOp::StepTicks(1))
+            .unwrap();
+        assert_eq!(session.sim.snapshot().tick, 599);
+
+        // Corrupt the archived chunk header and verify the failed rollback locks the session.
+        let file = session.archive.file.as_mut().unwrap();
+        file.rewind().unwrap();
+        file.write_all(b"XXXX").unwrap();
+        let err = session
+            .execute_step_atomic(SessionOp::StepTicks(2))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rollback also failed"), "{err}");
+        assert!(session.ensure_usable().is_err());
     }
 }
