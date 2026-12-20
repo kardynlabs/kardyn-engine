@@ -256,6 +256,7 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | `kardyn export --native <scene> --out <binary> [--title <title>]` | Export a standalone single-binary native game with an embedded SHA-256 verified payload. |
 | `kardyn video <scene> --out clip.mp4 [--ticks N] [--fps 60]` | Export deterministic MP4, WebM, MOV, MKV, GIF, or raw PNG sequences with stereo audio. |
 | `kardyn inspect <scene> --ticks N` | Output structured JSON state (entities, lights, post-process, debug lines, audio, logs). |
+| `kardyn import <file.gltf or file.glb> --out <dir>` | [Create or update a portable 3D scene](docs/architecture.md#portable-gltf-import) from Blender or Sculta. Available from source after v0.8.0. |
 | `kardyn bench <scene> [--replay input.json] [--warmup N] [--samples N] [--render]` | [Benchmark complete runs](docs/benchmarks/README.md) with deterministic checks, JSON timings and optional offscreen frame percentiles. |
 | `kardyn profile <scene> --ticks N` | Measure script ms, physics ms, and simulation throughput (ticks/sec). |
 | `kardyn init <dir> --mode 2d\|3d` | Scaffold a runnable project with `scene.toml`, `script.ts`, `tsconfig.json`, `sdk/kardyn.d.ts`, `AGENTS.md`, `.mcp.json`, and `.agents/skills/`. |

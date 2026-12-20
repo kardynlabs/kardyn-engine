@@ -5,9 +5,11 @@ mod compare;
 mod export_native;
 mod export_web;
 mod fingerprint;
+mod import;
 mod init;
 mod mcp;
 mod package;
+mod scene_write;
 mod telemetry;
 mod video;
 
@@ -166,6 +168,12 @@ enum Command {
     },
     /// Benchmark repeated fixed-tick runs and print versioned JSON.
     Bench(bench::Options),
+    /// Import a glTF or GLB into a portable 3D scene, preserving edits on repeat imports.
+    Import {
+        source: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Profile a scene for N ticks and report script vs physics timings.
     Profile {
         scene: PathBuf,
@@ -467,6 +475,7 @@ fn execute(command: Command) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&snap)?);
         }
         Command::Bench(options) => bench::run(options)?,
+        Command::Import { source, out } => import::run(&source, &out)?,
         Command::Profile {
             scene,
             ticks,
