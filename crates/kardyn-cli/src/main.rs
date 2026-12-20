@@ -10,6 +10,7 @@ mod import;
 mod init;
 mod mcp;
 mod package;
+mod publication;
 mod scene_write;
 mod telemetry;
 mod video;

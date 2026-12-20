@@ -28,6 +28,12 @@ Each invocation writes one [version 1 JSON report](bench.schema.json) to stdout.
 - `render` is null for simulation only. Otherwise `render.frame_ms` pools all measured frames. The clock starts before snapshot creation and stops after synchronous RGBA readback. It includes CPU work, GPU submission and waiting for the result. It excludes the simulation step, image encoding, presentation and vsync. Use these measurements for offscreen comparisons only.
 - `engine_source_sha256` identifies the engine source inputs. Replay and final snapshot hashes cover their serialized runtime representations. A replay hash of null means no replay. Hashes help check identical workloads within a build. Keep a separate record of scene files and assets. Verification compares simulation state. Use `capture --compare` for pixel differences.
 
+## Example regression checks
+
+Run `cargo test --locked -p kardyn-cli --test bench all_examples_replay`. The test discovers each example, uses its bundled replay when present and checks initialization and each tick on every desktop CI host. It also checks the tick count and input digest against [the recorded workloads](example-states.json). Linux x86-64 debug builds check the final state digest against the reference build at `62ef46a`. Other platforms can produce different floating-point results.
+
+For an intentional change, run `kardyn bench` with the example's default tick count, `--samples 1 --warmup 0` and the replay when present. Inspect the gameplay change and update only the affected reference entries with the Linux debug build. Include the reason for the new values in the change description.
+
 ## Reference measurements
 
 One Linux x86-64 machine, Ryzen 9 9950X, Rust 1.100.0 release build, integrated Radeon graphics via Vulkan (RADV RAPHAEL_MENDOCINO). The four reports below used each example's bundled `replay.json`, default ticks, one full warm-up and `KARDYN_MSAA=1`. Each command ran separately. Both modes produced the same final snapshot hash for each scene.

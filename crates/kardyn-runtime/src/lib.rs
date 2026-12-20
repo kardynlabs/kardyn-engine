@@ -3,6 +3,8 @@
 
 mod navigation;
 mod perception;
+mod scene_history;
+pub use scene_history::SceneHistory;
 
 use anyhow::{Context, Result};
 use glam::{Quat, Vec3};
@@ -152,6 +154,7 @@ struct SimCore {
     persistent_state: BTreeMap<String, String>,
     storage: SaveStorage,
     save_slots: BTreeMap<String, BTreeMap<String, String>>,
+    scene_history: Option<SceneHistory>,
     pending_scene_transition: Option<String>,
     logs: Vec<String>,
     assertion_failure: Option<String>,
@@ -1786,7 +1789,11 @@ impl ScriptHost for SimCore {
             return false;
         }
         let candidate = self.base_dir.join(&relative_path);
-        if !candidate.is_file() {
+        let exists = self.scene_history.as_ref().map_or_else(
+            || candidate.is_file(),
+            |history| history.request(&candidate),
+        );
+        if !exists {
             return false;
         }
         self.pending_scene_transition = Some(relative_path);
@@ -2294,6 +2301,17 @@ impl Simulation {
         config: SimulationConfig,
         storage: SaveStorage,
     ) -> Result<Self> {
+        Self::from_scene_with_history(scene, base_dir, config, storage, None)
+    }
+
+    /// Install the journal before onInit so even requests made during startup are replayable.
+    pub fn from_scene_with_history(
+        scene: Scene,
+        base_dir: &Path,
+        config: SimulationConfig,
+        storage: SaveStorage,
+        scene_history: Option<SceneHistory>,
+    ) -> Result<Self> {
         let SimulationConfig {
             is_test,
             replay,
@@ -2516,6 +2534,7 @@ impl Simulation {
                 storage
             },
             save_slots: BTreeMap::new(),
+            scene_history,
             pending_scene_transition: None,
             logs: Vec::new(),
             assertion_failure: None,
@@ -2695,6 +2714,13 @@ impl Simulation {
             self.scripts.load_snapshot(snapshot)?;
             self.core.borrow_mut().set_menu(None);
         }
+        let mut core = self.core.borrow_mut();
+        if core.scene_history.is_some() {
+            core.push_log(format!(
+                "hot-reloaded {} script(s)",
+                self.script_paths.len()
+            ));
+        }
         Ok(())
     }
 
@@ -2779,11 +2805,21 @@ impl Simulation {
         // A replacement script may no longer handle the previous menu's actions.
         self.core.borrow_mut().set_menu(None);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        self.core.borrow_mut().push_log(format!(
-            "hot-reloaded {} script(s) in {:.2}ms",
-            self.script_paths.len(),
-            elapsed_ms
-        ));
+        // Session replay must reproduce the same log without measuring a second reload.
+        let mut core = self.core.borrow_mut();
+        if core.scene_history.is_some() {
+            core.push_log(format!(
+                "hot-reloaded {} script(s)",
+                self.script_paths.len()
+            ));
+        } else {
+            core.push_log(format!(
+                "hot-reloaded {} script(s) in {:.2}ms",
+                self.script_paths.len(),
+                elapsed_ms
+            ));
+        }
+        drop(core);
         self.refresh_watched_mtimes();
         Ok(())
     }
@@ -2961,10 +2997,22 @@ impl Simulation {
     }
 
     fn apply_scene_transition(&mut self, relative_path: &str) -> Result<()> {
-        let target_raw = self.base_dir.join(relative_path);
-        let canonical = std::fs::canonicalize(&target_raw).unwrap_or_else(|_| target_raw.clone());
-        let next_scene = Scene::from_file(&canonical)
-            .with_context(|| format!("failed to load transition scene {}", canonical.display()))?;
+        let history = self.core.borrow().scene_history.clone();
+        let recorded = history
+            .as_ref()
+            .map(SceneHistory::next_visit)
+            .transpose()?
+            .flatten();
+        let restoring = recorded.is_some();
+        let (canonical, next_scene, scripts) = if let Some((path, scene, scripts)) = recorded {
+            (path, scene, Some(scripts))
+        } else {
+            let raw = self.base_dir.join(relative_path);
+            let path = std::fs::canonicalize(&raw).unwrap_or(raw);
+            let scene = Scene::from_file(&path)
+                .with_context(|| format!("failed to load transition scene {}", path.display()))?;
+            (path, scene, None)
+        };
         let next_base = canonical
             .parent()
             .map(Path::to_path_buf)
@@ -3011,7 +3059,12 @@ impl Simulation {
             prev_state,
             prev_saves,
             self.core.borrow().storage.clone(),
+            history.clone(),
+            scripts,
         )?;
+        if !restoring && let Some(history) = history {
+            history.record_visit(&canonical, &next_sim);
+        }
         next_sim.scene_path = Some(canonical);
         next_sim.replay = self.replay.take();
         next_sim.recorder = self.recorder.take();
@@ -3051,6 +3104,8 @@ impl Simulation {
         persistent_state: BTreeMap<String, String>,
         save_slots: BTreeMap<String, BTreeMap<String, String>>,
         storage: SaveStorage,
+        scene_history: Option<SceneHistory>,
+        script_snapshot: Option<ScriptSnapshot>,
     ) -> Result<Self> {
         let clock = SimClock::new_at_tick(scene_owned.scene.fixed_dt, start_tick);
         let rng = DeterministicRng::from_seed(scene_owned.scene.seed.wrapping_add(start_tick));
@@ -3252,6 +3307,7 @@ impl Simulation {
             persistent_state,
             storage,
             save_slots,
+            scene_history,
             pending_scene_transition: None,
             logs: prev_logs,
             assertion_failure: None,
@@ -3264,10 +3320,14 @@ impl Simulation {
         }
 
         let mut scripts = ScriptRuntime::new(core.clone())?;
-        for sp in &script_paths {
-            scripts
-                .load_file(sp)
-                .with_context(|| format!("failed to load script {}", sp.display()))?;
+        if let Some(snapshot) = script_snapshot {
+            scripts.load_snapshot(snapshot)?;
+        } else {
+            for sp in &script_paths {
+                scripts
+                    .load_file(sp)
+                    .with_context(|| format!("failed to load script {}", sp.display()))?;
+            }
         }
         scripts.call_init()?;
         core.borrow_mut().sync_hierarchy_transforms();

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> {
+    crate::publication::recover(out)?;
     let canonical_scene = source.canonicalize().context("scene file not found")?;
     let base_dir = canonical_scene
         .parent()
@@ -228,11 +229,13 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
         PathBuf::from("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
     );
+    let staging = crate::publication::staging_for(out)?;
     for (rel, data) in files {
-        let dest = out.join(rel);
+        let dest = staging.path().join("ready").join(rel);
         std::fs::create_dir_all(dest.parent().context("invalid destination")?)?;
-        std::fs::write(dest, data)?;
+        crate::publication::write_new(&dest, &data)?;
     }
+    crate::publication::publish(staging, out, false)?;
     println!("Exported {} to {}", entry.scene.name, out.display());
     Ok(())
 }

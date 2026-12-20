@@ -1,13 +1,13 @@
 //! Standalone deterministic scene bundler (`kardyn package`).
 
 use crate::fingerprint;
+use crate::publication::{publish, recover, staging_for, write_new};
 use anyhow::{Context, Result, bail, ensure};
 use kardyn_core::{ColliderShape, InputLog, PhysicsMode};
 use kardyn_render::assets::gltf_external_dependencies;
 use kardyn_runtime::Simulation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -47,6 +47,7 @@ struct BundleManifest {
 }
 
 pub fn package_scene(opts: PackageOptions) -> Result<()> {
+    recover(&opts.out_dir)?;
     let canonical_scene = std::fs::canonicalize(&opts.scene)
         .with_context(|| format!("scene file not found: {}", opts.scene.display()))?;
     let base_dir = canonical_scene
@@ -131,18 +132,8 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
         );
     }
     // Build on the destination filesystem. Keep the last good bundle available through all writes.
-    let parent = opts
-        .out_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".kardyn-package-")
-        .tempdir_in(parent)?;
+    let staging = staging_for(&opts.out_dir)?;
     let ready = staging.path().join("ready");
-    fs::create_dir(&ready)?;
-
     let mut manifest_files = Vec::with_capacity(staged.len());
     let mut total_bytes: u64 = 0;
 
@@ -192,7 +183,7 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
     write_new(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)
         .with_context(|| format!("failed to write {}", manifest_path.display()))?;
 
-    publish_bundle(staging, &opts.out_dir, opts.force)?;
+    publish(staging, &opts.out_dir, opts.force)?;
     println!(
         "Packaged {} ({} files, {} bytes, verified={}) to {}",
         manifest.scene_name,
@@ -201,40 +192,6 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
         manifest.verified,
         opts.out_dir.display()
     );
-    Ok(())
-}
-
-fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    fs::File::create_new(path)?.write_all(data)
-}
-
-fn publish_bundle(staging: tempfile::TempDir, out: &Path, force: bool) -> Result<()> {
-    let ready = staging.path().join("ready");
-    let previous = staging.path().join("previous");
-    let replace = out.try_exists()?;
-    if replace {
-        ensure!(
-            out.symlink_metadata()?.is_dir(),
-            "expected an output directory"
-        );
-        ensure!(
-            force || fs::read_dir(out)?.next().is_none(),
-            "output directory is no longer empty"
-        );
-        fs::rename(out, &previous).context("cannot move previous bundle")?;
-    }
-    if let Err(error) = fs::rename(ready, out) {
-        if replace && let Err(restore) = fs::rename(&previous, out) {
-            // Never let TempDir remove the only surviving copy on a failed restore.
-            let saved = staging.keep().join("previous");
-            bail!(
-                "cannot publish bundle: {error}. Restore failed: {restore}. Previous bundle preserved at {}",
-                saved.display()
-            );
-        }
-        return Err(error).context("cannot publish bundle");
-    }
     Ok(())
 }
 
@@ -430,21 +387,6 @@ pub(crate) fn collect_dependencies(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn publish_failure_restores_previous_bundle() {
-        let root = tempfile::tempdir().unwrap();
-        let out = root.path().join("out");
-        fs::create_dir(&out).unwrap();
-        fs::write(out.join("last-good"), "original").unwrap();
-        let staging = tempfile::tempdir_in(root.path()).unwrap();
-        // No ready directory, forcing the final rename to fail.
-        assert!(publish_bundle(staging, &out, true).is_err());
-        assert_eq!(
-            fs::read_to_string(out.join("last-good")).unwrap(),
-            "original"
-        );
-    }
 
     #[test]
     fn sha256_matches_nist_vectors() {

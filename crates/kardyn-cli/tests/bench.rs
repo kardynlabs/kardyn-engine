@@ -142,3 +142,54 @@ fn verification_is_strict_and_does_not_touch_saved_games() {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("stop at three"));
     assert_eq!(std::fs::read_to_string(save).unwrap(), r#"{"a":"keep"}"#);
 }
+
+#[test]
+fn all_examples_replay_deterministically_against_the_reference_workloads() {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let baseline: std::collections::BTreeMap<String, Value> =
+        serde_json::from_str(include_str!("../../../docs/benchmarks/example-states.json")).unwrap();
+    let examples: BTreeSet<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|e| e.path().join("scene.toml").is_file())
+        .map(|e| e.file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        examples,
+        baseline.keys().cloned().collect(),
+        "review the example set and update the replay references"
+    );
+    for (name, reference) in baseline {
+        let scene = format!("examples/{name}/scene.toml");
+        let input = format!("examples/{name}/replay.json");
+        let mut args = vec![&*scene, "--warmup", "0", "--samples", "1"];
+        if root.join(&name).join("replay.json").is_file() {
+            args.extend(["--replay", &input]);
+        }
+        let result = report(&args);
+        assert_eq!(result["verification"]["deterministic"], true, "{name}");
+        assert_eq!(
+            result["verification"]["ticks_checked"], reference["ticks_per_run"],
+            "{name}"
+        );
+        assert_eq!(
+            result["replay_sha256"], reference["replay_sha256"],
+            "{name}"
+        );
+        // Native physics can differ between platforms. Compare every tick locally
+        // everywhere and pin the cross-build digest on the reference CI target.
+        if cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            debug_assertions
+        )) {
+            assert_eq!(
+                result["final_snapshot_sha256"], reference["final_snapshot_sha256"],
+                "{name}"
+            );
+        }
+    }
+}

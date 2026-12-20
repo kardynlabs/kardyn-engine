@@ -40,3 +40,6 @@ walkdir = "2"
 
 [dev-dependencies]
 png.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
