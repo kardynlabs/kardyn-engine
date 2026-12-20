@@ -271,6 +271,7 @@ pub(crate) fn export(opts: ExportOptions) -> Result<()> {
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o755))?;
     }
+    output.as_file().sync_all()?;
     output
         .persist_noclobber(&destination)
         .context("cannot write exported executable (destination must not exist)")?;
@@ -362,8 +363,15 @@ pub(crate) fn try_run_embedded() -> Result<bool> {
         .project_id
         .map(|v| v.to_string())
         .unwrap_or_else(|| bundle.metadata.bundle_sha256.clone());
-    let saves = dirs::data_local_dir()
-        .context("local game data directory unavailable")?
+    let data_home = match std::env::var_os("KARDYN_GAME_DATA_HOME") {
+        Some(value) => {
+            let path = PathBuf::from(value);
+            ensure!(path.is_absolute(), "KARDYN_GAME_DATA_HOME must be absolute");
+            path
+        }
+        None => dirs::data_local_dir().context("local game data directory unavailable")?,
+    };
+    let saves = data_home
         .join("kardyn")
         .join("games")
         .join(id)
