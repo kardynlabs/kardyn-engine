@@ -41,19 +41,13 @@ try {
         throw "No prebuilt Windows binary found for $Triple in release $Version ($ArchiveUrl).`nInstall from source instead:`n  cargo install --git https://github.com/$Repo kardyn-cli"
     }
 
-    try {
-        Invoke-WebRequest -Uri $ShaUrl -OutFile $ShaPath -UseBasicParsing
-        $ExpectedSha = ((Get-Content $ShaPath -First 1) -split '\s+')[0].ToLowerInvariant()
-        $ActualSha = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($ExpectedSha -ne $ActualSha) {
-            throw "SHA-256 checksum mismatch for $ArchiveName."
-        }
-        Write-Host "Verified SHA-256 checksum."
-    } catch {
-        if ($_.Exception.Message -like "*checksum mismatch*") {
-            throw
-        }
+    Invoke-WebRequest -Uri $ShaUrl -OutFile $ShaPath -UseBasicParsing
+    $ExpectedSha = ((Get-Content $ShaPath -First 1) -split '\s+')[0]
+    $ActualSha = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash
+    if ($ExpectedSha -notmatch '^[0-9a-f]{64}$' -or $ExpectedSha -ne $ActualSha) {
+        throw "SHA-256 checksum mismatch for $ArchiveName."
     }
+    Write-Host "Verified SHA-256 checksum."
 
     Expand-Archive -Path $ArchivePath -DestinationPath $TmpDir -Force
     $BinSrc = Join-Path $TmpDir "$ArchiveBase\kardyn.exe"
