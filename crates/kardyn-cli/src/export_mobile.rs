@@ -121,6 +121,16 @@ mod tests {
         }
         assert!(android.join("gradle/wrapper/gradle-wrapper.jar").is_file());
         assert!(ios.join("Kardyn.xcodeproj/project.pbxproj").is_file());
+        // Xcode discovers the module map through the selected XCFramework slice.
+        assert!(ios.join("include/module.modulemap").is_file());
+        let config = fs::read_to_string(ios.join("Game.xcconfig")).unwrap();
+        assert!(
+            !config.lines().any(|line| {
+                line.trim_start().starts_with("SWIFT_INCLUDE_PATHS")
+                    && line.contains("$(SRCROOT)/include")
+            }),
+            "Swift must not import a second copy of KardynMobile from the source headers"
+        );
         assert!(!android.join("Game.swift").exists());
         assert!(!ios.join("gradlew").exists());
     }
