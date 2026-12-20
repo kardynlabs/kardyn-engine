@@ -35,7 +35,7 @@ final class GameView: UIView {
     private var geometry: [CGFloat] = []
 
     init() {
-        let root = Bundle.main.bundleURL.appendingPathComponent("Resources")
+        let root = Bundle.main.bundleURL.appendingPathComponent("GameData")
         guard let entry = try? String(contentsOf: root.appendingPathComponent("entry.txt"), encoding: .utf8),
               let scene = kardyn_open(root.appendingPathComponent("game").appendingPathComponent(entry).path)
         else { fatalError("Cannot open bundled scene") }

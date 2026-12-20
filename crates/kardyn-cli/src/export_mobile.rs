@@ -69,7 +69,8 @@ fn write_project(scene: &Path, out: &Path, android: bool) -> Result<()> {
     let assets = if android {
         Path::new("app/src/main/assets")
     } else {
-        Path::new("Resources")
+        // A top-level Resources folder is reserved by the iOS bundle loader.
+        Path::new("GameData")
     };
     write(&assets.join("entry.txt"), entry.as_bytes())?;
     for (rel, source) in files {
@@ -98,6 +99,10 @@ mod tests {
         write_project(scene, &ios, false).unwrap();
         assert!(write_project(scene, &android, true).is_err());
         let android_root = android.join("app/src/main/assets");
+        assert!(
+            !ios.join("Resources").exists(),
+            "iOS reserves the Resources folder"
+        );
         for file in [
             "entry.txt",
             "game/scene.toml",
@@ -108,7 +113,7 @@ mod tests {
         ] {
             assert_eq!(
                 fs::read(android_root.join(file)).unwrap(),
-                fs::read(ios.join("Resources").join(file)).unwrap()
+                fs::read(ios.join("GameData").join(file)).unwrap()
             );
         }
         for root in [&ios, &android] {

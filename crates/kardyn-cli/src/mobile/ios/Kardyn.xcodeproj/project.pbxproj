@@ -40,7 +40,7 @@
         };
         F00000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Game.swift; sourceTree = "<group>"; };
         F00000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = KardynMobile.xcframework; sourceTree = "<group>"; };
-        F00000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources; sourceTree = "<group>"; };
+        F00000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = folder; path = GameData; sourceTree = "<group>"; };
         F00000000000000000000004 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Kardyn.app; sourceTree = BUILT_PRODUCTS_DIR; };
         D00000000000000000000001 = {isa = PBXBuildFile; fileRef = F00000000000000000000001; };
         D00000000000000000000002 = {isa = PBXBuildFile; fileRef = F00000000000000000000002; };

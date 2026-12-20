@@ -134,7 +134,13 @@ jobs:
               -destination "$destination" -derivedDataPath "$RUNNER_TEMP/ios-build" \
               CODE_SIGNING_ALLOWED=NO build
           done
-          test -f "$RUNNER_TEMP/ios-build/Build/Products/Debug-iphonesimulator/Kardyn.app/Resources/game/assets/atlas.png"
+          for sdk in iphonesimulator iphoneos; do
+            app="$RUNNER_TEMP/ios-build/Build/Products/Debug-$sdk/Kardyn.app"
+            test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")" = dev.kardyn.game
+            test ! -e "$app/Resources"
+            test -s "$app/GameData/entry.txt"
+            test -s "$app/GameData/game/assets/atlas.png"
+          done
 
       - name: Check presentation on an iPhone simulator
         if: runner.os == 'macOS'
