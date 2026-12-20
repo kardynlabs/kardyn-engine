@@ -8,7 +8,7 @@ pub use scene_history::SceneHistory;
 
 use anyhow::{Context, Result};
 use glam::{Quat, Vec3};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use kardyn_audio::LiveAudioSink;
 use kardyn_core::{
     AlphaMode, AnimationState, AudioBus, AudioBusVolumes, AudioClipDesc, AudioEvent, BodyDesc,
@@ -21,7 +21,7 @@ use kardyn_core::{
 };
 use kardyn_physics::{CharacterMoveOptions, PhysicsWorld};
 use kardyn_render::AssetCache;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use kardyn_render::WindowHost;
 use kardyn_script::{
     AnimationControlSpec, CharacterMoveOptionsSpec, ParticleBurstSpec, PointLightUpdateSpec,
@@ -3532,7 +3532,7 @@ impl Simulation {
         self.core.borrow().render_snapshot()
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     /// Append live inspector HUD fields and a selection box without advancing simulation.
     pub fn inspect_entity(&self, snapshot: &mut WorldSnapshot, index: usize) {
         let core = self.core.borrow();
@@ -3742,7 +3742,7 @@ impl Simulation {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 /// Adapter exposing [`Simulation`] to the `winit` interactive window loop with live audio output.
 pub struct InteractiveHost {
     scene_path: PathBuf,
@@ -3752,7 +3752,7 @@ pub struct InteractiveHost {
     audio: LiveAudioSink,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl InteractiveHost {
     pub fn new(
         scene_path: PathBuf,
@@ -3783,7 +3783,7 @@ impl InteractiveHost {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl WindowHost for InteractiveHost {
     fn has_menu(&self) -> bool {
         self.sim.has_menu()

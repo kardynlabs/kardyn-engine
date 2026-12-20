@@ -2,6 +2,8 @@
 //! Detaching a view drops all GPU resources, leaving the simulation intact.
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(target_os = "ios")]
+mod ios;
 
 use anyhow::{Result, ensure};
 use kardyn_audio::LiveAudioMixer;
@@ -269,7 +271,7 @@ impl Game {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn event(game: &mut Game, id: u64, phase: i32, x: f32, y: f32) {
     use kardyn_core::touch::Phase;
     let phase = match phase {

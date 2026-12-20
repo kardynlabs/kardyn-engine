@@ -261,8 +261,8 @@ fn main() -> Result<()> {
 fn execute(command: Command) -> Result<()> {
     match command {
         Command::Export(opts) => {
-            if opts.target.android {
-                export_mobile::export(&opts.scene, &opts.out)?;
+            if opts.target.android || opts.target.ios {
+                export_mobile::export(&opts.scene, &opts.out, opts.target.android)?;
             } else if opts.target.web {
                 export_web::export_web(&opts.scene, &opts.out, opts.title.as_deref())?;
             } else {

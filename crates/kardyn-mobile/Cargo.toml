@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Native mobile surface, lifecycle and touch integration for Kardyn."
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 kardyn-audio = { path = "../kardyn-audio" }

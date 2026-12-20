@@ -1,0 +1,4 @@
+module KardynMobile {
+    header "kardyn.h"
+    export *
+}

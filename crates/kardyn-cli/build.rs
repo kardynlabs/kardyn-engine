@@ -61,6 +61,13 @@ fn main() {
                         | "android/gradle.properties"
                         | "android/gradlew"
                         | "android/settings.gradle"
+                        | "ios/Game.swift"
+                        | "ios/Game.xcconfig"
+                        | "ios/Kardyn.xcodeproj/project.pbxproj"
+                        | "ios/build-ios.sh"
+                        | "ios/include/kardyn.h"
+                        | "ios/include/module.modulemap"
+                        | "ios/prepare.py"
                 )
             });
         let runtime = (!name.starts_with("crates/kardyn-cli/")

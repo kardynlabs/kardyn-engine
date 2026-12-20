@@ -41,6 +41,9 @@ pub(crate) struct ExportTarget {
     /// Export an ARM64 Android Gradle project.
     #[arg(long)]
     pub(crate) android: bool,
+    /// Export a Swift host with a device and simulator XCFramework build.
+    #[arg(long)]
+    pub(crate) ios: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]

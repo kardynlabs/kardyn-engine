@@ -32,7 +32,7 @@ Kardyn is built agent-first and headless-first, decoupling simulation from rende
 
 > **Status (`v0.8.0`)** Build [desktop menus](docs/architecture.md#desktop-menus) with buttons, sliders and per-scene fonts. Check captures against a reference PNG and [benchmark a replay](docs/benchmarks/README.md) with versioned JSON reports. Try the pause menu in [Relay 07](examples/relay-3d/README.md) or explore the [playable browser examples](https://youhanasheriff.github.io/kardyn/).
 
-> **v0.9.0 preview** Build from source to [import glTF scenes](docs/architecture.md#portable-gltf-import), [edit transforms](docs/architecture.md#desktop-scene-editor) and [export Android games](docs/android.md). This build also protects saves and interrupted exports and reduces memory use during repeated script reloads. The installers still target the published release.
+> **v0.9.0 preview** Build from source to [import glTF scenes](docs/architecture.md#portable-gltf-import), [edit transforms](docs/architecture.md#desktop-scene-editor) and export games for [Android](docs/android.md) and [iOS](docs/ios.md). This build also protects saves and interrupted exports and reduces memory use during repeated script reloads. The installers still target the published release.
 
 ## Install
 
@@ -256,6 +256,7 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | `kardyn test --headless <scene> [--replay file]` | Step deterministically, run script assertions, and check bit-exact parity across two passes. |
 | `kardyn capture <scene> --ticks N --out frame.png` | Render an offscreen PNG via `wgpu`. Add `--compare baseline.png` for a [visual regression check](#compare-captures). |
 | `kardyn export --android <scene> --out <dir>` | Generate an [Android Gradle project](docs/android.md) with game assets, native Rust runtime and APK/AAB build tasks. |
+| `kardyn export --ios <scene> --out <dir>` | Generate an [iOS project](docs/ios.md) with a Swift Metal host and an XCFramework build for ARM64 devices and simulators. |
 | `kardyn export --web <scene> --out <dir> [--title <title>]` | Export a playable static browser site with assets and a SHA-256 manifest. |
 | `kardyn export --native <scene> --out <binary> [--title <title>]` | Export a standalone single-binary native game with an embedded SHA-256 verified payload. |
 | `kardyn video <scene> --out clip.mp4 [--ticks N] [--fps 60]` | Export deterministic MP4, WebM, MOV, MKV, GIF, or raw PNG sequences with stereo audio. |
@@ -294,7 +295,7 @@ A pixel counts once if any red, green, blue or alpha channel changes by more tha
 | [`crates/kardyn-render`](crates/kardyn-render) | Shared `wgpu` renderer (MSAA, 2-cascade CSM + spotlight shadows, retained GPU instancing, GPU skinning with crossfades, heightfield terrain caching, ribbon trails, F4 entity inspector, equirectangular skybox IBL, SSAO, sorted alpha blend + mask, HDR bloom + ACES, fog, debug gizmos, HUD, gamepad). |
 | [`crates/kardyn-runtime`](crates/kardyn-runtime) | Simulation runtime library uniting physics, scripting, parent-child hierarchies + bone sockets, persistent particle emitters and motion trails, multi-scene transitions, save slots, camera shake, hot reload, recording/replay, and determinism checks. |
 | [`crates/kardyn-cli`](crates/kardyn-cli) | `kardyn` CLI binary, Ed25519 verification, and 7-tool stdio MCP server. |
-| [`crates/kardyn-mobile`](crates/kardyn-mobile) | Android runtime with touch input, stereo audio, lifecycle handling and script error recovery. |
+| [`crates/kardyn-mobile`](crates/kardyn-mobile) | Android and iOS runtime with touch input, lifecycle handling and script error recovery. Stereo output on Android. |
 | [`crates/kardyn-wasm`](crates/kardyn-wasm) | `wasm32-unknown-unknown` C-ABI crate exposing scene parsing/validation, deterministic RNG, tilemap collider merging, and stereo audio synthesis. |
 | [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) | Strict TypeScript type definitions for gameplay scripts. |
 | [`skills/`](skills/) | Reusable `SKILL.md` guides for coding agents building games, running MCP tests, and contributing PRs. |

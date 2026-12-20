@@ -1,6 +1,6 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. For v0.9.0, verify Android exports, script recovery and long editing sessions. Keep iOS and further editor work on hold.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. For v0.9.0, verify Android and iOS exports, script recovery and long editing sessions. Keep further editor work on hold.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
@@ -26,11 +26,10 @@ Completed for native games in v0.7.0. See [the native APIs](docs/architecture.md
 2. **Navigation and perception** [#17](https://github.com/youhanasheriff/kardyn/issues/17). Rust handles sphere overlaps, vision cones, sight rays, 3D NavMesh paths, 2D A* and crowd steering.
 3. **Articulated bodies**. Cone and swing-twist joints work alongside hinges for articulated ragdolls.
 
-## Track 3. Android support
+## Track 3. Android and iOS support
 
 1. **Android** [#19](https://github.com/youhanasheriff/kardyn/issues/19). The [Android export](docs/android.md) builds APKs and app bundles with native touch controls, a safe-area layout and Vulkan or GLES for 2D. Verify gameplay, audio, frame timing and lifecycle recovery on physical devices.
-
-Deferred for a later milestone. [iOS #20](https://github.com/youhanasheriff/kardyn/issues/20) covers Metal, XCFramework packaging and a Swift host.
+2. **iOS** [#20](https://github.com/youhanasheriff/kardyn/issues/20). Verify the [Swift Metal host and XCFramework](docs/ios.md) on a simulator and hardware. Add stereo output.
 
 ## Track 4. Production game systems
 
