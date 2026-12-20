@@ -124,6 +124,34 @@ Keep external buffers and images below the source file's folder. Relative paths 
 
 Keep the first-line marker and the `imported` name. If the asset files or managed mesh paths have local edits, or an export adds or removes hull support, import to a new folder and reconcile the changes manually. Prior asset folders are retained, including unused revisions. Use `kardyn package` to collect only the current scene's dependencies for distribution.
 
+### Desktop scene editor
+
+Use the native CLI built from source after v0.8.0. Try a fresh import so your first edit stays in a separate project.
+
+```sh
+kardyn import examples/animated-3d/assets/cad_pedestal.glb --out pedestal
+kardyn run pedestal/scene.toml --editor --width 1280 --height 720
+kardyn test --headless pedestal/scene.toml
+```
+
+The editor loads the authored entities in a 2D or 3D TOML scene. Gameplay scripts, physics stepping, audio playback and hot reload stay off. The preview camera is temporary. Changes to a parent update the child preview. Run the saved scene separately to rebuild colliders and test gameplay.
+
+| Action | Control |
+| --- | --- |
+| Select | Click a name or a pivot marker. Tab cycles through the list. |
+| Move, rotate, scale | Choose a tool or press 1, 2 or 3. Drag a colored axis handle or drag a numeric row horizontally to adjust that local component. |
+| Snap | Hold Shift while dragging for 0.1 units or 15 degrees. |
+| Inspect | F centers the selected pivot. Use the wheel to zoom, middle drag to pan and right drag to orbit in 3D. |
+| Undo or redo | U or Y, or use the buttons. Each drag makes one change. |
+| Save | S or Save. An asterisk marks an edited entity. |
+| Close | Escape or the window close button. With unsaved changes, save or close a second time to discard. |
+
+Transform values are local to the parent. Rotation edits use Euler degrees. In 2D, drag X and Y to move or scale and Z to rotate. Use the numeric rows for a hidden axis, camera-space entity or bone attachment.
+
+The editor changes individual transform components and adds missing fields as needed. Editing an inherited transform writes an override on the scene entity and leaves its prefab intact. The save checks the resolved transforms before replacing the scene. If the scene text changed on disk, save stops. Keep the window open to note the intended changes, then reopen the updated scene before editing again. Use one writer at a time.
+
+This first version edits existing `[[entities]]` in regular TOML files. It supports explicit transform tables and inline tables. To add a missing property to a dotted transform definition, convert it to an explicit table first. Create entities, change assets and edit scripts in the project files.
+
 ### Native HUD fonts
 
 Set `font` in the scene that displays the HUD. The path is relative to that scene, including after a transition to a different folder.

@@ -249,6 +249,7 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | Command | Description |
 | --- | --- |
 | `kardyn run <scene> [--ticks N] [--audio-out mix.wav]` | Run headlessly and optionally export a deterministic stereo WAV mixdown. |
+| `kardyn run <scene.toml> --editor` | [Select, move, rotate and scale scene entities](docs/architecture.md#desktop-scene-editor) in a native window. Available from source after v0.8.0. |
 | `kardyn run <scene> --window [--mute] [--replay\|--record file]` | Open a `winit` + `wgpu` interactive window with live audio and hot reload. |
 | `kardyn test --headless <scene> [--replay file]` | Step deterministically, run script assertions, and check bit-exact parity across two passes. |
 | `kardyn capture <scene> --ticks N --out frame.png` | Render an offscreen PNG via `wgpu`. Add `--compare baseline.png` for a [visual regression check](#compare-captures). |

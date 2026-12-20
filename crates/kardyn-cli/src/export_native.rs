@@ -356,6 +356,7 @@ pub(crate) fn try_run_embedded() -> Result<bool> {
         scene: dir.join(&bundle.metadata.entry_scene),
         ticks: opts.ticks,
         window: !opts.headless,
+        editor: false,
         window_title: Some(bundle.metadata.window_title),
         replay: opts.replay,
         record: None,

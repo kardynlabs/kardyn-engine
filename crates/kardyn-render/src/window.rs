@@ -31,6 +31,16 @@ pub struct WindowConfig {
 
 /// Callback interface driving the simulation from the interactive window loop.
 pub trait WindowHost {
+    /// A tool can reserve the debug shortcuts and request viewport coordinates.
+    fn owns_shortcuts(&self) -> bool {
+        false
+    }
+
+    /// Allow a tool to prompt before discarding unsaved changes.
+    fn allow_close(&mut self) -> bool {
+        true
+    }
+
     fn has_menu(&self) -> bool {
         false
     }
@@ -439,7 +449,7 @@ impl<H: WindowHost> WindowRunner<H> {
                     [0.0, 0.0]
                 };
                 let mut axes;
-                let menu = self.host.has_menu();
+                let menu = self.host.has_menu() || self.host.owns_shortcuts();
                 let capture = self.captured && step_idx == 0;
                 let scale = gpu.window.scale_factor() as f32;
                 let input_axes = if capture || menu || scale != 1. {
@@ -634,6 +644,9 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                if !self.host.allow_close() {
+                    return;
+                }
                 if let Err(err) = self.host.on_exit() {
                     self.error = Some(err.to_string());
                 }
@@ -731,6 +744,9 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 ..
             } => {
                 if state == ElementState::Pressed && code == KeyCode::Escape {
+                    if !self.host.allow_close() {
+                        return;
+                    }
                     if let Err(err) = self.host.on_exit() {
                         self.error = Some(err.to_string());
                     }
@@ -738,6 +754,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     return;
                 }
                 if state == ElementState::Pressed
+                    && !self.host.owns_shortcuts()
                     && (code == KeyCode::F8
                         || (code == KeyCode::KeyR && (!self.pointer_lock || self.paused_on_error)))
                 {
@@ -754,7 +771,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     }
                     return;
                 }
-                if state == ElementState::Pressed {
+                if state == ElementState::Pressed && !self.host.owns_shortcuts() {
                     match code {
                         KeyCode::F1 => {
                             if self.free_cam.is_some() {

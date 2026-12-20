@@ -3,13 +3,22 @@ use anyhow::{Result, ensure};
 use std::{fs, io::Write, path::Path};
 
 pub(crate) fn publish(path: &Path, original: Option<&str>, text: &str) -> Result<()> {
+    publish_checked(path, original, text, |_| Ok(()))
+}
+
+pub(crate) fn publish_checked(
+    path: &Path,
+    original: Option<&str>,
+    text: &str,
+    check: impl FnOnce(&kardyn_core::Scene) -> Result<()>,
+) -> Result<()> {
     let mut staged = tempfile::Builder::new()
         .suffix(".toml")
         .tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
     staged.write_all(text.as_bytes())?;
     staged.as_file().sync_all()?;
     // Resolve prefabs beside the real scene. Never run scripts from an edited project.
-    kardyn_core::Scene::from_file(staged.path())?;
+    check(&kardyn_core::Scene::from_file(staged.path())?)?;
     if let Some(old) = original {
         let meta = path.symlink_metadata()?;
         ensure!(
@@ -19,7 +28,7 @@ pub(crate) fn publish(path: &Path, original: Option<&str>, text: &str) -> Result
         staged.as_file().set_permissions(meta.permissions())?;
         ensure!(
             fs::read_to_string(path)? == old,
-            "scene changed during import, retry"
+            "scene changed on disk, reopen before saving"
         );
         if old != text {
             staged.persist(path)?;

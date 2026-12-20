@@ -5525,7 +5525,8 @@ fn build_projection_matrix(mode: PhysicsMode, cam: &CameraDesc, aspect: f32) -> 
     }
 }
 
-fn build_view_proj(mode: PhysicsMode, cam: &CameraDesc, aspect: f32) -> Mat4 {
+/// Projection used by both the renderer and scene manipulation handles.
+pub fn build_view_proj(mode: PhysicsMode, cam: &CameraDesc, aspect: f32) -> Mat4 {
     match mode {
         PhysicsMode::Mode2D => {
             let half_h = cam.ortho_height * 0.5;
