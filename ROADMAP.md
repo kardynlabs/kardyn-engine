@@ -1,6 +1,12 @@
 # Kardyn roadmap
 
-Fix broken CI and reported bugs first. For feature work, follow the tracks and the numbered items within each track in order. Pick the first open issue with work remaining. For a large issue, ship one testable step at a time and keep the issue open until its acceptance criteria are met.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. Keep mobile support and further editor work on hold.
+
+1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
+2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
+3. Test clean installs, native launches and playable web exports. Check resource use with bounded runs and exercise regressions on Linux, macOS and Windows.
+
+For feature work, follow the tracks and numbered items in order. Pick the first eligible open issue with work remaining. For a large issue, ship one testable step at a time and keep the issue open until its acceptance criteria are met.
 
 Follow the [Rust and TypeScript boundary](docs/architecture.md#rust-and-typescript-boundary) throughout. Rust owns every hot loop. TypeScript connects game rules to native operations. The [completed milestones](docs/architecture.md#roadmap) describe the starting point.
 

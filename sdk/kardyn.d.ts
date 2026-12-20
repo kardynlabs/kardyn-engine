@@ -370,6 +370,7 @@ export interface WorldApi {
   setAudioBusVolume(bus: AudioBus, volume: number): boolean;
   getAudioBusVolume(bus: AudioBus): number;
   loadScene(relativePath: string): boolean;
+  /** Returns false for an invalid slot or failed write. Tool sessions keep slots in memory. */
   saveSlot(slot: string): boolean;
   loadSlot(slot: string): boolean;
   setAnimation(name: string, spec: AnimationControlSpec): boolean;

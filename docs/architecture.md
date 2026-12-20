@@ -189,6 +189,14 @@ Read `world.ui.menuAction()` in the fixed update. It returns one press or change
 - `kardyn package <scene> --out <dir> [--replay input.json] [--verify] [--force]`: Bundle a scene, any linked transition scenes declared in `scene.scenes`, and all transitive prefabs, scripts, glTF meshes (visual and `convex_hull`) and external buffers/images, PBR textures, and WAV audio clips into a self-contained directory with a SHA-256 `kardyn-bundle.json` manifest.
 - `kardyn mcp`: Start a JSON-RPC stdio MCP server exposing `inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, and `determinism_diff`.
 
+### Saves and failed commands
+
+- `kardyn run` reads and writes `.kardyn-saves` beside the scene, including when run without a window. Tests, inspection, profiling, captures, video, packaging, export and MCP use in-memory slots. Scripts can save and reload within a simulation without changing player progress.
+- Native games store saves under `kardyn/games/<id>/saves` in the OS local data directory, separate from the temporary asset cache. Keep the same `kardyn.project` UUID across builds. Without one, the game uses the bundled data hash and changed content can start a new save directory. Use `kardyn project-id <dir>` before the first export. Existing cache files are not migrated.
+- `world.saveSlot` stages a file beside its destination and returns false on a write failure. Handle that result before telling the player their progress was saved.
+- `package --force` stages the new bundle before moving the previous output. If the final rename fails, it attempts to restore the old directory and reports the backup path if restoration also fails. Use a dedicated output directory. A successful replacement removes its previous contents.
+- MCP defaults apply to omitted values. A step requires at least one tick. Inspection and capture accept zero ticks for the initial state. Supplying ticks creates a temporary view unless `reset: true` requests a replacement. A failed PNG write leaves the active session intact.
+
 ## Current Scope and Platform Notes
 
 - **Native graphics**. Windowed and headless rendering use Vulkan, Metal or Direct3D 12. On Linux without hardware Vulkan, install a software Vulkan driver such as Mesa Lavapipe. The desktop shaders require depth loads and sampler combinations unavailable through the OpenGL backend. Browser exports use a separate player.

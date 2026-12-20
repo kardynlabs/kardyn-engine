@@ -18,7 +18,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use kardyn_core::{InputLog, PhysicsMode, mix_events_stereo_pcm, write_wav_stereo_i16};
 use kardyn_render::{HeadlessRenderer, WindowConfig, run_windowed};
-use kardyn_runtime::{InteractiveHost, Simulation, SimulationConfig};
+use kardyn_runtime::{InteractiveHost, SaveStorage, Simulation, SimulationConfig};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -78,6 +78,8 @@ enum Command {
         /// Edit scene transforms in a native window without running gameplay.
         #[arg(long, conflicts_with_all = ["ticks", "replay", "record", "audio_out"])]
         editor: bool,
+        #[arg(skip)]
+        save_dir: Option<PathBuf>,
         /// Override the OS window title.
         #[arg(long)]
         window_title: Option<String>,
@@ -229,7 +231,15 @@ fn load_replay(path: Option<&PathBuf>) -> Result<Option<InputLog>> {
 }
 
 fn load_sim(scene: &Path, is_test: bool, replay: Option<InputLog>) -> Result<Simulation> {
-    Simulation::from_scene_file_with_options(scene, is_test, replay)
+    Simulation::from_scene_file_with_storage(
+        scene,
+        SimulationConfig {
+            is_test,
+            replay,
+            ..Default::default()
+        },
+        SaveStorage::Memory,
+    )
 }
 
 fn main() -> Result<()> {
@@ -264,6 +274,7 @@ fn execute(command: Command) -> Result<()> {
             ticks,
             window,
             editor,
+            save_dir,
             window_title,
             replay,
             record,
@@ -275,6 +286,7 @@ fn execute(command: Command) -> Result<()> {
             if editor {
                 return editor::open(scene, window_title, width, height);
             }
+            let storage = save_dir.map_or(SaveStorage::SceneLocal, SaveStorage::Directory);
             if window {
                 if ticks.is_some() {
                     bail!("--ticks cannot be combined with --window");
@@ -286,7 +298,14 @@ fn execute(command: Command) -> Result<()> {
                     bail!("--replay and --record cannot be combined in --window mode");
                 }
                 let replay_log = load_replay(replay.as_ref())?;
-                let mut sim = load_sim(&scene, false, replay_log.clone())?;
+                let mut sim = Simulation::from_scene_file_with_storage(
+                    &scene,
+                    SimulationConfig {
+                        replay: replay_log.clone(),
+                        ..Default::default()
+                    },
+                    storage,
+                )?;
                 if record.is_some() {
                     sim.enable_recording();
                 }
@@ -311,7 +330,7 @@ fn execute(command: Command) -> Result<()> {
                 bail!("--mute requires --window");
             }
             let replay_log = load_replay(replay.as_ref())?;
-            let mut sim = Simulation::from_scene_file_with_config(
+            let mut sim = Simulation::from_scene_file_with_storage(
                 &scene,
                 SimulationConfig {
                     is_test: false,
@@ -319,6 +338,7 @@ fn execute(command: Command) -> Result<()> {
                     record_full_audio: audio_out.is_some(),
                     script_snapshot: None,
                 },
+                storage,
             )?;
             let n = ticks.unwrap_or_else(|| sim.default_ticks());
             sim.step_ticks(n)?;

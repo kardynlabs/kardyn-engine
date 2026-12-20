@@ -169,7 +169,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "inspect",
-            "description": "Non-destructively inspect the active session state of a Kardyn scene (or create/step a fresh ephemeral view when reset=true or ticks is supplied without altering an existing session).",
+            "description": "Inspect the active session. Explicit ticks use a temporary view. With reset=true, replace the session on success.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -198,7 +198,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "capture",
-            "description": "Render the active session (or an ephemeral stepped view when ticks is supplied) offscreen to a PNG file via wgpu.",
+            "description": "Render the active session to PNG. Explicit ticks use a temporary view. With reset=true, replace the session on success.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -206,8 +206,8 @@ fn tool_definitions() -> Value {
                     "out": { "type": "string" },
                     "ticks": { "type": "integer", "minimum": 0 },
                     "reset": { "type": "boolean", "default": false },
-                    "width": { "type": "integer", "default": 800 },
-                    "height": { "type": "integer", "default": 600 }
+                    "width": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 800 },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 600 }
                 },
                 "required": ["scene", "out"]
             }
@@ -273,6 +273,35 @@ fn tool_definitions() -> Value {
     ])
 }
 
+// Defaults apply only to omitted arguments. Reject malformed values before touching the session.
+fn optional<'a, T: Deserialize<'a>>(args: &'a Value, key: &str) -> Result<Option<T>> {
+    args.get(key)
+        .map(|v| T::deserialize(v).map_err(|e| anyhow::anyhow!("invalid '{key}': {e}")))
+        .transpose()
+}
+
+fn tick_count(args: &Value, minimum: u64) -> Result<Option<u64>> {
+    let ticks = optional::<u64>(args, "ticks")?;
+    if ticks.is_some_and(|n| n < minimum) {
+        anyhow::bail!("'ticks' must be at least {minimum}");
+    }
+    Ok(ticks)
+}
+
+fn dimension(args: &Value, key: &str, default: u32) -> Result<u32> {
+    let n = optional(args, key)?.unwrap_or(default);
+    anyhow::ensure!((1..=4096).contains(&n), "'{key}' must be in 1..=4096");
+    Ok(n)
+}
+
+fn finite_float(value: &Value, field: &str) -> Result<f32> {
+    value
+        .as_f64()
+        .map(|n| n as f32)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| anyhow::anyhow!("'{field}' must be a finite number"))
+}
+
 fn parse_vec3(val: Option<&Value>, field: &str) -> Result<[f32; 3]> {
     let arr = val
         .and_then(|v| v.as_array())
@@ -280,21 +309,13 @@ fn parse_vec3(val: Option<&Value>, field: &str) -> Result<[f32; 3]> {
     if arr.len() < 2 || arr.len() > 3 {
         anyhow::bail!("'{field}' must have 2 or 3 numbers");
     }
-    let x = arr[0]
-        .as_f64()
-        .filter(|n| n.is_finite())
-        .ok_or_else(|| anyhow::anyhow!("'{field}[0]' must be a finite number"))? as f32;
-    let y = arr[1]
-        .as_f64()
-        .filter(|n| n.is_finite())
-        .ok_or_else(|| anyhow::anyhow!("'{field}[1]' must be a finite number"))? as f32;
-    let z = if let Some(v) = arr.get(2) {
-        v.as_f64()
-            .filter(|n| n.is_finite())
-            .ok_or_else(|| anyhow::anyhow!("'{field}[2]' must be a finite number"))? as f32
-    } else {
-        0.0
-    };
+    let x = finite_float(&arr[0], &format!("{field}[0]"))?;
+    let y = finite_float(&arr[1], &format!("{field}[1]"))?;
+    let z = arr
+        .get(2)
+        .map(|v| finite_float(v, &format!("{field}[2]")))
+        .transpose()?
+        .unwrap_or(0.0);
     Ok([x, y, z])
 }
 
@@ -334,7 +355,7 @@ struct McpSession {
 
 impl McpSession {
     fn new(scene_path: &str, replay: Option<InputLog>) -> Result<Self> {
-        let sim = Simulation::from_scene_file_with_options(scene_path, false, replay.clone())?;
+        let sim = super::load_sim(scene_path.as_ref(), false, replay.clone())?;
         let initial_scene = sim.scene_clone();
         let base_dir = sim.base_dir().to_path_buf();
         let initial_scripts = sim.script_snapshot();
@@ -387,7 +408,7 @@ impl McpSession {
     }
 
     fn rollback(&mut self) -> Result<()> {
-        let mut fresh = Simulation::from_scene_with_config(
+        let mut fresh = Simulation::from_scene_with_storage(
             self.initial_scene.clone(),
             &self.base_dir,
             SimulationConfig {
@@ -396,6 +417,7 @@ impl McpSession {
                 record_full_audio: false,
                 script_snapshot: Some(self.initial_scripts.clone()),
             },
+            kardyn_runtime::SaveStorage::Memory,
         )?;
         for op in &self.ops {
             Self::apply_op(&mut fresh, op)?;
@@ -413,7 +435,15 @@ impl McpSession {
             }
             return Err(err);
         }
-        self.ops.push(op);
+        // A stream of plain step calls needs just one rollback record per uninterrupted run.
+        if let (Some(SessionOp::StepTicks(prev)), SessionOp::StepTicks(n)) =
+            (self.ops.last_mut(), &op)
+            && let Some(total) = prev.checked_add(*n)
+        {
+            *prev = total;
+        } else {
+            self.ops.push(op);
+        }
         Ok(())
     }
 
@@ -457,8 +487,8 @@ fn handle_tool_call(
 
     match name {
         "inspect" => {
-            let ticks = args.get("ticks").and_then(|v| v.as_u64());
-            let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ticks = tick_count(args, 0)?;
+            let reset = optional(args, "reset")?.unwrap_or(false);
 
             if reset {
                 let mut session = McpSession::new(scene_path, None)?;
@@ -474,7 +504,7 @@ fn handle_tool_call(
 
             // Never clobber an existing active session when inspecting with explicit `ticks`.
             if let Some(t) = ticks {
-                let mut ephemeral = Simulation::from_scene_file(scene_path)?;
+                let mut ephemeral = super::load_sim(scene_path.as_ref(), false, None)?;
                 ephemeral.step_ticks(t)?;
                 return Ok(serde_json::to_value(ephemeral.snapshot())?);
             }
@@ -483,10 +513,10 @@ fn handle_tool_call(
             Ok(serde_json::to_value(session.sim.snapshot())?)
         }
         "step" => {
-            let ticks = args.get("ticks").and_then(|v| v.as_u64()).unwrap_or(1);
-            let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ticks = tick_count(args, 1)?.unwrap_or(1);
+            let reset = optional(args, "reset")?.unwrap_or(false);
             let has_input = args.get("keys_down").is_some() || args.get("axes").is_some();
-            let replay_arg = args.get("replay").and_then(|v| v.as_str());
+            let replay_arg = optional::<&str>(args, "replay")?;
 
             // Validate incompatible arguments BEFORE touching or replacing any active session.
             if replay_arg.is_some() && has_input {
@@ -529,10 +559,7 @@ fn handle_tool_call(
                         })?;
                         let mut out = BTreeMap::new();
                         for (k, val) in map {
-                            let n = val.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
-                                anyhow::anyhow!("'axes.{k}' must be a finite number")
-                            })?;
-                            out.insert(k.clone(), n as f32);
+                            out.insert(k.clone(), finite_float(val, &format!("axes.{k}"))?);
                         }
                         out
                     }
@@ -545,18 +572,14 @@ fn handle_tool_call(
             let replay = replay_arg.map(InputLog::from_file).transpose()?;
             if reset || replay.is_some() || !sessions.contains_key(scene_path) {
                 let mut candidate = McpSession::new(scene_path, replay)?;
-                if ticks > 0 {
-                    candidate.execute_step_atomic(step_op)?;
-                }
+                candidate.execute_step_atomic(step_op)?;
                 let snap = candidate.sim.snapshot();
                 sessions.insert(scene_path.to_string(), candidate);
                 return Ok(serde_json::to_value(snap)?);
             }
 
             let session = sessions.get_mut(scene_path).unwrap();
-            if ticks > 0 {
-                session.execute_step_atomic(step_op)?;
-            }
+            session.execute_step_atomic(step_op)?;
             Ok(serde_json::to_value(session.sim.snapshot())?)
         }
         "capture" => {
@@ -564,53 +587,42 @@ fn handle_tool_call(
                 .get("out")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing required string argument 'out'"))?;
-            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
-            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(600) as u32;
-            let ticks = args.get("ticks").and_then(|v| v.as_u64());
-            let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            let width = dimension(args, "width", 800)?;
+            let height = dimension(args, "height", 600)?;
+            let ticks = tick_count(args, 0)?;
+            let reset = optional(args, "reset")?.unwrap_or(false);
 
-            let (snap, cam, asset_root) = if reset {
-                let mut session = McpSession::new(scene_path, None)?;
-                if let Some(t) = ticks
-                    && t > 0
-                {
-                    session.execute_step_atomic(SessionOp::StepTicks(t))?;
-                }
-                let res = (
-                    session.sim.snapshot(),
-                    session.sim.camera(),
-                    session.sim.base_dir().to_path_buf(),
-                );
-                sessions.insert(scene_path.to_string(), session);
-                res
-            } else if let Some(t) = ticks {
-                let mut ephemeral = Simulation::from_scene_file(scene_path)?;
-                ephemeral.step_ticks(t)?;
-                (
-                    ephemeral.snapshot(),
-                    ephemeral.camera(),
-                    ephemeral.base_dir().to_path_buf(),
-                )
+            // A failed render or write must leave the previous session intact.
+            let mut candidate = None;
+            let sim = if !reset
+                && ticks.is_none()
+                && let Some(active) = sessions.get(scene_path)
+            {
+                &active.sim
             } else {
-                let session = ensure_session(sessions, scene_path)?;
-                (
-                    session.sim.snapshot(),
-                    session.sim.camera(),
-                    session.sim.base_dir().to_path_buf(),
-                )
+                let fresh = candidate.insert(McpSession::new(scene_path, None)?);
+                if let Some(t) = ticks {
+                    fresh.execute_step_atomic(SessionOp::StepTicks(t))?;
+                }
+                &fresh.sim
             };
-
+            let snap = sim.snapshot();
             if renderer.is_none() {
                 *renderer = Some(HeadlessRenderer::new()?);
             }
             renderer.as_mut().unwrap().render_to_png(
                 &snap,
-                &cam,
+                &sim.camera(),
                 width,
                 height,
-                Some(&asset_root),
+                Some(sim.base_dir()),
                 out_path,
             )?;
+            if (reset || ticks.is_none())
+                && let Some(fresh) = candidate
+            {
+                sessions.insert(scene_path.to_string(), fresh);
+            }
 
             Ok(json!({
                 "path": out_path,
@@ -697,42 +709,169 @@ fn handle_tool_call(
             }))
         }
         "raycast" => {
-            let session = ensure_session(sessions, scene_path)?;
             let origin = parse_vec3(args.get("origin"), "origin")?;
             let dir = parse_vec3(args.get("direction"), "direction")?;
             let max_dist = args
                 .get("max_distance")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(50.0) as f32;
+                .map(|v| finite_float(v, "max_distance"))
+                .transpose()?
+                .unwrap_or(50.0);
+            let session = ensure_session(sessions, scene_path)?;
             let hit = session.sim.raycast(origin, dir, max_dist);
             Ok(json!({ "hit": hit }))
         }
         "profile" => {
-            let ticks = args.get("ticks").and_then(|v| v.as_u64()).unwrap_or(120);
-            let replay = args
-                .get("replay")
-                .and_then(|v| v.as_str())
+            let ticks = tick_count(args, 1)?.unwrap_or(120);
+            let replay = optional::<&str>(args, "replay")?
                 .map(InputLog::from_file)
                 .transpose()?;
-            let mut sim = Simulation::from_scene_file_with_options(scene_path, false, replay)?;
+            let mut sim = super::load_sim(scene_path.as_ref(), false, replay)?;
             let stats = sim.profile_ticks(ticks)?;
             Ok(serde_json::to_value(stats)?)
         }
         "determinism_diff" => {
-            let replay = args
-                .get("replay")
-                .and_then(|v| v.as_str())
+            let replay = optional::<&str>(args, "replay")?
                 .map(InputLog::from_file)
                 .transpose()?;
             let probe = Simulation::from_scene_file_with_options(scene_path, true, replay.clone())?;
-            let ticks = args
-                .get("ticks")
-                .and_then(|v| v.as_u64())
-                .unwrap_or_else(|| probe.default_ticks());
+            let ticks = tick_count(args, 1)?.unwrap_or_else(|| probe.default_ticks());
             drop(probe);
             let (_, _, report) = Simulation::verify_determinism(scene_path, ticks, replay, true)?;
             Ok(serde_json::to_value(report)?)
         }
         other => anyhow::bail!("unknown tool: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene() -> &'static str {
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/platformer-2d/scene.toml"
+        )
+    }
+
+    #[test]
+    fn plain_steps_compact_without_crossing_injected_input() {
+        let mut session = McpSession::new(scene(), None).unwrap();
+        for _ in 0..100 {
+            session
+                .execute_step_atomic(SessionOp::StepTicks(1))
+                .unwrap();
+        }
+        session
+            .execute_step_atomic(SessionOp::StepWithInput {
+                ticks: 2,
+                keys: BTreeSet::from(["ArrowRight".to_string()]),
+                axes: BTreeMap::new(),
+            })
+            .unwrap();
+        session
+            .execute_step_atomic(SessionOp::StepTicks(3))
+            .unwrap();
+        assert!(matches!(
+            session.ops.as_slice(),
+            [
+                SessionOp::StepTicks(100),
+                SessionOp::StepWithInput { .. },
+                SessionOp::StepTicks(3)
+            ]
+        ));
+        let before = serde_json::to_value(session.sim.snapshot()).unwrap();
+        session.rollback().unwrap();
+        assert_eq!(
+            before,
+            serde_json::to_value(session.sim.snapshot()).unwrap()
+        );
+    }
+
+    #[test]
+    fn failed_script_batch_rolls_back_without_touching_player_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let scene = dir.path().join("scene.toml");
+        std::fs::write(&scene, "[scene]\nmode='2d'\nname='rollback'\n[[scripts]]\npath='test.ts'\n[[entities]]\nname='box'").unwrap();
+        std::fs::write(
+            dir.path().join("test.ts"),
+            r#"
+            let ticks = 0;
+            export function onFixedUpdate(w) {
+                ticks++;
+                w.saveSlot("progress");
+                if (ticks === 4) throw new Error("test failure");
+            }
+        "#,
+        )
+        .unwrap();
+        let mut session = McpSession::new(scene.to_str().unwrap(), None).unwrap();
+        session
+            .execute_step_atomic(SessionOp::StepTicks(2))
+            .unwrap();
+        let before = serde_json::to_value(session.sim.snapshot()).unwrap();
+        assert!(
+            session
+                .execute_step_atomic(SessionOp::StepTicks(3))
+                .is_err()
+        );
+        assert_eq!(
+            before,
+            serde_json::to_value(session.sim.snapshot()).unwrap()
+        );
+        session
+            .execute_step_atomic(SessionOp::StepTicks(1))
+            .unwrap();
+        assert_eq!(session.sim.snapshot().tick, 3);
+        assert!(!dir.path().join(".kardyn-saves").exists());
+    }
+
+    #[test]
+    fn invalid_requests_and_failed_capture_preserve_active_session() {
+        let root = tempfile::tempdir().unwrap();
+        let png = root.path().join("capture.png");
+        let mut sessions = HashMap::new();
+        let mut renderer = None;
+        let mut call = |tool, mut args: Value| {
+            args["scene"] = json!(scene());
+            handle_tool_call(tool, &args, &mut sessions, &mut renderer)
+        };
+        let before = call("step", json!({"ticks":12})).unwrap();
+        for (tool, args) in [
+            ("step", json!({"ticks":-2})),
+            ("step", json!({"ticks":0})),
+            ("step", json!({"reset":"false"})),
+            ("step", json!({"replay":false})),
+            ("step", json!({"axes":{"move":1e100}})),
+            (
+                "mutate",
+                json!({"op":"set_position", "entity":"player", "value":[1e100,0]}),
+            ),
+            ("inspect", json!({"ticks":null})),
+            ("profile", json!({"ticks":0})),
+            ("determinism_diff", json!({"ticks":0})),
+            (
+                "capture",
+                json!({"out":png,"width":4294967360u64,"height":64}),
+            ),
+            ("capture", json!({"out":png,"height":4097})),
+        ] {
+            assert!(call(tool, args.clone()).is_err(), "{tool} {args}");
+        }
+        assert!(!png.exists());
+        let err = call(
+            "capture",
+            json!({"out":root.path(),"width":64,"height":64,"reset":true}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("PNG"), "{err}");
+        assert_eq!(call("inspect", json!({})).unwrap(), before);
+        call(
+            "capture",
+            json!({"out":png,"width":64,"height":64,"reset":true,"ticks":2}),
+        )
+        .unwrap();
+        assert!(png.is_file());
+        assert_eq!(call("inspect", json!({})).unwrap()["tick"], 2);
     }
 }

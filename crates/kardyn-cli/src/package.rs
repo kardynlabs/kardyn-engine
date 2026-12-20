@@ -1,12 +1,13 @@
 //! Standalone deterministic scene bundler (`kardyn package`).
 
 use crate::fingerprint;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use kardyn_core::{ColliderShape, InputLog, PhysicsMode};
 use kardyn_render::assets::gltf_external_dependencies;
 use kardyn_runtime::Simulation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -53,16 +54,15 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
         .context("scene file has no parent directory")?
         .to_path_buf();
 
-    if opts.out_dir.exists() {
+    if opts.out_dir.try_exists()? {
+        ensure!(!opts.out_dir.is_symlink(), "output must not be a symlink");
         if !opts.out_dir.is_dir() {
             bail!(
                 "output path '{}' exists and is not a directory",
                 opts.out_dir.display()
             );
         }
-        if let Ok(canon_out) = std::fs::canonicalize(&opts.out_dir)
-            && base_dir.starts_with(&canon_out)
-        {
+        if base_dir.starts_with(opts.out_dir.canonicalize()?) {
             bail!(
                 "--out directory '{}' cannot be the source scene directory or one of its ancestors",
                 opts.out_dir.display()
@@ -113,35 +113,47 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
             ),
         };
         replay_entry = Some(rel.to_string_lossy().replace('\\', "/"));
+        ensure!(
+            !staged.contains_key(&rel),
+            "replay conflicts with bundle file {}",
+            rel.display()
+        );
         staged.insert(rel, canon_rp);
     }
 
     let project_id = fingerprint::project(&base_dir)?;
     let packager_sha256 = fingerprint::hash_file(&std::env::current_exe()?)?;
-    // All pre-flight checks succeeded; now write the clean bundle directory.
-    if opts.out_dir.exists() && opts.force {
-        std::fs::remove_dir_all(&opts.out_dir).with_context(|| {
-            format!(
-                "failed to clean existing output directory {}",
-                opts.out_dir.display()
-            )
-        })?;
+    if opts.out_dir.try_exists()? {
+        let out = opts.out_dir.canonicalize()?;
+        ensure!(
+            !staged.values().any(|source| source.starts_with(&out)),
+            "output contains a source asset or replay"
+        );
     }
-    std::fs::create_dir_all(&opts.out_dir)
-        .with_context(|| format!("failed to create {}", opts.out_dir.display()))?;
+    // Build on the destination filesystem. Keep the last good bundle available through all writes.
+    let parent = opts
+        .out_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".kardyn-package-")
+        .tempdir_in(parent)?;
+    let ready = staging.path().join("ready");
+    fs::create_dir(&ready)?;
 
     let mut manifest_files = Vec::with_capacity(staged.len());
     let mut total_bytes: u64 = 0;
 
     for (rel, src) in &staged {
-        let dst = opts.out_dir.join(rel);
+        let dst = ready.join(rel);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let data =
             std::fs::read(src).with_context(|| format!("failed to read {}", src.display()))?;
-        std::fs::write(&dst, &data)
-            .with_context(|| format!("failed to write {}", dst.display()))?;
+        write_new(&dst, &data).with_context(|| format!("failed to write {}", dst.display()))?;
         let len = data.len() as u64;
         total_bytes += len;
         manifest_files.push(BundleFileEntry {
@@ -176,10 +188,11 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
 
     manifest.files.sort_by(|a, b| a.path.cmp(&b.path));
     manifest.content_sha256 = content_hash(&manifest)?;
-    let manifest_path = opts.out_dir.join("kardyn-bundle.json");
-    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)
+    let manifest_path = ready.join("kardyn-bundle.json");
+    write_new(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)
         .with_context(|| format!("failed to write {}", manifest_path.display()))?;
 
+    publish_bundle(staging, &opts.out_dir, opts.force)?;
     println!(
         "Packaged {} ({} files, {} bytes, verified={}) to {}",
         manifest.scene_name,
@@ -188,6 +201,40 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
         manifest.verified,
         opts.out_dir.display()
     );
+    Ok(())
+}
+
+fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    fs::File::create_new(path)?.write_all(data)
+}
+
+fn publish_bundle(staging: tempfile::TempDir, out: &Path, force: bool) -> Result<()> {
+    let ready = staging.path().join("ready");
+    let previous = staging.path().join("previous");
+    let replace = out.try_exists()?;
+    if replace {
+        ensure!(
+            out.symlink_metadata()?.is_dir(),
+            "expected an output directory"
+        );
+        ensure!(
+            force || fs::read_dir(out)?.next().is_none(),
+            "output directory is no longer empty"
+        );
+        fs::rename(out, &previous).context("cannot move previous bundle")?;
+    }
+    if let Err(error) = fs::rename(ready, out) {
+        if replace && let Err(restore) = fs::rename(&previous, out) {
+            // Never let TempDir remove the only surviving copy on a failed restore.
+            let saved = staging.keep().join("previous");
+            bail!(
+                "cannot publish bundle: {error}. Restore failed: {restore}. Previous bundle preserved at {}",
+                saved.display()
+            );
+        }
+        return Err(error).context("cannot publish bundle");
+    }
     Ok(())
 }
 
@@ -204,7 +251,6 @@ fn content_hash(m: &BundleManifest) -> Result<String> {
 }
 
 pub fn verify_content(dir: &Path) -> Result<(String, String)> {
-    use anyhow::ensure;
     let manifest = dir.join("kardyn-bundle.json");
     ensure!(
         manifest.symlink_metadata()?.is_file(),
@@ -263,7 +309,7 @@ pub(crate) fn collect_dependencies(
     replay: Option<InputLog>,
 ) -> Result<(BTreeMap<PathBuf, PathBuf>, kardyn_core::Scene)> {
     let base_dir = canonical_scene.parent().context("scene has no parent")?;
-    let sim = Simulation::from_scene_file_with_options(canonical_scene, false, replay)?;
+    let sim = super::load_sim(canonical_scene, false, replay)?;
     let scene = sim.scene_clone();
     let script_snap = sim.script_snapshot();
 
@@ -272,6 +318,11 @@ pub(crate) fn collect_dependencies(
     let add_under_root = |staged: &mut BTreeMap<PathBuf, PathBuf>, raw_path: &Path| -> Result<()> {
         let canon = std::fs::canonicalize(raw_path)
             .with_context(|| format!("missing referenced asset '{}'", raw_path.display()))?;
+        ensure!(
+            canon.is_file(),
+            "expected a regular asset file: {}",
+            raw_path.display()
+        );
         let rel = canon.strip_prefix(base_dir).map_err(|_| {
             anyhow::anyhow!(
                 "referenced asset '{}' escapes scene project root '{}'",
@@ -379,6 +430,21 @@ pub(crate) fn collect_dependencies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_failure_restores_previous_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("last-good"), "original").unwrap();
+        let staging = tempfile::tempdir_in(root.path()).unwrap();
+        // No ready directory, forcing the final rename to fail.
+        assert!(publish_bundle(staging, &out, true).is_err());
+        assert_eq!(
+            fs::read_to_string(out.join("last-good")).unwrap(),
+            "original"
+        );
+    }
 
     #[test]
     fn sha256_matches_nist_vectors() {
