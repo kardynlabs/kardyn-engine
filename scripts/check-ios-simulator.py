@@ -1,11 +1,11 @@
 """Launch a built game on a temporary iPhone simulator and verify presentation."""
 
+import argparse
 import json
 from pathlib import Path
 import plistlib
 import re
 import subprocess
-import sys
 import time
 import uuid
 
@@ -44,12 +44,24 @@ def advancing(output):
             and all(float(fps) > 0 and float(gap) > 0 for _, fps, gap in (a, b)))
 
 
-def verify(app, results):
-    bundle = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
+def prepare_simulator():
     device, runtime = choose_device(json.loads(simctl("list", "devices", "available", "-j"))["devices"])
+    udid = simctl("create", f"Kardyn-{uuid.uuid4()}", device, runtime)
+    try:
+        # Start booting asynchronously in CoreSimulatorService while the app builds.
+        subprocess.run(["xcrun", "simctl", "boot", udid], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except subprocess.TimeoutExpired:
+        pass
+    return udid
+
+
+def verify(app, results, udid=None):
+    bundle = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
     results.mkdir(parents=True, exist_ok=True)
     log = results / "game.log"
-    udid = simctl("create", f"Kardyn-{uuid.uuid4()}", device, runtime)
+    if not udid:
+        device, runtime = choose_device(json.loads(simctl("list", "devices", "available", "-j"))["devices"])
+        udid = simctl("create", f"Kardyn-{uuid.uuid4()}", device, runtime)
     try:
         simctl("bootstatus", udid, "-b", timeout=300)
         simctl("install", udid, str(app.resolve()))
@@ -79,14 +91,29 @@ def verify(app, results):
                         proc.kill()
                         proc.wait()
     finally:
-        # Only remove the disposable simulator created by this invocation.
+        # Only remove the disposable simulator created for this verification run.
         try:
             subprocess.run(["xcrun", "simctl", "shutdown", udid], check=False, timeout=90)
         finally:
             simctl("delete", udid)
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Verify a Kardyn iOS app on a disposable iPhone simulator.")
+    parser.add_argument("--prepare", action="store_true", help="Create and start booting a disposable simulator, then print its UDID.")
+    parser.add_argument("--udid", help="Reuse a disposable simulator UDID created by --prepare.")
+    parser.add_argument("app", nargs="?", type=Path, help="Path to Kardyn.app")
+    parser.add_argument("results", nargs="?", type=Path, help="Directory for simulator logs and screenshot")
+    args = parser.parse_args(argv)
+    if args.prepare:
+        if args.app or args.results or args.udid:
+            parser.error("--prepare does not accept positional arguments or --udid")
+        print(prepare_simulator())
+        return
+    if not args.app or not args.results:
+        parser.error("Usage: check-ios-simulator.py [--udid UDID] Kardyn.app result-directory")
+    verify(args.app, args.results, udid=args.udid)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("Usage: check-ios-simulator.py Kardyn.app result-directory")
-    verify(Path(sys.argv[1]), Path(sys.argv[2]))
+    main()

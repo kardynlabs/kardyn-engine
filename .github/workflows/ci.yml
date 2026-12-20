@@ -121,12 +121,41 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo test --workspace --locked
 
+  ios:
+    name: iOS (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start iPhone simulator in background
+        id: sim
+        run: |
+          metal=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() != nil)')
+          echo "metal=$metal" >> "$GITHUB_OUTPUT"
+          if [[ "$metal" == "false" ]]; then
+            echo "::warning::Metal unavailable on this Mac. Simulator run still required on a Metal-capable host."
+            echo "Simulator runtime verification pending. This Mac has no Metal device." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          udid=$(python3 scripts/check-ios-simulator.py --prepare)
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ios-v1
+          cache-on-failure: true
+
       - name: Build the platformer for iOS and Simulator
-        if: runner.os == 'macOS'
         env:
           KARDYN_TELEMETRY: "0"
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rm -rf "$RUNNER_TEMP/kardyn-ios" "$RUNNER_TEMP/ios-build"
           cargo run --locked -p kardyn-cli --bin kardyn -- export --ios examples/platformer-2d/scene.toml --out "$RUNNER_TEMP/kardyn-ios"
           cd "$RUNNER_TEMP/kardyn-ios"
           for destination in "generic/platform=iOS Simulator" "generic/platform=iOS"; do
@@ -143,21 +172,22 @@ jobs:
           done
 
       - name: Check presentation on an iPhone simulator
-        if: runner.os == 'macOS'
+        if: steps.sim.outputs.metal != 'false'
         run: |
-          metal=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() != nil)')
-          if [[ "$metal" == "false" ]]; then
-            echo "::warning::Metal unavailable on this Mac. Simulator run still required on a Metal-capable host."
-            echo "Simulator runtime verification pending. This Mac has no Metal device." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           python3 scripts/check-ios-simulator.py \
+            --udid "${{ steps.sim.outputs.udid }}" \
             "$RUNNER_TEMP/ios-build/Build/Products/Debug-iphonesimulator/Kardyn.app" \
             "$RUNNER_TEMP/ios-evidence"
           echo "Simulator presented Metal frames in two successive five-second intervals." >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Clean up unused simulator
+        if: always() && steps.sim.outputs.udid != ''
+        run: |
+          xcrun simctl shutdown "${{ steps.sim.outputs.udid }}" >/dev/null 2>&1 || true
+          xcrun simctl delete "${{ steps.sim.outputs.udid }}" >/dev/null 2>&1 || true
+
       - name: Save simulator output
-        if: always() && runner.os == 'macOS'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ios-simulator

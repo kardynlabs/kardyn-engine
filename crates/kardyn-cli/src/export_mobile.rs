@@ -126,6 +126,12 @@ mod tests {
         }
         assert!(android.join("gradle/wrapper/gradle-wrapper.jar").is_file());
         assert!(ios.join("Kardyn.xcodeproj/project.pbxproj").is_file());
+        let build_ios = fs::read_to_string(ios.join("build-ios.sh")).unwrap();
+        assert!(
+            build_ios
+                .contains(r#"export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/build/target}""#),
+            "build-ios.sh must honor a preconfigured CARGO_TARGET_DIR for CI caching"
+        );
         // Xcode discovers the module map through the selected XCFramework slice.
         assert!(ios.join("include/module.modulemap").is_file());
         let config = fs::read_to_string(ios.join("Game.xcconfig")).unwrap();

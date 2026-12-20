@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 command -v xcodebuild >/dev/null || { echo "Xcode on macOS is required" >&2; exit 1; }
 export IPHONEOS_DEPLOYMENT_TARGET=16.0
-export CARGO_TARGET_DIR="$PWD/build/target"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/build/target}"
 export LIBCLANG_PATH="${LIBCLANG_PATH:-$(dirname "$(xcrun --find clang)")/../lib}"
 python3 prepare.py
 build_slice() {
