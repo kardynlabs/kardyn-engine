@@ -2658,6 +2658,11 @@ impl Simulation {
         self.core.borrow().clock.fixed_dt()
     }
 
+    /// Seed declared by the active scene, before any random numbers are drawn.
+    pub fn scene_seed(&self) -> u64 {
+        self.core.borrow().scene.scene.seed
+    }
+
     pub fn default_ticks(&self) -> u64 {
         self.core.borrow().scene.scene.default_ticks
     }
@@ -3283,6 +3288,16 @@ impl Simulation {
     }
 
     pub fn profile_ticks(&mut self, ticks: u64) -> Result<ProfileStats> {
+        self.profile_ticks_with(ticks, |_| Ok(()))
+    }
+
+    /// Visit each completed tick. Total wall time includes the observer, while
+    /// script and physics clocks measure only their respective simulation phases.
+    pub fn profile_ticks_with(
+        &mut self,
+        ticks: u64,
+        mut after_tick: impl FnMut(&Self) -> Result<()>,
+    ) -> Result<ProfileStats> {
         let total_t0 = Instant::now();
         let mut accum = ProfileAccum::default();
 
@@ -3302,6 +3317,7 @@ impl Simulation {
                 })
                 .unwrap_or_else(|| (BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0.0, 0.0]));
             self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, Some(&mut accum))?;
+            after_tick(self)?;
         }
 
         let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;

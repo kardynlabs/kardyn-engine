@@ -1,0 +1,156 @@
+{
+  "engine_source_sha256": "4cfcea853f31d0398627a5313d745e8d19d5ab0a537e7391bac4a2f068075173",
+  "engine_version": "0.8.0",
+  "final_snapshot_sha256": "c05f065c81d39ae3fb8fc49ebb0c807e25410ab29bb828f12966fc02672268a9",
+  "fixed_dt_seconds": 0.01666666753590107,
+  "host": {
+    "arch": "x86_64",
+    "debug_assertions": false,
+    "os": "linux"
+  },
+  "render": null,
+  "replay_sha256": "f28fb9c4f029a63e1dfcbcd077321ac7f42bb77737b4ffaa13435cf27d5f8e65",
+  "sample_count": 7,
+  "samples": [
+    {
+      "audio_events": 37,
+      "entity_count": 65,
+      "mode": "3d",
+      "physics_ms": 7.676884,
+      "scene_name": "fps-3d",
+      "script_ms": 15.085092,
+      "ticks": 780,
+      "ticks_per_sec": 34012.58797159652,
+      "tile_visual_count": 0,
+      "total_collisions": 236,
+      "total_ms": 22.932686
+    },
+    {
+      "audio_events": 37,
+      "entity_count": 65,
+      "mode": "3d",
+      "physics_ms": 7.689702,
+      "scene_name": "fps-3d",
+      "script_ms": 15.067943,
+      "ticks": 780,
+      "ticks_per_sec": 34031.269588431496,
+      "tile_visual_count": 0,
+      "total_collisions": 236,
+      "total_ms": 22.920097000000002
+    },
+    {
+      "audio_events": 37,
+      "entity_count": 65,
+      "mode": "3d",
+      "physics_ms": 7.691866,
+      "scene_name": "fps-3d",
+      "script_ms": 15.098818,
+      "ticks": 780,
+      "ticks_per_sec": 33980.68424638488,
+      "tile_visual_count": 0,
+      "total_collisions": 236,
+      "total_ms": 22.954217
+    },
+    {
+      "audio_events": 37,
+      "entity_count": 65,
+      "mode": "3d",
+      "physics_ms": 7.820918,
+      "scene_name": "fps-3d",
+      "script_ms": 15.439389,
+      "ticks": 780,
+      "ticks_per_sec": 33288.39258076841,
+      "tile_visual_count": 0,
+      "total_collisions": 236,
+      "total_ms": 23.431591
+    },
+    {
+      "audio_events": 37,
+      "entity_count": 65,
+      "mode": "3d",
+      "physics_ms": 7.704298,
+      "scene_name": "fps-3d",
+      "script_ms": 15.173207,
+      "ticks": 780,
+      "ticks_per_sec": 33849.57111725457,
+      "tile_visual_count": 0,
+      "total_collisions": 236,
+      "total_ms": 23.043128
+    },
+    {
+      "audio_events": 37,
+      "entity_count": 65,
+      "mode": "3d",
+      "physics_ms": 7.722894,
+      "scene_name": "fps-3d",
+      "script_ms": 14.99893,
+      "ticks": 780,
+      "ticks_per_sec": 34082.48380557673,
+      "tile_visual_count": 0,
+      "total_collisions": 236,
+      "total_ms": 22.885656
+    },
+    {
+      "audio_events": 37,
+      "entity_count": 65,
+      "mode": "3d",
+      "physics_ms": 8.19593,
+      "scene_name": "fps-3d",
+      "script_ms": 16.159183,
+      "ticks": 780,
+      "ticks_per_sec": 31789.66911559877,
+      "tile_visual_count": 0,
+      "total_collisions": 236,
+      "total_ms": 24.536273
+    }
+  ],
+  "scene": "fps-3d",
+  "schema_version": 1,
+  "seed": 701,
+  "summary": {
+    "physics_ms": {
+      "count": 7,
+      "max": 8.19593,
+      "min": 7.676884,
+      "p50": 7.704298,
+      "p95": 8.19593,
+      "p99": 8.19593
+    },
+    "script_ms": {
+      "count": 7,
+      "max": 16.159183,
+      "min": 14.99893,
+      "p50": 15.098818,
+      "p95": 16.159183,
+      "p99": 16.159183
+    },
+    "ticks_per_sec": {
+      "count": 7,
+      "max": 34082.48380557673,
+      "min": 31789.66911559877,
+      "p50": 33980.68424638488,
+      "p95": 34082.48380557673,
+      "p99": 34082.48380557673
+    },
+    "total_ms": {
+      "count": 7,
+      "max": 24.536273,
+      "min": 22.885656,
+      "p50": 22.954217,
+      "p95": 24.536273,
+      "p99": 24.536273
+    }
+  },
+  "ticks_per_run": 780,
+  "units": {
+    "throughput": "ticks/s",
+    "time": "ms"
+  },
+  "verification": {
+    "deterministic": true,
+    "first_diff": null,
+    "scene": "fps-3d",
+    "ticks_checked": 780
+  },
+  "warmup_runs": 1
+}

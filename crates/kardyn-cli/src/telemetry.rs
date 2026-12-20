@@ -50,6 +50,7 @@ pub fn activity(c: &Command) -> Option<Activity> {
             },
         ),
         Command::Package { scene, .. } => (scene.clone(), Kind::Packaged),
+        Command::Bench(_) => return None, // Avoid telemetry writes and network traffic in measurements.
         Command::Test { scene, .. }
         | Command::Run { scene, .. }
         | Command::Inspect { scene, .. }

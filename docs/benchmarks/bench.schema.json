@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kardyn benchmark report v1",
+  "type": "object",
+  "required": ["schema_version", "engine_version", "engine_source_sha256", "host", "scene", "seed", "fixed_dt_seconds", "replay_sha256", "ticks_per_run", "warmup_runs", "sample_count", "units", "verification", "final_snapshot_sha256", "samples", "summary", "render"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "engine_version": {"type": "string"},
+    "engine_source_sha256": {"$ref": "#/$defs/hash"},
+    "host": {
+      "type": "object",
+      "required": ["os", "arch", "debug_assertions"],
+      "properties": {
+        "os": {"type": "string"},
+        "arch": {"type": "string"},
+        "debug_assertions": {"type": "boolean"}
+      }
+    },
+    "scene": {"type": "string"},
+    "seed": {"$ref": "#/$defs/count"},
+    "fixed_dt_seconds": {"type": "number", "exclusiveMinimum": 0},
+    "replay_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/hash"}]},
+    "ticks_per_run": {"$ref": "#/$defs/positive"},
+    "warmup_runs": {"type": "integer", "minimum": 0, "maximum": 1000},
+    "sample_count": {"type": "integer", "minimum": 1, "maximum": 1000},
+    "units": {"const": {"time": "ms", "throughput": "ticks/s"}},
+    "verification": {
+      "type": "object",
+      "required": ["deterministic", "first_diff", "scene", "ticks_checked"],
+      "properties": {
+        "deterministic": {"const": true},
+        "first_diff": {"type": "null"},
+        "scene": {"type": "string"},
+        "ticks_checked": {"$ref": "#/$defs/positive"}
+      }
+    },
+    "final_snapshot_sha256": {"$ref": "#/$defs/hash"},
+    "samples": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": {
+        "type": "object",
+        "required": ["scene_name", "mode", "ticks", "total_ms", "script_ms", "physics_ms", "ticks_per_sec", "entity_count", "tile_visual_count", "total_collisions", "audio_events"],
+        "properties": {
+          "scene_name": {"type": "string"},
+          "mode": {"enum": ["2d", "3d"]},
+          "ticks": {"$ref": "#/$defs/positive"},
+          "total_ms": {"$ref": "#/$defs/metric"},
+          "script_ms": {"$ref": "#/$defs/metric"},
+          "physics_ms": {"$ref": "#/$defs/metric"},
+          "ticks_per_sec": {"$ref": "#/$defs/metric"},
+          "entity_count": {"$ref": "#/$defs/count"},
+          "tile_visual_count": {"$ref": "#/$defs/count"},
+          "total_collisions": {"$ref": "#/$defs/count"},
+          "audio_events": {"$ref": "#/$defs/count"}
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["total_ms", "script_ms", "physics_ms", "ticks_per_sec"],
+      "properties": {
+        "total_ms": {"$ref": "#/$defs/distribution"},
+        "script_ms": {"$ref": "#/$defs/distribution"},
+        "physics_ms": {"$ref": "#/$defs/distribution"},
+        "ticks_per_sec": {"$ref": "#/$defs/distribution"}
+      }
+    },
+    "render": {
+      "type": ["object", "null"],
+      "required": ["width", "height", "adapter", "backend", "msaa_samples", "frame_ms"],
+      "properties": {
+        "width": {"$ref": "#/$defs/dimension"},
+        "height": {"$ref": "#/$defs/dimension"},
+        "adapter": {"type": "string"},
+        "backend": {"type": "string"},
+        "msaa_samples": {"$ref": "#/$defs/positive"},
+        "frame_ms": {"$ref": "#/$defs/distribution"}
+      }
+    }
+  },
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "count": {"type": "integer", "minimum": 0},
+    "positive": {"type": "integer", "minimum": 1},
+    "dimension": {"type": "integer", "minimum": 1, "maximum": 4096},
+    "metric": {"type": "number", "minimum": 0},
+    "distribution": {
+      "type": "object",
+      "required": ["count", "min", "p50", "p95", "p99", "max"],
+      "properties": {
+        "count": {"$ref": "#/$defs/positive"},
+        "min": {"$ref": "#/$defs/metric"},
+        "p50": {"$ref": "#/$defs/metric"},
+        "p95": {"$ref": "#/$defs/metric"},
+        "p99": {"$ref": "#/$defs/metric"},
+        "max": {"$ref": "#/$defs/metric"}
+      }
+    }
+  }
+}

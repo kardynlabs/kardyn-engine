@@ -3752,12 +3752,22 @@ pub struct InstanceStats {
 
 /// Headless offscreen `wgpu` renderer with double-buffered reusable readback targets.
 pub struct HeadlessRenderer {
+    adapter_info: wgpu::AdapterInfo,
     core: RenderCore,
     targets: [Option<HeadlessTarget>; 2],
     next_slot: usize,
 }
 
 impl HeadlessRenderer {
+    /// Actual adapter used for offscreen rendering, including software fallbacks.
+    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.adapter_info
+    }
+
+    pub fn sample_count(&self) -> u32 {
+        self.core.samples
+    }
+
     /// For visual and timing comparisons, test all lights and bypass box occlusion.
     pub fn set_reference_mode(&mut self, enabled: bool) {
         self.core.reference_mode = enabled;
@@ -3812,6 +3822,7 @@ impl HeadlessRenderer {
         let core = RenderCore::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
         Ok(Self {
             core,
+            adapter_info: adapter.get_info(),
             targets: [None, None],
             next_slot: 0,
         })

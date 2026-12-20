@@ -34,7 +34,7 @@ Completed for native games in v0.7.0. See [the native APIs](docs/architecture.md
 
 ## Track 5. Agent-first creator tooling and original games
 
-1. **Performance and assets** [#22](https://github.com/youhanasheriff/kardyn/issues/22). Build `kardyn bench` on existing profiling with repeatable runs and JSON reports. Add `kardyn import` for Blender and Sculta glTF assets.
+1. **Performance and assets** [#22](https://github.com/youhanasheriff/kardyn/issues/22). [Replay benchmarks](docs/benchmarks/README.md) report simulation timings and optional offscreen frame percentiles in v0.8.0. Add `kardyn import` for Blender and Sculta glTF assets.
 2. **Regression checks**. Native captures support pixel-diff thresholds [#10](https://github.com/youhanasheriff/kardyn/issues/10). Surface frame spikes in the F3 history graph [#9](https://github.com/youhanasheriff/kardyn/issues/9).
 3. **Scene editing**. Add a lightweight `--editor` mode with transform gizmos that write focused changes back to `scene.toml`.
 4. **Playable projects**. Ship a top-down 2D starter [#8](https://github.com/youhanasheriff/kardyn/issues/8) and build original games in Kardyn. Use them to test the full workflow, including WebGPU and WebAssembly parity for browser physics and skeletal animation.
