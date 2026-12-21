@@ -30,7 +30,7 @@ Without a PNG, `sky_top` or `sky_horizon` produces a procedural gradient. A grad
 
 ## Place a reflection probe
 
-Use the probe for a room or other bounded space. Place `center` at the point where the panorama was captured. Set `half_extents` to the distances from that center to the walls along the world X, Y and Z axes. In the example, the box spans 8 by 6 by 8 world units. The center must be finite and each half extent must be finite and positive. A probe requires a 3D scene with a PNG or procedural sky.
+Use the probe for a room or other bounded space. Place `center` at the point where the panorama was captured. Set `half_extents` to the distances from that center to the walls along the world X, Y and Z axes. In the example, the box spans 20 by 8 by 20 world units. The center must be finite and each half extent must be finite and positive. A probe requires a 3D scene with a PNG or procedural sky.
 
 For each surface point inside the box, the shader finds where the reflected ray exits it. The direction from the center to that exit point selects a color from the same panorama. This makes nearby features shift as the object or camera moves. Outside the box, reflections sample the distant sky directly.
 
