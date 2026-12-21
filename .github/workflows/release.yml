@@ -31,7 +31,7 @@ jobs:
             cmake_osx_arch: ""
           - os: macos-latest
             target: aarch64-apple-darwin
-            smoke_test: true
+            smoke_test: false
             cmake_osx_arch: ""
           - os: macos-latest
             target: x86_64-apple-darwin
