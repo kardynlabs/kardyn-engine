@@ -36,7 +36,7 @@ When adding a new script API:
    git switch -c fix/short-descriptive-name origin/main
    ```
    Use clear branch prefixes: `feat/`, `fix/`, `docs/`, `refactor/`, `test/`, `ci/`.
-   External contributors should fork `youhanasheriff/kardyn`, branch from `main`, and open a PR against `youhanasheriff/kardyn:main`.
+   External contributors should fork `kardynlabs/kardyn-engine`, branch from `main`, and open a PR against `kardynlabs/kardyn-engine:main`.
 
 2. **Keep commits small, clean, and self-contained:**
    - One logical fix or feature per PR.

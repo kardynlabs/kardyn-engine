@@ -14,7 +14,7 @@ If you use a coding agent to build games with Kardyn or contribute to the engine
 
 ## Branching Workflow
 
-1. Fork [youhanasheriff/kardyn](https://github.com/youhanasheriff/kardyn) (or create a branch directly if you have write access) and branch off `main`:
+1. Fork [kardynlabs/kardyn-engine](https://github.com/kardynlabs/kardyn-engine) (or create a branch directly if you have write access) and branch off `main`:
    ```sh
    git fetch origin
    git switch -c fix/short-descriptive-name origin/main
@@ -50,7 +50,7 @@ npx --yes -p typescript bash -c '
 
 ## Opening a Pull Request
 
-1. Target `youhanasheriff/kardyn:main` and complete every section of [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
+1. Target `kardynlabs/kardyn-engine:main` and complete every section of [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
 2. Identify the base commit, summarize the change, and include build/test results.
 3. List any third-party material and its license. Keep secrets, local outputs (`dist/`, `out/`), and private game assets out of the branch and git history.
 4. Review the copyright and patent grants, then sign the [CLA](CLA.md) in a PR comment or link your existing signature. Mark modified source files or list them in the patch.

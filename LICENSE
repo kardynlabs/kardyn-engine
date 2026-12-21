@@ -144,7 +144,7 @@ The changes concern scope, distribution, commercial games and contributions.
 
       (b) Before first distributing a Commercial Game with Engine Changes
           or monetizing a Game that uses them, whichever happens first,
-          submit those changes to https://github.com/youhanasheriff/kardyn
+          submit those changes to https://github.com/kardynlabs/kardyn-engine
           in a public pull request and sign the agreement in Section 5(a).
           This also applies to hosted Games, later updates with additional
           Engine Changes and previously free Games becoming commercial.
