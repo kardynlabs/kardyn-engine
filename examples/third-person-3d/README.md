@@ -115,3 +115,7 @@ Follow any named entity, including a vehicle or an empty marker. Call `orbitCame
 - Set `lockYawOffset` in radians to move the camera around a locked subject. Pass the returned `targetYaw` as movement yaw to keep forward movement aimed at the target even from a side view.
 
 See the [SDK types](../../sdk/kardyn.d.ts) for the full options.
+
+## Impact lab
+
+Run `./kardyn run examples/third-person-3d/impact.toml --window` on v0.14.0 or later. Press F2 to see the ball's travel and contact normal. The courier flinches on contact and returns to idle. See [contact reactions](../../docs/impacts.md) for headless checks.

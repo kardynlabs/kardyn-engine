@@ -277,6 +277,9 @@ test("FPS character sweep, raycast with ignore, spawn/despawn and look axes", ()
   assert.deepEqual(p.world.pools.list(), []);
   assert.equal(p.world.preloadScene("next.toml"), false);
   assert.equal(p.world.setPersistent("player", true), false);
+  assert.equal(p.world.impacts.watch("player", {minSpeed: 1, recoveryTicks: 3}), false);
+  assert.equal(p.world.impacts.get("player"), null);
+  assert.equal(p.world.impacts.stop("player"), false);
   assert.equal(p.world.components.set("player", "coins", 3), false);
   assert.equal(p.world.components.get("player", "coins"), null);
   assert.deepEqual(p.world.components.query("coins"), []);
@@ -293,7 +296,11 @@ test("FPS character sweep, raycast with ignore, spawn/despawn and look axes", ()
   assert.equal(p.world.setHealth("player", 10), false);
   assert.equal(p.world.damage("player", 1), null);
   assert.equal(p.world.animationState("player"), null);
+  assert.equal(p.world.setAnimationMotion("player", null), false);
+  assert.deepEqual(p.world.animationEvents("player"), []);
+  assert.equal(p.world.rootMotion("player"), null);
   assert.equal(p.world.setAnimationParameter("player", "speed", 3), false);
+  assert.equal(p.world.setIK("player", []), false);
   const m = p.world.moveCharacter("player", 0, -0.2, -1, {
     capsuleHalfHeight: 0.27,
     stepHeight: 0.21,

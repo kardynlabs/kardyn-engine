@@ -222,6 +222,8 @@ When a script fails, its hook may already have changed the world. The activity s
 
 2D uses one color pass with the shared sprite batcher and font atlas, preferring Vulkan with a GLES fallback. Sprites and tiles use nearest-neighbor sampling to preserve the source pixels and keep adjacent atlas cells separate. Font glyphs retain linear filtering. 3D needs a WebGPU-capable adapter and standard limits. On Android and iOS the 3D renderer uses one sample per pixel and 1024-pixel shadow maps. A 2D session created with downlevel limits cannot switch to 3D without recreating the device.
 
+The native animation pipeline combines [blend trees and masks](animation-mixing.md), [motion extraction and events](animation-motion.md), [inverse kinematics](ik.md) and [physics reactions](impacts.md). Use `--physics-debug` with `capture` or `inspect` to export the F2 overlay.
+
 ## Headless and Interactive CLI
 
 - `kardyn run <scene> [--ticks N] [--replay input.json] [--audio-out mix.wav]`: Run headlessly and optionally export an offline deterministic stereo WAV mixdown.

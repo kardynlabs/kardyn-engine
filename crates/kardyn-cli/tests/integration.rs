@@ -2476,3 +2476,51 @@ fn replacing_the_script_closes_its_pause_menu() {
             .any(|item| matches!(item, HudItem::Menu { .. }))
     );
 }
+
+#[test]
+fn physics_debug_reports_contact_without_changing_gameplay() {
+    let inspect = |tick: &str, debug: bool| {
+        let mut cmd = test_cli();
+        cmd.current_dir(workspace_root()).args([
+            "inspect",
+            "examples/third-person-3d/impact.toml",
+            "--ticks",
+            tick,
+        ]);
+        if debug {
+            cmd.arg("--physics-debug");
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let regular = inspect("20", false);
+    let mut overlay = inspect("20", true);
+    let lines = overlay["debug_lines"].take();
+    assert!(
+        lines
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line["color"] == serde_json::json!([1.0, 0.1, 0.08, 1.0]))
+    );
+    overlay["debug_lines"] = regular["debug_lines"].clone();
+    assert_eq!(overlay, regular);
+    assert_eq!(regular["impacts"]["courier"]["current"]["other"], "ball");
+    let actor = &regular["entities"][0]["animation"];
+    assert_eq!(actor["machine"]["state"], "brace");
+    assert_eq!(
+        actor["ik"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|chain| !chain["contact"].is_null())
+            .count(),
+        2
+    );
+    assert!(inspect("50", false)["impacts"]["courier"]["current"].is_null());
+}

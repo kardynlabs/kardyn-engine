@@ -13,6 +13,7 @@ use third_person::{Motion, MotorInput, OrbitInput, OrbitView};
 pub mod transpile;
 
 use kardyn_core::animation::Parameter;
+use kardyn_core::animation_motion::{AnimationEvent, MotionSpec};
 use kardyn_core::combat::{MeleeSpec, TargetArc};
 use kardyn_core::{
     CollisionEvent, DeterministicRng, ParticleEmitterDesc, RaySpan, RaycastHit, RoundImpact,
@@ -147,6 +148,15 @@ fn default_restitution() -> f32 {
 
 fn default_color() -> [f32; 4] {
     [0.85, 0.85, 0.9, 1.0]
+}
+
+/// Replace an animation mix or adjust a single continuous control.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum MixControl {
+    Configure(Option<kardyn_core::mixing::AnimationMix>),
+    Blend(f32),
+    Layer { index: usize, weight: f32 },
 }
 
 /// Runtime animation playback command sent from TypeScript.
@@ -450,10 +460,25 @@ pub trait ScriptHost {
         Vec::new()
     }
     fn state_clear(&mut self) {}
+    fn set_animation_motion(&mut self, _name: &str, _spec: Option<MotionSpec>) -> bool {
+        false
+    }
+    fn animation_events(&self, _name: &str) -> Vec<AnimationEvent> {
+        Vec::new()
+    }
+    fn root_motion(&self, _name: &str) -> Option<[f32; 3]> {
+        None
+    }
     fn animation_state(&self, _name: &str) -> Option<String> {
         None
     }
     fn set_animation_parameter(&mut self, _name: &str, _key: &str, _value: Parameter) -> bool {
+        false
+    }
+    fn animation_mix(&mut self, _name: &str, _command: MixControl) -> bool {
+        false
+    }
+    fn set_ik(&mut self, _name: &str, _chains: Vec<kardyn_core::ik::Chain>) -> bool {
         false
     }
     fn set_animation(&mut self, _name: &str, _spec: AnimationControlSpec) -> bool {
@@ -1080,6 +1105,20 @@ impl ScriptHost for SwitchableHost {
             h.borrow_mut().state_clear();
         }
     }
+    fn set_animation_motion(&mut self, name: &str, spec: Option<MotionSpec>) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_animation_motion(name, spec))
+    }
+    fn animation_events(&self, name: &str) -> Vec<AnimationEvent> {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().animation_events(name))
+            .unwrap_or_default()
+    }
+    fn root_motion(&self, name: &str) -> Option<[f32; 3]> {
+        self.live.as_ref()?.borrow().root_motion(name)
+    }
     fn animation_state(&self, name: &str) -> Option<String> {
         self.live.as_ref()?.borrow().animation_state(name)
     }
@@ -1087,6 +1126,16 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .is_some_and(|h| h.borrow_mut().set_animation_parameter(name, key, value))
+    }
+    fn animation_mix(&mut self, name: &str, command: MixControl) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().animation_mix(name, command))
+    }
+    fn set_ik(&mut self, name: &str, chains: Vec<kardyn_core::ik::Chain>) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_ik(name, chains))
     }
     fn set_animation(&mut self, name: &str, spec: AnimationControlSpec) -> bool {
         self.live
@@ -2816,6 +2865,43 @@ fn install_in_ctx<'js>(
         .map_err(js_err)?;
         bridge.set("_setAnimationJson", f).map_err(js_err)?;
         let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String, json: String| {
+            serde_json::from_str::<Option<MotionSpec>>(&json)
+                .is_ok_and(|spec| h.borrow_mut().set_animation_motion(&name, spec))
+        })
+        .map_err(js_err)?;
+        bridge.set("_setAnimationMotion", f).map_err(js_err)?;
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String| {
+            serde_json::to_string(&h.borrow().animation_events(&name))
+                .unwrap_or_else(|_| "[]".into())
+        })
+        .map_err(js_err)?;
+        bridge.set("_animationEvents", f).map_err(js_err)?;
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String| {
+            serde_json::to_string(&h.borrow().root_motion(&name)).unwrap_or_else(|_| "null".into())
+        })
+        .map_err(js_err)?;
+        bridge.set("_rootMotion", f).map_err(js_err)?;
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String, json: String| -> bool {
+            let Ok(chains) = serde_json::from_str::<Vec<kardyn_core::ik::Chain>>(&json) else {
+                return false;
+            };
+            h.borrow_mut().set_ik(&name, chains)
+        })
+        .map_err(js_err)?;
+        bridge.set("_setIKJson", f).map_err(js_err)?;
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String, json: String| -> bool {
+            json.len() <= 98304
+                && serde_json::from_str::<MixControl>(&json)
+                    .is_ok_and(|command| h.borrow_mut().animation_mix(&name, command))
+        })
+        .map_err(js_err)?;
+        bridge.set("_animationMix", f).map_err(js_err)?;
+        let h = host.clone();
         let f = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
@@ -2988,6 +3074,11 @@ fn install_in_ctx<'js>(
                 } catch (_) { return null; }
                 return JSON.parse(globalThis.__kardyn_bridge._componentData(json));
             };
+            world.impacts = {
+                watch: (entity, spec) => componentData({ watchImpacts: { entity, spec } }) === true,
+                stop: entity => componentData({ stopImpacts: { entity } }) === true,
+                get: entity => componentData({ impact: { entity } }),
+            };
             world.components = {
                 set: (entity, key, value) => componentData({ set: { entity, key, value } }) === true,
                 get: (entity, key) => componentData({ get: { entity, key } }),
@@ -3000,6 +3091,20 @@ fn install_in_ctx<'js>(
                 emit: (topic, payload = null) => componentData({ emit: { topic, payload } }) === true,
                 read: (topic = null) => componentData({ read: { topic } }) ?? [],
             };
+            const mix = (name, request) => {
+                if (typeof name !== "string") return false;
+                let json;
+                try {
+                    json = JSON.stringify(request, (_, v) => {
+                        if (typeof v === "number" && !Number.isFinite(v)) throw new TypeError();
+                        return v;
+                    });
+                } catch (_) { return false; }
+                return globalThis.__kardyn_bridge._animationMix(name, json);
+            };
+            world.setAnimationMix = (name, configure) => mix(name, { configure });
+            world.setAnimationBlendValue = (name, blend) => mix(name, { blend });
+            world.setAnimationLayerWeight = (name, index, weight) => mix(name, { layer: { index, weight } });
             const inventory = spec => JSON.parse(globalThis.__kardyn_bridge._inventory(JSON.stringify(spec)));
             world.inventory = {
                 configure: (owner, catalog) => inventory({ op: "configure", owner, catalog }) === true,
@@ -3049,6 +3154,16 @@ fn install_in_ctx<'js>(
                 bone === undefined ? null : bone,
             );
         };
+        globalThis.__kardyn_world.setIK = function(name, chains) {
+            if (typeof name !== "string" || !Array.isArray(chains) || chains.length > 8) return false;
+            try { return globalThis.__kardyn_bridge._setIKJson(name, JSON.stringify(chains)); }
+            catch (_) { return false; }
+        };
+        globalThis.__kardyn_world.setAnimationMotion = (name, spec) =>
+            (spec === null || typeof spec === "object") &&
+            globalThis.__kardyn_bridge._setAnimationMotion(name, JSON.stringify(spec));
+        globalThis.__kardyn_world.animationEvents = name => JSON.parse(globalThis.__kardyn_bridge._animationEvents(name));
+        globalThis.__kardyn_world.rootMotion = name => JSON.parse(globalThis.__kardyn_bridge._rootMotion(name));
         globalThis.__kardyn_world.setAnimation = function(name, spec) {
             return globalThis.__kardyn_bridge._setAnimationJson(name, JSON.stringify(spec || {}));
         };

@@ -2,14 +2,18 @@
 
 pub mod abilities;
 pub mod animation;
+pub mod animation_motion;
 pub mod audio;
 pub mod clock;
 pub mod combat;
 pub mod components;
 pub mod entity;
+pub mod ik;
+pub mod impacts;
 pub mod input;
 pub mod inventory;
 pub mod menu;
+pub mod mixing;
 pub mod npc;
 pub mod pool;
 pub mod rng;

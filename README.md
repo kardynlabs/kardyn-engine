@@ -40,6 +40,10 @@ Use [inventory and equipment](docs/inventory.md) to move items between owners, s
 
 With a source build, run `kardyn validate examples/citadel-3d --affected-by assets/sanctum_obelisk.glb` to [trace dependencies](docs/project-validation.md) through both levels. Run `kardyn test --headless examples/citadel-3d/scene.toml` to see the courtyard load the sanctum in the background and [carry a relic through the portal](docs/scene-transitions.md). Native projects can attach [components and send events](docs/components.md), reuse [entity pools](docs/entity-pools.md) and load [older save formats](docs/inventory.md).
 
+### Native animation and physics in v0.14.0
+
+Run `kardyn test --headless examples/third-person-3d/impact.toml` to verify [contact reactions](docs/impacts.md) with [blend trees and masked layers](docs/animation-mixing.md), [foot placement](docs/ik.md) and [animation cues](docs/animation-motion.md). Add `--physics-debug` to a capture to see collider outlines and contact normals.
+
 ## Install
 
 The installers download the prebuilt `kardyn` v0.12.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.12.0).

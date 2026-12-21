@@ -5,7 +5,10 @@ mod abilities;
 mod animation;
 mod combat;
 mod components;
+mod ik;
+mod impacts;
 mod inventory;
+mod mixing;
 mod navigation;
 mod perception;
 mod pool;
@@ -23,6 +26,7 @@ use glam::{Quat, Vec3};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use kardyn_audio::LiveAudioSink;
 use kardyn_core::animation::Parameter;
+use kardyn_core::animation_motion::{AnimationEvent, MotionSpec};
 use kardyn_core::combat::{CombatState, MeleeSpec, TargetArc};
 use kardyn_core::inventory::Inventories;
 use kardyn_core::{
@@ -162,6 +166,7 @@ struct SimCore {
     navigation: navigation::Navigation,
     controls: third_person::Controls,
     assets: AssetCache,
+    motion_meshes: HashMap<String, std::sync::Arc<kardyn_render::LoadedMesh>>,
     input: InputState,
     settings: Settings,
     pending_rumble: Option<(f32, f32)>,
@@ -177,6 +182,8 @@ struct SimCore {
     persistent_state: BTreeMap<String, String>,
     storage: SaveStorage,
     inventories: Inventories,
+    incoming: HashMap<EntityId, Vec3>,
+    impacts: BTreeMap<String, kardyn_core::impacts::ImpactWatch>,
     components: kardyn_core::components::Components,
     events: kardyn_core::components::Events,
     pools: pool::Pools,
@@ -830,6 +837,9 @@ impl SimCore {
             record.machine = None;
             anim.machine = None;
             clip_changed = next_clip != anim.clip;
+            if clip_changed {
+                anim.mix = None;
+            }
             anim.clip = next_clip;
         }
         if let Some(playing) = spec.playing {
@@ -848,6 +858,11 @@ impl SimCore {
             }
         }
         if clip_changed || spec.reset_time {
+            if let Some(motion) = &mut anim.motion {
+                motion.time_remainder = 0.;
+                motion.events.clear();
+                motion.delta = [0.; 3];
+            }
             animation::blend_from(anim, outgoing, spec.blend_duration.unwrap_or_default());
         }
         true
@@ -1141,6 +1156,7 @@ impl SimCore {
         self.navigation.forget_npc(rec.id);
         self.navigation.movers.remove(&rec.id);
         self.controls.forget(rec.id);
+        self.impacts.remove(name);
         self.components.forget(rec.id);
         if rec.body_type.is_some() {
             let _ = self.physics.remove_entity(rec.id);
@@ -1287,6 +1303,11 @@ impl SimCore {
                 self.audio_events.clone()
             } else {
                 Vec::new()
+            },
+            impacts: if include_history {
+                self.impacts.clone()
+            } else {
+                Default::default()
             },
             components: if include_history {
                 self.component_snapshot()
@@ -1928,6 +1949,19 @@ impl ScriptHost for SimCore {
         self.persistent_state.clear();
     }
 
+    fn set_animation_motion(&mut self, name: &str, spec: Option<MotionSpec>) -> bool {
+        self.configure_motion(name, spec)
+    }
+    fn animation_events(&self, name: &str) -> Vec<AnimationEvent> {
+        self.motion_state(name)
+            .map(|m| m.events.clone())
+            .unwrap_or_default()
+    }
+    fn root_motion(&self, name: &str) -> Option<[f32; 3]> {
+        self.motion_state(name)
+            .filter(|m| m.spec.root.is_some())
+            .map(|m| m.delta)
+    }
     fn animation_state(&self, name: &str) -> Option<String> {
         let anim = self.entities[*self.name_to_idx.get(name)?]
             .animation
@@ -1941,6 +1975,14 @@ impl ScriptHost for SimCore {
             .and_then(|&idx| self.entities[idx].animation.as_mut())
             .and_then(|a| a.machine.as_mut())
             .is_some_and(|m| m.set(key, value))
+    }
+
+    fn animation_mix(&mut self, name: &str, command: kardyn_script::MixControl) -> bool {
+        self.control_mix(name, command)
+    }
+
+    fn set_ik(&mut self, name: &str, chains: Vec<kardyn_core::ik::Chain>) -> bool {
+        self.replace_ik(name, chains)
     }
 
     fn set_animation(&mut self, name: &str, spec: AnimationControlSpec) -> bool {
@@ -2754,6 +2796,7 @@ impl Simulation {
             controls: Default::default(),
             physics,
             assets: AssetCache::new(),
+            motion_meshes: HashMap::new(),
             input: InputState::new(),
             has_replay: replay.is_some(),
             is_test,
@@ -2776,6 +2819,8 @@ impl Simulation {
             } else {
                 storage
             },
+            incoming: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             pools: Default::default(),
@@ -3184,6 +3229,11 @@ impl Simulation {
                 core.last_collisions.clear();
                 // The fixed update already saw the last tick's impacts.
                 for record in &mut core.entities {
+                    if let Some(motion) = record.animation.as_mut().and_then(|a| a.motion.as_mut())
+                    {
+                        motion.events.clear();
+                        motion.delta = [0.; 3];
+                    }
                     if let Some(state) = &mut record.combat {
                         state.hits.clear();
                     }
@@ -3194,32 +3244,12 @@ impl Simulation {
             core.step_navigation(dt);
             core.step_combat(dt);
             core.advance_abilities();
+            core.capture_impact_velocities();
             let events = core.physics.step(dt, tick)?;
+            core.react_to_impacts(&events);
             core.total_collisions += events.len();
             core.last_collisions = events.clone();
-            for rec in &mut core.entities {
-                if let Some(anim) = &mut rec.animation
-                    && anim.playing
-                {
-                    if let Some(machine) = &rec.machine {
-                        machine.advance(anim, dt);
-                    } else {
-                        anim.time += dt * anim.speed;
-                    }
-                    if anim.blend_duration > 0.0
-                        && (anim.previous_state.is_some() || anim.previous_clip.is_some())
-                    {
-                        anim.blend_elapsed += dt;
-
-                        if anim.blend_elapsed >= anim.blend_duration {
-                            anim.previous_state = None;
-                            anim.previous_clip = None;
-                            anim.blend_elapsed = 0.0;
-                            anim.blend_duration = 0.0;
-                        }
-                    }
-                }
-            }
+            core.advance_animations(dt)?;
             let gravity = Vec3::from_array(core.scene.scene.gravity);
             for p in &mut core.particles {
                 p.velocity += gravity * (p.gravity_scale * dt);
@@ -3246,6 +3276,7 @@ impl Simulation {
             } else {
                 core.shake_offset = [0.0; 3];
             }
+            core.sample_grounding();
             core.sync_hierarchy_transforms();
             core.advance_effects(dt);
             core.update_camera_follow();
@@ -3605,6 +3636,7 @@ impl Simulation {
             controls: Default::default(),
             physics,
             assets: AssetCache::new(),
+            motion_meshes: HashMap::new(),
             input: InputState::new(),
             has_replay,
             is_test,
@@ -3619,6 +3651,8 @@ impl Simulation {
             settings,
             pending_rumble: None,
             storage,
+            incoming: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             pools: Default::default(),
@@ -3873,7 +3907,7 @@ impl Simulation {
         );
     }
 
-    /// Generate collider and joint wireframes for the interactive F2 overlay.
+    /// Draw colliders, joints, predicted linear displacements and contact normals.
     pub fn collider_debug_lines(&self) -> Vec<DebugLine> {
         let core = self.core.borrow();
         let mode = core.scene.scene.mode;
@@ -3939,6 +3973,14 @@ impl Simulation {
                 continue;
             };
             let (pos, rot) = if let Some(state) = core.physics.body_state(rec.id) {
+                if state.linear_velocity.length_squared() > 1e-10 {
+                    push(
+                        &mut lines,
+                        state.position,
+                        state.position + state.linear_velocity * core.clock.fixed_dt(),
+                        [0.45, 0.5, 1.0, 1.0],
+                    );
+                }
                 (state.position, state.rotation)
             } else {
                 (rec.static_pos, rec.static_rot)
@@ -4022,6 +4064,29 @@ impl Simulation {
                     push(&mut lines, pos - ay * m, pos + ay * m, color);
                     push(&mut lines, pos - az * m, pos + az * m, color);
                 }
+            }
+        }
+
+        for contact in core.last_collisions.iter().filter(|c| !c.is_sensor) {
+            let point = Vec3::from(contact.point);
+            let Some(normal) = Vec3::from(contact.normal).try_normalize() else {
+                continue;
+            };
+            let color = [1.0, 0.10, 0.08, 1.0];
+            let tip = point + normal * 0.5;
+            let side = if mode == PhysicsMode::Mode2D {
+                Vec3::new(-normal.y, normal.x, 0.)
+            } else {
+                normal.any_orthonormal_vector()
+            };
+            push(&mut lines, point, tip, color);
+            for sign in [-1., 1.] {
+                push(
+                    &mut lines,
+                    tip,
+                    tip - normal * 0.1 + side * (sign * 0.05),
+                    color,
+                );
             }
         }
 

@@ -51,6 +51,11 @@ impl SimCore {
     pub(super) fn component_request(&mut self, request: Request) -> Reply {
         use Request::*;
         match request {
+            WatchImpacts { entity, spec } => Reply::Success(self.watch_impacts(&entity, spec)),
+            StopImpacts { entity } => Reply::Success(self.stop_impacts(&entity)),
+            Impact { entity } => {
+                Reply::Impact(self.impacts.get(&entity).and_then(|w| w.current.clone()))
+            }
             Set { entity, key, value } => Reply::Success(self.set_component(&entity, key, value)),
             Get { entity, key } => Reply::Data(self.component(&entity, &key).cloned()),
             Has { entity, key } => Reply::Success(self.component(&entity, &key).is_some()),
