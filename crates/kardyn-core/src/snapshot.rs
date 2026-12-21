@@ -490,6 +490,16 @@ pub struct WorldSnapshot {
     pub state: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inventories: BTreeMap<String, crate::inventory::Contents>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::components::deserialize_components"
+    )]
+    pub components: BTreeMap<String, crate::components::ComponentMap>,
+    #[serde(default, skip_serializing_if = "crate::components::Events::is_empty")]
+    pub events: crate::components::Events,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persistent_entities: Vec<String>,
     pub logs: Vec<String>,
 }
 
@@ -871,6 +881,33 @@ impl WorldSnapshot {
                 ),
             });
         }
+        if self.components != other.components {
+            let owner = self
+                .components
+                .keys()
+                .chain(other.components.keys())
+                .find(|id| self.components.get(*id) != other.components.get(*id))
+                .unwrap();
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: format!("components.{owner}"),
+                detail: "component keys or values differ".into(),
+            });
+        }
+        if self.events != other.events {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "events".into(),
+                detail: "current or pending events differ".into(),
+            });
+        }
+        if self.persistent_entities != other.persistent_entities {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "persistent_entities".into(),
+                detail: "persistent entity names differ".into(),
+            });
+        }
         if self.inventories != other.inventories {
             let owner = self
                 .inventories
@@ -946,6 +983,9 @@ mod tests {
             audio_events: Vec::new(),
             state: BTreeMap::new(),
             inventories: BTreeMap::new(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: Vec::new(),
         }
     }

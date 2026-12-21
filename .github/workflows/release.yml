@@ -117,6 +117,12 @@ jobs:
           test -s docs/npcs.md
           test -s docs/inventory.md
           test -s docs/abilities.md
+          test -s docs/components.md
+          test -s docs/scene-transitions.md
+          test -s docs/project-validation.md
+          test -s docs/entity-pools.md
+          "$bin" validate examples/animated-3d --affected-by assets/robot_arm.bin
+          "$bin" test --headless examples/citadel-3d/scene.toml
           course=examples/third-person-3d
           "$bin" test --headless "$course/scene.toml" --replay "$course/replay.json"
           "$bin" test --headless "$course/scene.toml" --replay "$course/combat.json"
@@ -174,7 +180,7 @@ jobs:
           cp LICENSE ROADMAP.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
           bash scripts/package-readme.sh "${VERSION}" wasm32 > "${STAGE_DIR}/${ARCHIVE_BASE}/README.md"
           mkdir -p "${STAGE_DIR}/${ARCHIVE_BASE}/docs"
-          cp docs/{android,ios,architecture,abilities,animation,combat,npcs,inventory,game-systems,frame-timing,instance-passes,fingerprints-and-telemetry}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
+          cp docs/{android,ios,architecture,abilities,animation,combat,npcs,inventory,components,scene-transitions,project-validation,entity-pools,game-systems,frame-timing,instance-passes,fingerprints-and-telemetry}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
           cp -R docs/benchmarks "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
           tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
           (cd dist && sha256sum "${ARCHIVE_BASE}.tar.gz" > "${ARCHIVE_BASE}.tar.gz.sha256")

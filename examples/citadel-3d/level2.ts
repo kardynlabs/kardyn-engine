@@ -12,6 +12,12 @@ export function onInit(world: WorldApi): void {
   world.assert(relicsVal === 1, `expected carried relics=1 in level2, got ${relicsVal}`);
   world.assert(portalVal === true, "expected portalEntered=true carried into level2");
   carriedRelics = relicsVal ?? 0;
+  if (world.getEntity("relic_crystal")) {
+    const pickup = world.components.get<{ owner: string; tick: number }>("relic_crystal", "pickup");
+    world.assert(pickup?.owner === "hero" && pickup.tick < world.tick, "invalid relic provenance");
+    world.setScale("relic_crystal", 1, 1, 1);
+    world.setPosition("relic_crystal", 0, 3.1, 0);
+  }
 
   world.playMusic("sanctum_drone", 0.24, true, 1.0, 0.5);
   world.playSoundAt("chime", [-3.0, 1.5, 1.5], 0.95, 1.12, 22.0);

@@ -271,6 +271,17 @@ test("FPS character sweep, raycast with ignore, spawn/despawn and look axes", ()
   assert.equal(skills.remove("player", "ward"), false);
   assert.equal(skills.status("player", "ward"), null);
   assert.equal(skills.modifier("player", "meleeArmor"), 0);
+  assert.equal(p.world.pools.create("bolts", {capacity: 4}), false);
+  assert.equal(p.world.pools.acquire("bolts"), null);
+  assert.equal(p.world.pools.releaseAll("bolts"), 0);
+  assert.deepEqual(p.world.pools.list(), []);
+  assert.equal(p.world.preloadScene("next.toml"), false);
+  assert.equal(p.world.setPersistent("player", true), false);
+  assert.equal(p.world.components.set("player", "coins", 3), false);
+  assert.equal(p.world.components.get("player", "coins"), null);
+  assert.deepEqual(p.world.components.query("coins"), []);
+  assert.equal(p.world.events.emit("test"), false);
+  assert.deepEqual(p.world.events.read(), []);
   const bag = p.world.inventory;
   assert.equal(bag.configure("player", {capacity: 1, items: {kit: {}}}), false);
   assert.equal(bag.add("player", "kit"), false);

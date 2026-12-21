@@ -36,6 +36,10 @@ Kardyn is built agent-first and headless-first, decoupling simulation from rende
 
 Use [inventory and equipment](docs/inventory.md) to move items between owners, swap gear and save progress. Define [abilities and status effects](docs/abilities.md) with fixed-tick cooldowns. Use [`onAfterFixedUpdate`](docs/combat.md) to update the HUD and play impact sounds after combat and collision callbacks on the same tick.
 
+### Project architecture in v0.13.0
+
+With a source build, run `kardyn validate examples/citadel-3d --affected-by assets/sanctum_obelisk.glb` to [trace dependencies](docs/project-validation.md) through both levels. Run `kardyn test --headless examples/citadel-3d/scene.toml` to see the courtyard load the sanctum in the background and [carry a relic through the portal](docs/scene-transitions.md). Native projects can attach [components and send events](docs/components.md), reuse [entity pools](docs/entity-pools.md) and load [older save formats](docs/inventory.md).
+
 ## Install
 
 The installers download the prebuilt `kardyn` v0.11.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.11.0).

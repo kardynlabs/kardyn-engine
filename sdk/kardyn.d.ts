@@ -509,6 +509,113 @@ export interface InventoryApi {
   modifier(owner: string, key: string): number;
 }
 
+/** Native only. Each value is copied and must fit in 4096 bytes of JSON. */
+export interface ComponentApi {
+  set(entity: string, key: string, value: unknown): boolean;
+  get<T = unknown>(entity: string, key: string): T | null;
+  has(entity: string, key: string): boolean;
+  remove(entity: string, key: string): boolean;
+  keys(entity: string): string[];
+  /** Names of live entities with all 1 to 16 requested components, sorted by name. */
+  query(...keys: string[]): string[];
+}
+
+export interface GameEvent<T = unknown> {
+  /** Tick when the event was emitted. */
+  tick: number;
+  topic: string;
+  payload: T;
+}
+
+/** Native only. All readers see the same events for one tick after emission. */
+export interface EventApi {
+  emit(topic: string, payload?: unknown): boolean;
+  read<T = unknown>(topic?: string): GameEvent<T>[];
+}
+
+export interface PoolTemplate {
+  /** Reuse the mesh, size and material of a named 3D scene entity, including hidden templates. */
+  meshSource?: string;
+  tags?: string[];
+  position?: [number, number, number];
+  rotationDeg?: [number, number, number];
+  scale?: [number, number, number];
+  bodyType?: "static" | "dynamic" | "kinematic";
+  mass?: number;
+  friction?: number;
+  restitution?: number;
+  linearDamping?: number;
+  angularDamping?: number;
+  gravityScale?: number;
+  fixedRotation?: boolean;
+  ccd?: boolean;
+  shape?: "box" | "circle" | "sphere" | "capsule";
+  halfExtents?: [number, number, number];
+  radius?: number;
+  halfHeight?: number;
+  isSensor?: boolean;
+  layer?: number;
+  mask?: number;
+  color?: [number, number, number, number];
+  emissive?: [number, number, number];
+  linearVelocity?: [number, number, number];
+  angularVelocity?: [number, number, number];
+  castShadow?: boolean;
+  health?: number;
+  emitter?: ParticleEmitterDesc;
+  trail?: TrailDesc;
+  parent?: string;
+  parentBone?: string;
+}
+
+export interface PoolSpec {
+  /** Fixed slot capacity, from 1 to 4096. */
+  capacity: number;
+  /** Optional number of slot buffers to pre-allocate at creation (0 to capacity). */
+  prewarm?: number;
+  template?: PoolTemplate;
+}
+
+export interface PoolAcquireSpec {
+  position?: [number, number, number];
+  rotationDeg?: [number, number, number];
+  scale?: [number, number, number];
+  linearVelocity?: [number, number, number];
+  angularVelocity?: [number, number, number];
+  color?: [number, number, number, number];
+  emissive?: [number, number, number];
+  health?: number | null;
+  parent?: string | null;
+  parentBone?: string | null;
+}
+
+export interface PoolStats {
+  capacity: number;
+  active: number;
+  available: number;
+  peakActive: number;
+  acquires: number;
+  releases: number;
+  reused: number;
+}
+
+/** Native 2D and 3D scene-local entity pools. Pooled entities are not persistent across scenes. */
+export interface PoolApi {
+  create(pool: string, spec: PoolSpec): boolean;
+  /** Acquire a slot and spawn a live entity reset to the template, or null when full or invalid. */
+  acquire(pool: string, overrides?: PoolAcquireSpec): string | null;
+  /** Despawn a live pooled entity and return its slot. Rejects stale, repeated or non-pooled names. */
+  release(entity: string): boolean;
+  /** Despawn all active entities in the pool and return how many were released. */
+  releaseAll(pool: string): number;
+  /** Despawn all active entities in the pool and remove the pool definition. */
+  destroy(pool: string): boolean;
+  isActive(entity: string): boolean;
+  poolOf(entity: string): string | null;
+  stats(pool: string): PoolStats | null;
+  list(): string[];
+}
+
 export interface WorldApi {
   readonly tick: number;
   readonly dt: number;
@@ -520,6 +627,9 @@ export interface WorldApi {
   readonly input: InputApi;
   readonly ui: HudApi;
   readonly state: StateApi;
+  readonly components: ComponentApi;
+  readonly events: EventApi;
+  readonly pools: PoolApi;
   readonly inventory: InventoryApi;
   readonly abilities: AbilityApi;
   /** Small string preferences independent of save slots. Tests and replays use memory. */
@@ -583,8 +693,13 @@ export interface WorldApi {
   stopMusic(fadeOutSeconds?: number): void;
   setAudioBusVolume(bus: AudioBus, volume: number): boolean;
   getAudioBusVolume(bus: AudioBus): number;
+  /** Native. Prepare one declared scene and its scripts on a worker. Activate with loadScene. */
+  preloadScene(relativePath: string): boolean;
+  /** Native. Carry a scene-defined root and its components across same-mode scene changes. */
+  setPersistent(name: string, enabled: boolean): boolean;
+  /** Queue a transition at the end of this tick. Wait for a matching preload if necessary. */
   loadScene(relativePath: string): boolean;
-  /** Returns false for an invalid slot or failed write. Native tools and input replays keep slots in memory. */
+  /** Protects unreadable, incompatible and future-format slots from overwrite. Tests and replays use memory. */
   saveSlot(slot: string): boolean;
   /** Register saved inventory owners first. A failed native load preserves current progress. */
   loadSlot(slot: string): boolean;

@@ -5743,6 +5743,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
         let mut renderer = HeadlessRenderer::new().unwrap();
@@ -5795,6 +5798,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
         let baseline = renderer
@@ -5888,6 +5894,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
         let px_2d = renderer
@@ -5946,6 +5955,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
         let px_3d = renderer
@@ -6012,6 +6024,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
 
@@ -6236,6 +6251,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
 
@@ -6300,6 +6318,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
         let px_dark = renderer
@@ -6429,6 +6450,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
 
@@ -6566,6 +6590,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
         let px_hit = renderer
@@ -6731,6 +6758,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
         let px = renderer
@@ -6936,6 +6966,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
         let px_no_spot_shadow = renderer
@@ -7024,6 +7057,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
         let px_no_ssao = renderer
@@ -7142,6 +7178,9 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
             logs: vec![],
         };
         let _ = renderer

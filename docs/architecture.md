@@ -22,6 +22,8 @@ Each frame, opaque box faces can hide rigid glTF sections from the camera. Only 
 
 ## Deterministic Fixed-Timestep Simulation
 
+The native runtime manages [entity components and queued events](components.md), [reusable pools](entity-pools.md) and [persistent actors with asynchronous scene preparation](scene-transitions.md). [Save slots](inventory.md) have a separate versioned format for game progress.
+
 Simulation state has no dependency on windowing or GPU presentation. Time advances in discrete fixed ticks (for example 60 Hz) driven by a dedicated simulation clock, a seeded PRNG, and sparse keyframe input logs (`InputLog`) recording keyboard keys, gamepad buttons and analog axes, normalized mouse position, mouse buttons, and scroll deltas. Replay files are validated against scene name, RNG seed, and `fixed_dt` at load time.
 
 Running the same scene, scripts, seed, and input replay log for N ticks (including across `world.loadScene` multi-scene transitions) produces bit-identical entity transforms, velocities, animation playback and crossfade state, point lights, post-process settings, particles, HUD draw items, persistent `world.state` entries, camera state, collision/sensor events, stereo audio triggers, and logs at every tick. Rendering reads immutable `WorldSnapshot` values produced from simulation state, separating static tilemap visual quads from gameplay entities.
@@ -224,6 +226,7 @@ When a script fails, its hook may already have changed the world. The activity s
 
 - `kardyn run <scene> [--ticks N] [--replay input.json] [--audio-out mix.wav]`: Run headlessly and optionally export an offline deterministic stereo WAV mixdown.
 - `kardyn run <scene> --window [--mute] [--save-dir PATH] [--replay input.json | --record input.json]`: Launch an interactive `winit` window with live keyboard/mouse/scroll/gamepad input (or attached replay playback), real-time stereo audio playback, brief key-press buffering between ticks, and automatic hot reload.
+- `kardyn validate <scene> [--json] [--affected-by PATH]` checks [project dependencies](project-validation.md) before packaging.
 - `kardyn test --headless <scene> [--replay input.json]`: Step a scene deterministically (including across `world.loadScene` transitions), run script assertions, verify bit-exact parity across two independent passes at every tick, and exit non-zero on failure.
 - `kardyn capture <scene> --ticks N [--replay input.json] --out frame.png`: Step the simulation and render a 4x MSAA offscreen PNG frame via `wgpu`.
 - `kardyn video <scene> --out clip.mp4 [--ticks N | --duration S] [--start-tick K] [--fps N] [--replay input.json] [--no-audio]`: Deterministically render a scene animation (including live multi-scene transitions) to `.mp4`, `.webm`, `.mov`, `.mkv`, or `.gif` via `ffmpeg` (with synchronized stereo muxed audio for video containers), or to a numbered `.png` frame sequence without external dependencies.

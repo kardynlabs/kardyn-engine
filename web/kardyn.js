@@ -747,6 +747,18 @@ export class Player {
       saveSlot: () => false,
       loadSlot: () => false,
       loadSlotStatus: () => "unavailable",
+      pools: {
+        create: () => false, acquire: () => null, release: () => false,
+        releaseAll: () => 0, destroy: () => false, isActive: () => false,
+        poolOf: () => null, stats: () => null, list: () => [],
+      },
+      preloadScene: () => false,
+      setPersistent: () => false,
+      components: {
+        set: () => false, get: () => null, has: () => false, remove: () => false,
+        keys: () => [], query: () => [],
+      },
+      events: { emit: () => false, read: () => [] },
       loadScene: (path) => {
         const target = new URL(path.replace(/\.toml$/, ".json"), p.assetBase);
         if (!p.scene.scene.scenes.includes(path)) return false;
