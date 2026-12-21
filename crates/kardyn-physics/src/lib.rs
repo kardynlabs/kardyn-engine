@@ -306,6 +306,33 @@ impl PhysicsWorld {
         }
     }
 
+    /// Fraction of a 3D sphere sweep that is clear of solid bodies on the selected layers.
+    /// The optional excluded entity need not have a physics body.
+    pub fn sweep_sphere(
+        &mut self,
+        origin: Vec3,
+        delta: Vec3,
+        radius: f32,
+        exclude: Option<EntityId>,
+        layers: u32,
+    ) -> Result<f32, PhysicsError> {
+        if !origin.is_finite()
+            || !(origin + delta).is_finite()
+            || !radius.is_finite()
+            || radius <= 0.
+        {
+            return Err(PhysicsError::UnsupportedCollider(
+                "invalid sphere sweep".into(),
+            ));
+        }
+        match &mut self.backend {
+            Backend::Mode3D(w) => w.sweep_sphere(origin, delta, radius, exclude, layers),
+            Backend::Mode2D(_) => Err(PhysicsError::UnsupportedCollider(
+                "sphere sweeps require 3D".into(),
+            )),
+        }
+    }
+
     /// Resize an upright kinematic capsule while keeping its feet in place.
     /// Returns false if overhead geometry blocks the requested stance.
     pub fn resize_capsule(
@@ -453,7 +480,7 @@ where
                         Some(fh) => (fh.fraction * fwd_cast - skin).clamp(0.0, fwd_dist),
                         None => fwd_dist,
                     };
-                    if fwd_advance > skin * 0.5 {
+                    if fwd_advance > skin * 0.5 || (!is_2d && fwd_advance > 1e-5) {
                         let advanced_pos = lifted_pos + fwd_dir * fwd_advance;
                         let drop_dist = lift + skin * 2.0;
                         if let Some(land) = sweep(advanced_pos, Vec3::new(0.0, -drop_dist, 0.0))? {
@@ -462,11 +489,33 @@ where
                             } else {
                                 land.normal.normalize_or(Vec3::Y)
                             };
-                            if ln.y >= min_ground_ny {
+                            // A capsule at walking speed can touch just the rounded lip
+                            // on this tick. Check for a reachable tread beyond it, but
+                            // never move farther than the requested horizontal distance.
+                            let down = -Vec3::Y * drop_dist;
+                            let support = if ln.y >= min_ground_ny {
+                                Some(ln)
+                            } else if !is_2d
+                                && ln.y > 0.
+                                && delta.y <= 0.
+                                && fwd_advance >= fwd_dist
+                                && sweep(advanced_pos, fwd_dir * lift)?.is_none()
+                            {
+                                sweep(advanced_pos + fwd_dir * lift, down)?
+                                    .filter(|h| {
+                                        h.normal.y >= min_ground_ny
+                                            && h.fraction > 0.
+                                            && h.fraction < land.fraction
+                                    })
+                                    .map(|h| h.normal)
+                            } else {
+                                None
+                            };
+                            if let Some(normal) = support {
                                 let drop = (land.fraction * drop_dist - skin).clamp(0.0, drop_dist);
                                 pos = advanced_pos - Vec3::new(0.0, drop, 0.0);
                                 grounded = true;
-                                ground_normal = ln;
+                                ground_normal = normal;
                                 rem_h = leftover - fwd_dir * fwd_advance;
                                 stepped = true;
                                 stepped_this_move = true;

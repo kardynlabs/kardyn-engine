@@ -252,6 +252,18 @@ test("FPS character sweep, raycast with ignore, spawn/despawn and look axes", ()
   p.look = { x: 0.12, y: -0.04 };
   assert.equal(p.world.input.axis("lookX"), 0.12);
   assert.equal(p.world.input.axis("lookY"), -0.04);
+  assert.equal(p.world.moveThirdPerson("player", {}), null);
+  assert.equal(p.world.orbitCamera("player", {}), null);
+  assert.equal(p.world.interactionTarget("player", {range: 2}), null);
+  assert.equal(p.world.startMelee("player", {damage: 1, hitbox: {range: 2}}), false);
+  assert.equal(p.world.combatState("player"), null);
+  assert.equal(p.world.configureNpc("guard", {speed: 2, radius: 0.3}), false);
+  assert.equal(p.world.npcState("guard"), null);
+  assert.equal(p.world.stopNpc("guard"), false);
+  assert.equal(p.world.setHealth("player", 10), false);
+  assert.equal(p.world.damage("player", 1), null);
+  assert.equal(p.world.animationState("player"), null);
+  assert.equal(p.world.setAnimationParameter("player", "speed", 3), false);
   const m = p.world.moveCharacter("player", 0, -0.2, -1, {
     capsuleHalfHeight: 0.27,
     stepHeight: 0.21,

@@ -72,6 +72,8 @@ pub struct TileVisualQuad {
 /// including optional crossfade blending from a previous clip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnimationState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Box<crate::animation::MachineState>>,
     #[serde(default)]
     pub clip: Option<String>,
     pub playing: bool,
@@ -96,6 +98,7 @@ pub struct AnimationState {
 impl Default for AnimationState {
     fn default() -> Self {
         Self {
+            machine: None,
             clip: None,
             playing: true,
             looping: true,
@@ -120,6 +123,7 @@ impl AnimationState {
                 self.previous_state.is_none() && other.previous_state.is_none(),
                 |(a, b)| a.bit_eq(b),
             )
+            && self.machine == other.machine
             && self.clip == other.clip
             && self.playing == other.playing
             && self.looping == other.looping
@@ -375,6 +379,10 @@ impl HudItem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntitySnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc: Option<Box<crate::npc::NpcState>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combat: Option<Box<crate::combat::CombatState>>,
     pub id: EntityId,
     pub name: String,
     #[serde(default)]
@@ -503,6 +511,8 @@ impl EntitySnapshot {
         self.id == other.id
             && self.name == other.name
             && self.tags == other.tags
+            && self.npc == other.npc
+            && self.combat == other.combat
             && f32_slice_bit_eq(&self.position, &other.position)
             && f32_slice_bit_eq(&self.rotation, &other.rotation)
             && f32_slice_bit_eq(&self.scale, &other.scale)

@@ -2,9 +2,14 @@
 //! relative module loading, transactional hot reload, deterministic JS globals,
 //! and strict `null` semantics matching `sdk/kardyn.d.ts`.
 
+pub mod combat;
 pub mod navigation;
+pub mod third_person;
+use third_person::{Motion, MotorInput, OrbitInput, OrbitView};
 pub mod transpile;
 
+use kardyn_core::animation::Parameter;
+use kardyn_core::combat::{MeleeSpec, TargetArc};
 use kardyn_core::{
     CollisionEvent, DeterministicRng, ParticleEmitterDesc, RaySpan, RaycastHit, RoundImpact,
     RoundSpec, TrailDesc,
@@ -364,6 +369,12 @@ pub trait ScriptHost {
     fn debug_line(&mut self, _start: [f32; 3], _end: [f32; 3], _color: [f32; 4]) {}
     fn debug_box(&mut self, _center: [f32; 3], _half_extents: [f32; 3], _color: [f32; 4]) {}
     fn debug_sphere(&mut self, _center: [f32; 3], _radius: f32, _color: [f32; 4]) {}
+    fn move_third_person(&mut self, _name: &str, _input: MotorInput) -> Option<Motion> {
+        None
+    }
+    fn orbit_camera(&mut self, _name: &str, _input: OrbitInput) -> Option<OrbitView> {
+        None
+    }
     fn move_character(
         &mut self,
         _name: &str,
@@ -413,6 +424,12 @@ pub trait ScriptHost {
         Vec::new()
     }
     fn state_clear(&mut self) {}
+    fn animation_state(&self, _name: &str) -> Option<String> {
+        None
+    }
+    fn set_animation_parameter(&mut self, _name: &str, _key: &str, _value: Parameter) -> bool {
+        false
+    }
     fn set_animation(&mut self, _name: &str, _spec: AnimationControlSpec) -> bool {
         false
     }
@@ -525,6 +542,21 @@ pub trait ScriptHost {
     ) -> Option<RaycastHit>;
     fn navigation(&mut self, _request: navigation::Request) -> navigation::Reply {
         navigation::Reply::Unavailable
+    }
+    fn interaction_target(&self, _actor: &str, _arc: TargetArc) -> Option<String> {
+        None
+    }
+    fn start_melee(&mut self, _actor: &str, _spec: MeleeSpec) -> bool {
+        false
+    }
+    fn set_health(&mut self, _name: &str, _points: u32) -> bool {
+        false
+    }
+    fn damage(&mut self, _name: &str, _amount: u32) -> Option<u32> {
+        None
+    }
+    fn combat_state(&self, _name: &str) -> Option<combat::Status> {
+        None
     }
     fn spatial_query(&self, _spec: SpatialQuery) -> Vec<String> {
         Vec::new()
@@ -904,6 +936,15 @@ impl ScriptHost for SwitchableHost {
             h.borrow_mut().debug_sphere(center, radius, color);
         }
     }
+    fn move_third_person(&mut self, name: &str, input: MotorInput) -> Option<Motion> {
+        self.live
+            .as_ref()?
+            .borrow_mut()
+            .move_third_person(name, input)
+    }
+    fn orbit_camera(&mut self, name: &str, input: OrbitInput) -> Option<OrbitView> {
+        self.live.as_ref()?.borrow_mut().orbit_camera(name, input)
+    }
     fn move_character(
         &mut self,
         name: &str,
@@ -982,6 +1023,14 @@ impl ScriptHost for SwitchableHost {
         if let Some(h) = &self.live {
             h.borrow_mut().state_clear();
         }
+    }
+    fn animation_state(&self, name: &str) -> Option<String> {
+        self.live.as_ref()?.borrow().animation_state(name)
+    }
+    fn set_animation_parameter(&mut self, name: &str, key: &str, value: Parameter) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_animation_parameter(name, key, value))
     }
     fn set_animation(&mut self, name: &str, spec: AnimationControlSpec) -> bool {
         self.live
@@ -1157,6 +1206,25 @@ impl ScriptHost for SwitchableHost {
             .as_ref()
             .map(|h| h.borrow_mut().navigation(request))
             .unwrap_or_default()
+    }
+    fn interaction_target(&self, actor: &str, arc: TargetArc) -> Option<String> {
+        self.live.as_ref()?.borrow().interaction_target(actor, arc)
+    }
+    fn start_melee(&mut self, actor: &str, spec: MeleeSpec) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().start_melee(actor, spec))
+    }
+    fn set_health(&mut self, name: &str, points: u32) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_health(name, points))
+    }
+    fn damage(&mut self, name: &str, amount: u32) -> Option<u32> {
+        self.live.as_ref()?.borrow_mut().damage(name, amount)
+    }
+    fn combat_state(&self, name: &str) -> Option<combat::Status> {
+        self.live.as_ref()?.borrow().combat_state(name)
     }
     fn spatial_query(&self, spec: SpatialQuery) -> Vec<String> {
         self.live
@@ -1619,6 +1687,8 @@ fn install_in_ctx<'js>(
 ) -> Result<(), ScriptError> {
     let globals = ctx.globals();
     let bridge = Object::new(ctx.clone()).map_err(js_err)?;
+    third_person::install(&ctx, &bridge, host.clone()).map_err(js_err)?;
+    combat::install(&ctx, &bridge, host.clone()).map_err(js_err)?;
     let input_obj = Object::new(ctx.clone()).map_err(js_err)?;
 
     {
@@ -2394,18 +2464,7 @@ fn install_in_ctx<'js>(
                     h.borrow_mut()
                         .move_character(&name, [dx as f32, dy as f32, dz as f32], opts);
                 match res {
-                    Some(r) => {
-                        let obj = Object::new(ctx.clone())?;
-                        obj.set("position", vec3_to_js(&ctx, r.position)?)?;
-                        if let Some(height) = r.capsule_half_height {
-                            obj.set("capsuleHalfHeight", height as f64)?;
-                        }
-                        obj.set("grounded", r.grounded)?;
-                        obj.set("hitWall", r.hit_wall)?;
-                        obj.set("hitCeiling", r.hit_ceiling)?;
-                        obj.set("groundNormal", vec3_to_js(&ctx, r.ground_normal)?)?;
-                        Ok(obj.into_value())
-                    }
+                    Some(r) => Ok(third_person::movement_object(&ctx, r)?.into_value()),
                     None => Ok(Value::new_null(ctx)),
                 }
             },
@@ -2577,6 +2636,34 @@ fn install_in_ctx<'js>(
         })
         .map_err(js_err)?;
         bridge.set("_setAnimationJson", f).map_err(js_err)?;
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+                match h.borrow().animation_state(&name) {
+                    Some(state) => Ok(rquickjs::String::from_str(ctx, &state)?.into_value()),
+                    None => Ok(Value::new_null(ctx)),
+                }
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("animationState", f).map_err(js_err)?;
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |name: String, key: String, v: Value<'js>| {
+                let value = if let Some(flag) = v.as_bool() {
+                    Parameter::Flag(flag)
+                } else if let Some(n) = v.as_number() {
+                    Parameter::Number(n as f32)
+                } else {
+                    return false;
+                };
+                h.borrow_mut().set_animation_parameter(&name, &key, value)
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("setAnimationParameter", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -2698,6 +2785,9 @@ fn install_in_ctx<'js>(
         {
             const nav = spec => JSON.parse(globalThis.__kardyn_bridge._navigation(JSON.stringify(spec)));
             const world = globalThis.__kardyn_world;
+            world.configureNpc = (name, spec) => nav({ op: "configureNpc", name, spec }) === true;
+            world.stopNpc = name => nav({ op: "stopNpc", name }) === true;
+            world.npcState = name => nav({ op: "npcState", name });
             world.configureNavigation = surface => nav({ op: "configure", surface }) === true;
             world.findPath = (start, goal, radius = 0) => nav({ op: "path", start, goal, radius });
             world.setDestination = (name, goal, { speed, radius }) =>
@@ -2705,6 +2795,10 @@ fn install_in_ctx<'js>(
             world.stopNavigation = name => nav({ op: "stop", name }) === true;
             world.navigationStatus = name => nav({ op: "status", name }) || "idle";
         }
+        globalThis.__kardyn_world.interactionTarget = (actor, arc) =>
+            globalThis.__kardyn_bridge._interactionTarget(actor, JSON.stringify(arc ?? null));
+        globalThis.__kardyn_world.startMelee = (actor, spec) =>
+            globalThis.__kardyn_bridge._startMelee(actor, JSON.stringify(spec ?? null));
         globalThis.__kardyn_world.overlapSphere = function(origin, radius, options) {
             return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, radius }));
         };

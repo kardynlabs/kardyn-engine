@@ -470,6 +470,8 @@ pub struct PrefabTemplate {
     pub render: Option<RenderDesc>,
     #[serde(default)]
     pub animation: Option<AnimationDesc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<u32>,
     #[serde(default)]
     pub tags: Vec<String>,
 }
@@ -531,6 +533,8 @@ pub struct EntityDesc {
     pub render: Option<RenderDesc>,
     #[serde(default)]
     pub animation: Option<AnimationDesc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<u32>,
     #[serde(default)]
     pub emitter: Option<ParticleEmitterDesc>,
     #[serde(default)]
@@ -637,6 +641,8 @@ impl TrailDesc {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnimationDesc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Box<crate::animation::MachineDesc>>,
     #[serde(default)]
     pub clip: Option<String>,
     #[serde(default = "default_anim_true")]
@@ -660,6 +666,7 @@ fn default_anim_speed() -> f32 {
 impl Default for AnimationDesc {
     fn default() -> Self {
         Self {
+            machine: None,
             clip: None,
             playing: true,
             looping: true,
@@ -1820,6 +1827,24 @@ impl Scene {
             }
 
             if let Some(anim) = &entity.animation {
+                if let Some(machine) = &anim.machine {
+                    let result =
+                        if !entity.render.as_ref().is_some_and(|r| {
+                            r.primitive == RenderPrimitive::Mesh && r.mesh.is_some()
+                        }) {
+                            Err("animation machine requires a glTF mesh".into())
+                        } else if anim.clip.is_some() || !anim.looping || anim.speed != 1.0 {
+                            Err("specify clip, looping and speed in machine states".into())
+                        } else {
+                            machine.validate()
+                        };
+                    if let Err(message) = result {
+                        issues.push(ValidationIssue {
+                            path: format!("{prefix}.animation.machine"),
+                            message,
+                        });
+                    }
+                }
                 if !anim.speed.is_finite() || anim.speed < 0.0 {
                     issues.push(ValidationIssue {
                         path: format!("{prefix}.animation.speed"),

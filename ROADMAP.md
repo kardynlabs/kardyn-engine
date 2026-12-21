@@ -1,6 +1,6 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The v0.10.0 focus is production game systems and desktop frame timing. Defer mobile stability work and further editor changes.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The v0.11.0 focus is native character gameplay. Defer mobile stability work and further editor changes.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
@@ -38,7 +38,8 @@ Deferred. Revisit mobile save persistence and device verification in a later mil
 1. **Responsive UI** [#18](https://github.com/youhanasheriff/kardyn/issues/18). [Desktop menus](docs/architecture.md#desktop-menus) use Rust flex and grid layouts, keyboard and pointer input and per-scene fonts [#5](https://github.com/youhanasheriff/kardyn/issues/5). Android routes touch through the same layout using the safe area.
 2. **Controls and persistence**. [Named actions and preferences](docs/game-systems.md) support keyboard, mouse and controller bindings, Linux rumble [#7](https://github.com/youhanasheriff/kardyn/issues/7) and player settings independent of save slots.
 3. **Audio**. The [Rust mixer](docs/game-systems.md#music-and-spatial-sound) supports music fades [#6](https://github.com/youhanasheriff/kardyn/issues/6) and full-volume radii for spatial sounds.
-4. **Multiplayer**. Build Rust networking primitives for input exchange and state snapshots. Keep packet processing out of scripts.
+4. **Character gameplay**. [Beacon 03](examples/third-person-3d/README.md) covers third-person movement, camera collision and [animation transitions](docs/animation.md). [Signal Duel](examples/third-person-3d/README.md#signal-duel) exercises [melee timing](docs/combat.md) and [NPC decisions](docs/npcs.md). The controller requires native 3D. Combat and NPCs work in native 2D and 3D.
+5. **Multiplayer**. Build Rust networking primitives for input exchange and state snapshots. Keep packet processing out of scripts.
 
 ## Track 5. Agent-first creator tooling and original games
 

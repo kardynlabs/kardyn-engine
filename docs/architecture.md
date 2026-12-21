@@ -39,6 +39,22 @@ Both backends expose a uniform command and query surface to `kardyn-runtime` and
 
 `world.raycastAll` uses the same arguments as the first-hit `world.raycast`. It returns the 3D solid intersections in entry order, skipping sensors and the optional excluded body. Rust pairs forward and reverse Jolt hits by body and convex leaf. An open surface or a range ending inside a solid has no known exit. `world.fireRound` handles material loss and point impulses in Rust. The strongest matching resistance tag applies. A missing tag or exit stops the round. See [East Dock](../examples/fps-3d/README.md#shooting-through-cover) for two replays.
 
+### Third-person movement and cameras
+
+The native 3D runtime keeps one motor per controlled entity and one orbit camera per scene. Scripts supply intent to `world.moveThirdPerson` and can request `world.orbitCamera` independently. The motor uses the existing Jolt character sweeps for steps, slopes and walls. The camera calculates its heading before movement, then resolves its pivot and sphere sweep after physics and hierarchy updates. See [Beacon 03](../examples/third-person-3d/README.md) for a playable course, bindings and tuning.
+
+### Character interaction and melee
+
+Native 2D and 3D games share a targeting arc for interactions and melee. Rust collects visible targets after navigation, resolves simultaneous attacks, then applies damage and knockback before physics. Scripts choose actions, animation inputs and defeat behavior. See [character interaction and melee](combat.md) for the fixed-tick contract.
+
+### NPC behavior
+
+After the script update, Rust chooses NPC goals in stable entity order. It uses the existing sight queries, navigation surface, crowd steering and melee passes. The NPC remembers the last observed point when sight is lost. A defeated character stops immediately. See [NPC behavior](npcs.md) for patrol, companion and sentry setup.
+
+### Animation state machines
+
+An animated mesh can declare named states and ordered transitions under `entities.animation.machine`. Rust resolves clip durations at scene load, evaluates typed inputs after the fixed update and advances playback before bone sockets. Snapshots include state names, parameters and interrupted blends. See the [animation guide](animation.md) for the scene format and manual playback controls.
+
 ### Perception
 
 `overlapSphere` tests colliders, including sensors, against a sphere in 3D or a circle in 2D. Results are unique entity names sorted by center distance then name. `visionCone` tests centers within the inclusive half angle and range, then checks visibility. `layers` selects candidates and `occluders` selects blocking layers. For `hasLineOfSight`, `layers` selects blockers. Sensors never block a sight ray. Use `exclude` for the observer.

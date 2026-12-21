@@ -149,6 +149,16 @@ pub struct LoadedMesh {
 }
 
 impl LoadedMesh {
+    /// Resolve a unique named clip for playback and completion rules.
+    pub fn animation_duration(&self, name: &str) -> Option<f32> {
+        let mut matches = self
+            .animations
+            .iter()
+            .filter(|clip| clip.name.as_deref() == Some(name));
+        let clip = matches.next()?;
+        (matches.next().is_none() && !clip.channels.is_empty()).then_some(clip.duration)
+    }
+
     /// List animation clip names discovered inside this glTF/GLB asset.
     pub fn animation_names(&self) -> Vec<String> {
         self.animations

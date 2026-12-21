@@ -1,0 +1,508 @@
+[scene]
+name = "third-person-3d"
+mode = "3d"
+seed = 311
+gravity = [0, -18, 0]
+default_ticks = 240
+
+[camera]
+position = [0, 2.5, 10.6]
+target = [0, 1.4, 6]
+pointer_lock = true
+fov_deg = 55
+fit_aspect = 1.4
+
+[lighting]
+direction = [0.55, 0.82, -0.35]
+color = [1, 0.91, 0.78]
+intensity = 1.9
+sky_top = [0.04, 0.28, 0.53]
+sky_horizon = [0.97, 0.75, 0.52]
+shadows = true
+
+[post_process]
+tonemap = true
+exposure = 1.12
+ssao_intensity = 0.78
+contact_shadows = 0.55
+bloom_intensity = 0.22
+fog_color = [0.63, 0.70, 0.72]
+fog_start = 14
+fog_end = 48
+
+[[scripts]]
+path = "script.ts"
+
+[[lights]]
+name = "signal"
+position = [0, 2, -5]
+color = [0.05, 1, 0.85]
+intensity = 10
+range = 5
+
+[[entities]]
+name = "courier"
+transform = { position = [0, 0.87, 6] }
+body = { body_type = "kinematic" }
+collider = { shape = "capsule", radius = 0.35, half_height = 0.5 }
+render = { primitive = "mesh", mesh = "assets/courier.glb", color = [1,1,1,1] }
+
+[entities.animation.machine]
+initial = "idle"
+blend_duration = 0.10
+parameters = { speed = 0.0, grounded = true, dodging = false, attacking = false }
+transitions = [
+    { to = "strike", when = { attacking = true }, blend_duration = 0.05 },
+    { to = "dodge", when = { dodging = true }, blend_duration = 0.03 },
+    { to = "jump", when = { grounded = false }, blend_duration = 0.06 },
+    { to = "run", when = { speed = { min = 4.5 } } },
+    { to = "walk", when = { speed = { min = 0.1 } } },
+    { to = "idle" },
+]
+
+[entities.animation.machine.states]
+idle = { clip = "idle" }
+walk = { clip = "walk" }
+run = { clip = "run" }
+jump = { clip = "jump", looping = false }
+dodge = { clip = "dodge", looping = false }
+strike = { clip = "strike", looping = false }
+
+[[entities]]
+name = "gauntlet"
+parent = "courier"
+parent_bone = "fistR"
+render = { primitive = "sphere", size = [0.104, 0.104, 0.104], color = [0.04, 0.35, 0.42, 1], emissive = [0.02, 0.25, 0.30] }
+
+[[entities]]
+name = "drone"
+tags = ["training"]
+health = 0
+transform = { position = [1.45, 1.17, -4.35] }
+body = { body_type = "kinematic" }
+collider = { shape = "sphere", radius = 0.43, layer = 4 }
+render = { primitive = "sphere", size = [0.4, 0.4, 0.4], color = [0.83, 0.86, 0.91, 1], metallic = 0.24 }
+
+[[entities]]
+name = "aim"
+parent = "drone"
+transform = { position = [0, 0.47, 0] }
+
+[[entities]]
+name = "lens"
+parent = "drone"
+transform = { position = [-0.11, 0.015, 0.28] }
+render = { primitive = "sphere", size = [0.23, 0.23, 0.16], color = [0.013, 0.025, 0.06, 1] }
+
+[[entities]]
+name = "iris"
+parent = "drone"
+transform = { position = [-0.16, 0.03, 0.413] }
+render = { primitive = "sphere", size = [0.093, 0.093, 0.05], color = [0.06, 0.72, 0.9, 1], emissive = [0.1, 1, 1] }
+
+[[entities]]
+name = "fin_left"
+parent = "drone"
+transform = { position = [-0.405, 0.0, 0.0], rotation_deg = [0,0,-18] }
+render = { primitive = "box", size = [0.09, 0.205, 0.14], color = [0.97, 0.24, 0.025, 1] }
+
+[[entities]]
+name = "fin_right"
+parent = "drone"
+transform = { position = [0.405, 0.0, 0.0], rotation_deg = [0,0,18] }
+render = { primitive = "box", size = [0.09, 0.205, 0.14], color = [0.97, 0.24, 0.025, 1] }
+
+[[entities]]
+name = "thruster"
+parent = "drone"
+transform = { position = [0, -0.39, 0] }
+render = { primitive = "sphere", size = [0.16, 0.08, 0.16], color = [0.05, 0.97, 0.83, 1], emissive = [0.06, 1.5, 1.1] }
+
+[[audio]]
+name = "armed"
+frequency_hz = 587
+duration_secs = 0.14
+gain = 0.23
+
+[[audio]]
+name = "strike"
+frequency_hz = 105
+duration_secs = 0.12
+gain = 0.36
+
+[[entities]]
+name = "yard"
+transform = { position = [0, -0.22, 0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [10, 0.22, 12] }
+render = { primitive = "box", size = [10, 0.22, 12], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "lane"
+transform = { position = [0, 0.004, 0] }
+render = { primitive = "box", size = [2.35, 0.004, 11.8], color = [0.034, 0.07, 0.11, 1] }
+
+[[entities]]
+name = "hurdle"
+transform = { position = [0, 0.31, 0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [1.65, 0.31, 0.26] }
+render = { primitive = "box", size = [1.65, 0.31, 0.26], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "hurdle_cap"
+transform = { position = [0, 0.63, 0] }
+render = { primitive = "box", size = [1.65, 0.018, 0.265], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "beacon"
+transform = { position = [0, 1.78, -6] }
+render = { primitive = "sphere", size = [0.51, 0.51, 0.51], color = [0.05, 0.98, 0.86, 1], emissive = [0.09, 1.764, 1.548] }
+
+[[entities]]
+name = "plinth"
+transform = { position = [0, 0.34, -6] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.93, 0.34, 0.93] }
+render = { primitive = "box", size = [0.93, 0.34, 0.93], color = [0.034, 0.07, 0.11, 1] }
+
+[[entities]]
+name = "plinth_light"
+transform = { position = [0, 0.7, -6] }
+render = { primitive = "box", size = [0.75, 0.025, 0.75], color = [0.05, 0.98, 0.86, 1], emissive = [0.09, 1.764, 1.548] }
+
+[[entities]]
+name = "gate"
+transform = { position = [0, 4.28, -6] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [3.18, 0.34, 0.4] }
+render = { primitive = "box", size = [3.18, 0.34, 0.4], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "gate_light"
+transform = { position = [0, 3.92, -6] }
+render = { primitive = "box", size = [2.26, 0.022, 0.14], color = [0.05, 0.98, 0.86, 1], emissive = [0.09, 1.764, 1.548] }
+
+[[entities]]
+name = "west_gate"
+transform = { position = [-2.78, 2, -6] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.4, 2, 0.4] }
+render = { primitive = "box", size = [0.4, 2, 0.4], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_lane"
+transform = { position = [-2.14, 0.012, 0] }
+render = { primitive = "box", size = [0.038, 0.006, 11.7], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "west_light_0"
+transform = { position = [-1.94, 0.012, 9.5] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_light_1"
+transform = { position = [-1.94, 0.012, 6.75] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_light_2"
+transform = { position = [-1.94, 0.012, 4.0] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_light_3"
+transform = { position = [-1.94, 0.012, 1.25] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_light_4"
+transform = { position = [-1.94, 0.012, -1.5] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_light_5"
+transform = { position = [-1.94, 0.012, -4.25] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_light_6"
+transform = { position = [-1.94, 0.012, -7.0] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_light_7"
+transform = { position = [-1.94, 0.012, -9.75] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_wall"
+transform = { position = [-9.82, 0.84, 0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.18, 0.84, 12] }
+render = { primitive = "box", size = [0.18, 0.84, 12], color = [0.034, 0.07, 0.11, 1] }
+
+[[entities]]
+name = "west_guard"
+transform = { position = [0, 0.84, -11.82] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [9.64, 0.84, 0.18] }
+render = { primitive = "box", size = [9.64, 0.84, 0.18], color = [0.034, 0.07, 0.11, 1] }
+
+[[entities]]
+name = "west_tower_0"
+transform = { position = [-6.9, 2.25, 5.6] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.85, 2.25, 1.1] }
+render = { primitive = "box", size = [0.85, 2.25, 1.1], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "west_band_0"
+transform = { position = [-6.9, 3.72, 5.6] }
+render = { primitive = "box", size = [0.86, 0.18, 1.11], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "west_cap_0"
+transform = { position = [-6.9, 4.64, 5.6] }
+render = { primitive = "box", size = [0.89, 0.14, 1.14], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_tower_1"
+transform = { position = [-6.9, 2.25, -0.2] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.85, 2.25, 1.1] }
+render = { primitive = "box", size = [0.85, 2.25, 1.1], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "west_band_1"
+transform = { position = [-6.9, 3.72, -0.2] }
+render = { primitive = "box", size = [0.86, 0.18, 1.11], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "west_cap_1"
+transform = { position = [-6.9, 4.64, -0.2] }
+render = { primitive = "box", size = [0.89, 0.14, 1.14], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_tower_2"
+transform = { position = [-6.9, 2.25, -6.0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.85, 2.25, 1.1] }
+render = { primitive = "box", size = [0.85, 2.25, 1.1], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "west_band_2"
+transform = { position = [-6.9, 3.72, -6.0] }
+render = { primitive = "box", size = [0.86, 0.18, 1.11], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "west_cap_2"
+transform = { position = [-6.9, 4.64, -6.0] }
+render = { primitive = "box", size = [0.89, 0.14, 1.14], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "west_skyline_0"
+transform = { position = [-4, 1.0, -28] }
+render = { primitive = "box", size = [2, 5.0, 2], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "west_skyline_1"
+transform = { position = [-9, -1.0, -26] }
+render = { primitive = "box", size = [2, 3.0, 2], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "west_skyline_2"
+transform = { position = [-14, 3.0, -24] }
+render = { primitive = "box", size = [2, 7.0, 2], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "west_skyline_3"
+transform = { position = [-19, 0.5, -22] }
+render = { primitive = "box", size = [2, 4.5, 2], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "west_skyline_4"
+transform = { position = [-24, 4.5, -20] }
+render = { primitive = "box", size = [2, 8.5, 2], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "east_gate"
+transform = { position = [2.78, 2, -6] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.4, 2, 0.4] }
+render = { primitive = "box", size = [0.4, 2, 0.4], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_lane"
+transform = { position = [2.14, 0.012, 0] }
+render = { primitive = "box", size = [0.038, 0.006, 11.7], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "east_light_0"
+transform = { position = [1.94, 0.012, 9.5] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_light_1"
+transform = { position = [1.94, 0.012, 6.75] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_light_2"
+transform = { position = [1.94, 0.012, 4.0] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_light_3"
+transform = { position = [1.94, 0.012, 1.25] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_light_4"
+transform = { position = [1.94, 0.012, -1.5] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_light_5"
+transform = { position = [1.94, 0.012, -4.25] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_light_6"
+transform = { position = [1.94, 0.012, -7.0] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_light_7"
+transform = { position = [1.94, 0.012, -9.75] }
+render = { primitive = "box", size = [0.05, 0.005, 0.31], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_wall"
+transform = { position = [9.82, 0.84, 0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.18, 0.84, 12] }
+render = { primitive = "box", size = [0.18, 0.84, 12], color = [0.034, 0.07, 0.11, 1] }
+
+[[entities]]
+name = "east_guard"
+transform = { position = [0, 0.84, 11.82] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [9.64, 0.84, 0.18] }
+render = { primitive = "box", size = [9.64, 0.84, 0.18], color = [0.034, 0.07, 0.11, 1] }
+
+[[entities]]
+name = "east_tower_0"
+transform = { position = [6.9, 2.25, 5.6] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.85, 2.25, 1.1] }
+render = { primitive = "box", size = [0.85, 2.25, 1.1], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "east_band_0"
+transform = { position = [6.9, 3.72, 5.6] }
+render = { primitive = "box", size = [0.86, 0.18, 1.11], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "east_cap_0"
+transform = { position = [6.9, 4.64, 5.6] }
+render = { primitive = "box", size = [0.89, 0.14, 1.14], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_tower_1"
+transform = { position = [6.9, 2.25, -0.2] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.85, 2.25, 1.1] }
+render = { primitive = "box", size = [0.85, 2.25, 1.1], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "east_band_1"
+transform = { position = [6.9, 3.72, -0.2] }
+render = { primitive = "box", size = [0.86, 0.18, 1.11], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "east_cap_1"
+transform = { position = [6.9, 4.64, -0.2] }
+render = { primitive = "box", size = [0.89, 0.14, 1.14], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_tower_2"
+transform = { position = [6.9, 2.25, -6.0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.85, 2.25, 1.1] }
+render = { primitive = "box", size = [0.85, 2.25, 1.1], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "east_band_2"
+transform = { position = [6.9, 3.72, -6.0] }
+render = { primitive = "box", size = [0.86, 0.18, 1.11], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "east_cap_2"
+transform = { position = [6.9, 4.64, -6.0] }
+render = { primitive = "box", size = [0.89, 0.14, 1.14], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "east_skyline_0"
+transform = { position = [4, 1.0, -28] }
+render = { primitive = "box", size = [2, 5.0, 2], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "east_skyline_1"
+transform = { position = [9, -1.0, -26] }
+render = { primitive = "box", size = [2, 3.0, 2], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "east_skyline_2"
+transform = { position = [14, 3.0, -24] }
+render = { primitive = "box", size = [2, 7.0, 2], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "east_skyline_3"
+transform = { position = [19, 0.5, -22] }
+render = { primitive = "box", size = [2, 4.5, 2], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "east_skyline_4"
+transform = { position = [24, 4.5, -20] }
+render = { primitive = "box", size = [2, 8.5, 2], color = [0.11, 0.21, 0.29, 1] }
+
+[[entities]]
+name = "stair_0"
+transform = { position = [-4.0, 0.1, 3.4] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [1.1, 0.1, 0.415] }
+render = { primitive = "box", size = [1.1, 0.1, 0.415], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "stair_1"
+transform = { position = [-4.0, 0.2, 2.57] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [1.1, 0.2, 0.415] }
+render = { primitive = "box", size = [1.1, 0.2, 0.415], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "stair_2"
+transform = { position = [-4.0, 0.3, 1.74] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [1.1, 0.3, 0.415] }
+render = { primitive = "box", size = [1.1, 0.3, 0.415], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "stair_3"
+transform = { position = [-4.0, 0.4, 0.91] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [1.1, 0.4, 0.415] }
+render = { primitive = "box", size = [1.1, 0.4, 0.415], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "barrier"
+transform = { position = [4.45, 1.65, 2] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.23, 1.65, 3.15] }
+render = { primitive = "box", size = [0.23, 1.65, 3.15], color = [0.84, 0.88, 0.88, 1] }
+
+[[entities]]
+name = "stripe"
+transform = { position = [4.2, 1.83, 2] }
+render = { primitive = "box", size = [0.023, 0.19, 3.15], color = [1, 0.27, 0.04, 1] }

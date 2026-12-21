@@ -68,5 +68,10 @@
     "ticks_per_run": 180,
     "replay_sha256": null,
     "final_snapshot_sha256": "32b1f0bc0f882e95be4a50ee89d54cac558edb4864609737dfa24075c18da196"
+  },
+  "third-person-3d": {
+    "ticks_per_run": 240,
+    "replay_sha256": "2ed9626299111f265a5d33a94085d6063a74367254770a7f0b4637fa37ea57d4",
+    "final_snapshot_sha256": "b11ac2d9f3b24ab25c16e6f296e69223908f19999ef308a36be7b69839f612cf"
   }
 }

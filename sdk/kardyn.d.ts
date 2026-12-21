@@ -126,6 +126,65 @@ export interface CharacterMoveResult {
   groundNormal: Vec3;
 }
 
+/** Native 3D motor. Supply intent each fixed tick. Positive forward faces -Z at yaw zero. */
+export interface ThirdPersonInput {
+  right?: number;
+  forward?: number;
+  /** Radians, positive to the right. Defaults to the active camera heading. */
+  yaw?: number;
+  sprint?: boolean;
+  /** Jump and dodge fire on the rising edge while grounded. */
+  jump?: boolean;
+  dodge?: boolean;
+  speed?: number;
+  sprintSpeed?: number;
+  acceleration?: number;
+  jumpSpeed?: number;
+  /** Downward acceleration. Defaults to the scene's downward gravity. */
+  gravity?: number;
+  dodgeSpeed?: number;
+  dodgeDuration?: number;
+  dodgeCooldown?: number;
+  /** Radians per second. Set to zero to leave orientation to the game. */
+  turnSpeed?: number;
+  stepHeight?: number;
+  maxSlopeDeg?: number;
+}
+
+export interface ThirdPersonResult extends CharacterMoveResult {
+  /** Actual displacement per second after collision response. */
+  velocity: Vec3;
+  planarSpeed: number;
+  dodging: boolean;
+}
+
+/** Native 3D orbit. All angles in radians. Look deltas are per tick. */
+export interface OrbitCameraInput {
+  yaw?: number;
+  pitch?: number;
+  lookX?: number;
+  lookY?: number;
+  distance?: number;
+  height?: number;
+  /** Sphere radius for camera clearance. */
+  radius?: number;
+  /** Smoothing rate in inverse seconds. Set to zero for an immediate response. */
+  response?: number;
+  /** Collision layer mask. Zero disables collision. */
+  layers?: number;
+  lockTarget?: string | null;
+  /** View angle in radians relative to the target heading. */
+  lockYawOffset?: number;
+}
+
+export interface OrbitView {
+  yaw: number;
+  pitch: number;
+  locked: boolean;
+  /** Unsmoothed heading toward the lock target, independent of the camera offset. */
+  targetYaw?: number;
+}
+
 export interface StateApi {
   get<T = unknown>(key: string): T | null;
   set(key: string, value: unknown): void;
@@ -283,6 +342,65 @@ export interface SpawnEntitySpec {
   parentBone?: string;
 }
 
+/** Native 2D or 3D arc from the actor origin to visible collider centers. */
+export interface TargetArc {
+  range: number;
+  /** Defaults to 60 degrees. Use 180 for all directions. */
+  halfAngleDeg?: number;
+  /** World direction. Defaults to local +X in 2D and local -Z in 3D. */
+  direction?: [number, number, number];
+  tag?: string;
+  layers?: number;
+  occluders?: number;
+}
+
+export interface MeleeSpec {
+  hitbox: TargetArc;
+  damage: number;
+  /** Added speed away from the attacker. */
+  knockback?: number;
+  windupTicks?: number;
+  activeTicks?: number;
+  recoveryTicks?: number;
+}
+
+/** Native kinematic behavior on a configured navigation surface. */
+export interface NpcSpec {
+  speed: number;
+  radius: number;
+  patrol?: [number, number, number][];
+  follow?: string;
+  /** Defaults to 1.5 world units. */
+  followDistance?: number;
+  /** Acquire living targets with this tag. Omit for peaceful movement. */
+  sight?: TargetArc & {tag: string};
+  /** Inherits the sight tag. The actor faces the target before winding up. */
+  attack?: MeleeSpec;
+  /** Pursue the last seen position after losing sight. */
+  memoryTicks?: number;
+  /** Additional ticks after recovery before another attack. */
+  cooldownTicks?: number;
+  /** Return to the starting point at or below this health. */
+  retreatHealth?: number;
+}
+
+export interface NpcState {
+  mode: "idle" | "patrol" | "follow" | "chase" | "search" | "attack"
+    | "guard" | "retreat" | "return" | "defeated";
+  target: string | null;
+  waypoint: number;
+  cooldownTicks: number;
+  memoryTicks: number;
+  lastSeen: [number, number, number] | null;
+}
+
+export interface CombatState {
+  health: number | null;
+  phase: "idle" | "windup" | "active" | "recovery";
+  /** Hits resolved during the last completed simulation step. */
+  hits: { target: string; damage: number; remaining: number }[];
+}
+
 export interface AnimationControlSpec {
   clip?: string;
   playing?: boolean;
@@ -349,6 +467,10 @@ export interface WorldApi {
   applyImpulse(name: string, x: number, y: number, z?: number): boolean;
   setAngularVelocity(name: string, wx: number, wy: number, wz?: number): boolean;
   applyAngularImpulse(name: string, tx: number, ty: number, tz?: number): boolean;
+  /** Request the camera before movement. Placement resolves after physics. */
+  orbitCamera(subject: string, input: OrbitCameraInput): OrbitView | null;
+  /** Call once per fixed tick for an unparented, kinematic 3D character. */
+  moveThirdPerson(name: string, input: ThirdPersonInput): ThirdPersonResult | null;
   moveCharacter(
     name: string,
     dx: number,
@@ -390,6 +512,11 @@ export interface WorldApi {
   /** Returns false for an invalid slot or failed write. Tool sessions keep slots in memory. */
   saveSlot(slot: string): boolean;
   loadSlot(slot: string): boolean;
+  /** Name of the active machine state at the last completed tick, or null for manual playback. */
+  animationState(name: string): string | null;
+  /** Update a declared input. Transitions run after onFixedUpdate. */
+  setAnimationParameter(name: string, key: string, value: boolean | number): boolean;
+  /** Supplying a clip takes over playback from the machine. */
   setAnimation(name: string, spec: AnimationControlSpec): boolean;
   /** Native scenes support 64 named lights. Existing lights can still be updated at capacity. */
   setLight(name: string, spec: PointLightSpec): boolean;
@@ -419,6 +546,14 @@ export interface WorldApi {
   ): RaySpan[];
   /** Resolve a native 3D shot and apply point impulses to dynamic bodies. */
   fireRound(spec: RoundSpec): RoundImpact[];
+  /** Closest matching visible entity, with names breaking distance ties. */
+  interactionTarget(actor: string, arc: TargetArc): string | null;
+  /** Starts one attack. Each target takes damage at most once per swing. */
+  startMelee(actor: string, spec: MeleeSpec): boolean;
+  combatState(name: string): CombatState | null;
+  setHealth(name: string, points: number): boolean;
+  /** Actual points removed, or null for invalid input or an entity without health. */
+  damage(name: string, amount: number): number | null;
 
   /** Collider overlaps, sorted by distance to center then name. Includes sensors. */
   overlapSphere(origin: [number, number, number], radius: number, options?: SpatialFilter): string[];
@@ -428,6 +563,10 @@ export interface WorldApi {
   /** Cast to the named target. The layer filter selects possible blockers. */
   hasLineOfSight(origin: [number, number, number], target: string, options?: SpatialFilter): boolean;
 
+  /** Take control of a solid root kinematic body after configuring navigation. */
+  configureNpc(name: string, spec: NpcSpec): boolean;
+  stopNpc(name: string): boolean;
+  npcState(name: string): NpcState | null;
   /** Replace the walkable surface and stop all current routes on success. */
   configureNavigation(surface: NavigationSurface): boolean;
   /** Waypoints after start, including the projected destination. Null if unreachable. */

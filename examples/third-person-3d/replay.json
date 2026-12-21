@@ -1,0 +1,22 @@
+{
+  "scene": "third-person-3d",
+  "seed": 311,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    {"tick": 1, "keys_down": ["KeyW"]},
+    {"tick": 20, "keys_down": ["KeyW", "Shift"]},
+    {"tick": 42, "keys_down": ["KeyW", "Shift", "Space"]},
+    {"tick": 45, "keys_down": ["KeyW", "Shift"]},
+    {"tick": 84, "keys_down": []},
+    {"tick": 99, "keys_down": ["KeyD", "KeyQ"]},
+    {"tick": 103, "keys_down": ["KeyD"]},
+    {"tick": 115, "keys_down": [], "axes": {"lookX": -0.1}},
+    {"tick": 125, "keys_down": []},
+    {"tick": 146, "keys_down": ["KeyE", "KeyA"]},
+    {"tick": 147, "keys_down": ["KeyA"]},
+    {"tick": 190, "keys_down": []},
+    {"tick": 208, "keys_down": ["KeyE"]},
+    {"tick": 209, "keys_down": [], "axes": {"lookY": 0.045}},
+    {"tick": 218, "keys_down": []}
+  ]
+}
