@@ -14,36 +14,36 @@ Follow the [Rust and TypeScript boundary](docs/architecture.md#rust-and-typescri
 
 Completed in v0.6.0 for native rendering. See [measurements and limits](docs/instance-passes.md).
 
-1. **Draw calls** [#16](https://github.com/youhanasheriff/kardyn/issues/16). The renderer batches compatible instances independently for each camera and shadow pass.
-2. **Detail at scale** [#21](https://github.com/youhanasheriff/kardyn/issues/21). Rigid meshes support opt-in automatic LODs, and KTX2 textures use BC7 where supported. Decals and contact shadows complement SSAO.
+1. **Draw calls** [#16](https://github.com/kardynlabs/kardyn-engine/issues/16). The renderer batches compatible instances independently for each camera and shadow pass.
+2. **Detail at scale** [#21](https://github.com/kardynlabs/kardyn-engine/issues/21). Rigid meshes support opt-in automatic LODs, and KTX2 textures use BC7 where supported. Decals and contact shadows complement SSAO.
 3. **Dense scenes**. Clustered forward lighting and box occlusion culling reduce shading and geometry work. The headless renderer reports lights per cluster and hidden sections.
 
 ## Track 2. Rust physics, ballistics and navigation
 
 Completed for native games in v0.7.0. See [the native APIs](docs/architecture.md#native-queries-navigation-and-articulation) and [Relay 07](examples/relay-3d/README.md).
 
-1. **Multi-hit ballistics** [#14](https://github.com/youhanasheriff/kardyn/issues/14). Shots lose energy through cover and transfer momentum at impact. First-hit raycasts remain available.
-2. **Navigation and perception** [#17](https://github.com/youhanasheriff/kardyn/issues/17). Rust handles sphere overlaps, vision cones, sight rays, 3D NavMesh paths, 2D A* and crowd steering.
+1. **Multi-hit ballistics** [#14](https://github.com/kardynlabs/kardyn-engine/issues/14). Shots lose energy through cover and transfer momentum at impact. First-hit raycasts remain available.
+2. **Navigation and perception** [#17](https://github.com/kardynlabs/kardyn-engine/issues/17). Rust handles sphere overlaps, vision cones, sight rays, 3D NavMesh paths, 2D A* and crowd steering.
 3. **Articulated bodies**. Cone and swing-twist joints work alongside hinges for articulated ragdolls.
 
 ## Track 3. Android and iOS support
 
 Deferred. Revisit mobile save persistence and device verification in a later milestone.
 
-1. **Android** [#19](https://github.com/youhanasheriff/kardyn/issues/19). The [Android export](docs/android.md) builds APKs and app bundles with native touch controls, a safe-area layout and Vulkan or GLES for 2D. Verify gameplay, audio, frame timing and lifecycle recovery on physical devices.
-2. **iOS** [#20](https://github.com/youhanasheriff/kardyn/issues/20). Verify the [Swift Metal host and XCFramework](docs/ios.md) on a simulator and hardware. Add stereo output.
+1. **Android** [#19](https://github.com/kardynlabs/kardyn-engine/issues/19). The [Android export](docs/android.md) builds APKs and app bundles with native touch controls, a safe-area layout and Vulkan or GLES for 2D. Verify gameplay, audio, frame timing and lifecycle recovery on physical devices.
+2. **iOS** [#20](https://github.com/kardynlabs/kardyn-engine/issues/20). Verify the [Swift Metal host and XCFramework](docs/ios.md) on a simulator and hardware. Add stereo output.
 
 ## Track 4. Production game systems
 
-1. **Responsive UI** [#18](https://github.com/youhanasheriff/kardyn/issues/18). [Desktop menus](docs/architecture.md#desktop-menus) use Rust flex and grid layouts, keyboard and pointer input and per-scene fonts [#5](https://github.com/youhanasheriff/kardyn/issues/5). Android routes touch through the same layout using the safe area.
-2. **Controls and persistence**. [Named actions and preferences](docs/game-systems.md) support keyboard, mouse and controller bindings, Linux rumble [#7](https://github.com/youhanasheriff/kardyn/issues/7) and player settings independent of save slots.
-3. **Audio**. The [Rust mixer](docs/game-systems.md#music-and-spatial-sound) supports music fades [#6](https://github.com/youhanasheriff/kardyn/issues/6) and full-volume radii for spatial sounds.
+1. **Responsive UI** [#18](https://github.com/kardynlabs/kardyn-engine/issues/18). [Desktop menus](docs/architecture.md#desktop-menus) use Rust flex and grid layouts, keyboard and pointer input and per-scene fonts [#5](https://github.com/kardynlabs/kardyn-engine/issues/5). Android routes touch through the same layout using the safe area.
+2. **Controls and persistence**. [Named actions and preferences](docs/game-systems.md) support keyboard, mouse and controller bindings, Linux rumble [#7](https://github.com/kardynlabs/kardyn-engine/issues/7) and player settings independent of save slots.
+3. **Audio**. The [Rust mixer](docs/game-systems.md#music-and-spatial-sound) supports music fades [#6](https://github.com/kardynlabs/kardyn-engine/issues/6) and full-volume radii for spatial sounds.
 4. **Character gameplay**. [Beacon 03](examples/third-person-3d/README.md) covers third-person movement, camera collision and [animation transitions](docs/animation.md). [Signal Duel](examples/third-person-3d/README.md#signal-duel) exercises [melee timing](docs/combat.md) and [NPC decisions](docs/npcs.md). The controller requires native 3D. Combat and NPCs work in native 2D and 3D.
 5. **Multiplayer**. Build Rust networking primitives for input exchange and state snapshots. Keep packet processing out of scripts.
 
 ## Track 5. Agent-first creator tooling and original games
 
-1. **Performance and assets** [#22](https://github.com/youhanasheriff/kardyn/issues/22). [Replay benchmarks](docs/benchmarks/README.md) report simulation timings and optional offscreen frame percentiles in v0.8.0. [Portable glTF import](docs/architecture.md#portable-gltf-import) keeps Blender and Sculta assets in separate revisions and protects edits on reimport.
-2. **Regression checks**. Native captures support pixel-diff thresholds [#10](https://github.com/youhanasheriff/kardyn/issues/10). Inspect spikes in the [F3 history graph](docs/frame-timing.md) [#9](https://github.com/youhanasheriff/kardyn/issues/9).
+1. **Performance and assets** [#22](https://github.com/kardynlabs/kardyn-engine/issues/22). [Replay benchmarks](docs/benchmarks/README.md) report simulation timings and optional offscreen frame percentiles in v0.8.0. [Portable glTF import](docs/architecture.md#portable-gltf-import) keeps Blender and Sculta assets in separate revisions and protects edits on reimport.
+2. **Regression checks**. Native captures support pixel-diff thresholds [#10](https://github.com/kardynlabs/kardyn-engine/issues/10). Inspect spikes in the [F3 history graph](docs/frame-timing.md) [#9](https://github.com/kardynlabs/kardyn-engine/issues/9).
 3. **Scene editing**. The [desktop scene editor](docs/architecture.md#desktop-scene-editor) previews local transforms and writes focused changes back to `scene.toml` on explicit save.
-4. **Playable projects**. Ship a top-down 2D starter [#8](https://github.com/youhanasheriff/kardyn/issues/8) and build original games in Kardyn. Use them to test the full workflow, including WebGPU and WebAssembly parity for browser physics and skeletal animation.
+4. **Playable projects**. Ship a top-down 2D starter [#8](https://github.com/kardynlabs/kardyn-engine/issues/8) and build original games in Kardyn. Use them to test the full workflow, including WebGPU and WebAssembly parity for browser physics and skeletal animation.

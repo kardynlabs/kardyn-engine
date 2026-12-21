@@ -2,7 +2,7 @@
 
 Check the license included with the engine version you use. This guide
 summarizes the [Kardyn Community License v1.0](LICENSE). The published
-[v0.1.0 source](https://github.com/youhanasheriff/kardyn/tree/v0.1.0)
+[v0.1.0 source](https://github.com/kardynlabs/kardyn-engine/tree/v0.1.0)
 was released under MIT or Apache-2.0 and keeps those terms.
 
 You can sell your game and keep your earnings. Include the engine license,

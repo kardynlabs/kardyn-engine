@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="youhanasheriff/kardyn"
+REPO="kardynlabs/kardyn-engine"
 DEFAULT_VERSION="v0.11.0"
 VERSION="${KARDYN_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${KARDYN_INSTALL_DIR:-$HOME/.local/bin}"

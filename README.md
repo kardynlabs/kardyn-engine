@@ -6,20 +6,20 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/youhanasheriff/kardyn/releases/latest"><img src="https://img.shields.io/github/v/release/youhanasheriff/kardyn?style=flat-square&amp;color=38BDF8" alt="Latest release" /></a>
+  <a href="https://github.com/kardynlabs/kardyn-engine/releases/latest"><img src="https://img.shields.io/github/v/release/kardynlabs/kardyn-engine?style=flat-square&amp;color=38BDF8" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-KCL%20v1.0-22C55E?style=flat-square" alt="Kardyn Community License" /></a>
   <a href="#core-capabilities"><img src="https://img.shields.io/badge/engine-wgpu%20%7C%20Box2D%20%7C%20Jolt-F97316?style=flat-square" alt="Engine Stack" /></a>
-  <a href="https://youhanasheriff.github.io/kardyn/"><img src="https://img.shields.io/badge/live%20demo-play%20in%20browser-8B5CF6?style=flat-square" alt="Playable Browser Demos" /></a>
+  <a href="https://kardynlabs.github.io/kardyn-engine/"><img src="https://img.shields.io/badge/live%20demo-play%20in%20browser-8B5CF6?style=flat-square" alt="Playable Browser Demos" /></a>
 </p>
 
 <p align="center">
-  <a href="https://youhanasheriff.github.io/kardyn/">Live Browser Demos</a>
+  <a href="https://kardynlabs.github.io/kardyn-engine/">Live Browser Demos</a>
   &nbsp;&middot;&nbsp;
   <a href="#install">Install</a>
   &nbsp;&middot;&nbsp;
   <a href="#showcase">Showcase</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/youhanasheriff/kardyn/releases/latest">Releases</a>
+  <a href="https://github.com/kardynlabs/kardyn-engine/releases/latest">Releases</a>
   &nbsp;&middot;&nbsp;
   <a href="#license">License</a>
 </p>
@@ -30,22 +30,22 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in [v0.11.0](https://github.com/youhanasheriff/kardyn/releases/tag/v0.11.0)** Run, jump and dodge in [Beacon 03](examples/third-person-3d/README.md), then fight a rooftop sentry in [Signal Duel](examples/third-person-3d/README.md#signal-duel). The native runtime now supports [animation state machines](docs/animation.md), [melee combat](docs/combat.md) and [NPC behavior](docs/npcs.md).
+> **New in [v0.11.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.11.0)** Run, jump and dodge in [Beacon 03](examples/third-person-3d/README.md), then fight a rooftop sentry in [Signal Duel](examples/third-person-3d/README.md#signal-duel). The native runtime now supports [animation state machines](docs/animation.md), [melee combat](docs/combat.md) and [NPC behavior](docs/npcs.md).
 
 ## Install
 
-The installers download the prebuilt `kardyn` v0.11.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/youhanasheriff/kardyn/releases/tag/v0.11.0).
+The installers download the prebuilt `kardyn` v0.11.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.11.0).
 
 **Linux / macOS:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/youhanasheriff/kardyn/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/kardynlabs/kardyn-engine/main/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/youhanasheriff/kardyn/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/kardynlabs/kardyn-engine/main/install.ps1 | iex
 ```
 
 Scaffold and run a 3D or 2D game right away:
@@ -73,7 +73,7 @@ The development CLI reports pseudonymous usage to PostHog US by default when con
 Install from source with Rust, CMake and a C++ compiler:
 
 ```bash
-cargo install --locked --git https://github.com/youhanasheriff/kardyn kardyn-cli
+cargo install --locked --git https://github.com/kardynlabs/kardyn-engine kardyn-cli
 ```
 
 See [Contributing](CONTRIBUTING.md) for the branch and pull request workflow, local CI checks, and maintainer merge policy.
@@ -94,14 +94,14 @@ All previews below were rendered deterministically by `kardyn video` directly fr
 | :---: | :---: |
 | ![Flappy Bird 3D](docs/media/flappy-bird-3d.gif) | ![Flappy Bird 2D](docs/media/flappy-bird-2d.gif) |
 | PBR-textured glTF songbird with articulated flapping wings, bolted emerald pipes, milled gold coins, soft PCF shadows, OGG music, and genuine 6-DOF Jolt3D `convex_hull` pipe deflection, bounce, tumble, and roll physics. | Box2D v3 flight physics, multi-layer parallax skies and hills, spinning collectible coins in every pipe gap, particle bursts, WAV audio buses, anti-aliased TrueType HUD, and bit-exact deterministic replay. |
-| **Sanctuary 3D** ([scene](examples/sanctuary-3d/scene.toml) &middot; [60 fps video](#60-fps-showcase-video)) | **Bastion 3D** ([scene](examples/bastion-3d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.2.0/kardyn-v0.2.0-bastion-3d.mp4)) |
+| **Sanctuary 3D** ([scene](examples/sanctuary-3d/scene.toml) &middot; [60 fps video](#60-fps-showcase-video)) | **Bastion 3D** ([scene](examples/bastion-3d/scene.toml) &middot; [Download MP4](https://github.com/kardynlabs/kardyn-engine/releases/download/v0.2.0/kardyn-v0.2.0-bastion-3d.mp4)) |
 | :---: | :---: |
 | ![Sanctuary 3D](docs/media/sanctuary-3d.gif) | ![Bastion 3D](docs/media/bastion-3d.gif) |
 | 2-cascade CSM shadows, shadow-casting spotlight, equirectangular twilight skybox + prefiltered IBL, sorted translucent glass, alpha-masked bronze lattices, GPU skinning, and SSAO. | Static Jolt `trimesh` courtyard and ramp, upright `capsule` hero with parented attachments, animated `parent_bone` socket, collision layers/masks + CCD, and 6 GPU-instanced CAD turrets. |
-| **Sentinel 3D** ([scene](examples/sentinel-3d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-sentinel-3d.mp4)) | **Citadel 3D** ([scene](examples/citadel-3d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-citadel-3d.mp4)) |
+| **Sentinel 3D** ([scene](examples/sentinel-3d/scene.toml) &middot; [Download MP4](https://github.com/kardynlabs/kardyn-engine/releases/download/v0.1.0/kardyn-v0.1.0-sentinel-3d.mp4)) | **Citadel 3D** ([scene](examples/citadel-3d/scene.toml) &middot; [Download MP4](https://github.com/kardynlabs/kardyn-engine/releases/download/v0.1.0/kardyn-v0.1.0-citadel-3d.mp4)) |
 | ![Sentinel 3D](docs/media/sentinel-3d.gif) | ![Citadel 3D](docs/media/citadel-3d.gif) |
 | Twin CAD `.glb` turrets, sweeping cone spotlights, sky-tinted PBR IBL, world-space debug gizmos, camera shake, EMP bloom, and save slots. | Live two-level transition (`world.loadScene`) carrying `world.state`, kinematic stair climbing, HDR bloom, distance fog, and spatial stereo audio. |
-| **Foundry 3D** ([scene](examples/foundry-3d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-foundry-3d.mp4)) | **Platformer 2D** ([scene](examples/platformer-2d/scene.toml) &middot; [Download MP4](https://github.com/youhanasheriff/kardyn/releases/download/v0.1.0/kardyn-v0.1.0-platformer-2d.mp4)) |
+| **Foundry 3D** ([scene](examples/foundry-3d/scene.toml) &middot; [Download MP4](https://github.com/kardynlabs/kardyn-engine/releases/download/v0.1.0/kardyn-v0.1.0-foundry-3d.mp4)) | **Platformer 2D** ([scene](examples/platformer-2d/scene.toml) &middot; [Download MP4](https://github.com/kardynlabs/kardyn-engine/releases/download/v0.1.0/kardyn-v0.1.0-platformer-2d.mp4)) |
 | ![Foundry 3D](docs/media/foundry-3d.gif) | ![Platformer 2D](docs/media/platformer-2d.gif) |
 | CAD convex hull anvil, Jolt revolute/fixed pendulum joints, trigger sensors, skeletal crossfade blending, sparks, and camera-ray picking. | Box2D v3 merged tilemap colliders, sprite atlas rendering, deep-merged prefabs, multi-file TypeScript imports, and deterministic input replay. |
 
@@ -243,7 +243,7 @@ kardyn export --web examples/fps-3d/scene.toml --out site/fps-3d --title "East D
 python3 -m http.server -d site 8080
 ```
 
-Open `http://localhost:8080/flappy-2d/`, `/flappy-3d/`, or `/fps-3d/` (or play them live at [youhanasheriff.github.io/kardyn](https://youhanasheriff.github.io/kardyn/)). For Flappy demos, Space, click, or touch flaps and R restarts. For East Dock 07, click to lock mouse aim, move with WASD, fire with LMB, aim with RMB, reload with R, jump with Space, crouch with C, and restart with F8. Audio starts on the first interaction. The output directory must be empty. Each export includes a resolved `scene.json`, transitive assets under `assets/`, transpiled `.js` modules, and a SHA-256 `manifest.json`. If `./scripts/build-web.sh` has been run, the built WASM module is also copied; gameplay runs independently of it.
+Open `http://localhost:8080/flappy-2d/`, `/flappy-3d/`, or `/fps-3d/` (or play them live at [kardynlabs.github.io/kardyn-engine](https://kardynlabs.github.io/kardyn-engine/)). For Flappy demos, Space, click, or touch flaps and R restarts. For East Dock 07, click to lock mouse aim, move with WASD, fire with LMB, aim with RMB, reload with R, jump with Space, crouch with C, and restart with F8. Audio starts on the first interaction. The output directory must be empty. Each export includes a resolved `scene.json`, transitive assets under `assets/`, transpiled `.js` modules, and a SHA-256 `manifest.json`. If `./scripts/build-web.sh` has been run, the built WASM module is also copied; gameplay runs independently of it.
 
 The browser player uses Canvas for 2D sprites and HUD, WebGL for detailed static glTF/GLB meshes (including camera-space viewmodels), and a projected Canvas fallback. Browser collision response uses boxes, capsules, spheres, circles, and planes, with mesh hulls approximated by their bounds. It does not reproduce the native Box2D/Jolt solver or skeletal animations.
 
