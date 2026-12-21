@@ -67,6 +67,134 @@
         "ticks_per_sec": {"$ref": "#/$defs/distribution"}
       }
     },
+    "profiling": {
+      "type": "object",
+      "required": ["units", "coverage", "simulation_ms"],
+      "properties": {
+        "units": {
+          "type": "object",
+          "required": ["time"],
+          "properties": {
+            "time": {"const": "ms"}
+          }
+        },
+        "coverage": {
+          "type": "object",
+          "required": ["cpu_simulation", "cpu_render", "gpu_render"],
+          "properties": {
+            "cpu_simulation": {"type": "string"},
+            "cpu_render": {"type": "string"},
+            "gpu_render": {"type": "string"}
+          }
+        },
+        "simulation_ms": {
+          "type": "object",
+          "required": ["total", "script", "physics", "other", "render_observer"],
+          "properties": {
+            "total": {"$ref": "#/$defs/distribution"},
+            "script": {"$ref": "#/$defs/distribution"},
+            "physics": {"$ref": "#/$defs/distribution"},
+            "other": {"$ref": "#/$defs/distribution"},
+            "render_observer": {"$ref": "#/$defs/distribution"}
+          }
+        }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "required": ["units", "coverage", "samples", "summary"],
+      "properties": {
+        "units": {
+          "type": "object",
+          "required": ["size", "count", "rate"],
+          "properties": {
+            "size": {"const": "bytes"},
+            "count": {"const": "allocations"},
+            "rate": {"const": "bytes/tick"}
+          }
+        },
+        "coverage": {
+          "type": "object",
+          "required": ["rust_heap", "process_rss", "excluded"],
+          "properties": {
+            "rust_heap": {"type": "string"},
+            "process_rss": {"type": "string"},
+            "excluded": {
+              "type": "array",
+              "minItems": 1,
+              "items": {"type": "string"}
+            }
+          }
+        },
+        "samples": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": {
+            "type": "object",
+            "required": [
+              "alloc_calls",
+              "dealloc_calls",
+              "realloc_calls",
+              "allocated_bytes",
+              "deallocated_bytes",
+              "net_bytes",
+              "live_bytes_start",
+              "live_bytes_end",
+              "peak_live_bytes",
+              "peak_delta_bytes",
+              "allocated_bytes_per_tick",
+              "process_rss_bytes_start",
+              "process_rss_bytes_end",
+              "process_peak_rss_bytes"
+            ],
+            "properties": {
+              "alloc_calls": {"$ref": "#/$defs/count"},
+              "dealloc_calls": {"$ref": "#/$defs/count"},
+              "realloc_calls": {"$ref": "#/$defs/count"},
+              "allocated_bytes": {"$ref": "#/$defs/count"},
+              "deallocated_bytes": {"$ref": "#/$defs/count"},
+              "net_bytes": {"type": "integer"},
+              "live_bytes_start": {"$ref": "#/$defs/count"},
+              "live_bytes_end": {"$ref": "#/$defs/count"},
+              "peak_live_bytes": {"$ref": "#/$defs/count"},
+              "peak_delta_bytes": {"$ref": "#/$defs/count"},
+              "allocated_bytes_per_tick": {"$ref": "#/$defs/metric"},
+              "process_rss_bytes_start": {"$ref": "#/$defs/nullable_count"},
+              "process_rss_bytes_end": {"$ref": "#/$defs/nullable_count"},
+              "process_peak_rss_bytes": {"$ref": "#/$defs/nullable_count"}
+            }
+          }
+        },
+        "summary": {
+          "type": "object",
+          "required": [
+            "alloc_calls",
+            "dealloc_calls",
+            "realloc_calls",
+            "allocated_bytes",
+            "deallocated_bytes",
+            "net_bytes",
+            "peak_live_bytes",
+            "peak_delta_bytes",
+            "allocated_bytes_per_tick",
+            "process_rss_bytes_end"
+          ],
+          "properties": {
+            "alloc_calls": {"$ref": "#/$defs/distribution"},
+            "dealloc_calls": {"$ref": "#/$defs/distribution"},
+            "realloc_calls": {"$ref": "#/$defs/distribution"},
+            "allocated_bytes": {"$ref": "#/$defs/distribution"},
+            "deallocated_bytes": {"$ref": "#/$defs/distribution"},
+            "net_bytes": {"$ref": "#/$defs/signed_distribution"},
+            "peak_live_bytes": {"$ref": "#/$defs/distribution"},
+            "peak_delta_bytes": {"$ref": "#/$defs/distribution"},
+            "allocated_bytes_per_tick": {"$ref": "#/$defs/distribution"},
+            "process_rss_bytes_end": {"$ref": "#/$defs/nullable_distribution"}
+          }
+        }
+      }
+    },
     "render": {
       "type": ["object", "null"],
       "required": ["width", "height", "adapter", "backend", "msaa_samples", "frame_ms"],
@@ -76,13 +204,128 @@
         "adapter": {"type": "string"},
         "backend": {"type": "string"},
         "msaa_samples": {"$ref": "#/$defs/positive"},
-        "frame_ms": {"$ref": "#/$defs/distribution"}
+        "quality": {
+          "type": "object",
+          "required": ["preset", "render_scale", "internal_width", "internal_height", "shadow_map_size"],
+          "properties": {
+            "preset": {"enum": ["low", "medium", "high"]},
+            "render_scale": {"type": "number", "minimum": 0.25, "maximum": 2},
+            "internal_width": {"$ref": "#/$defs/positive"},
+            "internal_height": {"$ref": "#/$defs/positive"},
+            "shadow_map_size": {"$ref": "#/$defs/positive"}
+          }
+        },
+        "shader_cache": {
+          "type": "object",
+          "required": ["status", "pipelines", "pipelines_with_cache", "seeded_bytes", "captured_bytes", "initialization_ms"],
+          "properties": {
+            "status": {"type": "string"},
+            "pipelines": {"$ref": "#/$defs/count"},
+            "pipelines_with_cache": {"$ref": "#/$defs/count"},
+            "seeded_bytes": {"$ref": "#/$defs/count"},
+            "captured_bytes": {"$ref": "#/$defs/count"},
+            "initialization_ms": {"type": "number", "minimum": 0}
+          }
+        },
+        "frame_ms": {"$ref": "#/$defs/distribution"},
+        "material_texture_bytes": {"$ref": "#/$defs/count"},
+        "cpu_ms": {
+          "type": "object",
+          "required": [
+            "units",
+            "coverage",
+            "snapshot",
+            "prepare",
+            "scene_build",
+            "upload",
+            "encode",
+            "submit",
+            "total_submit",
+            "readback_wait"
+          ],
+          "properties": {
+            "units": {
+              "type": "object",
+              "required": ["time"],
+              "properties": {
+                "time": {"const": "ms"}
+              }
+            },
+            "coverage": {"type": "string"},
+            "snapshot": {"$ref": "#/$defs/distribution"},
+            "prepare": {"$ref": "#/$defs/distribution"},
+            "scene_build": {"$ref": "#/$defs/distribution"},
+            "upload": {"$ref": "#/$defs/distribution"},
+            "encode": {"$ref": "#/$defs/distribution"},
+            "submit": {"$ref": "#/$defs/distribution"},
+            "total_submit": {"$ref": "#/$defs/distribution"},
+            "readback_wait": {"$ref": "#/$defs/distribution"}
+          }
+        },
+        "gpu": {
+          "type": "object",
+          "required": [
+            "supported",
+            "available",
+            "source",
+            "reason",
+            "timestamp_period_ns",
+            "units",
+            "coverage",
+            "frames_measured",
+            "total_pass_ms",
+            "span_ms",
+            "passes_ms"
+          ],
+          "properties": {
+            "supported": {"type": "boolean"},
+            "available": {"type": "boolean"},
+            "source": {"const": "wgpu_timestamp_query"},
+            "reason": {"type": ["string", "null"]},
+            "timestamp_period_ns": {
+              "oneOf": [
+                {"type": "null"},
+                {"type": "number", "exclusiveMinimum": 0}
+              ]
+            },
+            "units": {
+              "type": "object",
+              "required": ["time", "timestamp_period"],
+              "properties": {
+                "time": {"const": "ms"},
+                "timestamp_period": {"const": "ns/tick"}
+              }
+            },
+            "coverage": {
+              "type": "object",
+              "required": ["measured", "total_pass_ms", "span_ms", "excluded"],
+              "properties": {
+                "measured": {"type": "string"},
+                "total_pass_ms": {"type": "string"},
+                "span_ms": {"type": "string"},
+                "excluded": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {"type": "string"}
+                }
+              }
+            },
+            "frames_measured": {"$ref": "#/$defs/count"},
+            "total_pass_ms": {"$ref": "#/$defs/nullable_distribution"},
+            "span_ms": {"$ref": "#/$defs/nullable_distribution"},
+            "passes_ms": {
+              "type": "object",
+              "additionalProperties": {"$ref": "#/$defs/distribution"}
+            }
+          }
+        }
       }
     }
   },
   "$defs": {
     "hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "count": {"type": "integer", "minimum": 0},
+    "nullable_count": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/count"}]},
     "positive": {"type": "integer", "minimum": 1},
     "dimension": {"type": "integer", "minimum": 1, "maximum": 4096},
     "metric": {"type": "number", "minimum": 0},
@@ -96,6 +339,19 @@
         "p95": {"$ref": "#/$defs/metric"},
         "p99": {"$ref": "#/$defs/metric"},
         "max": {"$ref": "#/$defs/metric"}
+      }
+    },
+    "nullable_distribution": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/distribution"}]},
+    "signed_distribution": {
+      "type": "object",
+      "required": ["count", "min", "p50", "p95", "p99", "max"],
+      "properties": {
+        "count": {"$ref": "#/$defs/positive"},
+        "min": {"type": "number"},
+        "p50": {"type": "number"},
+        "p95": {"type": "number"},
+        "p99": {"type": "number"},
+        "max": {"type": "number"}
       }
     }
   }

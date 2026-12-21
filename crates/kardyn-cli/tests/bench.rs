@@ -193,3 +193,261 @@ fn all_examples_replay_deterministically_against_the_reference_workloads() {
         }
     }
 }
+
+fn check_signed_distribution(summary: &Value, count: u64) {
+    assert_eq!(summary["count"], count);
+    let values = ["min", "p50", "p95", "p99", "max"].map(|key| summary[key].as_f64().unwrap());
+    assert!(values.iter().all(|v| v.is_finite()) && values.windows(2).all(|p| p[0] <= p[1]));
+}
+
+#[test]
+fn bench_reports_measured_memory_and_simulation_profiling_with_explicit_coverage() {
+    let rep = report(&[
+        "examples/platformer-2d/scene.toml",
+        "--replay",
+        "examples/platformer-2d/replay.json",
+        "--ticks",
+        "20",
+        "--warmup",
+        "1",
+        "--samples",
+        "2",
+    ]);
+
+    // Existing v1 required keys and top-level units remain unchanged.
+    assert_eq!(rep["schema_version"], 1);
+    assert_eq!(rep["units"]["time"], "ms");
+    assert_eq!(rep["units"]["throughput"], "ticks/s");
+    assert_eq!(rep["render"], Value::Null);
+
+    // Simulation CPU profiling breakdown.
+    let prof = &rep["profiling"];
+    assert_eq!(prof["units"]["time"], "ms");
+    assert!(prof["coverage"]["cpu_simulation"].is_string());
+    assert!(prof["coverage"]["cpu_render"].is_string());
+    assert!(prof["coverage"]["gpu_render"].is_string());
+    for key in ["total", "script", "physics", "other", "render_observer"] {
+        check_distribution(&prof["simulation_ms"][key], 2);
+    }
+    assert_eq!(prof["simulation_ms"]["render_observer"]["max"], 0.0);
+
+    // Measured memory allocation tracking with units and explicit exclusions.
+    let mem = &rep["memory"];
+    assert_eq!(mem["units"]["size"], "bytes");
+    assert_eq!(mem["units"]["count"], "allocations");
+    assert_eq!(mem["units"]["rate"], "bytes/tick");
+    assert!(mem["coverage"]["rust_heap"].is_string());
+    assert!(mem["coverage"]["process_rss"].is_string());
+    let excluded = mem["coverage"]["excluded"].as_array().unwrap();
+    assert!(!excluded.is_empty());
+
+    let samples = mem["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 2);
+    for s in samples {
+        let allocated = s["allocated_bytes"].as_u64().unwrap();
+        let deallocated = s["deallocated_bytes"].as_u64().unwrap();
+        let net = s["net_bytes"].as_i64().unwrap();
+        let live_start = s["live_bytes_start"].as_u64().unwrap();
+        let live_end = s["live_bytes_end"].as_u64().unwrap();
+        let peak_live = s["peak_live_bytes"].as_u64().unwrap();
+        let peak_delta = s["peak_delta_bytes"].as_u64().unwrap();
+        assert!(
+            allocated > 0,
+            "expected real Rust heap allocations during stepping"
+        );
+        assert!(s["alloc_calls"].as_u64().unwrap() > 0);
+        assert_eq!(
+            i128::from(live_end) - i128::from(live_start),
+            i128::from(net)
+        );
+        assert_eq!(
+            i128::from(allocated) - i128::from(deallocated),
+            i128::from(net)
+        );
+        assert!(peak_live >= live_start);
+        assert!(peak_live >= live_end);
+        assert_eq!(peak_delta, peak_live - live_start);
+        let rate = s["allocated_bytes_per_tick"].as_f64().unwrap();
+        assert!((rate - allocated as f64 / 20.0).abs() < 1e-6);
+        if cfg!(target_os = "linux") {
+            let rss_end = s["process_rss_bytes_end"].as_u64().unwrap();
+            let peak_rss = s["process_peak_rss_bytes"].as_u64().unwrap();
+            assert!(rss_end > 0);
+            assert!(peak_rss >= rss_end);
+        }
+    }
+
+    for key in [
+        "alloc_calls",
+        "dealloc_calls",
+        "realloc_calls",
+        "allocated_bytes",
+        "deallocated_bytes",
+        "peak_live_bytes",
+        "peak_delta_bytes",
+        "allocated_bytes_per_tick",
+    ] {
+        check_distribution(&mem["summary"][key], 2);
+    }
+    check_signed_distribution(&mem["summary"]["net_bytes"], 2);
+    if cfg!(target_os = "linux") {
+        check_distribution(&mem["summary"]["process_rss_bytes_end"], 2);
+    }
+}
+
+#[test]
+fn rendered_bench_reports_cpu_phases_gpu_timestamps_and_opt_out_absence() {
+    let base_args = [
+        "examples/fps-3d/scene.toml",
+        "--replay",
+        "examples/fps-3d/replay.json",
+        "--ticks",
+        "4",
+        "--warmup",
+        "1",
+        "--samples",
+        "2",
+        "--render",
+        "--width",
+        "160",
+        "--height",
+        "96",
+    ];
+    let rep = report(&base_args);
+    let render = &rep["render"];
+    assert!(render["material_texture_bytes"].as_u64().is_some());
+
+    let cpu = &render["cpu_ms"];
+    assert_eq!(cpu["units"]["time"], "ms");
+    assert!(cpu["coverage"].is_string());
+    for phase in [
+        "snapshot",
+        "prepare",
+        "scene_build",
+        "upload",
+        "encode",
+        "submit",
+        "total_submit",
+        "readback_wait",
+    ] {
+        check_distribution(&cpu[phase], 8);
+    }
+
+    let gpu = &render["gpu"];
+    assert_eq!(gpu["source"], "wgpu_timestamp_query");
+    assert_eq!(gpu["units"]["time"], "ms");
+    assert_eq!(gpu["units"]["timestamp_period"], "ns/tick");
+    assert!(gpu["coverage"]["measured"].is_string());
+    assert!(!gpu["coverage"]["excluded"].as_array().unwrap().is_empty());
+
+    let supported = gpu["supported"].as_bool().unwrap();
+    let available = gpu["available"].as_bool().unwrap();
+    if supported {
+        assert!(available);
+        assert_eq!(gpu["reason"], Value::Null);
+        assert!(gpu["timestamp_period_ns"].as_f64().unwrap() > 0.0);
+        assert_eq!(gpu["frames_measured"], 8);
+        check_distribution(&gpu["total_pass_ms"], 8);
+        check_distribution(&gpu["span_ms"], 8);
+        let passes = gpu["passes_ms"].as_object().unwrap();
+        assert!(!passes.is_empty());
+        assert!(passes.contains_key("hdr_main") || passes.contains_key("main"));
+        for (_, dist) in passes {
+            let count = dist["count"].as_u64().unwrap();
+            assert!((1..=8).contains(&count));
+            check_distribution(dist, count);
+        }
+    } else {
+        assert!(!available);
+        assert!(gpu["reason"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(gpu["timestamp_period_ns"], Value::Null);
+        assert_eq!(gpu["frames_measured"], 0);
+        assert_eq!(gpu["total_pass_ms"], Value::Null);
+        assert_eq!(gpu["span_ms"], Value::Null);
+        assert!(gpu["passes_ms"].as_object().unwrap().is_empty());
+    }
+
+    // Opt-out disables GPU timestamps gracefully while preserving CPU render timings.
+    let mut no_gpu_args = base_args.to_vec();
+    no_gpu_args.push("--no-gpu-timestamps");
+    let no_gpu = report(&no_gpu_args);
+    assert_eq!(
+        no_gpu["final_snapshot_sha256"],
+        rep["final_snapshot_sha256"]
+    );
+    assert_eq!(no_gpu["render"]["gpu"]["available"], false);
+    assert_eq!(no_gpu["render"]["gpu"]["frames_measured"], 0);
+    assert_eq!(no_gpu["render"]["gpu"]["total_pass_ms"], Value::Null);
+    assert_eq!(no_gpu["render"]["gpu"]["span_ms"], Value::Null);
+    assert!(
+        no_gpu["render"]["gpu"]["passes_ms"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(no_gpu["render"]["gpu"]["reason"].is_string());
+    check_distribution(&no_gpu["render"]["cpu_ms"]["total_submit"], 8);
+
+    // --no-gpu-timestamps requires --render.
+    let invalid = bench(&[
+        "examples/bounce-2d/scene.toml",
+        "--ticks",
+        "2",
+        "--no-gpu-timestamps",
+    ]);
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+}
+
+#[test]
+fn bench_schema_is_valid_json_and_preserves_existing_report_compatibility() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../docs/benchmarks/bench.schema.json")).unwrap();
+    assert_eq!(schema["properties"]["schema_version"]["const"], 1);
+    assert_eq!(schema["properties"]["units"]["const"]["time"], "ms");
+    assert_eq!(
+        schema["properties"]["units"]["const"]["throughput"],
+        "ticks/s"
+    );
+
+    // New top-level sections must remain optional so historical v1 reports stay valid.
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!required.contains(&"profiling"));
+    assert!(!required.contains(&"memory"));
+
+    let render_required: Vec<&str> = schema["properties"]["render"]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!render_required.contains(&"cpu_ms"));
+    assert!(!render_required.contains(&"gpu"));
+    assert!(!render_required.contains(&"material_texture_bytes"));
+
+    for historical in [
+        include_str!("../../../docs/benchmarks/fps-3d-sim.json"),
+        include_str!("../../../docs/benchmarks/fps-3d-render.json"),
+        include_str!("../../../docs/benchmarks/relay-3d-sim.json"),
+        include_str!("../../../docs/benchmarks/relay-3d-render.json"),
+    ] {
+        let doc: Value = serde_json::from_str(historical).unwrap();
+        assert_eq!(doc["schema_version"], 1);
+        for key in &required {
+            assert!(doc.get(*key).is_some(), "missing required key {key}");
+        }
+        if let Some(render) = doc["render"].as_object() {
+            for key in &render_required {
+                assert!(
+                    render.contains_key(*key),
+                    "missing render required key {key}"
+                );
+            }
+        }
+    }
+}

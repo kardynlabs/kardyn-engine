@@ -1,6 +1,8 @@
 //! Kardyn headless and interactive CLI + MCP server entrypoint.
 
 mod bench;
+mod bench_memory;
+mod bench_profile;
 mod compare;
 mod editor;
 mod export_mobile;
@@ -23,6 +25,9 @@ use kardyn_core::{InputLog, PhysicsMode, mix_events_stereo_pcm, write_wav_stereo
 use kardyn_render::{HeadlessRenderer, WindowConfig, run_windowed};
 use kardyn_runtime::{InteractiveHost, SaveStorage, Simulation, SimulationConfig};
 use std::path::{Path, PathBuf};
+
+#[global_allocator]
+static ALLOCATOR: bench_memory::TrackingAllocator = bench_memory::TrackingAllocator::new();
 
 #[derive(Parser)]
 #[command(name = "kardyn", version = kardyn_core::VERSION, about = "Headless-first 2D and 3D game engine CLI")]
