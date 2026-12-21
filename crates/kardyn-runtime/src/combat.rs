@@ -1,7 +1,6 @@
 //! Resolve all contact queries before applying damage, allowing simultaneous hits.
 use super::*;
 use kardyn_core::combat::{MeleeHit, MeleeSpec, Swing, TargetArc};
-use kardyn_script::SpatialQuery;
 
 impl SimCore {
     pub(super) fn arc_direction(&self, actor: &EntityRecord, arc: &TargetArc) -> Option<Vec3> {
@@ -26,7 +25,12 @@ impl SimCore {
         dir.try_normalize()
     }
 
-    pub(super) fn targets(&self, actor: &EntityRecord, arc: &TargetArc) -> Vec<String> {
+    fn target_indices(
+        &self,
+        actor: &EntityRecord,
+        arc: &TargetArc,
+        mut accept: impl FnMut(&EntityRecord) -> bool,
+    ) -> Vec<usize> {
         let Some(dir) = self.arc_direction(actor, arc) else {
             return Vec::new();
         };
@@ -34,20 +38,82 @@ impl SimCore {
             .physics
             .body_state(actor.id)
             .map_or(actor.static_pos, |b| b.position);
-        let mut names = self.perceive(SpatialQuery {
-            origin: origin.to_array(),
-            radius: Some(arc.range),
-            direction: Some(dir.to_array()),
-            half_angle_deg: Some(arc.half_angle_deg),
-            layers: Some(arc.layers),
-            occluders: Some(arc.occluders),
-            exclude: Some(actor.name.clone()),
-            target: None,
-        });
-        if let Some(tag) = &arc.tag {
-            names.retain(|name| self.entities[self.name_to_idx[name]].tags.contains(tag));
+        let center = self.planar(origin);
+        if !center.is_finite() {
+            return Vec::new();
         }
-        names
+        let radius = arc.range;
+        let radius_sq = radius * radius;
+        let cosine = arc.half_angle_deg.to_radians().cos();
+        let mut hits = Vec::new();
+        // Primitive shapes contain their origin. Meshes and hulls may be offset,
+        // so tagged queries still need the backend overlap test for those shapes.
+        let mut overlaps = None;
+        let consider = |idx: usize| {
+            let rec = &self.entities[idx];
+            let collider = rec
+                .collider
+                .as_ref()
+                .filter(|c| c.layer & arc.layers != 0)?;
+            if rec.id == actor.id || !accept(rec) {
+                return None;
+            }
+            let point = self.planar(self.physics.body_state(rec.id)?.position);
+            let offset = point - center;
+            let distance = offset.length_squared();
+            if !distance.is_finite()
+                || distance > radius_sq
+                || offset.dot(dir) < (cosine - 1e-6) * distance.sqrt()
+            {
+                return None;
+            }
+            if arc.tag.is_some()
+                && matches!(
+                    collider.shape,
+                    ColliderShape::ConvexHull { .. }
+                        | ColliderShape::TriMesh { .. }
+                        | ColliderShape::Heightfield { .. }
+                )
+            {
+                let ids = overlaps.get_or_insert_with(|| {
+                    self.physics
+                        .overlap_sphere(center, radius)
+                        .unwrap_or_default()
+                });
+                ids.binary_search(&rec.id).ok()?;
+            }
+            self.clear_segment(
+                center,
+                point,
+                Some(&actor.name),
+                Some(rec.id),
+                arc.occluders,
+            )
+            .then_some((distance, idx))
+        };
+        if let Some(tag) = &arc.tag {
+            if let Some(tagged) = self.tag_index.get(tag) {
+                hits.extend(tagged.iter().copied().filter_map(consider));
+            }
+        } else if let Ok(ids) = self.physics.overlap_sphere(center, radius) {
+            hits.extend(
+                ids.iter()
+                    .filter_map(|id| self.id_to_idx.get(id).copied())
+                    .filter_map(consider),
+            );
+        }
+        hits.sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| self.entities[a.1].name.cmp(&self.entities[b.1].name))
+        });
+        hits.into_iter().map(|(_, idx)| idx).collect()
+    }
+
+    pub(super) fn targets(&self, actor: &EntityRecord, arc: &TargetArc) -> Vec<String> {
+        self.target_indices(actor, arc, |_| true)
+            .into_iter()
+            .map(|idx| self.entities[idx].name.clone())
+            .collect()
     }
 
     pub(super) fn valid_attack(&self, actor: &EntityRecord, spec: &MeleeSpec) -> bool {
@@ -82,11 +148,15 @@ impl SimCore {
 
     pub(super) fn step_combat(&mut self, dt: f32) {
         let mut impacts = Vec::new();
+        let mut has_recoil = false;
         for index in 0..self.entities.len() {
             let Some(state) = self.entities[index].combat.as_mut() else {
                 continue;
             };
             state.hits.clear();
+            if state.recoil != [0.; 3] {
+                has_recoil = true;
+            }
             let Some(mut swing) = state.swing.take() else {
                 continue;
             };
@@ -94,8 +164,15 @@ impl SimCore {
                 let bonus = state.abilities.modifier("meleeDamage");
                 let actor = &self.entities[index];
                 let spec = &swing.spec;
-                for name in self.targets(actor, &spec.hitbox) {
-                    let target = self.name_to_idx[&name];
+                let struck = &swing.struck;
+                let targets = self.target_indices(actor, &spec.hitbox, |other| {
+                    other
+                        .combat
+                        .as_deref()
+                        .is_some_and(|d| d.health.unwrap_or(0) > 0)
+                        && !struck.contains(&other.id)
+                });
+                for target in targets {
                     let other = &self.entities[target];
                     let Some(defender) = other.combat.as_deref() else {
                         continue;
@@ -136,11 +213,14 @@ impl SimCore {
                 self.navigation.defeat_npc(victim.id);
             }
             self.entities[actor].combat.as_mut().unwrap().hits.push(hit);
-            if push > 0. {
-                self.knock_back(actor, target, push);
+            if push > 0. && self.knock_back(actor, target, push) {
+                has_recoil = true;
             }
         }
 
+        if !has_recoil {
+            return;
+        }
         let decay = (-12. * dt).exp();
         for index in 0..self.entities.len() {
             let entity = &mut self.entities[index];
@@ -170,7 +250,7 @@ impl SimCore {
         }
     }
 
-    fn knock_back(&mut self, actor: usize, target: usize, speed: f32) {
+    fn knock_back(&mut self, actor: usize, target: usize, speed: f32) -> bool {
         let source = &self.entities[actor];
         let origin = self
             .physics
@@ -178,10 +258,10 @@ impl SimCore {
             .map_or(source.static_pos, |b| b.position);
         let victim = &mut self.entities[target];
         if victim.parent.is_some() || victim.collider.as_ref().is_some_and(|c| c.is_sensor) {
-            return;
+            return false;
         }
         let Some(body) = self.physics.body_state(victim.id) else {
-            return;
+            return false;
         };
         let mut offset = body.position - origin;
         match self.physics.mode() {
@@ -197,12 +277,14 @@ impl SimCore {
                 {
                     self.push_log(format!("knockback failed: {e}"));
                 }
+                false
             }
             Some(BodyType::Kinematic) => {
                 let state = victim.combat.as_mut().unwrap();
                 state.recoil = (Vec3::from(state.recoil) + velocity).to_array();
+                state.recoil != [0.; 3]
             }
-            _ => {}
+            _ => false,
         }
     }
 }

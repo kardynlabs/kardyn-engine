@@ -2,14 +2,14 @@ use super::*;
 use kardyn_script::SpatialQuery;
 
 impl SimCore {
-    fn planar(&self, mut v: Vec3) -> Vec3 {
+    pub(super) fn planar(&self, mut v: Vec3) -> Vec3 {
         if self.physics.mode() == PhysicsMode::Mode2D {
             v.z = 0.0;
         }
         v
     }
 
-    fn clear_segment(
+    pub(super) fn clear_segment(
         &self,
         from: Vec3,
         to: Vec3,
@@ -19,6 +19,9 @@ impl SimCore {
     ) -> bool {
         if !from.is_finite() || !to.is_finite() {
             return false;
+        }
+        if layers == 0 {
+            return true;
         }
         let first = self.physics.first_obstacle(from, to, |id| {
             // Tilemap collision spans have no gameplay entity.

@@ -388,3 +388,208 @@ export function onFixedUpdate(w) {
     sim.step_ticks(2).unwrap();
     assert!(position(&sim, "hero").x > 2.8);
 }
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn courier_replay_and_orbit_camera_are_bit_exact_across_render_frame_rates() {
+    use kardyn_render::WindowHost;
+    use kardyn_render::window::{FixedStepScheduler, FrameInput};
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/third-person-3d");
+    let scene_path = dir.join("scene.toml");
+    let replay = InputLog::from_file(dir.join("replay.json")).unwrap();
+    let empty_buttons = BTreeSet::new();
+    let empty_axes = BTreeMap::new();
+    let frame_input = FrameInput {
+        gamepad_buttons: &empty_buttons,
+        gamepad_axes: &empty_axes,
+        viewport_size: [1280, 720],
+        scale_factor: 1.0,
+        free_cam_active: false,
+        pointer_captured: false,
+    };
+
+    let patterns: &[(&str, &[f32])] = &[
+        ("24fps", &[1.0 / 24.0]),
+        ("30fps", &[1.0 / 30.0]),
+        ("60fps", &[1.0 / 60.0]),
+        ("120fps", &[1.0 / 120.0]),
+        ("144fps", &[1.0 / 144.0]),
+        ("240fps", &[1.0 / 240.0]),
+        (
+            "jitter-hitch",
+            &[0.004, 0.033, 0.007, 0.140, 0.005, 0.050, 0.016],
+        ),
+    ];
+
+    for &(label, dts) in patterns {
+        let sim = Simulation::from_scene_file_with_options(&scene_path, true, Some(replay.clone()))
+            .unwrap();
+        let mut host = InteractiveHost::new(scene_path.clone(), sim, Some(replay.clone()), None);
+        let mut sched = FixedStepScheduler::new(host.fixed_dt());
+        let mut ticks = 0_u64;
+        let mut frame = 0_usize;
+        while ticks < 240 {
+            assert!(frame < 2000, "scheduler stalled under {label}");
+            let report =
+                sched.advance_frame(&mut host, dts[frame % dts.len()], &frame_input, |_, _| {});
+            assert!(!report.paused_on_error, "{label}");
+            assert!((0.0..1.0).contains(&report.alpha), "{label}");
+            ticks += u64::from(report.steps_executed);
+            frame += 1;
+        }
+        let actual = host.snapshot();
+        assert_eq!(actual.tick, ticks);
+
+        let mut baseline =
+            Simulation::from_scene_file_with_options(&scene_path, true, Some(replay.clone()))
+                .unwrap();
+        baseline.step_ticks(ticks).unwrap();
+        assert_eq!(
+            actual.first_bit_diff(&baseline.render_snapshot()),
+            None,
+            "third-person replay diverged under {label} at tick {ticks}"
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn live_third_person_jump_dodge_and_scroll_taps_survive_high_and_low_render_fps() {
+    use kardyn_render::WindowHost;
+    use kardyn_render::window::{FixedStepScheduler, FrameInput};
+
+    let dir = tempfile::tempdir().unwrap();
+    let scene_path = dir.path().join("scene.toml");
+    std::fs::write(
+        &scene_path,
+        r#"
+[scene]
+name = "live-third-person-fps"
+mode = "3d"
+gravity = [0, -18, 0]
+[[scripts]]
+path = "script.ts"
+[[entities]]
+name = "ground"
+transform = { position = [0, -0.25, 0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [20, 0.25, 20] }
+[[entities]]
+name = "hero"
+transform = { position = [0, 0.82, 0] }
+body = { body_type = "kinematic" }
+collider = { shape = "capsule", radius = 0.3, half_height = 0.5 }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("script.ts"),
+        r#"
+let distance = 5.0;
+export function onInit(w) {
+  w.input.bindAction("jump", ["Space"]);
+  w.input.bindAction("dodge", ["GamepadEast"]);
+  w.orbitCamera("hero", { distance, pitch: 0.2, height: 1.0, response: 0 });
+}
+export function onFixedUpdate(w) {
+  distance = Math.max(3, Math.min(8, distance - w.input.scrollDelta().y * 0.5));
+  w.orbitCamera("hero", { distance, pitch: 0.2, height: 1.0, response: 0 });
+  w.moveThirdPerson("hero", {
+    yaw: 0,
+    forward: 0,
+    jump: w.input.isActionDown("jump"),
+    dodge: w.input.isActionDown("dodge"),
+    dodgeDuration: 0.125,
+  });
+}
+"#,
+    )
+    .unwrap();
+
+    let empty_buttons = BTreeSet::new();
+    let pad_dodge: BTreeSet<String> = ["GamepadEast".into()].into();
+    let empty_axes = BTreeMap::new();
+
+    for fps in [30.0_f32, 60.0, 144.0, 240.0] {
+        let sim = Simulation::from_scene_file_with_options(&scene_path, true, None).unwrap();
+        let mut host = InteractiveHost::new(scene_path.clone(), sim, None, None);
+        let mut sched = FixedStepScheduler::new(host.fixed_dt());
+        let dt = 1.0 / fps;
+        let idle = FrameInput {
+            gamepad_buttons: &empty_buttons,
+            gamepad_axes: &empty_axes,
+            viewport_size: [1280, 720],
+            scale_factor: 1.0,
+            free_cam_active: false,
+            pointer_captured: false,
+        };
+
+        let advance = |sched: &mut FixedStepScheduler, host: &mut InteractiveHost, count: u32| {
+            let mut ticks = 0;
+            for _ in 0..(count * 5) {
+                let report = sched.advance_frame(host, dt, &idle, |_, _| {});
+                assert!(!report.paused_on_error);
+                ticks += report.steps_executed;
+                if ticks >= count {
+                    return;
+                }
+            }
+            panic!("scheduler stalled at {fps} fps");
+        };
+
+        // Settle hero on the ground.
+        advance(&mut sched, &mut host, 4);
+
+        // Brief jump tap + scroll zoom accumulated across any zero-step frames.
+        sched.set_key("Space", true);
+        sched.set_key("Space", false);
+        sched.add_scroll(0.0, 2.0);
+        let mut jumped = false;
+        for _ in 0..20 {
+            sched.advance_frame(&mut host, dt, &idle, |_, _| {});
+            let snap = host.snapshot();
+            let hero = snap.entities.iter().find(|e| e.name == "hero").unwrap();
+            if hero.position[1] > 0.95 {
+                jumped = true;
+                let cam_dist =
+                    Vec3::from(snap.camera.position).distance(Vec3::from(snap.camera.target));
+                assert!(
+                    (cam_dist - 4.0).abs() < 0.05,
+                    "scroll zoom drifted at {fps}fps: dist={cam_dist}"
+                );
+                break;
+            }
+        }
+        assert!(jumped, "brief jump tap lost at {fps}fps");
+
+        // Wait until hero lands back on ground.
+        advance(&mut sched, &mut host, 60);
+        let pre_dodge_z = host
+            .snapshot()
+            .entities
+            .iter()
+            .find(|e| e.name == "hero")
+            .unwrap()
+            .position[2];
+
+        // Single-frame gamepad dodge tap (can fall on a zero-step frame at 144/240fps).
+        let pad_frame = FrameInput {
+            gamepad_buttons: &pad_dodge,
+            ..idle.clone()
+        };
+        sched.advance_frame(&mut host, dt, &pad_frame, |_, _| {});
+        advance(&mut sched, &mut host, 10);
+        let post_dodge_z = host
+            .snapshot()
+            .entities
+            .iter()
+            .find(|e| e.name == "hero")
+            .unwrap()
+            .position[2];
+        assert!(
+            post_dodge_z < pre_dodge_z - 0.8,
+            "gamepad dodge tap lost at {fps}fps: pre={pre_dodge_z}, post={post_dodge_z}"
+        );
+    }
+}

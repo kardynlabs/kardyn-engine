@@ -286,6 +286,288 @@ impl FreeFlyCamera {
     }
 }
 
+/// Frame-scoped host inputs sampled once per render frame for fixed-timestep stepping.
+#[derive(Debug, Clone)]
+pub struct FrameInput<'a> {
+    pub gamepad_buttons: &'a BTreeSet<String>,
+    pub gamepad_axes: &'a BTreeMap<String, f32>,
+    pub viewport_size: [u32; 2],
+    pub scale_factor: f32,
+    pub free_cam_active: bool,
+    pub pointer_captured: bool,
+}
+
+/// Summary of one render frame's fixed-timestep scheduling pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameStepReport {
+    pub steps_executed: u32,
+    pub alpha: f32,
+    pub fixed_dt_changed: bool,
+    pub paused_on_error: bool,
+}
+
+/// Native fixed-timestep scheduler and between-tick input buffer used by [`run_windowed`].
+#[derive(Debug, Clone)]
+pub struct FixedStepScheduler {
+    clock: SimClock,
+    keys_down: BTreeSet<String>,
+    /// Keys, mouse buttons, and gamepad buttons pressed between fixed ticks so brief taps are never missed.
+    buffered_presses: BTreeSet<String>,
+    prev_gamepad_buttons: BTreeSet<String>,
+    mouse_pos: [f32; 2],
+    motion: [f32; 2],
+    scroll_accum: [f32; 2],
+    paused_on_error: bool,
+    user_paused: bool,
+    pending_single_steps: u32,
+}
+
+impl FixedStepScheduler {
+    pub fn new(fixed_dt: f32) -> Self {
+        Self {
+            clock: SimClock::new(fixed_dt),
+            keys_down: BTreeSet::new(),
+            buffered_presses: BTreeSet::new(),
+            prev_gamepad_buttons: BTreeSet::new(),
+            mouse_pos: [0.5, 0.5],
+            motion: [0.0; 2],
+            scroll_accum: [0.0, 0.0],
+            paused_on_error: false,
+            user_paused: false,
+            pending_single_steps: 0,
+        }
+    }
+
+    pub fn with_max_substeps(mut self, max_substeps: u32) -> Self {
+        self.clock = self.clock.with_max_substeps(max_substeps);
+        self
+    }
+
+    pub fn fixed_dt(&self) -> f32 {
+        self.clock.fixed_dt()
+    }
+
+    pub fn alpha(&self) -> f32 {
+        self.clock.alpha()
+    }
+
+    pub fn is_user_paused(&self) -> bool {
+        self.user_paused
+    }
+
+    pub fn is_paused_on_error(&self) -> bool {
+        self.paused_on_error
+    }
+
+    pub fn keys_down(&self) -> &BTreeSet<String> {
+        &self.keys_down
+    }
+
+    pub fn mouse_pos(&self) -> [f32; 2] {
+        self.mouse_pos
+    }
+
+    pub fn set_mouse_pos(&mut self, pos: [f32; 2]) {
+        self.mouse_pos = pos;
+    }
+
+    pub fn set_key(&mut self, name: impl Into<String>, pressed: bool) {
+        let name = name.into();
+        if pressed {
+            self.keys_down.insert(name.clone());
+            self.buffered_presses.insert(name);
+        } else {
+            self.keys_down.remove(&name);
+        }
+    }
+
+    pub fn add_motion(&mut self, dx: f32, dy: f32) {
+        self.motion[0] += dx;
+        self.motion[1] += dy;
+    }
+
+    pub fn clear_motion(&mut self) {
+        self.motion = [0.0; 2];
+    }
+
+    pub fn add_scroll(&mut self, dx: f32, dy: f32) {
+        self.scroll_accum[0] += dx;
+        self.scroll_accum[1] += dy;
+    }
+
+    pub fn take_scroll(&mut self) -> [f32; 2] {
+        std::mem::take(&mut self.scroll_accum)
+    }
+
+    pub fn clear_inputs(&mut self) {
+        self.motion = [0.0; 2];
+        self.keys_down.clear();
+        self.buffered_presses.clear();
+        self.prev_gamepad_buttons.clear();
+        self.scroll_accum = [0.0, 0.0];
+    }
+
+    pub fn sync_fixed_dt(&mut self, fixed_dt: f32) -> bool {
+        if fixed_dt.to_bits() != self.clock.fixed_dt().to_bits() {
+            self.clock = SimClock::new(fixed_dt).with_max_substeps(self.clock.max_substeps());
+            return true;
+        }
+        false
+    }
+
+    pub fn on_hot_reload(&mut self, fixed_dt: f32) {
+        self.sync_fixed_dt(fixed_dt);
+        if self.paused_on_error {
+            self.paused_on_error = false;
+            self.clock.clear_accumulator();
+        }
+    }
+
+    pub fn on_reset(&mut self, fixed_dt: f32) {
+        self.clock = SimClock::new(fixed_dt).with_max_substeps(self.clock.max_substeps());
+        self.paused_on_error = false;
+        self.user_paused = false;
+        self.pending_single_steps = 0;
+        self.clear_inputs();
+    }
+
+    pub fn toggle_user_pause(&mut self) -> bool {
+        self.user_paused = !self.user_paused;
+        self.clock.clear_accumulator();
+        self.user_paused
+    }
+
+    pub fn request_single_step(&mut self) {
+        if !self.user_paused {
+            self.user_paused = true;
+            self.clock.clear_accumulator();
+        }
+        self.pending_single_steps = self.pending_single_steps.saturating_add(1);
+    }
+
+    pub fn advance_frame<H: WindowHost>(
+        &mut self,
+        host: &mut H,
+        frame_dt: f32,
+        input: &FrameInput<'_>,
+        mut on_rumble: impl FnMut(f32, f32),
+    ) -> FrameStepReport {
+        if self.paused_on_error {
+            return FrameStepReport {
+                steps_executed: 0,
+                alpha: self.clock.alpha(),
+                fixed_dt_changed: false,
+                paused_on_error: true,
+            };
+        }
+
+        if !input.free_cam_active {
+            for button in input.gamepad_buttons {
+                if !self.prev_gamepad_buttons.contains(button) {
+                    self.buffered_presses.insert(button.clone());
+                }
+            }
+        }
+        self.prev_gamepad_buttons.clone_from(input.gamepad_buttons);
+
+        let steps = if self.user_paused {
+            let s = self.pending_single_steps;
+            self.pending_single_steps = 0;
+            s
+        } else {
+            self.clock.accumulate(frame_dt)
+        };
+
+        let scale = if input.scale_factor.is_finite() && input.scale_factor > 0.0 {
+            input.scale_factor
+        } else {
+            1.0
+        };
+        let mut steps_executed = 0;
+        let mut fixed_dt_changed = false;
+
+        let no_axes = BTreeMap::new();
+        let gamepad_axes = if input.free_cam_active {
+            &no_axes
+        } else {
+            input.gamepad_axes
+        };
+        for step_idx in 0..steps {
+            let mut effective_keys = if input.free_cam_active {
+                BTreeSet::new()
+            } else {
+                self.keys_down.clone()
+            };
+            if !input.free_cam_active {
+                effective_keys.extend(input.gamepad_buttons.iter().cloned());
+            }
+            if step_idx == 0 && !self.buffered_presses.is_empty() {
+                if !input.free_cam_active {
+                    effective_keys.extend(self.buffered_presses.iter().cloned());
+                }
+                self.buffered_presses.clear();
+            }
+            let scroll = if step_idx == 0 && !input.free_cam_active {
+                std::mem::take(&mut self.scroll_accum)
+            } else {
+                [0.0, 0.0]
+            };
+            let mut axes;
+            let menu = host.has_menu() || host.owns_shortcuts();
+            let capture = input.pointer_captured && step_idx == 0;
+            let input_axes = if capture || menu || scale != 1.0 {
+                axes = gamepad_axes.clone();
+                if menu {
+                    // Store viewport metrics with the pointer for deterministic replays.
+                    axes.insert("uiWidth".into(), input.viewport_size[0] as f32);
+                    axes.insert("uiHeight".into(), input.viewport_size[1] as f32);
+                }
+                // A script can open a new menu on this tick.
+                if scale != 1.0 {
+                    axes.insert("uiScale".into(), scale);
+                }
+                let motion = if capture {
+                    std::mem::take(&mut self.motion)
+                } else {
+                    [0.0; 2]
+                };
+                if capture && !input.free_cam_active && !menu {
+                    axes.insert("lookX".into(), motion[0] * 0.002);
+                    axes.insert("lookY".into(), motion[1] * 0.002);
+                }
+                &axes
+            } else {
+                gamepad_axes
+            };
+            if let Err(err) =
+                host.step_tick_with_input(&effective_keys, input_axes, self.mouse_pos, scroll)
+            {
+                eprintln!(
+                    "[sim] paused on error (press R to reset or edit script to hot-reload): {err}"
+                );
+                self.paused_on_error = true;
+                self.clock.clear_accumulator();
+                break;
+            }
+            steps_executed += 1;
+            if let Some((strength, seconds)) = host.take_rumble() {
+                on_rumble(strength, seconds);
+            }
+            if self.sync_fixed_dt(host.fixed_dt()) {
+                fixed_dt_changed = true;
+                break;
+            }
+        }
+
+        FrameStepReport {
+            steps_executed,
+            alpha: self.clock.alpha(),
+            fixed_dt_changed,
+            paused_on_error: self.paused_on_error,
+        }
+    }
+}
+
 struct GpuSurfaceState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -296,20 +578,11 @@ struct GpuSurfaceState {
 struct WindowRunner<H: WindowHost> {
     cfg: WindowConfig,
     host: H,
-    clock: SimClock,
-    keys_down: BTreeSet<String>,
-    /// Keys and mouse buttons pressed between fixed ticks so brief taps are never missed.
-    buffered_presses: BTreeSet<String>,
-    mouse_pos: [f32; 2],
+    scheduler: FixedStepScheduler,
     prev_mouse_pos: [f32; 2],
     pointer_lock: bool,
     captured: bool,
-    motion: [f32; 2],
-    scroll_accum: [f32; 2],
     gamepad: GamepadPoller,
-    paused_on_error: bool,
-    user_paused: bool,
-    pending_single_steps: u32,
     free_cam: Option<FreeFlyCamera>,
     show_colliders: bool,
     show_stats: bool,
@@ -391,6 +664,8 @@ impl<H: WindowHost> WindowRunner<H> {
             config,
             core,
         });
+        // Reset frame timestamp after GPU setup so startup latency does not burn simulation ticks.
+        self.last_frame = Instant::now();
         Ok(())
     }
 
@@ -415,11 +690,7 @@ impl<H: WindowHost> WindowRunner<H> {
             self.last_reload_poll = now;
             match self.host.check_hot_reload() {
                 Ok(true) => {
-                    let new_dt = self.host.fixed_dt();
-                    if new_dt.to_bits() != self.clock.fixed_dt().to_bits() {
-                        self.clock = SimClock::new(new_dt);
-                    }
-                    self.paused_on_error = false;
+                    self.scheduler.on_hot_reload(self.host.fixed_dt());
                 }
                 Ok(false) => {}
                 Err(err) => {
@@ -428,84 +699,31 @@ impl<H: WindowHost> WindowRunner<H> {
             }
         }
 
+        let mouse_pos = self.scheduler.mouse_pos();
         let mouse_delta = [
-            self.mouse_pos[0] - self.prev_mouse_pos[0],
-            self.mouse_pos[1] - self.prev_mouse_pos[1],
+            mouse_pos[0] - self.prev_mouse_pos[0],
+            mouse_pos[1] - self.prev_mouse_pos[1],
         ];
-        self.prev_mouse_pos = self.mouse_pos;
+        self.prev_mouse_pos = mouse_pos;
 
         let free_cam_active = self.free_cam.is_some();
-        if !self.paused_on_error {
+        if !self.scheduler.is_paused_on_error() {
             self.gamepad.poll();
-            let steps = if self.user_paused {
-                let s = self.pending_single_steps;
-                self.pending_single_steps = 0;
-                s
-            } else {
-                self.clock.accumulate(frame_dt)
+            let frame_input = FrameInput {
+                gamepad_buttons: self.gamepad.buttons_down(),
+                gamepad_axes: self.gamepad.axes(),
+                viewport_size: [gpu.config.width, gpu.config.height],
+                scale_factor: gpu.window.scale_factor() as f32,
+                free_cam_active,
+                pointer_captured: self.captured,
             };
-            for step_idx in 0..steps {
-                let mut effective_keys = if free_cam_active {
-                    BTreeSet::new()
-                } else {
-                    self.keys_down.clone()
-                };
-                effective_keys.extend(self.gamepad.buttons_down().iter().cloned());
-                if step_idx == 0 && !self.buffered_presses.is_empty() {
-                    if !free_cam_active {
-                        effective_keys.extend(self.buffered_presses.iter().cloned());
-                    }
-                    self.buffered_presses.clear();
-                }
-                let scroll = if step_idx == 0 && !free_cam_active {
-                    std::mem::take(&mut self.scroll_accum)
-                } else {
-                    [0.0, 0.0]
-                };
-                let mut axes;
-                let menu = self.host.has_menu() || self.host.owns_shortcuts();
-                let capture = self.captured && step_idx == 0;
-                let scale = gpu.window.scale_factor() as f32;
-                let input_axes = if capture || menu || scale != 1. {
-                    axes = self.gamepad.axes().clone();
-                    if menu {
-                        // Store viewport metrics with the pointer for deterministic replays.
-                        axes.insert("uiWidth".into(), gpu.config.width as f32);
-                        axes.insert("uiHeight".into(), gpu.config.height as f32);
-                    }
-                    // A script can open a new menu on this tick.
-                    if scale != 1. {
-                        axes.insert("uiScale".into(), scale);
-                    }
-                    let motion = if capture {
-                        std::mem::take(&mut self.motion)
-                    } else {
-                        [0.; 2]
-                    };
-                    if capture && !free_cam_active && !menu {
-                        axes.insert("lookX".into(), motion[0] * 0.002);
-                        axes.insert("lookY".into(), motion[1] * 0.002);
-                    }
-                    &axes
-                } else {
-                    self.gamepad.axes()
-                };
-                if let Err(err) = self.host.step_tick_with_input(
-                    &effective_keys,
-                    input_axes,
-                    self.mouse_pos,
-                    scroll,
-                ) {
-                    eprintln!(
-                        "[sim] paused on error (press R to reset or edit script to hot-reload): {err}"
-                    );
-                    self.paused_on_error = true;
-                    break;
-                }
-                if let Some((strength, seconds)) = self.host.take_rumble() {
-                    self.gamepad.rumble(strength, seconds);
-                }
-            }
+            let gamepad = &self.gamepad;
+            self.scheduler.advance_frame(
+                &mut self.host,
+                frame_dt,
+                &frame_input,
+                |strength, seconds| gamepad.rumble(strength, seconds),
+            );
         }
 
         let frame = match gpu.surface.get_current_texture() {
@@ -529,15 +747,15 @@ impl<H: WindowHost> WindowRunner<H> {
                 .set_cursor_grab(winit::window::CursorGrabMode::None);
             gpu.window.set_cursor_visible(true);
             self.captured = false;
-            self.motion = [0.; 2];
+            self.scheduler.clear_motion();
         }
         let mut snapshot = self.host.snapshot();
         if let Some(fc) = self.free_cam.as_mut() {
-            let scroll_y = std::mem::take(&mut self.scroll_accum)[1];
+            let scroll_y = self.scheduler.take_scroll()[1];
             fc.update(
                 snapshot.mode,
                 frame_dt,
-                &self.keys_down,
+                self.scheduler.keys_down(),
                 mouse_delta,
                 scroll_y,
             );
@@ -569,7 +787,7 @@ impl<H: WindowHost> WindowRunner<H> {
                 show_stats: self.show_stats,
                 free_cam: self.free_cam.is_some(),
                 show_colliders: self.show_colliders,
-                user_paused: self.user_paused,
+                user_paused: self.scheduler.is_user_paused(),
                 ema_frame_ms: self.ema_frame_ms,
                 tick: snapshot.tick,
                 entity_count: snapshot.entities.len(),
@@ -625,8 +843,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
         if self.captured
             && let winit::event::DeviceEvent::MouseMotion { delta } = event
         {
-            self.motion[0] += delta.0 as f32;
-            self.motion[1] += delta.1 as f32;
+            self.scheduler.add_motion(delta.0 as f32, delta.1 as f32);
         }
     }
 
@@ -651,19 +868,16 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     gpu.window.set_cursor_visible(true);
                 }
                 self.captured = false;
-                self.motion = [0.0; 2];
-                self.keys_down.clear();
-                self.buffered_presses.clear();
-                self.scroll_accum = [0.0, 0.0];
+                self.scheduler.clear_inputs();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(gpu) = &self.gpu {
                     let w = gpu.config.width.max(1) as f64;
                     let h = gpu.config.height.max(1) as f64;
-                    self.mouse_pos = [
+                    self.scheduler.set_mouse_pos([
                         (position.x / w).clamp(0.0, 1.0) as f32,
                         (position.y / h).clamp(0.0, 1.0) as f32,
-                    ];
+                    ]);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -691,15 +905,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     _ => None,
                 };
                 if let Some(name) = name {
-                    match state {
-                        ElementState::Pressed => {
-                            self.keys_down.insert(name.to_string());
-                            self.buffered_presses.insert(name.to_string());
-                        }
-                        ElementState::Released => {
-                            self.keys_down.remove(name);
-                        }
-                    }
+                    self.scheduler.set_key(name, state == ElementState::Pressed);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -709,8 +915,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                         ((pos.x / 32.0) as f32, (pos.y / 32.0) as f32)
                     }
                 };
-                self.scroll_accum[0] += dx;
-                self.scroll_accum[1] += dy;
+                self.scheduler.add_scroll(dx, dy);
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut()
@@ -745,16 +950,12 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 if state == ElementState::Pressed
                     && !self.host.owns_shortcuts()
                     && (code == KeyCode::F8
-                        || (code == KeyCode::KeyR && (!self.pointer_lock || self.paused_on_error)))
+                        || (code == KeyCode::KeyR
+                            && (!self.pointer_lock || self.scheduler.is_paused_on_error())))
                 {
                     match self.host.on_reset() {
                         Ok(()) => {
-                            self.clock = SimClock::new(self.host.fixed_dt());
-                            self.paused_on_error = false;
-                            self.user_paused = false;
-                            self.pending_single_steps = 0;
-                            self.keys_down.clear();
-                            self.buffered_presses.clear();
+                            self.scheduler.on_reset(self.host.fixed_dt());
                         }
                         Err(err) => eprintln!("[reset] error: {err}"),
                     }
@@ -810,10 +1011,10 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                             return;
                         }
                         KeyCode::F5 => {
-                            self.user_paused = !self.user_paused;
+                            let paused = self.scheduler.toggle_user_pause();
                             println!(
                                 "[debug] simulation {}",
-                                if self.user_paused {
+                                if paused {
                                     "PAUSED (press F6 to step 1 tick)"
                                 } else {
                                     "RESUMED"
@@ -822,25 +1023,14 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                             return;
                         }
                         KeyCode::F6 => {
-                            if !self.user_paused {
-                                self.user_paused = true;
-                            }
-                            self.pending_single_steps = self.pending_single_steps.saturating_add(1);
+                            self.scheduler.request_single_step();
                             return;
                         }
                         _ => {}
                     }
                 }
                 if let Some(name) = keycode_name(code) {
-                    match state {
-                        ElementState::Pressed => {
-                            self.keys_down.insert(name.to_string());
-                            self.buffered_presses.insert(name.to_string());
-                        }
-                        ElementState::Released => {
-                            self.keys_down.remove(name);
-                        }
-                    }
+                    self.scheduler.set_key(name, state == ElementState::Pressed);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -867,18 +1057,10 @@ pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), Ren
         cfg,
         pointer_lock: host.snapshot().camera.pointer_lock,
         captured: false,
-        motion: [0.0; 2],
         host,
-        clock: SimClock::new(fixed_dt),
-        keys_down: BTreeSet::new(),
-        buffered_presses: BTreeSet::new(),
-        mouse_pos: [0.5, 0.5],
+        scheduler: FixedStepScheduler::new(fixed_dt),
         prev_mouse_pos: [0.5, 0.5],
-        scroll_accum: [0.0, 0.0],
         gamepad: GamepadPoller::new(),
-        paused_on_error: false,
-        user_paused: false,
-        pending_single_steps: 0,
         free_cam: None,
         show_colliders: false,
         show_stats: false,
@@ -972,5 +1154,225 @@ mod tests {
         let desc = fc.to_camera_desc(PhysicsMode::Mode3D);
         assert!(desc.position.iter().all(|v| v.is_finite()));
         assert!(desc.target.iter().all(|v| v.is_finite()));
+    }
+
+    struct RecordedStep {
+        keys: BTreeSet<String>,
+        axes: BTreeMap<String, f32>,
+        scroll: [f32; 2],
+    }
+
+    struct RecordingHost {
+        fixed_dt: f32,
+        next_fixed_dt_at: Option<(usize, f32)>,
+        fail_on_step: Option<usize>,
+        steps: Vec<RecordedStep>,
+        rumble: Option<(f32, f32)>,
+    }
+
+    impl RecordingHost {
+        fn new(fixed_dt: f32) -> Self {
+            Self {
+                fixed_dt,
+                next_fixed_dt_at: None,
+                fail_on_step: None,
+                steps: Vec::new(),
+                rumble: None,
+            }
+        }
+    }
+
+    impl WindowHost for RecordingHost {
+        fn take_rumble(&mut self) -> Option<(f32, f32)> {
+            self.rumble.take()
+        }
+
+        fn fixed_dt(&self) -> f32 {
+            self.fixed_dt
+        }
+
+        fn step_tick(&mut self, keys_down: &BTreeSet<String>) -> anyhow::Result<()> {
+            self.step_tick_with_input(keys_down, &BTreeMap::new(), [0.5, 0.5], [0.0, 0.0])
+        }
+
+        fn step_tick_with_input(
+            &mut self,
+            keys_down: &BTreeSet<String>,
+            axes: &BTreeMap<String, f32>,
+            _mouse_pos: [f32; 2],
+            scroll_delta: [f32; 2],
+        ) -> anyhow::Result<()> {
+            let next_idx = self.steps.len() + 1;
+            if self.fail_on_step == Some(next_idx) {
+                anyhow::bail!("simulated step error at {next_idx}");
+            }
+            self.steps.push(RecordedStep {
+                keys: keys_down.clone(),
+                axes: axes.clone(),
+                scroll: scroll_delta,
+            });
+            if let Some((at, new_dt)) = self.next_fixed_dt_at
+                && next_idx == at
+            {
+                self.fixed_dt = new_dt;
+            }
+            Ok(())
+        }
+
+        fn check_hot_reload(&mut self) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        fn snapshot(&self) -> WorldSnapshot {
+            unimplemented!("not needed for scheduler tests")
+        }
+
+        fn on_reset(&mut self) -> anyhow::Result<()> {
+            self.steps.clear();
+            Ok(())
+        }
+
+        fn on_exit(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fixed_step_scheduler_buffers_keyboard_and_gamepad_taps_across_zero_step_frames() {
+        let mut host = RecordingHost::new(1.0 / 60.0);
+        let mut sched = FixedStepScheduler::new(host.fixed_dt());
+        let empty_buttons = BTreeSet::new();
+        let empty_axes = BTreeMap::new();
+        let pad_attack: BTreeSet<String> = ["GamepadWest".into()].into();
+
+        // 240 Hz frame 1: brief keyboard tap + gamepad press, zero simulation steps run.
+        sched.set_key("KeyJ", true);
+        sched.set_key("KeyJ", false);
+        sched.add_scroll(0.0, 1.5);
+        sched.add_motion(50.0, -25.0);
+        let r1 = sched.advance_frame(
+            &mut host,
+            1.0 / 240.0,
+            &FrameInput {
+                gamepad_buttons: &pad_attack,
+                gamepad_axes: &empty_axes,
+                viewport_size: [1280, 720],
+                scale_factor: 1.0,
+                free_cam_active: false,
+                pointer_captured: true,
+            },
+            |_, _| {},
+        );
+        assert_eq!(r1.steps_executed, 0);
+
+        // 240 Hz frame 2: gamepad button released before the next fixed tick arrives.
+        let r2 = sched.advance_frame(
+            &mut host,
+            1.0 / 240.0,
+            &FrameInput {
+                gamepad_buttons: &empty_buttons,
+                gamepad_axes: &empty_axes,
+                viewport_size: [1280, 720],
+                scale_factor: 1.0,
+                free_cam_active: false,
+                pointer_captured: true,
+            },
+            |_, _| {},
+        );
+        assert_eq!(r2.steps_executed, 0);
+
+        // 30 Hz catch-up frame (2 substeps): buffered keyboard tap, gamepad tap, scroll, and look
+        // must land once on substep 0 and be cleared for substep 1.
+        let r3 = sched.advance_frame(
+            &mut host,
+            1.0 / 30.0,
+            &FrameInput {
+                gamepad_buttons: &empty_buttons,
+                gamepad_axes: &empty_axes,
+                viewport_size: [1280, 720],
+                scale_factor: 1.0,
+                free_cam_active: false,
+                pointer_captured: true,
+            },
+            |_, _| {},
+        );
+        assert_eq!(r3.steps_executed, 2);
+        assert_eq!(host.steps.len(), 2);
+        assert!(host.steps[0].keys.contains("KeyJ"));
+        assert!(host.steps[0].keys.contains("GamepadWest"));
+        assert_eq!(host.steps[0].scroll, [0.0, 1.5]);
+        assert!((host.steps[0].axes["lookX"] - 0.1).abs() < 1e-6);
+        assert!(host.steps[1].keys.is_empty());
+        assert_eq!(host.steps[1].scroll, [0.0, 0.0]);
+        assert!(!host.steps[1].axes.contains_key("lookX"));
+    }
+
+    #[test]
+    fn free_camera_suppresses_gameplay_axes_and_buttons_but_preserves_ui_scale() {
+        let dt = 1.0 / 60.0;
+        let mut host = RecordingHost::new(dt);
+        let mut sched = FixedStepScheduler::new(dt);
+        let input = FrameInput {
+            gamepad_buttons: &BTreeSet::from(["GamepadEast".into()]),
+            gamepad_axes: &BTreeMap::from([("GamepadLeftX".into(), 0.75)]),
+            viewport_size: [1280, 720],
+            scale_factor: 2.0,
+            free_cam_active: true,
+            pointer_captured: true,
+        };
+        sched.set_key("KeyW", true);
+        sched.add_motion(25., 33.);
+        sched.advance_frame(&mut host, dt, &input, |_, _| {});
+        assert!(host.steps[0].keys.is_empty());
+        assert_eq!(host.steps[0].axes, BTreeMap::from([("uiScale".into(), 2.)]));
+        let gameplay = FrameInput {
+            free_cam_active: false,
+            ..input
+        };
+        sched.advance_frame(&mut host, dt, &gameplay, |_, _| {});
+        assert!(host.steps[1].keys.contains("GamepadEast"));
+        assert_eq!(host.steps[1].axes["GamepadLeftX"], 0.75);
+        assert_eq!(host.steps[1].axes["lookX"], 0.);
+    }
+
+    #[test]
+    fn fixed_step_scheduler_syncs_scene_fixed_dt_changes_and_clears_pause_accumulator() {
+        let mut host = RecordingHost::new(1.0 / 60.0);
+        host.next_fixed_dt_at = Some((1, 1.0 / 120.0));
+        let mut sched = FixedStepScheduler::new(host.fixed_dt());
+        let empty_buttons = BTreeSet::new();
+        let empty_axes = BTreeMap::new();
+        let frame_input = FrameInput {
+            gamepad_buttons: &empty_buttons,
+            gamepad_axes: &empty_axes,
+            viewport_size: [1280, 720],
+            scale_factor: 1.0,
+            free_cam_active: false,
+            pointer_captured: false,
+        };
+
+        // 30 Hz frame would normally execute 2 ticks at 60 Hz, but tick 1 transitions to 120 Hz.
+        let r1 = sched.advance_frame(&mut host, 1.0 / 30.0, &frame_input, |_, _| {});
+        assert_eq!(r1.steps_executed, 1);
+        assert!(r1.fixed_dt_changed);
+        assert_eq!(sched.fixed_dt().to_bits(), (1.0_f32 / 120.0).to_bits());
+
+        // Next 60 Hz frame must now schedule 2 ticks under the new 120 Hz fixed_dt.
+        let r2 = sched.advance_frame(&mut host, 1.0 / 60.0, &frame_input, |_, _| {});
+        assert_eq!(r2.steps_executed, 2);
+        assert_eq!(host.steps.len(), 3);
+
+        // Accumulate partial time, pause, single-step, then unpause: no phantom catch-up tick.
+        let r3 = sched.advance_frame(&mut host, 0.007, &frame_input, |_, _| {});
+        assert_eq!(r3.steps_executed, 0);
+        assert!(sched.alpha() > 0.8);
+        assert!(sched.toggle_user_pause());
+        assert_eq!(sched.alpha(), 0.0);
+        sched.request_single_step();
+        let r4 = sched.advance_frame(&mut host, 0.05, &frame_input, |_, _| {});
+        assert_eq!(r4.steps_executed, 1);
+        assert!(!sched.toggle_user_pause());
+        let r5 = sched.advance_frame(&mut host, 0.002, &frame_input, |_, _| {});
+        assert_eq!(r5.steps_executed, 0);
     }
 }
