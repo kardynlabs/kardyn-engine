@@ -106,13 +106,13 @@ Units: `size` in `bytes`, `count` in `allocations`, `rate` in `bytes/tick`.
 ### What is measured
 
 1. **Rust global allocator (`rust_heap`)**:
-   - The `kardyn` CLI binary installs a lock-free `GlobalAlloc` wrapper over `std::alloc::System`.
-   - Every measured run opens an `AllocationScope` around simulation stepping (and per-tick rendering when `--render` is set), excluding warm-up runs, scene loading, determinism verification, and JSON serialization.
+   - The `kardyn` CLI binary installs a lock-free `GlobalAlloc` wrapper over `std::alloc::System` gated by an initially `false` relaxed atomic flag. Outside `kardyn bench` (normal `kardyn run`, exported native games, and all other CLI commands), every `alloc`, `alloc_zeroed`, `realloc`, and `dealloc` forwards directly to `std::alloc::System` with no atomic writes or accounting overhead.
+   - `kardyn bench` enables tracking once at command entry, before loading scenes, replays, simulations, or renderers, so `live_bytes_*` reflects the full benchmark simulation and harness heap allocated after `bench` starts.
+   - Every measured run opens an `AllocationScope` around simulation stepping (and per-tick rendering when `--render` is set), excluding warm-up runs, scene loading, determinism verification, and JSON serialization from the per-run deltas.
    - Monotonic atomic counters track `alloc_calls`, `dealloc_calls`, `realloc_calls`, `allocated_bytes`, and `deallocated_bytes` across all threads in the process using requested `Layout::size()` bytes.
    - `realloc` accounts net size delta: growing `realloc` adds `new_size - old_size` to `allocated_bytes`; shrinking `realloc` adds `old_size - new_size` to `deallocated_bytes`. Every successful `realloc` increments `realloc_calls`.
-   - Every sample satisfies the exact conservation identity: `live_bytes_end - live_bytes_start == net_bytes == allocated_bytes - deallocated_bytes`.
-   - `peak_live_bytes` records the high-water mark of live Rust heap bytes during the measured run, and `peak_delta_bytes` reports `peak_live_bytes - live_bytes_start`.
-   - `net_bytes` can be negative when allocations created before the run window are freed during the run.
+   - `net_bytes` always equals `allocated_bytes - deallocated_bytes` (and can be negative when allocations created before the run window are freed during the run). Whenever no pre-bench untracked allocation clamps tracked live bytes to zero inside the run window, `live_bytes_end - live_bytes_start == net_bytes` also holds exactly.
+   - `peak_live_bytes` records the high-water mark of tracked live Rust heap bytes during the measured run (relative to the `kardyn bench` activation baseline), and `peak_delta_bytes` reports `peak_live_bytes - live_bytes_start`.
 2. **Process resident set size (`process_rss`)**:
    - On Linux, `/proc/self/status` `VmRSS` and `VmHWM` are sampled outside the Rust heap window at run boundaries and converted from KiB to bytes (`process_rss_bytes_start`, `process_rss_bytes_end`, `process_peak_rss_bytes`).
    - On platforms without `/proc/self/status`, these fields are `null`.
@@ -121,6 +121,7 @@ Units: `size` in `bytes`, `count` in `allocations`, `rate` in `bytes/tick`.
 
 ### Explicit exclusions and limits
 
+- Process startup and CLI-parsing allocations that happen before `kardyn bench` activates tracking are excluded from the `live_bytes_*` baseline. Because the allocator delegates directly to `std::alloc::System` without per-allocation headers or side tables, any later deallocation or shrink of a pre-bench allocation still counts in `deallocated_bytes` (and `dealloc_calls` or `realloc_calls`). If freeing an untracked pre-bench allocation would push tracked live bytes below zero, live bytes clamp at `0` rather than underflowing, and the clamped excess is tracked separately so subsequent windows retain an accurate live-byte baseline (if clamping occurs inside a measured window, `live_bytes_end - live_bytes_start` equals `net_bytes` plus the clamped bytes rather than `net_bytes` alone).
 - Direct C and C++ `malloc`, `new`, and `mmap` allocations bypass Rust's `#[global_allocator]` and are excluded from `rust_heap`. This includes QuickJS (`rquickjs`), Jolt (`oxijolt`), Box2D (`boxdd`), and native Vulkan/Metal/Direct3D driver allocations. Their resident CPU pages appear in Linux `process_rss` only at OS page granularity.
 - GPU device-local VRAM allocations (render targets, buffers, pipelines, driver heaps) are excluded from `rust_heap` and `process_rss`.
 - System allocator rounding, internal fragmentation, and header metadata beyond `Layout::size()` are excluded from `rust_heap`.

@@ -1,5 +1,5 @@
 //! Repeat an identical input window. Keep initialization and verification outside the clock.
-use crate::bench_memory::AllocationScope;
+use crate::bench_memory::{self, AllocationScope};
 use crate::bench_profile::{BenchProfileCollector, distribution};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -43,6 +43,7 @@ fn fingerprint(value: &impl serde::Serialize) -> Result<String> {
 }
 
 pub(crate) fn run(opts: Options) -> Result<()> {
+    bench_memory::enable_tracking();
     let replay = super::load_replay(opts.replay.as_ref())?;
     // Test mode keeps saves in memory and enables scene assertions, including onInit.
     let fresh = || super::load_sim(&opts.scene, true, replay.clone());
