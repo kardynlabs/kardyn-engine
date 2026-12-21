@@ -30,11 +30,11 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in v0.10.0** [Map controls and save preferences](docs/game-systems.md), fade music in and out, and press F3 to inspect the last 120 frames in the [desktop timing graph](docs/frame-timing.md). Try [Relay 07](examples/relay-3d/README.md) with a keyboard or a Linux gamepad.
+> **New in [v0.10.0](https://github.com/youhanasheriff/kardyn/releases/tag/v0.10.0)** [Map controls and save preferences](docs/game-systems.md), fade music in and out, and press F3 to inspect the last 120 frames in the [desktop timing graph](docs/frame-timing.md). Try [Relay 07](examples/relay-3d/README.md) with a keyboard or a Linux gamepad.
 
 ## Install
 
-The installers download the prebuilt `kardyn` CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/youhanasheriff/kardyn/releases/latest).
+The installers download the prebuilt `kardyn` v0.10.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/youhanasheriff/kardyn/releases/tag/v0.10.0).
 
 **Linux / macOS:**
 
