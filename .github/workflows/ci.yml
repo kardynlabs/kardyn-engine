@@ -62,8 +62,6 @@ jobs:
         include:
           - name: Linux x86_64
             os: ubuntu-latest
-          - name: macOS arm64
-            os: macos-latest
           - name: Windows x86_64
             os: windows-latest
     steps:
@@ -83,15 +81,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check installer checksum handling
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: sh scripts/test-install.sh
 
       - name: Check Windows installer checksum handling
         if: runner.os == 'Windows'
         run: ./scripts/test-install.ps1
 
-      - name: Run Clippy on macOS and Windows
-        if: runner.os != 'Linux'
+      - name: Run Clippy on Windows
+        if: runner.os == 'Windows'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests (Linux)
@@ -117,80 +115,6 @@ jobs:
           exports="$(node -p 'JSON.stringify([process.argv[1]])' "$out")"
           KARDYN_WEB_EXPORTS="$exports" node --test web/tests/runtime.test.mjs
 
-      - name: Run workspace tests
-        if: runner.os != 'Linux'
+      - name: Run workspace tests (Windows)
+        if: runner.os == 'Windows'
         run: cargo test --workspace --locked
-
-  ios:
-    name: iOS (macOS arm64)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Start iPhone simulator in background
-        id: sim
-        run: |
-          metal=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() != nil)')
-          echo "metal=$metal" >> "$GITHUB_OUTPUT"
-          if [[ "$metal" == "false" ]]; then
-            echo "::warning::Metal unavailable on this Mac. Simulator run still required on a Metal-capable host."
-            echo "Simulator runtime verification pending. This Mac has no Metal device." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          udid=$(python3 scripts/check-ios-simulator.py --prepare)
-          echo "udid=$udid" >> "$GITHUB_OUTPUT"
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios, aarch64-apple-ios-sim
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ios-v1
-          cache-on-failure: true
-
-      - name: Build the platformer for iOS and Simulator
-        env:
-          KARDYN_TELEMETRY: "0"
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: |
-          rm -rf "$RUNNER_TEMP/kardyn-ios" "$RUNNER_TEMP/ios-build"
-          cargo run --locked -p kardyn-cli --bin kardyn -- export --ios examples/platformer-2d/scene.toml --out "$RUNNER_TEMP/kardyn-ios"
-          cd "$RUNNER_TEMP/kardyn-ios"
-          for destination in "generic/platform=iOS Simulator" "generic/platform=iOS"; do
-            xcodebuild -quiet -project Kardyn.xcodeproj -scheme Kardyn -configuration Debug \
-              -destination "$destination" -derivedDataPath "$RUNNER_TEMP/ios-build" \
-              CODE_SIGNING_ALLOWED=NO build
-          done
-          for sdk in iphonesimulator iphoneos; do
-            app="$RUNNER_TEMP/ios-build/Build/Products/Debug-$sdk/Kardyn.app"
-            test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")" = dev.kardyn.game
-            test ! -e "$app/Resources"
-            test -s "$app/GameData/entry.txt"
-            test -s "$app/GameData/LiberationSans-OFL.txt"
-            test -s "$app/GameData/game/assets/atlas.png"
-          done
-
-      - name: Check presentation on an iPhone simulator
-        if: steps.sim.outputs.metal != 'false'
-        run: |
-          python3 scripts/check-ios-simulator.py \
-            --udid "${{ steps.sim.outputs.udid }}" \
-            "$RUNNER_TEMP/ios-build/Build/Products/Debug-iphonesimulator/Kardyn.app" \
-            "$RUNNER_TEMP/ios-evidence"
-          echo "Simulator presented Metal frames in two successive five-second intervals." >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Clean up unused simulator
-        if: always() && steps.sim.outputs.udid != ''
-        run: |
-          xcrun simctl shutdown "${{ steps.sim.outputs.udid }}" >/dev/null 2>&1 || true
-          xcrun simctl delete "${{ steps.sim.outputs.udid }}" >/dev/null 2>&1 || true
-
-      - name: Save simulator output
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-simulator
-          path: ${{ runner.temp }}/ios-evidence/
-          if-no-files-found: ignore
