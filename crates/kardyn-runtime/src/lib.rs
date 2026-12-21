@@ -1,13 +1,16 @@
 //! Reusable deterministic simulation runtime wiring core, physics, scripting,
 //! tilemaps, input replay, profiling, per-tick determinism verification, and hot reload.
 
+mod abilities;
 mod animation;
 mod combat;
+mod inventory;
 mod navigation;
 mod perception;
 mod scene_history;
 mod settings;
 mod third_person;
+use inventory::SavedProgress;
 use kardyn_script::third_person::{Motion, MotorInput, OrbitInput, OrbitView};
 pub use scene_history::SceneHistory;
 use settings::Settings;
@@ -18,6 +21,7 @@ use glam::{Quat, Vec3};
 use kardyn_audio::LiveAudioSink;
 use kardyn_core::animation::Parameter;
 use kardyn_core::combat::{CombatState, MeleeSpec, TargetArc};
+use kardyn_core::inventory::Inventories;
 use kardyn_core::{
     AlphaMode, AnimationState, AudioBus, AudioBusVolumes, AudioClipDesc, AudioEvent, BodyDesc,
     BodyType, CameraDesc, ColliderDesc, ColliderShape, CollisionEvent, DebugLine, DeterministicRng,
@@ -33,7 +37,7 @@ use kardyn_render::WindowHost;
 use kardyn_script::{
     AnimationControlSpec, CharacterMoveOptionsSpec, ParticleBurstSpec, PointLightUpdateSpec,
     PostProcessUpdateSpec, ScriptCharacterMoveResult, ScriptEntityView, ScriptHost, ScriptRuntime,
-    ScriptSnapshot, SpawnEntitySpec,
+    ScriptSnapshot, SlotLoad, SpawnEntitySpec,
 };
 use serde::Serialize;
 use std::cell::RefCell;
@@ -168,7 +172,8 @@ struct SimCore {
     recorded_audio_events: Vec<AudioEvent>,
     persistent_state: BTreeMap<String, String>,
     storage: SaveStorage,
-    save_slots: BTreeMap<String, BTreeMap<String, String>>,
+    inventories: Inventories,
+    save_slots: BTreeMap<String, SavedProgress>,
     scene_history: Option<SceneHistory>,
     pending_scene_transition: Option<String>,
     logs: Vec<String>,
@@ -842,6 +847,9 @@ impl SimCore {
         }
         if spec.reset_time {
             anim.time = 0.0;
+            if let Some(active) = &mut anim.machine {
+                active.time_remainder = 0.;
+            }
         }
         if clip_changed || spec.reset_time {
             animation::blend_from(anim, outgoing, spec.blend_duration.unwrap_or_default());
@@ -1281,6 +1289,11 @@ impl SimCore {
             } else {
                 Vec::new()
             },
+            inventories: if include_history {
+                self.inventories.contents().clone()
+            } else {
+                BTreeMap::new()
+            },
             state: if include_history {
                 self.persistent_state.clone()
             } else {
@@ -1533,11 +1546,12 @@ impl ScriptHost for SimCore {
         let Some(clean) = sanitize_slot_name(slot) else {
             return false;
         };
+        let saved = self.progress();
         if let Some(dir) = self.storage.directory(&self.base_dir) {
             let save = || -> Result<()> {
                 std::fs::create_dir_all(&dir)?;
                 let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
-                serde_json::to_writer_pretty(&mut staged, &self.persistent_state)?;
+                serde_json::to_writer_pretty(&mut staged, &saved)?;
                 staged.as_file().sync_all()?;
                 staged.persist(dir.join(format!("{clean}.json")))?;
                 Ok(())
@@ -1546,30 +1560,43 @@ impl ScriptHost for SimCore {
                 eprintln!("[save] failed to write slot {clean}: {error}");
                 return false;
             }
+        } else {
+            self.save_slots.insert(clean, saved);
         }
-        self.save_slots.insert(clean, self.persistent_state.clone());
         true
     }
 
     fn load_slot(&mut self, slot: &str) -> bool {
+        self.load_slot_status(slot) == SlotLoad::Loaded
+    }
+
+    fn load_slot_status(&mut self, slot: &str) -> SlotLoad {
         let Some(clean) = sanitize_slot_name(slot) else {
-            return false;
+            return SlotLoad::Invalid;
         };
-        if let Some(saved) = self.save_slots.get(&clean).cloned() {
-            self.persistent_state = saved;
-            return true;
-        }
-        if let Some(dir) = self.storage.directory(&self.base_dir) {
+        // A file may have been replaced or damaged since the last successful save.
+        let saved = if let Some(dir) = self.storage.directory(&self.base_dir) {
             let path = dir.join(format!("{clean}.json"));
-            if let Ok(raw) = std::fs::read_to_string(path)
-                && let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
-            {
-                self.save_slots.insert(clean, parsed.clone());
-                self.persistent_state = parsed;
-                return true;
-            }
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return SlotLoad::Missing,
+                Err(_) => return SlotLoad::Unavailable,
+            };
+            let Ok(progress) = serde_json::from_slice::<SavedProgress>(&bytes) else {
+                return SlotLoad::Invalid;
+            };
+            progress
+        } else {
+            let Some(progress) = self.save_slots.get(&clean) else {
+                return SlotLoad::Missing;
+            };
+            progress.clone()
+        };
+        if self.restore_progress(&saved) {
+            SlotLoad::Loaded
+        } else {
+            SlotLoad::Invalid
         }
-        false
     }
 
     fn debug_clear(&mut self) {
@@ -1843,7 +1870,9 @@ impl ScriptHost for SimCore {
     }
 
     fn state_set(&mut self, key: String, json_value: String) {
-        if !key.is_empty() && self.persistent_state.len() < 1024 {
+        if !key.is_empty()
+            && (self.persistent_state.len() < 1024 || self.persistent_state.contains_key(&key))
+        {
             self.persistent_state.insert(key, json_value);
         }
     }
@@ -1920,6 +1949,10 @@ impl ScriptHost for SimCore {
 
     fn menu_action(&self) -> Option<kardyn_core::menu::Action> {
         self.menu_action.clone()
+    }
+
+    fn is_paused(&self) -> bool {
+        self.menu.as_ref().is_some_and(|menu| menu.paused())
     }
 
     fn hud_clear(&mut self) {
@@ -2106,6 +2139,20 @@ impl ScriptHost for SimCore {
             )
             .ok()
             .flatten()
+    }
+
+    fn ability(
+        &mut self,
+        actor: &str,
+        request: kardyn_script::abilities::Request,
+    ) -> kardyn_script::abilities::Reply {
+        self.ability_request(actor, request)
+    }
+    fn inventory(
+        &mut self,
+        request: kardyn_script::inventory::Request,
+    ) -> kardyn_script::inventory::Reply {
+        inventory::dispatch(&mut self.inventories, request)
     }
 
     fn navigation(
@@ -2340,6 +2387,18 @@ pub struct Simulation {
 impl Simulation {
     pub fn from_scene_file(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_scene_file_with_config(path, SimulationConfig::default())
+    }
+
+    /// Record from a clean start. Isolate slots and preferences before any script runs,
+    /// so replaying the input log does not depend on an existing player's progress.
+    pub fn from_scene_file_for_recording(path: impl AsRef<Path>) -> Result<Self> {
+        let mut sim = Self::from_scene_file_with_storage(
+            path,
+            SimulationConfig::default(),
+            SaveStorage::Memory,
+        )?;
+        sim.enable_recording();
+        Ok(sim)
     }
 
     pub fn from_scene_file_with_options(
@@ -2661,11 +2720,12 @@ impl Simulation {
             } else {
                 storage.directory(base_dir)
             }),
-            storage: if is_test {
+            storage: if is_test || replay.is_some() {
                 SaveStorage::Memory
             } else {
                 storage
             },
+            inventories: Inventories::default(),
             save_slots: BTreeMap::new(),
             scene_history,
             pending_scene_transition: None,
@@ -2783,6 +2843,8 @@ impl Simulation {
         self.replay.is_some()
     }
 
+    /// Start logging inputs in the current session without changing existing state or storage.
+    /// Use [`Self::from_scene_file_for_recording`] for a clean start isolated from player data.
     pub fn enable_recording(&mut self) {
         let core = self.core.borrow();
         self.recorder = Some(InputLog::new(
@@ -3056,10 +3118,11 @@ impl Simulation {
         }
 
         let p0 = prof.is_some().then(Instant::now);
+        let simulated = !self.core.borrow().is_paused();
         let collisions = 'step: {
             let mut core = self.core.borrow_mut();
             // Keep input, UI scripts and replay ticks alive while the world is paused.
-            if core.menu.as_ref().is_some_and(|menu| menu.paused()) {
+            if !simulated {
                 core.last_collisions.clear();
                 // The fixed update already saw the last tick's impacts.
                 for record in &mut core.entities {
@@ -3072,6 +3135,7 @@ impl Simulation {
             core.step_npcs();
             core.step_navigation(dt);
             core.step_combat(dt);
+            core.advance_abilities();
             let events = core.physics.step(dt, tick)?;
             core.total_collisions += events.len();
             core.last_collisions = events.clone();
@@ -3080,10 +3144,10 @@ impl Simulation {
                     && anim.playing
                 {
                     if let Some(machine) = &rec.machine {
-                        machine.select(anim);
+                        machine.advance(anim, dt);
+                    } else {
+                        anim.time += dt * anim.speed;
                     }
-                    let delta = dt * anim.speed;
-                    anim.time += delta;
                     if anim.blend_duration > 0.0
                         && (anim.previous_state.is_some() || anim.previous_clip.is_some())
                     {
@@ -3137,6 +3201,9 @@ impl Simulation {
         for ev in &collisions {
             self.scripts.call_collision(ev)?;
         }
+        if simulated {
+            self.scripts.call_after_fixed_update(dt)?;
+        }
         if let (Some(t0), Some(p)) = (c0, prof) {
             p.script_ns += t0.elapsed().as_nanos();
         }
@@ -3182,6 +3249,7 @@ impl Simulation {
             prev_audio_events,
             prev_logs,
             prev_state,
+            prev_inventories,
             prev_saves,
             settings,
         ) = {
@@ -3196,6 +3264,7 @@ impl Simulation {
                 core.audio_events.clone(),
                 core.logs.clone(),
                 core.persistent_state.clone(),
+                core.inventories.clone(),
                 core.save_slots.clone(),
                 core.settings.clone(),
             )
@@ -3213,6 +3282,7 @@ impl Simulation {
             prev_audio_events,
             prev_logs,
             prev_state,
+            prev_inventories,
             prev_saves,
             settings,
             self.core.borrow().storage.clone(),
@@ -3259,7 +3329,8 @@ impl Simulation {
         prev_audio_events: Vec<AudioEvent>,
         prev_logs: Vec<String>,
         persistent_state: BTreeMap<String, String>,
-        save_slots: BTreeMap<String, BTreeMap<String, String>>,
+        inventories: Inventories,
+        save_slots: BTreeMap<String, SavedProgress>,
         settings: Settings,
         storage: SaveStorage,
         scene_history: Option<SceneHistory>,
@@ -3474,6 +3545,7 @@ impl Simulation {
             settings,
             pending_rumble: None,
             storage,
+            inventories,
             save_slots,
             scene_history,
             pending_scene_transition: None,

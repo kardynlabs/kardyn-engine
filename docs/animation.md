@@ -54,8 +54,15 @@ export function onFixedUpdate(w: WorldApi) {
 - The first matching transition wins. Omitting `from` allows any source. Omitting `when` makes the rule unconditional once its other requirements pass. A rule targeting the current state holds the current clip and blocks lower rules without restarting playback.
 - Every condition in `when` must match. Flags use `true` or `false`. Numeric inputs accept an inclusive `min`, an exclusive `max` or both. For example, `when = { speed = { min = 0.1, max = 4.5 }, grounded = true }` selects walking on the ground.
 - Set `on_finish = true` with a non-looping `from` state to wait for that clip's end. The first two rules above let the roll finish before movement can interrupt it. A non-looping clip without a matching exit holds its last pose.
-- Each state names a unique clip in the mesh. Looping defaults to true and speed defaults to 1. A speed of 2 plays twice as fast. A transition starts its destination at time zero and advances it on that tick.
+- Each state names a unique clip in the mesh. Looping defaults to true and speed defaults to 1. A speed of 2 plays twice as fast. By default a transition starts its destination at time zero and advances it on that tick.
+- Set `sync_phase = true` on a transition between looping clips to keep the same fraction of a cycle before advancing. This keeps matching footfalls aligned when switching between walk and run clips of different lengths. One-shot clips still start at zero.
 - Blend durations use seconds. A transition can override the machine default, which is zero. Interrupted blends start from the visible outgoing pose. The runtime retains up to six outgoing poses to bound memory and recursion during rapid changes.
+
+## Timing across rigs
+
+Each machine resolves clip lengths on its own mesh. The courier's articulated nodes and the [robot arm's skinned joints](../examples/animated-3d/scene.toml) can use the same transition rules even when their clip names, lengths and bone names differ. A child attached through `parent_bone` follows the blended pose on that tick. Use a bone name from the parent mesh.
+
+The runtime checks `on_finish` before advancing the clip. For a two-second clip starting at time zero and playing at normal speed, tick 120 at 60 Hz shows the final pose. Tick 121 can select the next state. The machine carries the rounding remainder between ticks to keep the clock aligned. Resetting playback time or changing states clears that remainder.
 
 ## Scripts and debugging
 

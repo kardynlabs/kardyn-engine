@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Write a guide for the actual archive, independent of the current installer defaults.
+set -euo pipefail
+tag="v${1:?expected workspace version}"
+target="${2:?expected target triple or wasm32}"
+printf '# Kardyn %s\n\n' "$tag"
+printf 'This archive contains the `%s` build. [Release downloads](https://github.com/kardynlabs/kardyn-engine/releases/tag/%s) include the other targets and SHA-256 checksums.\n\n' "$target" "$tag"
+
+if [[ "$target" == wasm32 ]]; then
+    cat <<'GUIDE'
+## Browser runtime
+
+The [JavaScript runtime](web/kardyn.js), [WebAssembly module](web/kardyn_wasm.wasm) and [page template](web/index.html) are for hosting exported projects. To build a playable site with scene data, download the matching desktop archive and run the following from its extracted directory.
+
+```sh
+./kardyn export --web examples/flappy-bird/scene.toml --out site
+```
+
+On Windows use `.\kardyn.exe`. Serve the exported directory over HTTP with the `application/wasm` MIME type for WebAssembly. Try the [playable examples](https://kardynlabs.github.io/kardyn-engine/).
+GUIDE
+else
+    bin='./kardyn'
+    if [[ "$target" == *windows* ]]; then bin='.\kardyn.exe'; fi
+    cat <<GUIDE
+## Run the bundled CLI
+
+Extract the entire archive, open a terminal in the extracted directory and use the included executable. This keeps the [SDK](sdk/kardyn.d.ts) and [examples](examples/) on the same version as the engine.
+
+\`\`\`text
+$bin --version
+$bin test --headless examples/third-person-3d/scene.toml --replay examples/third-person-3d/equipment.json
+$bin run examples/third-person-3d/scene.toml --window
+$bin --help
+\`\`\`
+
+The first command should print \`kardyn ${tag#v}\`. See [Beacon 03](examples/third-person-3d/README.md) for controls and more replay scenarios.
+GUIDE
+fi
+cat <<'GUIDE'
+
+## Guides
+
+Start with [architecture](docs/architecture.md) and [game systems](docs/game-systems.md). The native runtime supports [inventory and equipment](docs/inventory.md), [abilities](docs/abilities.md), [animation](docs/animation.md) and [combat](docs/combat.md).
+
+See [release verification and telemetry](docs/fingerprints-and-telemetry.md) and the [license](LICENSE).
+GUIDE

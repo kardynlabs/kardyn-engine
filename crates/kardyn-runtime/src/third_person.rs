@@ -25,6 +25,7 @@ struct Orbit {
     subject: EntityId,
     view: OrbitView,
     goal_yaw: f32,
+    target_distance: Option<f32>,
     goal_pitch: f32,
     arm: f32,
     input: OrbitInput,
@@ -156,6 +157,7 @@ impl SimCore {
             subject: id,
             view,
             goal_yaw,
+            target_distance: target.map(|v| v.x.hypot(v.z)),
             goal_pitch,
             arm,
             input,
@@ -228,6 +230,7 @@ impl SimCore {
                 input.jump_speed,
                 gravity,
                 input.turn_speed,
+                input.lock_stop_distance,
                 input.dodge_speed,
                 input.dodge_duration,
                 input.dodge_cooldown,
@@ -244,7 +247,7 @@ impl SimCore {
         let dt = self.clock.fixed_dt();
         let tick = self.clock.tick();
         let mut motor = self.controls.motors.get(&id).copied().unwrap_or_default();
-        if tick == 0 || motor.tick == tick || self.menu.as_ref().is_some_and(|menu| menu.paused()) {
+        if tick == 0 || motor.tick == tick || self.is_paused() {
             return None;
         }
         let rig = self.controls.orbit.as_ref().filter(|rig| rig.tick == tick);
@@ -261,10 +264,9 @@ impl SimCore {
                 |rig| rig.view.yaw,
             )
         });
-        let lock_facing = rig
-            .filter(|r| r.subject == id)
-            .and_then(|r| r.view.target_yaw)
-            .map(forward);
+        let subject_rig = rig.filter(|r| r.subject == id);
+        let lock_distance = subject_rig.and_then(|r| r.target_distance);
+        let lock_facing = subject_rig.and_then(|r| r.view.target_yaw).map(forward);
         let front = forward(yaw);
         let wish = (front * input.forward.clamp(-1., 1.)
             + front.cross(Vec3::Y) * input.right.clamp(-1., 1.))
@@ -303,13 +305,25 @@ impl SimCore {
             } else {
                 input.speed
             };
-        let planar = if dodging {
+        let mut planar = if dodging {
             motor.horizontal = Vec3::ZERO;
             motor.dash * motor.remaining.min(dt)
         } else {
             motor.horizontal += (goal - motor.horizontal).clamp_length_max(input.acceleration * dt);
             motor.horizontal * dt
         };
+        // Limit only inward travel. The character can still circle or back away
+        // without hitting an artificial wall or storing up forward velocity.
+        if input.lock_stop_distance > 0.
+            && let (Some(toward), Some(distance)) = (lock_facing, lock_distance)
+        {
+            let available = (distance - input.lock_stop_distance).max(0.);
+            let excess = planar.dot(toward) - available;
+            if excess > 0. {
+                planar -= toward * excess;
+                motor.horizontal -= toward * motor.horizontal.dot(toward).max(0.);
+            }
+        }
         motor.remaining = (motor.remaining - dt).max(0.);
         motor.cooldown = (motor.cooldown - dt).max(0.);
         motor.vertical = (motor.vertical - gravity * dt).max(-10000.);

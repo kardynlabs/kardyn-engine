@@ -488,6 +488,8 @@ pub struct WorldSnapshot {
     pub audio_events: Vec<AudioEvent>,
     #[serde(default)]
     pub state: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inventories: BTreeMap<String, crate::inventory::Contents>,
     pub logs: Vec<String>,
 }
 
@@ -869,6 +871,19 @@ impl WorldSnapshot {
                 ),
             });
         }
+        if self.inventories != other.inventories {
+            let owner = self
+                .inventories
+                .keys()
+                .chain(other.inventories.keys())
+                .find(|id| self.inventories.get(*id) != other.inventories.get(*id))
+                .unwrap();
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: format!("inventories.{owner}"),
+                detail: "item counts or equipment differ".into(),
+            });
+        }
         if self.state != other.state {
             return Some(SnapshotDiff {
                 tick: self.tick,
@@ -930,7 +945,31 @@ mod tests {
             collisions: Vec::new(),
             audio_events: Vec::new(),
             state: BTreeMap::new(),
+            inventories: BTreeMap::new(),
             logs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inventory_snapshots_read_legacy_data_and_pinpoint_divergence() {
+        let empty = base_snapshot();
+        let legacy = serde_json::to_value(&empty).unwrap();
+        assert!(legacy.get("inventories").is_none());
+        let mut equipped: WorldSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(empty.bit_eq(&equipped));
+        let pack = equipped.inventories.entry("pilot".into()).or_default();
+        pack.counts.insert("cell".into(), 4);
+        pack.equipped.insert("hand".into(), "tool".into());
+        let bytes = serde_json::to_vec(&equipped).unwrap();
+        let mut other: WorldSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert!(equipped.bit_eq(&other));
+        other.inventories.get_mut("pilot").unwrap().equipped.clear();
+        for (a, b) in [
+            (&empty, &equipped),
+            (&equipped, &empty),
+            (&equipped, &other),
+        ] {
+            assert_eq!(a.first_bit_diff(b).unwrap().field, "inventories.pilot");
         }
     }
 

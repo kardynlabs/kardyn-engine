@@ -47,6 +47,14 @@ The native 3D runtime keeps one motor per controlled entity and one orbit camera
 
 Native 2D and 3D games share a targeting arc for interactions and melee. Rust collects visible targets after navigation, resolves simultaneous attacks, then applies damage and knockback before physics. Scripts choose actions, animation inputs and defeat behavior. See [character interaction and melee](combat.md) for the fixed-tick contract.
 
+### Abilities and status effects
+
+Rust owns [ability targeting, cooldowns and status effects](abilities.md) on each combatant. Scripts request casts and display the result. Melee samples active modifiers at contact. The runtime then applies due damage pulses and expires effects, including on the final tick. Pausing the world freezes both timers.
+
+### Inventory and equipment
+
+The [inventory service](inventory.md) owns stack limits, transfers, slot swaps and modifier totals in Rust. Scripts select owners, define the items and connect modifiers to gameplay. Full simulation snapshots include each pack and its equipped slots. Render snapshots skip that data. Save slots store player progress and validate it against the game catalog on load.
+
 ### NPC behavior
 
 After the script update, Rust chooses NPC goals in stable entity order. It uses the existing sight queries, navigation surface, crowd steering and melee passes. The NPC remembers the last observed point when sight is lost. A defeated character stops immediately. See [NPC behavior](npcs.md) for patrol, companion and sentry setup.
@@ -105,7 +113,7 @@ For small edits, the reload target is roughly **10 to 50 ms after change detecti
 
 ### Script API guarantees
 
-- **Coarse boundary**: Scripts do not call into Rust per vertex or per broadphase pair. Rust drives lifecycle hooks (`onInit`, `onFixedUpdate`, `onCollision`) and exposes entity, tag, keyboard/mouse/scroll/gamepad input, physics, character controller (`moveCharacter`), multi-scene loading (`loadScene`), persistent state (`world.state`), skeletal animation crossfade, point light, particle burst, HUD drawing, camera-ray picking, and spatial audio/music APIs.
+- **Coarse boundary**: Scripts do not call into Rust per vertex or per broadphase pair. Rust drives lifecycle hooks (`onInit`, `onFixedUpdate`, `onCollision`, `onAfterFixedUpdate`) and exposes entity, tag, keyboard/mouse/scroll/gamepad input, physics, character controller (`moveCharacter`), multi-scene loading (`loadScene`), persistent state (`world.state`), skeletal animation crossfade, point light, particle burst, HUD drawing, camera-ray picking, and spatial audio/music APIs.
 - **Strict typing**: `sdk/kardyn.d.ts` defines the exact runtime API so editors and `tsc --noEmit --strict` catch mismatches statically.
 - **Multi-file modules and transactional reload**: Relative TypeScript imports are resolved and transpiled in-process. Reloads compile and evaluate replacement modules in an isolated candidate VM before swapping active hooks, so syntax or evaluation errors leave the live simulation untouched.
 - **Sandboxed deterministic globals**: `Math.random()`, `Date`, and `performance.now()` route through the simulation PRNG and fixed UTC clock, backed by a 64 MiB runtime memory cap and a 2 second per-hook timeout interrupt.
@@ -215,7 +223,7 @@ When a script fails, its hook may already have changed the world. The activity s
 ## Headless and Interactive CLI
 
 - `kardyn run <scene> [--ticks N] [--replay input.json] [--audio-out mix.wav]`: Run headlessly and optionally export an offline deterministic stereo WAV mixdown.
-- `kardyn run <scene> --window [--mute] [--replay input.json | --record input.json]`: Launch an interactive `winit` window with live keyboard/mouse/scroll/gamepad input (or attached replay playback), real-time stereo audio playback, brief key-press buffering between ticks, and automatic hot reload.
+- `kardyn run <scene> --window [--mute] [--save-dir PATH] [--replay input.json | --record input.json]`: Launch an interactive `winit` window with live keyboard/mouse/scroll/gamepad input (or attached replay playback), real-time stereo audio playback, brief key-press buffering between ticks, and automatic hot reload.
 - `kardyn test --headless <scene> [--replay input.json]`: Step a scene deterministically (including across `world.loadScene` transitions), run script assertions, verify bit-exact parity across two independent passes at every tick, and exit non-zero on failure.
 - `kardyn capture <scene> --ticks N [--replay input.json] --out frame.png`: Step the simulation and render a 4x MSAA offscreen PNG frame via `wgpu`.
 - `kardyn video <scene> --out clip.mp4 [--ticks N | --duration S] [--start-tick K] [--fps N] [--replay input.json] [--no-audio]`: Deterministically render a scene animation (including live multi-scene transitions) to `.mp4`, `.webm`, `.mov`, `.mkv`, or `.gif` via `ffmpeg` (with synchronized stereo muxed audio for video containers), or to a numbered `.png` frame sequence without external dependencies.
@@ -228,8 +236,9 @@ When a script fails, its hook may already have changed the world. The activity s
 
 ### Saves and failed commands
 
-- `kardyn run` reads and writes `.kardyn-saves` beside the scene, including when run without a window. Tests, inspection, profiling, captures, video, packaging, export and MCP use in-memory slots. Scripts can save and reload within a simulation without changing player progress.
+- `kardyn run` reads and writes `.kardyn-saves` beside the scene, including when run without a window. Input replays, tests, inspection, profiling, captures, video, packaging, export and MCP use in-memory slots. Scripts can save and reload within a simulation without changing player progress.
 - Native games store saves under `kardyn/games/<id>/saves` in the OS local data directory, separate from the temporary asset cache. Keep the same `kardyn.project` UUID across builds. Without one, the game uses the bundled data hash and changed content can start a new save directory. Use `kardyn project-id <dir>` before the first export. Existing cache files are not migrated. Set `KARDYN_GAME_DATA_HOME` to an absolute directory to isolate game data during native tests. The project ID still separates games within that directory.
+- `kardyn run --save-dir PATH` shares save slots between level folders. Recording and replay use isolated in-memory saves and preferences from startup, including after a reset. See [save compatibility](inventory.md).
 - `world.saveSlot` stages a file beside its destination and returns false on a write failure. Handle that result before telling the player their progress was saved.
 - Packages, mobile projects and web exports stage complete files before publication. On supported Linux and macOS filesystems, `package --force` swaps the directories atomically. Other filesystems keep the old tree under `.<output>.kardyn-recovery/previous` during replacement. If the process exits while the output is missing, retrying the same command restores the old tree before checking the inputs. If both copies survive, inspect them and move the backup to a safe location before retrying. Use a dedicated output directory. Successful replacement discards its previous contents.
 - MCP defaults apply to omitted values. A step requires at least one tick. Inspection and capture accept zero ticks for the initial state. Supplying ticks creates a temporary view unless `reset: true` requests a replacement. A failed PNG write leaves the active session intact.
@@ -253,7 +262,7 @@ See the [ordered roadmap](../ROADMAP.md) for upcoming work. The milestones below
 
 - Core simulation clock, generational entity handles, seeded RNG, and TOML/JSON scene validation.
 - Real Box2D (2D) and Jolt Physics (3D) backends with deterministic repeatability tests.
-- Embedded QuickJS-ng runtime with TypeScript transpilation, `sdk/kardyn.d.ts`, and `onInit`/`onFixedUpdate`/`onCollision` hooks.
+- Embedded QuickJS-ng runtime with TypeScript transpilation, `sdk/kardyn.d.ts`, and `onInit`/`onFixedUpdate`/`onCollision`/`onAfterFixedUpdate` hooks.
 - Headless offscreen `wgpu` renderer outputting PNGs.
 - Working CLI (`test --headless`, `capture`, `inspect`, `mcp`) with `examples/bounce-2d` and `examples/stack-3d`.
 

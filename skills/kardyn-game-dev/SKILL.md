@@ -92,6 +92,7 @@ Export any combination of these lifecycle hooks:
 export function onInit(world: WorldApi): void { /* initial setup */ }
 export function onFixedUpdate(world: WorldApi, dt: number): void { /* fixed-step gameplay */ }
 export function onCollision(world: WorldApi, event: CollisionEvent): void { /* contact/sensor events */ }
+export function onAfterFixedUpdate(world: WorldApi, dt: number): void { /* same-tick feedback */ }
 ```
 
 Critical rules:
@@ -99,6 +100,8 @@ Critical rules:
 - **Check nullable returns:** `world.getEntity(name)`, `world.raycast(...)`, `world.moveCharacter(...)`, and `world.state.get(key)` return `null` when missing. Handle `null` explicitly under `--strict`.
 - **Keep physics and transforms consistent:** Use `world.moveCharacter(...)` for kinematic controllers, `world.setVelocity(...)` / `world.applyImpulse(...)` for dynamic bodies, and `world.setPosition(...)` / `world.setRotation(...)` for kinematic or visual-only entities.
 - **Persist state across `world.loadScene(...)`:** Store carry-over data in `world.state.set(key, value)` before calling `world.loadScene("level2.toml")`.
+- Check `world.isPaused()` before applying gameplay input in `onFixedUpdate`. Use `onAfterFixedUpdate` for impact audio and HUD values after collision callbacks.
+- For native 2D and 3D, configure [inventory catalogs](../../docs/inventory.md) before loading a slot. Use [fixed-tick abilities](../../docs/abilities.md) for cooldowns and expiring effects.
 - **Assert invariants in tests:** Call `world.assert(condition, "clear failure reason")` inside `onFixedUpdate` (guarded by `world.isTest` if test-only) so `kardyn test --headless` catches regressions automatically.
 
 ## Common Pitfalls

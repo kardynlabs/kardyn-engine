@@ -2,7 +2,9 @@
 //! relative module loading, transactional hot reload, deterministic JS globals,
 //! and strict `null` semantics matching `sdk/kardyn.d.ts`.
 
+pub mod abilities;
 pub mod combat;
+pub mod inventory;
 pub mod navigation;
 pub mod third_person;
 use third_person::{Motion, MotorInput, OrbitInput, OrbitView};
@@ -307,6 +309,15 @@ pub struct ScriptCharacterMoveResult {
     pub ground_normal: [f32; 3],
 }
 
+/// Result of reading and validating a save slot. Only Loaded changes live progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotLoad {
+    Loaded,
+    Missing,
+    Invalid,
+    Unavailable,
+}
+
 /// Host interface implemented by the simulation runtime and called by JS scripts.
 pub trait ScriptHost {
     fn tick(&self) -> u64;
@@ -364,6 +375,13 @@ pub trait ScriptHost {
     }
     fn load_slot(&mut self, _slot: &str) -> bool {
         false
+    }
+    fn load_slot_status(&mut self, slot: &str) -> SlotLoad {
+        if self.load_slot(slot) {
+            SlotLoad::Loaded
+        } else {
+            SlotLoad::Unavailable
+        }
     }
     fn debug_clear(&mut self) {}
     fn debug_line(&mut self, _start: [f32; 3], _end: [f32; 3], _color: [f32; 4]) {}
@@ -450,6 +468,9 @@ pub trait ScriptHost {
     }
     fn menu_action(&self) -> Option<kardyn_core::menu::Action> {
         None
+    }
+    fn is_paused(&self) -> bool {
+        false
     }
     fn hud_clear(&mut self) {}
     fn hud_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _color: [f32; 4]) {}
@@ -540,6 +561,12 @@ pub trait ScriptHost {
         max_distance: f32,
         exclude: Option<&str>,
     ) -> Option<RaycastHit>;
+    fn ability(&mut self, _actor: &str, _request: abilities::Request) -> abilities::Reply {
+        abilities::Reply::Unavailable
+    }
+    fn inventory(&mut self, _request: inventory::Request) -> inventory::Reply {
+        inventory::Reply::Unavailable
+    }
     fn navigation(&mut self, _request: navigation::Request) -> navigation::Reply {
         navigation::Reply::Unavailable
     }
@@ -916,6 +943,11 @@ impl ScriptHost for SwitchableHost {
             .as_ref()
             .is_some_and(|h| h.borrow_mut().load_slot(slot))
     }
+    fn load_slot_status(&mut self, slot: &str) -> SlotLoad {
+        self.live.as_ref().map_or(SlotLoad::Unavailable, |h| {
+            h.borrow_mut().load_slot_status(slot)
+        })
+    }
     fn debug_clear(&mut self) {
         if let Some(h) = &self.live {
             h.borrow_mut().debug_clear();
@@ -1065,6 +1097,9 @@ impl ScriptHost for SwitchableHost {
     fn menu_action(&self) -> Option<kardyn_core::menu::Action> {
         self.live.as_ref().and_then(|h| h.borrow().menu_action())
     }
+    fn is_paused(&self) -> bool {
+        self.live.as_ref().is_some_and(|h| h.borrow().is_paused())
+    }
     fn hud_clear(&mut self) {
         if let Some(h) = &self.live {
             h.borrow_mut().hud_clear();
@@ -1201,6 +1236,18 @@ impl ScriptHost for SwitchableHost {
             .as_ref()
             .and_then(|h| h.borrow().raycast(origin, dir, max_distance, exclude))
     }
+    fn ability(&mut self, actor: &str, request: abilities::Request) -> abilities::Reply {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow_mut().ability(actor, request))
+            .unwrap_or_default()
+    }
+    fn inventory(&mut self, request: inventory::Request) -> inventory::Reply {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow_mut().inventory(request))
+            .unwrap_or_default()
+    }
     fn navigation(&mut self, request: navigation::Request) -> navigation::Reply {
         self.live
             .as_ref()
@@ -1281,6 +1328,7 @@ impl ScriptHost for SwitchableHost {
 /// during module evaluation can never poison the active context, live host, module cache,
 /// or dependency set, and all entry scripts in a generation share one consistent module graph.
 struct JsVm {
+    has_after_update: std::cell::Cell<bool>,
     _runtime: Runtime,
     context: Context,
     host_proxy: Rc<RefCell<SwitchableHost>>,
@@ -1352,6 +1400,7 @@ impl JsVm {
 
         Ok(Self {
             _runtime: runtime,
+            has_after_update: std::cell::Cell::new(false),
             context,
             host_proxy,
             entry_paths,
@@ -1389,7 +1438,11 @@ impl JsVm {
             let globals = ctx.globals();
             let scripts: rquickjs::Array = globals.get("__kardyn_scripts").map_err(js_err)?;
             let len = scripts.len();
+            let after = entry.contains_key("onAfterFixedUpdate").map_err(js_err)?;
             scripts.set(len, entry).map_err(js_err)?;
+            if after {
+                self.has_after_update.set(true);
+            }
             Ok(())
         });
         self.clear_timeout();
@@ -1579,6 +1632,13 @@ impl ScriptRuntime {
         self.invoke_hook("onFixedUpdate", Some(dt), None)
     }
 
+    pub fn call_after_fixed_update(&mut self, dt: f32) -> Result<(), ScriptError> {
+        if self.vm.has_after_update.get() {
+            self.invoke_hook("onAfterFixedUpdate", Some(dt), None)?;
+        }
+        Ok(())
+    }
+
     pub fn call_collision(&mut self, event: &CollisionEvent) -> Result<(), ScriptError> {
         self.invoke_hook("onCollision", None, Some(event))
     }
@@ -1664,7 +1724,12 @@ fn eval_module_hooks<'js>(
     let default_obj: Option<Object> = ns.get("default").ok();
     let globals = ctx.globals();
 
-    for hook in ["onInit", "onFixedUpdate", "onCollision"] {
+    for hook in [
+        "onInit",
+        "onFixedUpdate",
+        "onCollision",
+        "onAfterFixedUpdate",
+    ] {
         let func: Option<Function> = ns
             .get::<_, Function>(hook)
             .ok()
@@ -1844,6 +1909,11 @@ fn install_in_ctx<'js>(
     }
     bridge.set("input", input_obj).map_err(js_err)?;
 
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move || h.borrow().is_paused()).map_err(js_err)?;
+        bridge.set("isPaused", f).map_err(js_err)?;
+    }
     let ui_obj = Object::new(ctx.clone()).map_err(js_err)?;
     {
         let h = host.clone();
@@ -2280,6 +2350,19 @@ fn install_in_ctx<'js>(
         .map_err(js_err)?;
         bridge.set("loadSlot", f).map_err(js_err)?;
     }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |slot: String| {
+            match h.borrow_mut().load_slot_status(&slot) {
+                SlotLoad::Loaded => "loaded",
+                SlotLoad::Missing => "missing",
+                SlotLoad::Invalid => "invalid",
+                SlotLoad::Unavailable => "unavailable",
+            }
+        })
+        .map_err(js_err)?;
+        bridge.set("loadSlotStatus", f).map_err(js_err)?;
+    }
     let debug_obj = Object::new(ctx.clone()).map_err(js_err)?;
     {
         let h = host.clone();
@@ -2537,6 +2620,28 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
+        let f = Function::new(ctx.clone(), move |actor: String, json: String| -> String {
+            let result = serde_json::from_str::<abilities::Request>(&json)
+                .map(|request| h.borrow_mut().ability(&actor, request))
+                .unwrap_or_default();
+            serde_json::to_string(&result).unwrap_or_else(|_| "null".to_owned())
+        })
+        .map_err(js_err)?;
+        bridge.set("_ability", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| -> String {
+            let result = serde_json::from_str::<inventory::Request>(&json)
+                .map(|request| h.borrow_mut().inventory(request))
+                .unwrap_or_default();
+            serde_json::to_string(&result).unwrap_or_else(|_| "null".to_owned())
+        })
+        .map_err(js_err)?;
+        bridge.set("_inventory", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
         let f = Function::new(ctx.clone(), move |json: String| -> String {
             let result = serde_json::from_str::<navigation::Request>(&json)
                 .map(|request| h.borrow_mut().navigation(request))
@@ -2785,6 +2890,30 @@ fn install_in_ctx<'js>(
         {
             const nav = spec => JSON.parse(globalThis.__kardyn_bridge._navigation(JSON.stringify(spec)));
             const world = globalThis.__kardyn_world;
+            const ability = (actor, request) => typeof actor === "string"
+                ? JSON.parse(globalThis.__kardyn_bridge._ability(actor, JSON.stringify(request))) : null;
+            world.abilities = {
+                define: (actor, id, spec) => ability(actor, { op: "define", id, spec }) === true,
+                cast: (actor, id) => ability(actor, { op: "cast", id }),
+                cooldown: (actor, id) => ability(actor, { op: "cooldown", id }),
+                apply: (actor, effect) => ability(actor, { op: "apply", effect }) === true,
+                remove: (actor, id) => ability(actor, { op: "remove", id }) === true,
+                status: (actor, id) => ability(actor, { op: "status", id }),
+                modifier: (actor, key) => ability(actor, { op: "modifier", key }) ?? 0,
+            };
+            const inventory = spec => JSON.parse(globalThis.__kardyn_bridge._inventory(JSON.stringify(spec)));
+            world.inventory = {
+                configure: (owner, catalog) => inventory({ op: "configure", owner, catalog }) === true,
+                add: (owner, item, count = 1) => inventory({ op: "add", owner, item, count }) === true,
+                remove: (owner, item, count = 1) => inventory({ op: "remove", owner, item, count }) === true,
+                transfer: (from, to, item, count = 1) => inventory({ op: "transfer", from, to, item, count }) === true,
+                equip: (owner, slot, item) => inventory({ op: "equip", owner, slot, item }) === true,
+                unequip: (owner, slot) => inventory({ op: "unequip", owner, slot }) === true,
+                inspect: owner => inventory({ op: "inspect", owner }),
+                count: (owner, item) => inventory({ op: "count", owner, item }) ?? 0,
+                equipped: (owner, slot) => inventory({ op: "equipped", owner, slot }),
+                modifier: (owner, key) => inventory({ op: "modifier", owner, key }) ?? 0,
+            };
             world.configureNpc = (name, spec) => nav({ op: "configureNpc", name, spec }) === true;
             world.stopNpc = name => nav({ op: "stopNpc", name }) === true;
             world.npcState = name => nav({ op: "npcState", name });
@@ -3381,6 +3510,49 @@ mod tests {
         )
         .unwrap();
         rt.call_init().unwrap();
+    }
+
+    #[test]
+    fn post_step_hooks_follow_the_active_generation() {
+        let host = Rc::new(RefCell::new(MockHost {
+            tick: 7,
+            dt: 0.125,
+            ..Default::default()
+        }));
+        let mut rt = ScriptRuntime::new(host.clone()).unwrap();
+        rt.load_source("idle.js", "export function onFixedUpdate() {}")
+            .unwrap();
+        rt.call_after_fixed_update(0.125).unwrap();
+        rt.load_source(
+            "feedback.js",
+            r#"export function onAfterFixedUpdate(w, dt) {
+                w.assert(w.tick === 7 && w.dt === dt && dt === 0.125, "wrong clock");
+                w.log("named");
+            }"#,
+        )
+        .unwrap();
+        rt.load_source(
+            "ui.js",
+            r#"export default { onAfterFixedUpdate(w) { w.log("default"); } }"#,
+        )
+        .unwrap();
+        rt.call_after_fixed_update(0.125).unwrap();
+        assert!(
+            rt.reload_source("broken.js", "throw new Error('bad')")
+                .is_err()
+        );
+        rt.call_after_fixed_update(0.125).unwrap();
+        rt.reload_source("idle.js", "export function onFixedUpdate() {}")
+            .unwrap();
+        rt.call_after_fixed_update(0.125).unwrap();
+        assert_eq!(host.borrow().logs, ["named", "default", "named", "default"]);
+        rt.reload_source(
+            "fail.js",
+            r#"export function onAfterFixedUpdate(w) { w.assert(false, "late"); }"#,
+        )
+        .unwrap();
+        assert!(matches!(rt.call_after_fixed_update(0.125),
+            Err(ScriptError::AssertionFailed(message)) if message == "late"));
     }
 
     #[test]

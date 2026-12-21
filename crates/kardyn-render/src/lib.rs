@@ -5742,6 +5742,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
         let mut renderer = HeadlessRenderer::new().unwrap();
@@ -5793,6 +5794,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
         let baseline = renderer
@@ -5885,6 +5887,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
         let px_2d = renderer
@@ -5942,6 +5945,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
         let px_3d = renderer
@@ -6007,6 +6011,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
 
@@ -6230,6 +6235,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
 
@@ -6293,6 +6299,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
         let px_dark = renderer
@@ -6421,6 +6428,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
 
@@ -6557,6 +6565,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
         let px_hit = renderer
@@ -6721,6 +6730,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
         let px = renderer
@@ -6925,6 +6935,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
         let px_no_spot_shadow = renderer
@@ -7012,6 +7023,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
         let px_no_ssao = renderer
@@ -7129,6 +7141,7 @@ mod tests {
             collisions: vec![],
             audio_events: vec![],
             state: Default::default(),
+            inventories: Default::default(),
             logs: vec![],
         };
         let _ = renderer

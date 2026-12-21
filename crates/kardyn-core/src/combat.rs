@@ -1,5 +1,6 @@
 //! Shared data for native interaction queries and fixed-tick melee attacks.
 use crate::EntityId;
+use crate::abilities::AbilityState;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -75,6 +76,8 @@ pub struct MeleeHit {
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CombatState {
+    #[serde(default, skip_serializing_if = "AbilityState::is_empty")]
+    pub abilities: AbilityState,
     pub health: Option<u32>,
     pub swing: Option<Swing>,
     pub hits: Vec<MeleeHit>,
@@ -90,6 +93,7 @@ impl CombatState {
         self.health = Some(points);
         if points == 0 {
             self.swing = None;
+            self.abilities.reset();
         }
     }
 

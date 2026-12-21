@@ -61,7 +61,7 @@ For a [commercial game](COMMERCIAL-USE.md), submit all engine changes before com
 
 `main` is protected by pull request review and required CI status checks:
 
-- **Required checks:** `Format, Clippy, WASM, TypeScript`, `Test (Linux x86_64)`, `Test (macOS arm64)`, and `Test (Windows x86_64)`.
+- CI runs `Format, Clippy, WASM, TypeScript`, `Test (Linux x86_64)` and `Test (Windows x86_64)`. The macOS and iOS jobs are disabled.
 - **Ownership:** [`.github/CODEOWNERS`](.github/CODEOWNERS) routes reviews to `@youhanasheriff`.
 - **CLA verification:** Maintainers verify a signed [CLA](CLA.md) before merging external contributions.
 - **Merge strategy:** Use **Squash and merge** by default to keep `main` linear and easy to bisect.

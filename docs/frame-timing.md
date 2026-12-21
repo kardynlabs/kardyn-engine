@@ -9,6 +9,14 @@ Interactive desktop windows (`--window`) include a built-in performance overlay 
 - When multiple debug badges are active alongside `F3`, badges wrap inside the panel above the graph so they remain readable without colliding with the plot.
 - The overlay is disabled when the active `WindowHost` reserves shortcuts (`owns_shortcuts() == true`).
 
+## Fixed ticks and input
+
+The desktop window starts counting elapsed time after GPU setup. Each frame can run zero to eight simulation ticks. If a scene changes the simulation rate during a tick, the scheduler stops the current batch and uses the new rate on the next frame. A long hitch can slow simulation time because the scheduler caps catch-up work.
+
+The window remembers keyboard, mouse and sampled gamepad button presses between ticks. For example, a tap sampled on a 240 Hz display can reach a 60 Hz simulation even if the button is up again by the next tick. A tap, captured mouse movement or scroll delta applies once during catch-up. Held buttons stay down across ticks. Free-fly camera mode keeps movement inputs out of gameplay.
+
+To exercise the desktop scheduler without opening a window, run `cargo test --locked -p kardyn-runtime --test frame_rate_combat_timing`. The suite checks tick ordering, contacts, audio and combat with simulated frame intervals, including jitter and hitches. It does not measure display latency or hardware polling.
+
 ## Sampling and history buffer
 
 - The window loop records each raw wall-clock frame duration in milliseconds into a fixed-size 120-frame ring buffer (`FrameHistory`).

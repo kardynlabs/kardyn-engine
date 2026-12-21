@@ -32,6 +32,10 @@ Kardyn is built agent-first and headless-first, decoupling simulation from rende
 
 > **New in [v0.11.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.11.0)** Run, jump and dodge in [Beacon 03](examples/third-person-3d/README.md), then fight a rooftop sentry in [Signal Duel](examples/third-person-3d/README.md#signal-duel). The native runtime now supports [animation state machines](docs/animation.md), [melee combat](docs/combat.md) and [NPC behavior](docs/npcs.md).
 
+### Native gameplay systems in v0.12.0
+
+Use [inventory and equipment](docs/inventory.md) to move items between owners, swap gear and save progress. Define [abilities and status effects](docs/abilities.md) with fixed-tick cooldowns. Use [`onAfterFixedUpdate`](docs/combat.md) to update the HUD and play impact sounds after combat and collision callbacks on the same tick.
+
 ## Install
 
 The installers download the prebuilt `kardyn` v0.11.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.11.0).
@@ -107,7 +111,7 @@ All previews below were rendered deterministically by `kardyn video` directly fr
 
 ### 60 fps showcase video
 
-[Beacon 03](examples/third-person-3d/README.md) is a native third-person course with sprinting, jumping, dodging and a collision-aware orbit camera. Arm a drone and land three punches in the [melee drill](docs/combat.md). The [animation state machine](docs/animation.md) blends six courier clips. In [Signal Duel](examples/third-person-3d/README.md#signal-duel), a [sentry](docs/npcs.md) patrols the rooftop, gives chase and fights back.
+[Beacon 03](examples/third-person-3d/README.md) is a native third-person course with sprinting, jumping, dodging and a collision-aware orbit camera. Arm a drone and land three punches in the [melee drill](docs/combat.md). In a source build, equip the [pulse gauntlet](docs/inventory.md) to clear it in two hits, or combine [Ignite and Overdrive](docs/abilities.md) for a burn followed by one boosted strike. The [animation state machine](docs/animation.md) blends six courier clips. In [Signal Duel](examples/third-person-3d/README.md#signal-duel), a [sentry](docs/npcs.md) patrols the rooftop, gives chase and fights back.
 
 [East Dock 07](examples/fps-3d/README.md) is a first-person combat drill with Jolt capsule movement, a camera-relative carbine and five armored targets. [Watch the 720p60 replay](showcase/fps-3d-showcase.mp4).
 
@@ -195,7 +199,7 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
 
 ## Running the Included Examples
 
-Clone this repository (or unpack the `v0.11.0` archive) and run any example directly with `kardyn`:
+Use the CLI and examples from the same release. For a source checkout, run `cargo build --release --locked --bin kardyn` and use `target/release/kardyn` for the commands below.
 
 ```bash
 # Native character scenes. In the duel, move with A/D, roll with Q and strike with J.
@@ -232,7 +236,7 @@ kardyn package examples/sanctuary-3d/scene.toml --verify --out dist/sanctuary-3d
 
 ### Playable browser export
 
-The third-person course and duel require the native runtime. The standalone browser player does not run their character motor, animation graphs, combat or NPC logic.
+The third-person course and duel require the native runtime. The standalone browser player supports the post-step callback but does not run the native character motor, animation graphs, combat, NPCs, inventory or abilities.
 
 Export a scene as a static site with native browser ES modules, sprites, textured 3D meshes, fixed-step physics, keyboard/touch controls, and WebAudio. No npm install or bundler is needed.
 

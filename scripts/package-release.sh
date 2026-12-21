@@ -60,9 +60,10 @@ if [[ -n "${KARDYN_SIGNING_KEY_FILE:-}" ]]; then
   cp "${PKG_DIR}/${BIN_NAME}.sig" "${OUT_DIR}/${ARCHIVE_BASE}.sig"
 fi
 cp "${ROOT_DIR}/LICENSE" "${PKG_DIR}/"
-cp "${ROOT_DIR}"/{README,ROADMAP,CLA,COMMERCIAL-USE,CONTRIBUTING,THIRD-PARTY-LICENSES}.md "${PKG_DIR}/"
+bash "${ROOT_DIR}/scripts/package-readme.sh" "${VERSION}" "${TRIPLE}" > "${PKG_DIR}/README.md"
+cp "${ROOT_DIR}"/{ROADMAP,CLA,COMMERCIAL-USE,CONTRIBUTING,THIRD-PARTY-LICENSES}.md "${PKG_DIR}/"
 mkdir -p "${PKG_DIR}/docs" "${PKG_DIR}/keys"
-cp "${ROOT_DIR}"/docs/{android,ios,architecture,animation,combat,npcs,game-systems,frame-timing,fingerprints-and-telemetry,instance-passes}.md "${PKG_DIR}/docs/"
+cp "${ROOT_DIR}"/docs/{android,ios,architecture,abilities,animation,combat,npcs,inventory,game-systems,frame-timing,fingerprints-and-telemetry,instance-passes}.md "${PKG_DIR}/docs/"
 mkdir -p "${PKG_DIR}/scripts"
 cp "${ROOT_DIR}/scripts/check-ios-simulator.py" "${PKG_DIR}/scripts/"
 wrapper=crates/kardyn-cli/src/mobile/android/gradle/wrapper

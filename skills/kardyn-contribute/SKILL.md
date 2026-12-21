@@ -68,7 +68,7 @@ When adding a new script API:
    '
    ```
    If you changed `Cargo.toml` dependencies, verify `Cargo.lock` is updated and `--locked` passes.
-   If you changed cross-platform code (`kardyn-audio`, paths, scripts, `cfg` blocks), verify Linux, macOS, and Windows CI jobs all pass on the PR.
+   If you changed cross-platform code (`kardyn-audio`, paths, scripts, `cfg` blocks), verify the Linux and Windows CI jobs pass on the PR.
 
 4. **Open a pull request against `main`:**
    - Fill out every section in `.github/PULL_REQUEST_TEMPLATE.md`:
@@ -89,7 +89,7 @@ When adding a new script API:
 ## 4. Maintainer Review and Merge Checklist
 
 Before merging any PR into `main`:
-1. All required CI checks are green (`Format, Clippy, WASM, TypeScript`, `Test (Linux x86_64)`, `Test (macOS arm64)`, `Test (Windows x86_64)`).
+1. All required checks are green. See the [CI and merge policy](../../CONTRIBUTING.md#maintainer-review-and-merge-policy).
 2. Contributor has signed the [CLA](../../CLA.md) (in the PR comment or via linked prior signature).
 3. Diff is scoped cleanly to the stated issue, includes regression tests, and keeps `sdk/kardyn.d.ts` and `docs/architecture.md` in sync where APIs changed.
 4. No secrets, private assets, or incompatible third-party licenses exist in the diff or commit history.

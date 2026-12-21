@@ -18,6 +18,7 @@ pub struct MotorInput {
     pub dodge_duration: f32,
     pub dodge_cooldown: f32,
     pub turn_speed: f32,
+    pub lock_stop_distance: f32,
     pub step_height: f32,
     pub max_slope_deg: f32,
 }
@@ -86,6 +87,7 @@ pub(super) fn install<'js>(
                     dodge_duration: field(&o, "dodgeDuration", 0.18)?,
                     dodge_cooldown: field(&o, "dodgeCooldown", 0.6)?,
                     turn_speed: field(&o, "turnSpeed", 12.)?,
+                    lock_stop_distance: field(&o, "lockStopDistance", 0.)?,
                     step_height: field(&o, "stepHeight", default_step_height())?,
                     max_slope_deg: field(&o, "maxSlopeDeg", default_max_slope_deg())?,
                 };

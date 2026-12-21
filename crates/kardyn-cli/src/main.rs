@@ -80,7 +80,8 @@ enum Command {
         /// Edit scene transforms in a native window without running gameplay.
         #[arg(long, conflicts_with_all = ["ticks", "replay", "record", "audio_out"])]
         editor: bool,
-        #[arg(skip)]
+        /// Share saves and preferences across scenes. Ignored for recording and replay.
+        #[arg(long)]
         save_dir: Option<PathBuf>,
         /// Override the OS window title.
         #[arg(long)]
@@ -88,7 +89,7 @@ enum Command {
         /// Replay a recorded JSON input log during execution.
         #[arg(long)]
         replay: Option<PathBuf>,
-        /// Record live inputs to a JSON file (used with --window).
+        /// Record live inputs with in-memory saves and preferences (requires --window).
         #[arg(long)]
         record: Option<PathBuf>,
         /// Optional path to render triggered audio events to a mono WAV file (headless only).
@@ -302,17 +303,18 @@ fn execute(command: Command) -> Result<()> {
                     bail!("--replay and --record cannot be combined in --window mode");
                 }
                 let replay_log = load_replay(replay.as_ref())?;
-                let mut sim = Simulation::from_scene_file_with_storage(
-                    &scene,
-                    SimulationConfig {
-                        replay: replay_log.clone(),
-                        ..Default::default()
-                    },
-                    storage,
-                )?;
-                if record.is_some() {
-                    sim.enable_recording();
-                }
+                let sim = if record.is_some() {
+                    Simulation::from_scene_file_for_recording(&scene)?
+                } else {
+                    Simulation::from_scene_file_with_storage(
+                        &scene,
+                        SimulationConfig {
+                            replay: replay_log.clone(),
+                            ..Default::default()
+                        },
+                        storage,
+                    )?
+                };
                 let snap = sim.snapshot();
                 let asset_root = sim.base_dir().to_path_buf();
                 let cfg = WindowConfig {
@@ -561,4 +563,54 @@ fn execute(command: Command) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    #[test]
+    fn recording_and_replay_ignore_explicit_save_dir_before_startup_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let scene = dir.path().join("scene.toml");
+        let saves = dir.path().join("shared");
+        std::fs::create_dir(&saves).unwrap();
+        std::fs::write(saves.join("run.json"), r#"{"level":"42"}"#).unwrap();
+        std::fs::write(
+            &scene,
+            "[scene]\nname='record'\nmode='2d'\n[[scripts]]\npath='start.ts'",
+        )
+        .unwrap();
+        // Deliberately stop in onInit so this exercises CLI startup without opening a window.
+        std::fs::write(
+            dir.path().join("start.ts"),
+            r#"export function onInit(w) { throw Error("slot-" + w.loadSlotStatus("run")); }"#,
+        )
+        .unwrap();
+        let desc = kardyn_core::Scene::from_file(&scene).unwrap().scene;
+        let replay = dir.path().join("replay.json");
+        InputLog::new(desc.name, desc.seed, desc.fixed_dt)
+            .to_file(&replay)
+            .unwrap();
+        let recording = dir.path().join("record.json");
+        for (extra, expected) in [
+            (
+                &["--window", "--record", recording.to_str().unwrap()][..],
+                "slot-missing",
+            ),
+            (&["--replay", replay.to_str().unwrap()][..], "slot-missing"),
+            (&["--ticks", "1"][..], "slot-loaded"),
+        ] {
+            let args = [
+                "kardyn",
+                "run",
+                scene.to_str().unwrap(),
+                "--save-dir",
+                saves.to_str().unwrap(),
+            ];
+            let cli = Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).unwrap();
+            let err = execute(cli.command).unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+        }
+    }
 }
