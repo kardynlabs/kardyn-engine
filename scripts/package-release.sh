@@ -62,7 +62,7 @@ fi
 cp "${ROOT_DIR}/LICENSE" "${PKG_DIR}/"
 cp "${ROOT_DIR}"/{README,ROADMAP,CLA,COMMERCIAL-USE,CONTRIBUTING,THIRD-PARTY-LICENSES}.md "${PKG_DIR}/"
 mkdir -p "${PKG_DIR}/docs" "${PKG_DIR}/keys"
-cp "${ROOT_DIR}"/docs/{android,ios,architecture,fingerprints-and-telemetry,instance-passes}.md "${PKG_DIR}/docs/"
+cp "${ROOT_DIR}"/docs/{android,ios,architecture,game-systems,frame-timing,fingerprints-and-telemetry,instance-passes}.md "${PKG_DIR}/docs/"
 mkdir -p "${PKG_DIR}/scripts"
 cp "${ROOT_DIR}/scripts/check-ios-simulator.py" "${PKG_DIR}/scripts/"
 wrapper=crates/kardyn-cli/src/mobile/android/gradle/wrapper
@@ -73,6 +73,8 @@ cp "${ROOT_DIR}/keys/kardyn-release.pub" "${PKG_DIR}/keys/"
 cp "${ROOT_DIR}/sdk/kardyn.d.ts" "${PKG_DIR}/sdk/"
 cp -R "${ROOT_DIR}/skills" "${PKG_DIR}/skills"
 cp -R "${ROOT_DIR}/examples" "${PKG_DIR}/examples"
+# Exclude local progress and player preferences from the staged copy.
+find "${PKG_DIR}/examples" -name .kardyn-saves -prune -exec rm -rf '{}' +
 
 if [[ "${IS_WINDOWS}" -eq 1 ]]; then
   ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_BASE}.zip"

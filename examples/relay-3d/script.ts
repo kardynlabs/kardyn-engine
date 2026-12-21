@@ -28,6 +28,10 @@ const gold: [number, number, number, number] = [1, 0.48, 0.14, 1];
 const white: [number, number, number, number] = [0.93, 0.97, 1, 1];
 
 export function onInit(w: WorldApi) {
+  w.input.bindAction("launch", ["Space", "GamepadSouth"]);
+  w.input.bindAction("pause", ["KeyP", "GamepadStart"]);
+  const volume = Number(w.settings.get("master") ?? "1");
+  if (volume >= 0 && volume < 1) w.setAudioBusVolume("master", volume);
   w.assert(
     w.configureNavigation({
       kind: "mesh",
@@ -95,10 +99,11 @@ function openSettings(w: WorldApi) {
 
 export function onFixedUpdate(w: WorldApi) {
   const wasPaused = paused;
-  const toggle = w.input.wasKeyPressed("KeyP");
+  const toggle = w.input.wasActionPressed("pause");
   if (paused) {
     const action = w.ui.menuAction();
     if (toggle || action?.id === "resume") {
+      w.settings.set("master", String(w.getAudioBusVolume("master")));
       w.ui.setMenu(null);
       paused = false;
     } else if (action) {
@@ -124,7 +129,7 @@ export function onFixedUpdate(w: WorldApi) {
     launched < 3 &&
     !cooldown &&
     !wasPaused &&
-    w.input.wasKeyPressed("Space")
+    w.input.wasActionPressed("launch")
   ) {
     cooldown = 15;
     const hits = w.fireRound({
@@ -136,6 +141,7 @@ export function onFixedUpdate(w: WorldApi) {
       resistanceByTag: {},
     });
     if (hits[0]?.entity === "chest") {
+      w.input.rumble(0.35, 0.1);
       const goal: NavPoint = [4.7, 0, (launched - 1) * 1.28];
       const name = "bot" + launched;
       w.assert(

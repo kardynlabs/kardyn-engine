@@ -436,6 +436,7 @@ export class Player {
     this.clips = new Map();
     this.activeContacts = new Set();
     this.down = new Set();
+    this.previousDown = new Set();
     this.pressed = new Set();
     this.released = new Set();
     this.mouse = { x: 0, y: 0 };
@@ -498,6 +499,22 @@ export class Player {
     return true;
   }
   makeWorld() {
+    const bindings = new Map();
+    const active = (name, keys) => bindings.get(name)?.some((k) => keys.has(k)) ?? false;
+    // Linked scenes in one export share a base URL and the same preferences.
+    const settingsKey = "kardyn.settings:" + this.base.pathname;
+    const bytes = (str) => new TextEncoder().encode(str).length;
+    let settings = Object.create(null);
+    try {
+      const raw = globalThis.localStorage?.getItem(settingsKey);
+      if (raw && bytes(raw) <= 65536) {
+        const data = JSON.parse(raw);
+        if (data && typeof data === "object" && !Array.isArray(data) &&
+            Object.values(data).every((v) => typeof v === "string")) {
+          Object.assign(settings, data);
+        }
+      }
+    } catch { /* Some hosts disable browser storage. */ }
     const p = this,
       mouse = (b) =>
         ({ left: "MouseLeft", right: "MouseRight", middle: "MouseMiddle" })[
@@ -515,7 +532,40 @@ export class Player {
       },
       hasReplay: false,
       isTest: false,
+      settings: {
+        get(key) {
+          return typeof settings[key] === "string" ? settings[key] : null;
+        },
+        set(key, value) {
+          if (typeof key !== "string" || typeof value !== "string" ||
+              !key || bytes(key) > 128 || bytes(value) > 4096) return false;
+          if (settings[key] === value) return true;
+          const next = Object.assign(Object.create(null), settings, { [key]: value });
+          const data = JSON.stringify(next);
+          if (bytes(data) > 65536) return false;
+          try {
+            if (!globalThis.localStorage) return false;
+            globalThis.localStorage.setItem(settingsKey, data);
+            settings = next;
+            return true;
+          } catch { return false; }
+        },
+      },
       input: {
+        bindAction(name, keys) {
+          if (!name || bytes(name) > 64 || keys.length > 16 ||
+              keys.some((k) => !k || bytes(k) > 64)) return false;
+          if (!keys.length) bindings.delete(name);
+          else {
+            if (bindings.size >= 256 && !bindings.has(name)) return false;
+            bindings.set(name, [...keys]);
+          }
+          return true;
+        },
+        isActionDown: (name) => active(name, p.down),
+        wasActionPressed: (name) => active(name, p.down) && !active(name, p.previousDown),
+        wasActionReleased: (name) => !active(name, p.down) && active(name, p.previousDown),
+        rumble() {},
         isKeyDown: (k) => p.down.has(k),
         wasKeyPressed: (k) => p.pressed.has(k),
         wasKeyReleased: (k) => p.released.has(k),
@@ -644,14 +694,14 @@ export class Player {
       playSound: (n, v = 1, r = 1) => {
         void p.sound(n, v, r, false);
       },
-      playSoundAt: (n, pos, v = 1, r = 1, d = 20) => {
-        void p.sound(n, v, r, false, pos, d);
+      playSoundAt: (n, pos, v = 1, r = 1, d = 20, radius = 0) => {
+        void p.sound(n, v, r, false, pos, d, false, 0, radius);
       },
-      playMusic: (n, v = 1, loop = true, r = 1) => {
+      playMusic: (n, v = 1, loop = true, r = 1, fade = 0) => {
         p.stopMusic();
-        void p.sound(n, v, r, true, null, 20, loop);
+        void p.sound(n, v, r, true, null, 20, loop, fade);
       },
-      stopMusic: () => p.stopMusic(),
+      stopMusic: (fade = 0) => p.stopMusic(fade),
       setAudioBusVolume: (b, v) => {
         if (!(b in p.buses)) return false;
         p.buses[b] = clamp(v, 0, 4);
@@ -1012,11 +1062,23 @@ export class Player {
       void this.sound(...args);
     }
   }
-  stopMusic() {
+  stopMusic(fade = 0) {
     this.musicGeneration++;
-    this.music?.stop();
-    this.music = null;
     this.pendingMusic = null;
+    if (!this.music) return;
+    if (Number.isFinite(fade) && fade > 0) {
+      const now = this.audio.currentTime;
+      const { gain, start, end, from, to } = this.musicRamp;
+      const value = end <= now ? to : from + (to - from) * clamp((now - start) / (end - start));
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(value, now);
+      gain.linearRampToValueAtTime(0, now + fade);
+      this.musicRamp = { gain, start: now, end: now + fade, from: value, to: 0 };
+      this.music.stop(now + fade);
+    } else {
+      this.music.stop();
+      this.music = this.musicRamp = null;
+    }
   }
   async sound(
     name,
@@ -1026,10 +1088,12 @@ export class Player {
     pos = null,
     distance = 20,
     loop = true,
+    fade = 0,
+    radius = 0,
   ) {
     if (!this.audio) {
       if (music)
-        this.pendingMusic = [name, volume, pitch, music, pos, distance, loop];
+        this.pendingMusic = [name, volume, pitch, music, pos, distance, loop, fade, radius];
       return;
     }
     const clip = this.clips.get(name);
@@ -1044,24 +1108,33 @@ export class Player {
       s.buffer = buffer;
       s.playbackRate.value = pitch;
       s.loop = music && loop;
-      g.gain.value =
-        volume *
-        (clip.gain ?? 1) *
-        (pos
-          ? clamp(1 - Math.hypot(...sub(pos, this.camera.position)) / distance)
-          : 1);
+      const range = Number.isFinite(distance) && distance > 0 ? Math.max(0.1, distance) : 20;
+      const near = radius >= 0 && radius < range ? radius : 0;
+      const delta = pos && sub(pos, this.camera.position);
+      const falloff = pos ? clamp((Math.hypot(...delta) - near) / (range - near)) : 0;
+      const volumeGain = volume * (clip.gain ?? 1) * (1 - falloff) ** 2;
+      g.gain.value = volumeGain;
       s.connect(g);
       if (pos && this.audio.createStereoPanner) {
         const pan = this.audio.createStereoPanner();
-        pan.pan.value = clamp(
-          (pos[0] - this.camera.target[0]) / distance,
-          -1,
-          1,
-        );
+        const right = unit(cross(sub(this.camera.target, this.camera.position), this.camera.up ?? [0, 1, 0]));
+        pan.pan.value = clamp(dot(unit(delta), right), -1, 1);
         g.connect(pan);
         pan.connect(this.busNodes.sfx);
       } else g.connect(this.busNodes[music ? "music" : "sfx"]);
-      if (music) this.music = s;
+      if (music) {
+        const now = this.audio.currentTime;
+        const duration = Number.isFinite(fade) && fade > 0 ? fade : 0;
+        if (duration) {
+          g.gain.setValueAtTime(0, now);
+          g.gain.linearRampToValueAtTime(volumeGain, now + duration);
+        }
+        this.music = s;
+        this.musicRamp = { gain: g.gain, start: now, end: now + duration, from: 0, to: volumeGain };
+        s.onended = () => {
+          if (this.music === s) this.music = this.musicRamp = null;
+        };
+      }
       s.start();
     } catch (error) {
       console.warn(`Audio ${name}: ${error.message}`);
@@ -1232,6 +1305,7 @@ export class Player {
     }
     this.particles = this.particles.filter((p) => p.life > 0);
     this.shake[1] -= this.dt;
+    this.previousDown = new Set(this.down);
     this.pressed.clear();
     this.released.clear();
     this.delta = { x: 0, y: 0 };

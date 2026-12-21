@@ -180,6 +180,14 @@ export interface PostProcessSpec {
 export type MouseButton = "left" | "right" | "middle" | "MouseLeft" | "MouseRight" | "MouseMiddle";
 
 export interface InputApi {
+  /** Replace the digital bindings for an action. An empty list clears it. */
+  bindAction(name: string, keys: string[]): boolean;
+  isActionDown(name: string): boolean;
+  wasActionPressed(name: string): boolean;
+  wasActionReleased(name: string): boolean;
+  /** Linux controller pulse. Strength 0..1, seconds 0..5, capped at the maximum.
+   * Zero cancels. Negative or non-finite values are ignored. Unsupported hosts do nothing. */
+  rumble(strength: number, durationSeconds: number): void;
   isKeyDown(key: string): boolean;
   wasKeyPressed(key: string): boolean;
   wasKeyReleased(key: string): boolean;
@@ -321,6 +329,11 @@ export interface WorldApi {
   readonly input: InputApi;
   readonly ui: HudApi;
   readonly state: StateApi;
+  /** Small string preferences independent of save slots. Tests and replays use memory. */
+  readonly settings: {
+    get(key: string): string | null;
+    set(key: string, value: string): boolean;
+  };
   readonly debug: DebugApi;
 
   getEntity(name: string): EntityState | null;
@@ -364,9 +377,13 @@ export interface WorldApi {
     volume?: number,
     pitch?: number,
     maxDistance?: number,
+    /** Full-volume radius. Values outside [0, maxDistance) use 0. */
+    radius?: number,
   ): void;
-  playMusic(clip: string, volume?: number, looping?: boolean, pitch?: number): void;
-  stopMusic(): void;
+  /** Replaces music immediately. Omitted, non-positive and non-finite fades are instant. */
+  playMusic(clip: string, volume?: number, looping?: boolean, pitch?: number, fadeInSeconds?: number): void;
+  /** Fade from the current gain. Omitted, non-positive and non-finite fades are instant. */
+  stopMusic(fadeOutSeconds?: number): void;
   setAudioBusVolume(bus: AudioBus, volume: number): boolean;
   getAudioBusVolume(bus: AudioBus): number;
   loadScene(relativePath: string): boolean;

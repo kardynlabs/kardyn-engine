@@ -52,6 +52,8 @@ pub struct InputFrame {
     pub scroll_delta: [f32; 2],
 }
 
+type ActionBindings = BTreeMap<String, Vec<String>>;
+
 /// Sparse keyframe-based input log for deterministic replay.
 ///
 /// Each frame stays active from `frame.tick` until the next frame's tick.
@@ -62,6 +64,9 @@ pub struct InputLog {
     pub fixed_dt: f32,
     #[serde(default)]
     pub frames: Vec<InputFrame>,
+    /// Resolved controls only. Older logs use the scene's default bindings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<u64, ActionBindings>,
 }
 
 impl InputLog {
@@ -71,6 +76,7 @@ impl InputLog {
             seed,
             fixed_dt,
             frames: Vec::new(),
+            bindings: BTreeMap::new(),
         }
     }
 
@@ -140,6 +146,35 @@ impl InputLog {
         });
     }
 
+    /// Store only changes. Avoid copying unrelated settings into shareable logs.
+    pub fn record_bindings(&mut self, tick: u64, input: &InputState) {
+        let changed = match self.bindings.last_key_value() {
+            None => !input.bindings.is_empty(),
+            Some((_, last)) => *last != input.bindings,
+        };
+        if changed {
+            self.bindings.insert(tick, input.bindings.clone());
+        }
+    }
+
+    /// Reapply the active map after a scene transition or a change in local preferences.
+    pub fn apply_bindings(&self, tick: u64, input: &mut InputState) -> bool {
+        let Some((_, active)) = self.bindings.range(..=tick).next_back() else {
+            return true;
+        };
+        if *active != input.bindings {
+            if active.len() > 256
+                || active.iter().any(|(action, keys)| {
+                    keys.is_empty() || !InputState::valid_binding(action, keys)
+                })
+            {
+                return false;
+            }
+            input.bindings.clone_from(active);
+        }
+        true
+    }
+
     /// Return the active keyframe at `tick` (latest frame with `frame.tick <= tick`).
     pub fn sample(&self, tick: u64) -> Option<&InputFrame> {
         let idx = self.frames.partition_point(|f| f.tick <= tick);
@@ -160,6 +195,7 @@ pub fn normalize_mouse_button(button: &str) -> &str {
 /// Per-tick input state with edge detection (`pressed`, `released`), mouse state, and virtual axes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputState {
+    bindings: ActionBindings,
     current_keys: BTreeSet<String>,
     previous_keys: BTreeSet<String>,
     axes: BTreeMap<String, f32>,
@@ -171,6 +207,7 @@ pub struct InputState {
 impl Default for InputState {
     fn default() -> Self {
         Self {
+            bindings: BTreeMap::new(),
             current_keys: BTreeSet::new(),
             previous_keys: BTreeSet::new(),
             axes: BTreeMap::new(),
@@ -226,6 +263,41 @@ impl InputState {
                 0.0
             },
         ];
+    }
+
+    fn valid_binding(action: &str, keys: &[String]) -> bool {
+        !action.is_empty()
+            && action.len() <= 64
+            && keys.len() <= 16
+            && keys.iter().all(|k| !k.is_empty() && k.len() <= 64)
+    }
+
+    /// Replacing a binding evaluates both ticks with the new keys so rebinding
+    /// a held key never fabricates a press. Empty bindings remove the action.
+    pub fn bind_action(&mut self, action: String, keys: Vec<String>) -> bool {
+        if !Self::valid_binding(&action, &keys) {
+            return false;
+        }
+        if keys.is_empty() {
+            self.bindings.remove(&action);
+        } else {
+            if self.bindings.len() >= 256 && !self.bindings.contains_key(&action) {
+                return false;
+            }
+            self.bindings.insert(action, keys);
+        }
+        true
+    }
+
+    /// Held now and on the preceding tick, aggregated over all bound devices.
+    pub fn action_state(&self, action: &str) -> (bool, bool) {
+        let Some(keys) = self.bindings.get(action) else {
+            return (false, false);
+        };
+        (
+            keys.iter().any(|k| self.current_keys.contains(k)),
+            keys.iter().any(|k| self.previous_keys.contains(k)),
+        )
     }
 
     pub fn is_key_down(&self, key: &str) -> bool {
@@ -307,6 +379,52 @@ impl InputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_bindings_are_sparse_and_invalid_replacements_leave_controls_intact() {
+        let mut input = InputState::new();
+        let mut log = InputLog::new("demo", 1, 1. / 60.);
+        log.record_bindings(1, &input);
+        assert!(!serde_json::to_string(&log).unwrap().contains("bindings"));
+        assert!(input.bind_action("jump".into(), vec!["KeyJ".into()]));
+        log.record_bindings(2, &input);
+        log.record_bindings(3, &input);
+        assert!(input.bind_action("jump".into(), vec![]));
+        log.record_bindings(4, &input);
+        assert_eq!(log.bindings.len(), 2);
+        let mut restored: InputLog =
+            serde_json::from_str(&serde_json::to_string(&log).unwrap()).unwrap();
+        input.advance(["KeyJ".into()].into(), BTreeMap::new());
+        assert!(restored.apply_bindings(3, &mut input));
+        assert_eq!(input.action_state("jump"), (true, false));
+        restored
+            .bindings
+            .insert(5, [("jump".into(), vec!["".into()])].into());
+        assert!(!restored.apply_bindings(5, &mut input));
+        assert_eq!(input.action_state("jump"), (true, false));
+        assert!(restored.apply_bindings(4, &mut input));
+        assert_eq!(input.action_state("jump"), (false, false));
+    }
+
+    #[test]
+    fn actions_aggregate_edges_across_devices_and_rebinding() {
+        let mut input = InputState::new();
+        assert!(input.bind_action("jump".into(), vec!["Space".into(), "GamepadSouth".into()]));
+        for (key, state) in [
+            ("Space", (true, false)),
+            ("GamepadSouth", (true, true)),
+            ("MouseLeft", (false, true)),
+        ] {
+            input.advance([key.to_string()].into(), BTreeMap::new());
+            assert_eq!(input.action_state("jump"), state);
+        }
+        input.advance(["MouseLeft".to_string()].into(), BTreeMap::new());
+        assert!(input.bind_action("jump".into(), vec!["MouseLeft".into()]));
+        assert!(!input.bind_action("jump".into(), vec!["".into()]));
+        assert_eq!(input.action_state("jump"), (true, true));
+        assert!(input.bind_action("jump".into(), vec![]));
+        assert_eq!(input.action_state("jump"), (false, false));
+    }
 
     #[test]
     fn keyframe_recording_and_edge_detection() {

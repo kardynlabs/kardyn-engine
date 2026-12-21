@@ -166,6 +166,10 @@ font = "assets/score.ttf"
 
 Native windows, PNG captures and video share one font per scene and the printable ASCII range. Omit `font` to use the embedded Liberation Sans. Changes to the file refresh the atlas. Missing and unreadable fonts report the file path when rendering. Keep the file inside the project so `kardyn package` and `kardyn export --native` can include it. List transition scenes in `scene.scenes` to bundle their fonts too. The standalone browser player uses its own text renderer.
 
+### Controls, preferences and audio
+
+Rust aggregates digital actions across devices and keeps player preferences independent of game save slots. The native audio mixer and offline stereo exporter share a frame-based music envelope. See [game systems](game-systems.md) for script examples and [desktop frame timing](frame-timing.md) for the F3 diagnostics.
+
 ### Desktop menus
 
 Call `world.ui.setMenu(spec)` once to open a menu and `world.ui.setMenu(null)` to close it. The menu draws above the per-tick HUD. Clearing the HUD leaves the menu intact. A scene change or successful script reload closes it. See the [Relay settings menu](../examples/relay-3d/script.ts) and [typed controls](../sdk/kardyn.d.ts).

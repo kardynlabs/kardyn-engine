@@ -1,6 +1,6 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. For v0.9.0, verify Android and iOS exports, script recovery and long editing sessions. Keep further editor work on hold.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The v0.10.0 focus is production game systems and desktop frame timing. Defer mobile stability work and further editor changes.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
@@ -28,19 +28,21 @@ Completed for native games in v0.7.0. See [the native APIs](docs/architecture.md
 
 ## Track 3. Android and iOS support
 
+Deferred. Revisit mobile save persistence and device verification in a later milestone.
+
 1. **Android** [#19](https://github.com/youhanasheriff/kardyn/issues/19). The [Android export](docs/android.md) builds APKs and app bundles with native touch controls, a safe-area layout and Vulkan or GLES for 2D. Verify gameplay, audio, frame timing and lifecycle recovery on physical devices.
 2. **iOS** [#20](https://github.com/youhanasheriff/kardyn/issues/20). Verify the [Swift Metal host and XCFramework](docs/ios.md) on a simulator and hardware. Add stereo output.
 
 ## Track 4. Production game systems
 
 1. **Responsive UI** [#18](https://github.com/youhanasheriff/kardyn/issues/18). [Desktop menus](docs/architecture.md#desktop-menus) use Rust flex and grid layouts, keyboard and pointer input and per-scene fonts [#5](https://github.com/youhanasheriff/kardyn/issues/5). Android routes touch through the same layout using the safe area.
-2. **Controls and persistence**. Map devices to named actions, add gamepad rumble [#7](https://github.com/youhanasheriff/kardyn/issues/7) and extend save/load beyond the existing named slots to preserve player settings.
-3. **Audio**. Add music fades [#6](https://github.com/youhanasheriff/kardyn/issues/6) and extend spatial audio DSP in the Rust mixer.
+2. **Controls and persistence**. [Named actions and preferences](docs/game-systems.md) support keyboard, mouse and controller bindings, Linux rumble [#7](https://github.com/youhanasheriff/kardyn/issues/7) and player settings independent of save slots.
+3. **Audio**. The [Rust mixer](docs/game-systems.md#music-and-spatial-sound) supports music fades [#6](https://github.com/youhanasheriff/kardyn/issues/6) and full-volume radii for spatial sounds.
 4. **Multiplayer**. Build Rust networking primitives for input exchange and state snapshots. Keep packet processing out of scripts.
 
 ## Track 5. Agent-first creator tooling and original games
 
 1. **Performance and assets** [#22](https://github.com/youhanasheriff/kardyn/issues/22). [Replay benchmarks](docs/benchmarks/README.md) report simulation timings and optional offscreen frame percentiles in v0.8.0. [Portable glTF import](docs/architecture.md#portable-gltf-import) keeps Blender and Sculta assets in separate revisions and protects edits on reimport.
-2. **Regression checks**. Native captures support pixel-diff thresholds [#10](https://github.com/youhanasheriff/kardyn/issues/10). Surface frame spikes in the F3 history graph [#9](https://github.com/youhanasheriff/kardyn/issues/9).
+2. **Regression checks**. Native captures support pixel-diff thresholds [#10](https://github.com/youhanasheriff/kardyn/issues/10). Inspect spikes in the [F3 history graph](docs/frame-timing.md) [#9](https://github.com/youhanasheriff/kardyn/issues/9).
 3. **Scene editing**. The [desktop scene editor](docs/architecture.md#desktop-scene-editor) previews local transforms and writes focused changes back to `scene.toml` on explicit save.
 4. **Playable projects**. Ship a top-down 2D starter [#8](https://github.com/youhanasheriff/kardyn/issues/8) and build original games in Kardyn. Use them to test the full workflow, including WebGPU and WebAssembly parity for browser physics and skeletal animation.

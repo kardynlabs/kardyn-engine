@@ -13,7 +13,7 @@ export function onInit(world: WorldApi): void {
   world.assert(portalVal === true, "expected portalEntered=true carried into level2");
   carriedRelics = relicsVal ?? 0;
 
-  world.playMusic("sanctum_drone", 0.24, true, 1.0);
+  world.playMusic("sanctum_drone", 0.24, true, 1.0, 0.5);
   world.playSoundAt("chime", [-3.0, 1.5, 1.5], 0.95, 1.12, 22.0);
   world.spawnParticles({
     position: [0.0, 3.0, 0.0],
@@ -83,7 +83,7 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
     pulseCount += 1;
     const fromLeft = pulseCount % 2 === 1;
     const src: [number, number, number] = fromLeft ? [-3.0, 1.8, 1.5] : [3.0, 1.8, -1.5];
-    world.playSoundAt("chime", src, 0.95, fromLeft ? 1.15 : 1.35, 22.0);
+    world.playSoundAt("chime", src, 0.95, fromLeft ? 1.15 : 1.35, 22.0, 2.0);
     world.spawnParticles({
       position: [0.0, 2.95, 0.0],
       velocity: [0.0, 1.8, 0.0],
@@ -111,11 +111,11 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
 
   drawHud(world);
 
+  if (world.tick === 216) world.stopMusic(0.4);
   if (world.tick === 240) {
     world.assert(carriedRelics === 1, "relics state must remain 1 at tick 240");
     world.assert(pulseCount >= 2, `expected >= 2 sanctum spatial pulses, got ${pulseCount}`);
     world.assert(grounded, "hero must stay grounded in sanctum");
-    world.stopMusic();
     world.log(`citadel-3d complete tick=240 relics=${carriedRelics} pulses=${pulseCount}`);
   }
 }
