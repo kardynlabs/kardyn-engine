@@ -125,12 +125,16 @@ impl Inventories {
         &self.contents
     }
 
-    /// Validate the entire slot before changing any owner. Older slots start new bags empty.
-    pub fn restore(&mut self, saved: &BTreeMap<String, Contents>) -> bool {
-        if !saved
+    /// Check whether every saved owner and item fits the current catalogs without applying it.
+    pub fn can_restore(&self, saved: &BTreeMap<String, Contents>) -> bool {
+        saved
             .iter()
             .all(|(owner, bag)| self.catalogs.get(owner).is_some_and(|c| c.accepts(bag)))
-        {
+    }
+
+    /// Validate the entire slot before changing any owner. Older slots start new bags empty.
+    pub fn restore(&mut self, saved: &BTreeMap<String, Contents>) -> bool {
+        if !self.can_restore(saved) {
             return false;
         }
         for (owner, bag) in &mut self.contents {

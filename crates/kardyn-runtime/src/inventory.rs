@@ -2,44 +2,83 @@ use super::*;
 use kardyn_core::inventory::Contents;
 use kardyn_script::inventory::{Reply, Request};
 
-#[derive(Clone, Serialize, serde::Deserialize)]
+const SAVE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Serialize)]
+pub(super) struct SavedProgress {
+    schema_version: u32,
+    state: BTreeMap<String, String>,
+    inventories: BTreeMap<String, Contents>,
+}
+
+// Flat saves can contain any key, including "schema_version". Only the new
+// envelope uses a numeric version. Keep the two legacy formats read-only.
+#[derive(serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-pub(super) enum SavedProgress {
+enum DiskProgress {
+    Versioned {
+        schema_version: u32,
+        state: BTreeMap<String, String>,
+        inventories: BTreeMap<String, Contents>,
+    },
     WithInventories {
         state: BTreeMap<String, String>,
         inventories: BTreeMap<String, Contents>,
     },
-    Legacy(BTreeMap<String, String>),
+    Flat(BTreeMap<String, String>),
+}
+
+impl SavedProgress {
+    pub(super) fn read(path: &Path) -> Result<Self, SlotLoad> {
+        let bytes = std::fs::read(path).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => SlotLoad::Missing,
+            _ => SlotLoad::Unavailable,
+        })?;
+        let disk = serde_json::from_slice(&bytes).map_err(|_| SlotLoad::Invalid)?;
+        let (state, inventories) = match disk {
+            DiskProgress::Versioned {
+                schema_version: SAVE_SCHEMA_VERSION,
+                state,
+                inventories,
+            }
+            | DiskProgress::WithInventories { state, inventories } => (state, inventories),
+            DiskProgress::Flat(state) => (state, BTreeMap::new()),
+            DiskProgress::Versioned { .. } => return Err(SlotLoad::Invalid),
+        };
+        Ok(Self {
+            schema_version: SAVE_SCHEMA_VERSION,
+            state,
+            inventories,
+        })
+    }
+
+    pub(super) fn compatible(&self, bags: &Inventories) -> bool {
+        self.valid_state() && bags.can_restore(&self.inventories)
+    }
+
+    // Each state value is itself JSON. Check it before committing either part.
+    pub(super) fn valid_state(&self) -> bool {
+        self.state.len() <= 1024
+            && self.state.iter().all(|(key, value)| {
+                !key.is_empty() && serde_json::from_str::<serde::de::IgnoredAny>(value).is_ok()
+            })
+    }
 }
 
 impl SimCore {
     pub(super) fn progress(&self) -> SavedProgress {
-        let state = self.persistent_state.clone();
-        if self.inventories.contents().is_empty() {
-            SavedProgress::Legacy(state)
-        } else {
-            SavedProgress::WithInventories {
-                state,
-                inventories: self.inventories.contents().clone(),
-            }
+        SavedProgress {
+            schema_version: SAVE_SCHEMA_VERSION,
+            state: self.persistent_state.clone(),
+            inventories: self.inventories.contents().clone(),
         }
     }
 
     pub(super) fn restore_progress(&mut self, saved: &SavedProgress) -> bool {
-        let (state, inventories) = match saved {
-            SavedProgress::WithInventories { state, inventories } => (state, inventories),
-            SavedProgress::Legacy(state) => (state, &BTreeMap::new()),
-        };
-        // Each state value is itself JSON. Check it before committing either part.
-        if state.len() > 1024
-            || state.iter().any(|(key, value)| {
-                key.is_empty() || serde_json::from_str::<serde::de::IgnoredAny>(value).is_err()
-            })
-            || !self.inventories.restore(inventories)
-        {
+        if !saved.valid_state() || !self.inventories.restore(&saved.inventories) {
             return false;
         }
-        self.persistent_state.clone_from(state);
+        self.persistent_state.clone_from(&saved.state);
         true
     }
 }
@@ -278,6 +317,77 @@ export function onFixedUpdate(w) {
     }
 
     #[test]
+    fn flat_slots_keep_reserved_keys_and_upgrade_only_on_save_even_without_bags() {
+        let dir = tempfile::tempdir().unwrap();
+        let scene = dir.path().join("scene.toml");
+        std::fs::write(&scene, "[scene]\nmode='2d'\nname='save'").unwrap();
+        let sim = Simulation::from_scene_file_with_storage(
+            scene,
+            SimulationConfig::default(),
+            SaveStorage::Directory(dir.path().into()),
+        )
+        .unwrap();
+        let mut core = sim.core.borrow_mut();
+        let path = dir.path().join("flat.json");
+        let flat = r#"{"schema_version":"99","state":"true","inventories":"[1,2]"}"#;
+        std::fs::write(&path, flat).unwrap();
+        assert_eq!(core.load_slot_status("flat"), SlotLoad::Loaded);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), flat);
+        assert_eq!(core.state_get("schema_version").as_deref(), Some("99"));
+        assert!(core.save_slot("flat"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({
+                "schema_version": 1,
+                "state": {"schema_version":"99","state":"true","inventories":"[1,2]"},
+                "inventories": {}
+            })
+        );
+
+        // A deliberate reset can still replace a compatible file.
+        core.state_clear();
+        assert!(core.save_slot("flat"));
+        core.state_set("stale".into(), "true".into());
+        assert!(core.load_slot("flat"));
+        assert!(core.persistent_state.is_empty());
+    }
+
+    #[test]
+    fn unversioned_bags_migrate_with_counts_and_gear_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let restart = || {
+            Simulation::from_scene_file_with_storage(
+                course().join("scene.toml"),
+                SimulationConfig::default(),
+                SaveStorage::Directory(dir.path().into()),
+            )
+            .unwrap()
+        };
+        let path = dir.path().join("kit.json");
+        let old = r#"{"state":{"kit":"true"},"inventories":{"courier":{"counts":{"vest":1},"equipped":{"hand":"pulse"}}}}"#;
+        std::fs::write(&path, old).unwrap();
+        {
+            let sim = restart();
+            let mut core = sim.core.borrow_mut();
+            assert_eq!(core.load_slot_status("kit"), SlotLoad::Loaded);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+            assert_eq!(core.inventories.count("ground", "pulse"), 0);
+            assert!(core.save_slot("kit"));
+        }
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], 1);
+        let sim = restart();
+        let mut core = sim.core.borrow_mut();
+        assert_eq!(core.load_slot_status("kit"), SlotLoad::Loaded);
+        assert_eq!(core.state_get("kit").as_deref(), Some("true"));
+        assert_eq!(core.inventories.equipped("courier", "hand"), Some("pulse"));
+        assert_eq!(core.inventories.count("courier", "vest"), 1);
+    }
+
+    #[test]
     fn disk_slots_reject_corruption_without_rolling_back_live_progress() {
         let dir = tempfile::tempdir().unwrap();
         let mut sim = Simulation::from_scene_file_with_storage(
@@ -307,15 +417,23 @@ export function onFixedUpdate(w) {
             br#"{"state":{"a":"1"},"inventories":{"ground":{"counts":{}}}}"#,
             br#"{"state":{"a":"1"},"inventories":{},"unsupported":true}"#,
             br#"{"state":{"a":"[1,"},"inventories":{}}"#,
+            br#"{"schema_version":2,"state":{"kit":"false"},"inventories":{}}"#,
+            br#"{"schema_version":0,"state":{},"inventories":{}}"#,
+            br#"{"schema_version":null,"state":{},"inventories":{}}"#,
+            br#"{"schema_version":"1","state":{},"inventories":{}}"#,
+            br#"{"schema_version":1,"schema_version":2,"state":{},"inventories":{}}"#,
+            br#"{"schema_version":1,"state":{},"inventories":{},"extra":{}}"#,
+            br#"{"schema_version":1,"state":{}}"#,
+            br#"{"schema_version":1,"state":{"bad":"["},"inventories":{}}"#,
+            br#"{"schema_version":1,"state":{},"inventories":{"ground":{"counts":{"pulse":0},"equipped":{}}}}"#,
+            br#"[1,{},{}]"#,
             br#"{"checkpoint":"broken"}"#,
             br#"{"":"1"}"#,
         ] {
             std::fs::write(&path, damaged).unwrap();
-            assert!(
-                !c.load_slot("checkpoint"),
-                "{}",
-                String::from_utf8_lossy(damaged)
-            );
+            // A script that skips loading must not overwrite an unsupported file either.
+            assert!(!c.save_slot("checkpoint"), "{}", String::from_utf8_lossy(damaged));
+            assert_eq!(c.load_slot_status("checkpoint"), SlotLoad::Invalid);
             assert_eq!(live, *c.inventories.contents());
             assert_eq!(state, c.persistent_state);
             assert_eq!(std::fs::read(&path).unwrap(), damaged);

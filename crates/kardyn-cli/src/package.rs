@@ -3,8 +3,7 @@
 use crate::fingerprint;
 use crate::publication::{publish, recover, staging_for, write_new};
 use anyhow::{Context, Result, bail, ensure};
-use kardyn_core::{ColliderShape, InputLog, PhysicsMode};
-use kardyn_render::assets::gltf_external_dependencies;
+use kardyn_core::{InputLog, PhysicsMode};
 use kardyn_runtime::Simulation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -265,123 +264,11 @@ pub(crate) fn collect_dependencies(
     canonical_scene: &Path,
     replay: Option<InputLog>,
 ) -> Result<(BTreeMap<PathBuf, PathBuf>, kardyn_core::Scene)> {
-    let base_dir = canonical_scene.parent().context("scene has no parent")?;
     let sim = super::load_sim(canonical_scene, false, replay)?;
     let scene = sim.scene_clone();
-    let script_snap = sim.script_snapshot();
-
-    // Map project-relative destinations to canonical source paths.
-    let mut staged: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    let add_under_root = |staged: &mut BTreeMap<PathBuf, PathBuf>, raw_path: &Path| -> Result<()> {
-        let canon = std::fs::canonicalize(raw_path)
-            .with_context(|| format!("missing referenced asset '{}'", raw_path.display()))?;
-        ensure!(
-            canon.is_file(),
-            "expected a regular asset file: {}",
-            raw_path.display()
-        );
-        let rel = canon.strip_prefix(base_dir).map_err(|_| {
-            anyhow::anyhow!(
-                "referenced asset '{}' escapes scene project root '{}'",
-                canon.display(),
-                base_dir.display()
-            )
-        })?;
-        staged.insert(rel.to_path_buf(), canon);
-        Ok(())
-    };
-
-    // 1..5. Recursively gather entry scene and any linked transition scenes declared in `scene.scenes`.
-    let mut pending_scenes = vec![canonical_scene.to_path_buf()];
-    let mut visited_scenes = std::collections::BTreeSet::new();
-    while let Some(cur_scene_path) = pending_scenes.pop() {
-        let canon_cur = std::fs::canonicalize(&cur_scene_path)
-            .with_context(|| format!("missing linked scene '{}'", cur_scene_path.display()))?;
-        if !visited_scenes.insert(canon_cur.clone()) {
-            continue;
-        }
-        add_under_root(&mut staged, &canon_cur)?;
-        let cur_base = canon_cur
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| base_dir.to_path_buf());
-        let (cur_scene, cur_snap) = if canon_cur == canonical_scene {
-            (scene.clone(), script_snap.clone())
-        } else {
-            Simulation::inspect_scene_for_packaging(&canon_cur)?
-        };
-
-        for linked in &cur_scene.scene.scenes {
-            pending_scenes.push(cur_base.join(linked));
-        }
-
-        if let Some(font) = &cur_scene.scene.font {
-            add_under_root(&mut staged, &cur_base.join(font))?;
-        }
-
-        for prefab in cur_scene.referenced_prefabs(&cur_base) {
-            add_under_root(&mut staged, &prefab)?;
-        }
-
-        for s in &cur_scene.scripts {
-            add_under_root(&mut staged, &cur_base.join(&s.path))?;
-        }
-        for src_path in cur_snap.sources.keys() {
-            add_under_root(&mut staged, src_path)?;
-        }
-
-        for ent in &cur_scene.entities {
-            if let Some(collider) = &ent.collider
-                && let ColliderShape::ConvexHull { mesh: mesh_rel }
-                | ColliderShape::TriMesh { mesh: mesh_rel } = &collider.shape
-            {
-                let mesh_path = cur_base.join(mesh_rel);
-                add_under_root(&mut staged, &mesh_path)?;
-                for dep in gltf_external_dependencies(&mesh_path)? {
-                    add_under_root(&mut staged, &dep)?;
-                }
-            }
-            if let Some(render) = &ent.render {
-                if let Some(mesh_rel) = &render.mesh {
-                    let mesh_path = cur_base.join(mesh_rel);
-                    add_under_root(&mut staged, &mesh_path)?;
-                    for dep in gltf_external_dependencies(&mesh_path)? {
-                        add_under_root(&mut staged, &dep)?;
-                    }
-                }
-                for tex_rel in [
-                    &render.texture,
-                    &render.normal_texture,
-                    &render.metallic_roughness_texture,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    add_under_root(&mut staged, &cur_base.join(tex_rel))?;
-                }
-            }
-        }
-
-        for tm in &cur_scene.tilemaps {
-            if let Some(tex_rel) = &tm.texture {
-                add_under_root(&mut staged, &cur_base.join(tex_rel))?;
-            }
-        }
-
-        if let Some(lighting) = &cur_scene.lighting
-            && let Some(skybox_rel) = &lighting.skybox
-        {
-            add_under_root(&mut staged, &cur_base.join(skybox_rel))?;
-        }
-
-        for clip in &cur_scene.audio {
-            if let Some(audio_rel) = &clip.path {
-                add_under_root(&mut staged, &cur_base.join(audio_rel))?;
-            }
-        }
-    }
-
-    Ok((staged, scene))
+    let graph =
+        crate::project::Graph::discover(canonical_scene, &scene, &sim.script_snapshot(), false)?;
+    Ok((graph.into_sources(), scene))
 }
 
 #[cfg(test)]

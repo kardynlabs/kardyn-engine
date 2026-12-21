@@ -9,6 +9,7 @@ let grounded = false;
 export function onInit(world: WorldApi): void {
   world.assert(world.getEntity("hero") !== null, "hero entity must exist");
   world.assert(world.getEntity("portal_core") !== null, "portal_core must exist");
+  world.preloadScene("level2.toml");
   world.state.set("relics", 0);
   world.state.set("portalEntered", false);
   world.state.set("stage1Climbed", false);
@@ -107,7 +108,12 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
         if (distRelic < 0.72) {
           relics = 1;
           world.state.set("relics", 1);
-          world.despawnEntity("relic_crystal");
+          if (world.setPersistent("relic_crystal", true)) {
+            world.components.set("relic_crystal", "pickup", { tick: world.tick, owner: "hero" });
+            world.events.emit("collected", "relic_crystal");
+          } else {
+            world.despawnEntity("relic_crystal");
+          }
           world.setLight("relic_glow", { intensity: 0.0, range: 1.0 });
           world.playSoundAt("chime", [-1.4, 1.2, 1.4], 1.0, 1.25, 22.0);
           world.spawnParticles({
@@ -123,6 +129,13 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
           world.log("citadel-3d collected relic=1");
         }
       }
+    }
+
+    if (world.events.read<string>("collected").some(event => event.payload === "relic_crystal")) {
+      world.setScale("relic_crystal", 0.55, 0.55, 0.55);
+    }
+    if (relics > 0) {
+      world.setPosition("relic_crystal", res.position.x, res.position.y + 1.06 + 0.08 * Math.sin(5 * t), res.position.z);
     }
 
     // Pulse portal glow and emit shimmering cyan portal mist.

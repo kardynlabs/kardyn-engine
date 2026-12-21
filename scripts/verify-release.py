@@ -62,6 +62,12 @@ def verify_archive(directory, tag, target, public_key, require_signed):
                              "abilities.ts", "replay.json", "combat.json", "equipment.json",
                              "abilities.json", "ability-drill.json", "duel.json"):
                     read(f"examples/third-person-3d/{file}")
+        if version >= (0, 13, 0):
+            for doc in ("components", "entity-pools", "scene-transitions", "project-validation"):
+                read(f"docs/{doc}.md")
+            if target != "wasm32":
+                for file in ("scene.toml", "script.ts", "level2.toml", "level2.ts"):
+                    read(f"examples/citadel-3d/{file}")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")

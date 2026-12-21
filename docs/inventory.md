@@ -16,7 +16,7 @@ export function onInit(w: WorldApi) {
   };
   if (!bag.configure("pilot", { capacity: 4, items })) return;
   if (!bag.configure("locker", { capacity: 2, items })) return;
-  if (!w.isTest && !w.hasReplay && w.loadSlot("run")) return;
+  if (!w.isTest && !w.hasReplay && w.loadSlotStatus("run") !== "missing") return;
   if (w.state.get("stocked")) return;
   bag.add("pilot", "cell", 6);
   bag.add("locker", "pulse");
@@ -45,13 +45,35 @@ Pass the resulting damage to [startMelee](combat.md) when starting a strike. The
 
 ## Persistence and limits
 
-`saveSlot` records packed counts and equipment alongside `world.state`. Check its return value before reporting success. Register every saved owner before calling `loadSlot`. The runtime validates script state, counts and equipment against the current catalogs before replacing any progress. Original flat state saves remain readable and start all bags empty. Clearing script state alone leaves bags intact.
+`saveSlot` records packed counts and equipment alongside `world.state`. Check its return value before reporting success. Register every saved owner before calling `loadSlot`. The runtime validates script state, counts and equipment against the current catalogs before replacing any progress. Clearing script state alone leaves bags intact.
 
 Use `world.loadSlotStatus(slot)` in place of `loadSlot` if the game saves automatically. It performs the load and returns `"loaded"` on success or `"missing"` for a new slot. For `"invalid"` (bad name, malformed data or incompatible catalog) and `"unavailable"` (storage error or unsupported platform), keep the original slot untouched and offer recovery. The boolean `loadSlot` API returns true only for `"loaded"`.
 
 Disk loads read the file each time. A missing or truncated file, malformed state value, missing item definition, incompatible slot or capacity overflow makes `loadSlot` return `false`. The current progress and file stay intact. You can restore a backup and retry in the same session. Avoid automatically overwriting a slot after a failed load.
 
 By default, `kardyn run` looks for slots in `.kardyn-saves` beside the current scene. Use `SaveStorage::Directory` in an embedded native runtime to share a save directory across scenes in different folders. Tests and input replays use in-memory slots, so scripts can save and reload without accessing the player's files.
+
+### Native save format and migration
+
+Starting in v0.13.0, every native disk slot uses schema version 1. The schema number tracks the file format independently of the engine version. State values are strings containing JSON. The engine keeps inventory quantities and equipment separately from the game’s catalog.
+
+```json
+{
+  "schema_version": 1,
+  "state": { "level": "3", "stocked": "true" },
+  "inventories": {
+    "pilot": { "counts": { "cell": 2 }, "equipped": { "hand": "pulse" } }
+  }
+}
+```
+
+The loader recognizes both earlier formats. A flat map of strings restores script state and starts all bags empty. Keys named `schema_version`, `state` or `inventories` remain ordinary game keys in that map. The unversioned v0.12.0 envelope restores both its state and its bags. Newly registered owners absent from the slot start empty.
+
+Migration happens in memory. Reading a slot leaves the file unchanged. The next successful `saveSlot` writes version 1, even for a game without inventories. Back up older slots before upgrading if you need to run an earlier build again.
+
+Unsupported versions, unreadable files and invalid data block replacement, even if a script calls `saveSlot` without loading first. Register every previously saved owner with a compatible catalog before saving over a slot. To reset a compatible slot, reset both game state and bag contents and call `saveSlot` again. To start fresh after a failed load, choose a new slot or move the old file to a backup first.
+
+### Inventory limits
 
 Named inventories survive scene changes and script reloads. Configuring an identical catalog again keeps the contents. A conflicting definition fails. Use 1 to 256 stacks per owner, up to 256 owners and 1 to 1024 item definitions per catalog. Each stack holds 1 to 65535 units. IDs are nonblank strings of up to 128 UTF-8 bytes without control characters. Each item can specify up to 32 integer modifiers from -1000000 to 1000000.
 

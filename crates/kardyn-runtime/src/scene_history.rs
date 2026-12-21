@@ -91,10 +91,14 @@ impl SceneHistory {
         Ok(Some((v.path.clone(), v.scene.clone(), v.scripts.clone())))
     }
 
-    pub(super) fn record_visit(&self, path: &Path, sim: &Simulation) {
+    pub(super) fn is_replaying(&self) -> bool {
+        self.0.borrow().replay.is_some()
+    }
+
+    pub(super) fn record_visit(&self, path: &Path, scene: Scene, sim: &Simulation) {
         self.0.borrow_mut().visits.push(Visit {
             path: path.to_owned(),
-            scene: sim.scene_clone(),
+            scene,
             scripts: sim.script_snapshot(),
         });
     }

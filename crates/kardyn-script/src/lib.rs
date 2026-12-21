@@ -4,8 +4,10 @@
 
 pub mod abilities;
 pub mod combat;
+pub mod components;
 pub mod inventory;
 pub mod navigation;
+pub mod pool;
 pub mod third_person;
 use third_person::{Motion, MotorInput, OrbitInput, OrbitView};
 pub mod transpile;
@@ -428,6 +430,12 @@ pub trait ScriptHost {
     fn get_audio_bus_volume(&self, _bus: &str) -> f32 {
         1.0
     }
+    fn preload_scene(&mut self, _path: String) -> bool {
+        false
+    }
+    fn set_persistent(&mut self, _name: &str, _enabled: bool) -> bool {
+        false
+    }
     fn load_scene(&mut self, _relative_path: String) -> bool {
         false
     }
@@ -564,11 +572,17 @@ pub trait ScriptHost {
     fn ability(&mut self, _actor: &str, _request: abilities::Request) -> abilities::Reply {
         abilities::Reply::Unavailable
     }
+    fn component_data(&mut self, _request: components::Request) -> components::Reply {
+        components::Reply::Unavailable
+    }
     fn inventory(&mut self, _request: inventory::Request) -> inventory::Reply {
         inventory::Reply::Unavailable
     }
     fn navigation(&mut self, _request: navigation::Request) -> navigation::Reply {
         navigation::Reply::Unavailable
+    }
+    fn pool(&mut self, _op: pool::Op<'_>) -> pool::Reply {
+        pool::Reply::Unavailable
     }
     fn interaction_target(&self, _actor: &str, _arc: TargetArc) -> Option<String> {
         None
@@ -1028,6 +1042,16 @@ impl ScriptHost for SwitchableHost {
             .map(|h| h.borrow().get_audio_bus_volume(bus))
             .unwrap_or(1.0)
     }
+    fn preload_scene(&mut self, path: String) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().preload_scene(path))
+    }
+    fn set_persistent(&mut self, name: &str, enabled: bool) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_persistent(name, enabled))
+    }
     fn load_scene(&mut self, relative_path: String) -> bool {
         self.live
             .as_ref()
@@ -1242,6 +1266,12 @@ impl ScriptHost for SwitchableHost {
             .map(|h| h.borrow_mut().ability(actor, request))
             .unwrap_or_default()
     }
+    fn component_data(&mut self, request: components::Request) -> components::Reply {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow_mut().component_data(request))
+            .unwrap_or_default()
+    }
     fn inventory(&mut self, request: inventory::Request) -> inventory::Reply {
         self.live
             .as_ref()
@@ -1252,6 +1282,12 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .map(|h| h.borrow_mut().navigation(request))
+            .unwrap_or_default()
+    }
+    fn pool(&mut self, op: pool::Op<'_>) -> pool::Reply {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow_mut().pool(op))
             .unwrap_or_default()
     }
     fn interaction_target(&self, actor: &str, arc: TargetArc) -> Option<String> {
@@ -1465,6 +1501,17 @@ impl ScriptRuntime {
             host,
             hook_timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
         })
+    }
+
+    /// Resolve and check a module graph without attaching it to a live world or calling hooks.
+    pub fn inspect_files(
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<ScriptSnapshot, ScriptError> {
+        let mut scripts = Self::new(Rc::new(RefCell::new(SwitchableHost::detached())))?;
+        for path in paths {
+            scripts.load_file(path)?;
+        }
+        Ok(scripts.loaded_snapshot())
     }
 
     pub fn set_hook_timeout_ms(&mut self, timeout_ms: u64) {
@@ -1754,6 +1801,7 @@ fn install_in_ctx<'js>(
     let bridge = Object::new(ctx.clone()).map_err(js_err)?;
     third_person::install(&ctx, &bridge, host.clone()).map_err(js_err)?;
     combat::install(&ctx, &bridge, host.clone()).map_err(js_err)?;
+    pool::install(&ctx, &bridge, host.clone()).map_err(js_err)?;
     let input_obj = Object::new(ctx.clone()).map_err(js_err)?;
 
     {
@@ -2513,6 +2561,18 @@ fn install_in_ctx<'js>(
         })
         .map_err(js_err)?;
         bridge.set("loadScene", f).map_err(js_err)?;
+        let h = host.clone();
+        let preload = Function::new(ctx.clone(), move |path: String| {
+            h.borrow_mut().preload_scene(path)
+        })
+        .map_err(js_err)?;
+        bridge.set("preloadScene", preload).map_err(js_err)?;
+        let h = host.clone();
+        let persistent = Function::new(ctx.clone(), move |name: String, enabled: bool| {
+            h.borrow_mut().set_persistent(&name, enabled)
+        })
+        .map_err(js_err)?;
+        bridge.set("setPersistent", persistent).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -2639,6 +2699,20 @@ fn install_in_ctx<'js>(
         })
         .map_err(js_err)?;
         bridge.set("_inventory", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| -> String {
+            if json.len() > 16384 {
+                return "null".into();
+            }
+            let result = serde_json::from_str::<components::Request>(&json)
+                .map(|request| h.borrow_mut().component_data(request))
+                .unwrap_or_default();
+            serde_json::to_string(&result).unwrap_or_else(|_| "null".to_owned())
+        })
+        .map_err(js_err)?;
+        bridge.set("_componentData", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -2900,6 +2974,31 @@ fn install_in_ctx<'js>(
                 remove: (actor, id) => ability(actor, { op: "remove", id }) === true,
                 status: (actor, id) => ability(actor, { op: "status", id }),
                 modifier: (actor, key) => ability(actor, { op: "modifier", key }) ?? 0,
+            };
+            const componentData = spec => {
+                let json;
+                try {
+                    json = JSON.stringify(spec, (_, value) => {
+                        if (typeof value === "undefined" || typeof value === "function" ||
+                            typeof value === "symbol" || (typeof value === "number" && !Number.isFinite(value))) {
+                            throw new TypeError("Expected JSON data");
+                        }
+                        return value;
+                    });
+                } catch (_) { return null; }
+                return JSON.parse(globalThis.__kardyn_bridge._componentData(json));
+            };
+            world.components = {
+                set: (entity, key, value) => componentData({ set: { entity, key, value } }) === true,
+                get: (entity, key) => componentData({ get: { entity, key } }),
+                has: (entity, key) => componentData({ has: { entity, key } }) === true,
+                remove: (entity, key) => componentData({ remove: { entity, key } }) === true,
+                keys: entity => componentData({ keys: { entity } }) ?? [],
+                query: (...keys) => componentData({ query: { keys } }) ?? [],
+            };
+            world.events = {
+                emit: (topic, payload = null) => componentData({ emit: { topic, payload } }) === true,
+                read: (topic = null) => componentData({ read: { topic } }) ?? [],
             };
             const inventory = spec => JSON.parse(globalThis.__kardyn_bridge._inventory(JSON.stringify(spec)));
             world.inventory = {

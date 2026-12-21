@@ -4,12 +4,15 @@
 mod abilities;
 mod animation;
 mod combat;
+mod components;
 mod inventory;
 mod navigation;
 mod perception;
+mod pool;
 mod scene_history;
 mod settings;
 mod third_person;
+mod transitions;
 use inventory::SavedProgress;
 use kardyn_script::third_person::{Motion, MotorInput, OrbitInput, OrbitView};
 pub use scene_history::SceneHistory;
@@ -88,6 +91,7 @@ struct TrailPoint {
 }
 
 struct EntityRecord {
+    source_index: Option<usize>,
     combat: Option<Box<CombatState>>,
     emitter: Option<ParticleEmitterDesc>,
     emitter_credit: f64,
@@ -173,9 +177,14 @@ struct SimCore {
     persistent_state: BTreeMap<String, String>,
     storage: SaveStorage,
     inventories: Inventories,
+    components: kardyn_core::components::Components,
+    events: kardyn_core::components::Events,
+    pools: pool::Pools,
     save_slots: BTreeMap<String, SavedProgress>,
     scene_history: Option<SceneHistory>,
     pending_scene_transition: Option<String>,
+    preload: Option<transitions::Preload>,
+    persistent: BTreeSet<EntityId>,
     logs: Vec<String>,
     assertion_failure: Option<String>,
 }
@@ -240,20 +249,6 @@ impl SimCore {
                 self.camera.position = [pos.x + off.x, pos.y + off.y, pos.z + off.z];
             }
         }
-    }
-
-    fn rebuild_indices(&mut self) {
-        self.id_to_idx.clear();
-        self.name_to_idx.clear();
-        self.tag_index.clear();
-        for (i, rec) in self.entities.iter().enumerate() {
-            self.id_to_idx.insert(rec.id, i);
-            self.name_to_idx.insert(rec.name.clone(), i);
-            for tag in &rec.tags {
-                self.tag_index.entry(tag.clone()).or_default().push(i);
-            }
-        }
-        self.rebuild_hierarchy();
     }
 
     fn rebuild_hierarchy(&mut self) {
@@ -752,6 +747,7 @@ impl SimCore {
         }
         let has_parent = spec.parent.is_some();
         self.entities.push(EntityRecord {
+            source_index: None,
             combat: None,
             emitter: None,
             emitter_credit: 0.0,
@@ -1141,9 +1137,11 @@ impl SimCore {
             return false;
         };
         let rec = self.entities.remove(idx);
+        self.persistent.remove(&rec.id);
         self.navigation.forget_npc(rec.id);
         self.navigation.movers.remove(&rec.id);
         self.controls.forget(rec.id);
+        self.components.forget(rec.id);
         if rec.body_type.is_some() {
             let _ = self.physics.remove_entity(rec.id);
         }
@@ -1157,7 +1155,8 @@ impl SimCore {
                 child.local_scale = child.scale;
             }
         }
-        self.rebuild_indices();
+        let name_key = self.remove_entity_indices(idx, &rec);
+        self.pools.on_entity_despawned(rec, name_key);
         true
     }
 
@@ -1286,6 +1285,21 @@ impl SimCore {
             },
             audio_events: if include_history {
                 self.audio_events.clone()
+            } else {
+                Vec::new()
+            },
+            components: if include_history {
+                self.component_snapshot()
+            } else {
+                BTreeMap::new()
+            },
+            events: if include_history {
+                self.events.clone()
+            } else {
+                Default::default()
+            },
+            persistent_entities: if include_history {
+                self.persistent_names()
             } else {
                 Vec::new()
             },
@@ -1547,13 +1561,27 @@ impl ScriptHost for SimCore {
             return false;
         };
         let saved = self.progress();
+        if !saved.valid_state() {
+            return false;
+        }
         if let Some(dir) = self.storage.directory(&self.base_dir) {
+            let path = dir.join(format!("{clean}.json"));
+            // Protect unreadable and newer saves even if a script skips loadSlot.
+            let replace = match SavedProgress::read(&path) {
+                Ok(old) if old.compatible(&self.inventories) => true,
+                Err(SlotLoad::Missing) => false,
+                _ => return false,
+            };
             let save = || -> Result<()> {
                 std::fs::create_dir_all(&dir)?;
                 let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
                 serde_json::to_writer_pretty(&mut staged, &saved)?;
                 staged.as_file().sync_all()?;
-                staged.persist(dir.join(format!("{clean}.json")))?;
+                if replace {
+                    staged.persist(path)?;
+                } else {
+                    staged.persist_noclobber(path)?;
+                }
                 Ok(())
             };
             if let Err(error) = save() {
@@ -1577,15 +1605,10 @@ impl ScriptHost for SimCore {
         // A file may have been replaced or damaged since the last successful save.
         let saved = if let Some(dir) = self.storage.directory(&self.base_dir) {
             let path = dir.join(format!("{clean}.json"));
-            let bytes = match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return SlotLoad::Missing,
-                Err(_) => return SlotLoad::Unavailable,
-            };
-            let Ok(progress) = serde_json::from_slice::<SavedProgress>(&bytes) else {
-                return SlotLoad::Invalid;
-            };
-            progress
+            match SavedProgress::read(&path) {
+                Ok(progress) => progress,
+                Err(status) => return status,
+            }
         } else {
             let Some(progress) = self.save_slots.get(&clean) else {
                 return SlotLoad::Missing;
@@ -1849,7 +1872,23 @@ impl ScriptHost for SimCore {
             .unwrap_or(1.0)
     }
 
+    fn preload_scene(&mut self, path: String) -> bool {
+        self.prepare_scene(path)
+    }
+
+    fn set_persistent(&mut self, name: &str, enabled: bool) -> bool {
+        self.mark_persistent(name, enabled)
+    }
+
     fn load_scene(&mut self, relative_path: String) -> bool {
+        if self
+            .preload
+            .as_ref()
+            .is_some_and(|p| p.matches(&relative_path))
+        {
+            self.pending_scene_transition = Some(relative_path);
+            return true;
+        }
         if relative_path.trim().is_empty() {
             return false;
         }
@@ -2148,6 +2187,13 @@ impl ScriptHost for SimCore {
     ) -> kardyn_script::abilities::Reply {
         self.ability_request(actor, request)
     }
+    fn component_data(
+        &mut self,
+        request: kardyn_script::components::Request,
+    ) -> kardyn_script::components::Reply {
+        self.component_request(request)
+    }
+
     fn inventory(
         &mut self,
         request: kardyn_script::inventory::Request,
@@ -2160,6 +2206,10 @@ impl ScriptHost for SimCore {
         request: kardyn_script::navigation::Request,
     ) -> kardyn_script::navigation::Reply {
         self.navigate(request)
+    }
+
+    fn pool(&mut self, op: kardyn_script::pool::Op<'_>) -> kardyn_script::pool::Reply {
+        self.pool_request(op)
     }
 
     fn interaction_target(&self, actor: &str, arc: TargetArc) -> Option<String> {
@@ -2578,6 +2628,7 @@ impl Simulation {
                 tag_index.entry(tag.clone()).or_default().push(idx);
             }
             entities.push(EntityRecord {
+                source_index: Some(idx),
                 combat: ent.health.map(|points| {
                     Box::new(CombatState {
                         health: Some(points),
@@ -2725,10 +2776,15 @@ impl Simulation {
             } else {
                 storage
             },
+            components: Default::default(),
+            events: Default::default(),
+            pools: Default::default(),
             inventories: Inventories::default(),
             save_slots: BTreeMap::new(),
             scene_history,
             pending_scene_transition: None,
+            preload: None,
+            persistent: BTreeSet::new(),
             logs: Vec::new(),
             assertion_failure: None,
         }));
@@ -2888,13 +2944,14 @@ impl Simulation {
             .iter()
             .map(|s| base_dir.join(&s.path))
             .collect();
-        let mut dummy_sim = Self::from_scene_with_config(
+        let mut dummy_sim = Self::from_scene_with_storage(
             Scene {
                 scripts: Vec::new(),
                 ..scene.clone()
             },
             &base_dir,
             SimulationConfig::default(),
+            SaveStorage::Memory,
         )?;
         for sp in &script_paths {
             dummy_sim
@@ -3092,6 +3149,7 @@ impl Simulation {
                 );
             }
             let tick = core.clock.advance_tick();
+            core.events.advance();
             if let Some(rec) = &mut self.recorder {
                 rec.record_bindings(tick, &core.input);
                 rec.record_full_if_changed(tick, &keys_down, &axes, mouse_pos, scroll_delta);
@@ -3225,7 +3283,14 @@ impl Simulation {
             .transpose()?
             .flatten();
         let restoring = recorded.is_some();
-        let (canonical, next_scene, scripts) = if let Some((path, scene, scripts)) = recorded {
+        let prepared = {
+            let mut core = self.core.borrow_mut();
+            core.preload.take_if(|p| p.matches(relative_path))
+        };
+        let (canonical, mut next_scene, scripts) = if let Some((path, scene, scripts)) = recorded {
+            (path, scene, Some(scripts))
+        } else if let Some(job) = prepared.filter(transitions::Preload::has_worker) {
+            let (path, scene, scripts) = job.finish()?;
             (path, scene, Some(scripts))
         } else {
             let raw = self.base_dir.join(relative_path);
@@ -3270,7 +3335,14 @@ impl Simulation {
             )
         };
 
+        // Journal the destination before carrying live actors so rollback can repeat the merge.
+        let visit = history
+            .as_ref()
+            .filter(|_| !restoring)
+            .map(|h| (h, next_scene.clone()));
+        let carried = self.core.borrow().carry_into(&mut next_scene, &next_base)?;
         let mut next_sim = Self::from_scene_with_carry(
+            carried,
             next_scene,
             &next_base,
             is_test,
@@ -3289,8 +3361,8 @@ impl Simulation {
             history.clone(),
             scripts,
         )?;
-        if !restoring && let Some(history) = history {
-            history.record_visit(&canonical, &next_sim);
+        if let Some((history, scene)) = visit {
+            history.record_visit(&canonical, scene, &next_sim);
         }
         next_sim.scene_path = Some(canonical);
         next_sim.replay = self.replay.take();
@@ -3318,6 +3390,7 @@ impl Simulation {
 
     #[allow(clippy::too_many_arguments)]
     fn from_scene_with_carry(
+        carried: transitions::Carried,
         scene_owned: Scene,
         base_dir: &Path,
         is_test: bool,
@@ -3422,6 +3495,7 @@ impl Simulation {
                 tag_index.entry(tag.clone()).or_default().push(idx);
             }
             entities.push(EntityRecord {
+                source_index: Some(idx),
                 combat: ent.health.map(|points| {
                     Box::new(CombatState {
                         health: Some(points),
@@ -3545,15 +3619,21 @@ impl Simulation {
             settings,
             pending_rumble: None,
             storage,
+            components: Default::default(),
+            events: Default::default(),
+            pools: Default::default(),
             inventories,
             save_slots,
             scene_history,
             pending_scene_transition: None,
+            preload: None,
+            persistent: BTreeSet::new(),
             logs: prev_logs,
             assertion_failure: None,
         }));
         {
             let mut c = core.borrow_mut();
+            carried.install(&mut c)?;
             c.bind_animation_machines()?;
             c.rebuild_hierarchy();
             c.sync_hierarchy_transforms();

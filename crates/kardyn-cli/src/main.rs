@@ -11,6 +11,7 @@ mod import;
 mod init;
 mod mcp;
 mod package;
+mod project;
 mod publication;
 mod scene_write;
 mod telemetry;
@@ -55,6 +56,8 @@ enum SkillsAction {
 enum Command {
     /// Export a desktop binary, browser game or native mobile project.
     Export(export_native::ExportOptions),
+    /// Validate a scene and all its declared dependencies without running gameplay.
+    Validate(project::Options),
     /// Check a packaged game's files and compare its packaging executable.
     Verify(fingerprint::Verify),
     /// Add a persistent UUID to an existing project, or print its current ID.
@@ -270,6 +273,7 @@ fn execute(command: Command) -> Result<()> {
                 export_native::export(opts)?;
             }
         }
+        Command::Validate(opts) => project::validate(opts)?,
         Command::Verify(opts) => opts.check()?,
         Command::ProjectId { dir } => println!("{}", fingerprint::initialize(&dir)?),
         Command::Telemetry { action } => telemetry::manage(action)?,

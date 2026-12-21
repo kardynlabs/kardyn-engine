@@ -1484,6 +1484,13 @@ fn cli_citadel_3d_transitions_packages_both_levels_and_exports_stereo_audio() {
     let snap: serde_json::Value =
         serde_json::from_slice(&inspect.stdout).expect("parse citadel-3d inspect json");
     assert_eq!(snap["scene_name"], "citadel-sanctum");
+    assert_eq!(
+        snap["persistent_entities"],
+        serde_json::json!(["relic_crystal"])
+    );
+    let pickup = &snap["components"]["relic_crystal"]["pickup"];
+    assert_eq!(pickup["owner"], "hero");
+    assert!(pickup["tick"].as_u64().unwrap() < 102);
     assert_eq!(snap["state"]["relics"], "1");
     assert_eq!(snap["state"]["portalEntered"], "true");
     assert!(snap["post_process"]["bloom_intensity"].as_f64().unwrap() > 0.5);

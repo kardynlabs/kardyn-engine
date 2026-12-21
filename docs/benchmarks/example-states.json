@@ -17,7 +17,7 @@
   "citadel-3d": {
     "ticks_per_run": 240,
     "replay_sha256": null,
-    "final_snapshot_sha256": "f0ac3a54747cf873f1120206d2addb7c878dab9c470d30c30c4c464d254b123b"
+    "final_snapshot_sha256": "b2d8397dd1d8159940435db7d3fdbbe511fb06ec6097d9e22d3f0407f82410b1"
   },
   "flappy-bird-3d": {
     "ticks_per_run": 900,
