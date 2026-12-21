@@ -30,11 +30,11 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in [v0.10.0](https://github.com/youhanasheriff/kardyn/releases/tag/v0.10.0)** [Map controls and save preferences](docs/game-systems.md), fade music in and out, and press F3 to inspect the last 120 frames in the [desktop timing graph](docs/frame-timing.md). Try [Relay 07](examples/relay-3d/README.md) with a keyboard or a Linux gamepad.
+> **New in v0.11.0** Run, jump and dodge in [Beacon 03](examples/third-person-3d/README.md), then fight a rooftop sentry in [Signal Duel](examples/third-person-3d/README.md#signal-duel). The native runtime now supports [animation state machines](docs/animation.md), [melee combat](docs/combat.md) and [NPC behavior](docs/npcs.md).
 
 ## Install
 
-The installers download the prebuilt `kardyn` v0.10.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/youhanasheriff/kardyn/releases/tag/v0.10.0).
+The installers download the prebuilt `kardyn` CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/youhanasheriff/kardyn/releases/latest).
 
 **Linux / macOS:**
 
@@ -107,6 +107,8 @@ All previews below were rendered deterministically by `kardyn video` directly fr
 
 ### 60 fps showcase video
 
+[Beacon 03](examples/third-person-3d/README.md) is a native third-person course with sprinting, jumping, dodging and a collision-aware orbit camera. Arm a drone and land three punches in the [melee drill](docs/combat.md). The [animation state machine](docs/animation.md) blends six courier clips. In [Signal Duel](examples/third-person-3d/README.md#signal-duel), a [sentry](docs/npcs.md) patrols the rooftop, gives chase and fights back.
+
 [East Dock 07](examples/fps-3d/README.md) is a first-person combat drill with Jolt capsule movement, a camera-relative carbine and five armored targets. [Watch the 720p60 replay](showcase/fps-3d-showcase.mp4).
 
 <details>
@@ -128,7 +130,7 @@ Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`exampl
 - **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 3-layer 2048x2048 shadow array (2-cascade CSM directional shadows + primary spotlight perspective shadow map with four bilinear PCF samples), retained static GPU mesh cache with hardware instancing, GPU skeletal skinning via joint-matrix storage buffers, equirectangular skybox dome with 5-mip prefiltered diffuse/specular IBL and grounded hemisphere ambient attenuation, Screen-Space Ambient Occlusion (SSAO), back-to-front sorted `blend` alpha transparency and `mask` alpha cutoff, 6-plane 3D frustum culling, up to 64 clustered Cook-Torrance PBR point and cone spotlights, atmospheric distance fog with solar in-scattering, `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive maps, billboard particles, world-space debug gizmos (`world.debug.*`), anti-aliased TrueType HUD text and framed panels (`world.ui.*`), and interactive `--window` debug tools (`F1` free-fly camera, `F2` collider wireframes, [F3 frame-time graph](docs/frame-timing.md), `F5`/`F6` pause and single-step).
 - **TypeScript Scripting on QuickJS-ng**: In-process TypeScript transpilation with relative imports, transactional hot reload, deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process/parent mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
 - **Spatial Stereo Audio**: WAV and OGG/Vorbis decoding, equal-power camera-oriented 3D panning (`world.playSoundAt`), [music fades and spatial sound radii](docs/game-systems.md#music-and-spatial-sound), runtime `master`/`sfx`/`music` bus volumes (`world.setAudioBusVolume`), offline stereo WAV export and video audio muxing, plus live PulseAudio/PipeWire, ALSA, CoreAudio (macOS), and WASAPI (Windows) stereo output in `--window` mode.
-- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.10.0-wasm32.tar.gz`).
+- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.11.0-wasm32.tar.gz`).
 
 ## Scene & Script Example
 
@@ -193,9 +195,14 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
 
 ## Running the Included Examples
 
-Clone this repository (or unpack the `v0.10.0` archive) and run any example directly with `kardyn`:
+Clone this repository (or unpack the `v0.11.0` archive) and run any example directly with `kardyn`:
 
 ```bash
+# Native character scenes. In the duel, move with A/D, roll with Q and strike with J.
+kardyn run examples/third-person-3d/scene.toml --window
+kardyn run examples/third-person-3d/duel.toml --window
+kardyn test --headless examples/third-person-3d/duel.toml --replay examples/third-person-3d/duel.json
+
 # Play 3D or 2D Flappy Bird interactively with live audio and hot reload
 kardyn run examples/flappy-bird-3d/scene.toml --window
 kardyn run examples/flappy-bird/scene.toml --window
@@ -224,6 +231,8 @@ kardyn package examples/sanctuary-3d/scene.toml --verify --out dist/sanctuary-3d
 ```
 
 ### Playable browser export
+
+The third-person course and duel require the native runtime. The standalone browser player does not run their character motor, animation graphs, combat or NPC logic.
 
 Export a scene as a static site with native browser ES modules, sprites, textured 3D meshes, fixed-step physics, keyboard/touch controls, and WebAudio. No npm install or bundler is needed.
 

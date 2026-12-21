@@ -1,0 +1,20 @@
+{
+  "scene": "signal-duel",
+  "seed": 312,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    {"tick": 20, "keys_down": ["KeyD"]},
+    {"tick": 64, "keys_down": []},
+    {"tick": 102, "keys_down": ["KeyD"]},
+    {"tick": 109, "keys_down": ["KeyJ"]},
+    {"tick": 111, "keys_down": []},
+    {"tick": 144, "keys_down": ["KeyA", "KeyQ"]},
+    {"tick": 146, "keys_down": []},
+    {"tick": 162, "keys_down": ["KeyD"]},
+    {"tick": 196, "keys_down": ["KeyJ"]},
+    {"tick": 198, "keys_down": []},
+    {"tick": 237, "keys_down": ["KeyD"]},
+    {"tick": 245, "keys_down": ["KeyJ"]},
+    {"tick": 247, "keys_down": []}
+  ]
+}

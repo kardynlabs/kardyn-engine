@@ -5647,6 +5647,8 @@ mod tests {
         render_size: [f32; 3],
     ) -> EntitySnapshot {
         EntitySnapshot {
+            npc: None,
+            combat: None,
             id,
             name: name.into(),
             tags: vec![],

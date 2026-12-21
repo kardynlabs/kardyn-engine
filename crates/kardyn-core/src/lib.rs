@@ -1,10 +1,13 @@
 //! Core simulation primitives for Kardyn.
 
+pub mod animation;
 pub mod audio;
 pub mod clock;
+pub mod combat;
 pub mod entity;
 pub mod input;
 pub mod menu;
+pub mod npc;
 pub mod rng;
 pub mod scene;
 pub mod snapshot;

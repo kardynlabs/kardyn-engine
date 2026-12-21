@@ -1,5 +1,6 @@
 //! Fixed-tick steering over authored routes. All movers read the same
 //! position snapshot before applying movement in stable entity order.
+mod npc;
 mod surface;
 
 use super::*;
@@ -10,6 +11,7 @@ use surface::Surface;
 #[derive(Default)]
 pub(super) struct Navigation {
     surface: Option<Surface>,
+    npcs: BTreeMap<EntityId, npc::Npc>,
     pub(super) movers: BTreeMap<EntityId, Mover>,
 }
 
@@ -22,10 +24,40 @@ pub(super) struct Mover {
     stalled: u32,
 }
 
+impl Navigation {
+    fn route(&mut self, id: EntityId, start: Vec3, goal: Vec3, speed: f32, radius: f32) -> bool {
+        let path = self
+            .surface
+            .as_ref()
+            .and_then(|s| s.path(start, goal, radius));
+        let found = path.is_some();
+        self.movers.insert(
+            id,
+            Mover {
+                path: path.unwrap_or_default(),
+                next: 0,
+                radius,
+                speed,
+                status: if found { "moving" } else { "unreachable" },
+                stalled: 0,
+            },
+        );
+        found
+    }
+}
+
 impl SimCore {
     pub(super) fn navigate(&mut self, request: Request) -> Reply {
         let entity = |name: &str| self.name_to_idx.get(name).map(|&i| &self.entities[i]);
         match request {
+            Request::ConfigureNpc { name, spec } => {
+                Reply::Success(self.configure_npc(&name, *spec))
+            }
+            Request::StopNpc { name } => Reply::Success(self.stop_npc(&name)),
+            Request::NpcState { name } => entity(&name)
+                .and_then(|rec| self.navigation.npc_state(rec.id))
+                .cloned()
+                .map_or(Reply::Unavailable, Reply::Npc),
             Request::Configure { surface } => {
                 let Some(surface) =
                     Surface::build(surface, self.physics.mode() == PhysicsMode::Mode2D)
@@ -59,7 +91,8 @@ impl SimCore {
                 let Some(rec) = entity(&name) else {
                     return Reply::Success(false);
                 };
-                if rec.body_type != Some(BodyType::Kinematic)
+                if self.navigation.npcs.contains_key(&rec.id)
+                    || rec.body_type != Some(BodyType::Kinematic)
                     || rec.parent.is_some()
                     || !speed.is_finite()
                     || speed <= 0.
@@ -72,24 +105,13 @@ impl SimCore {
                 let Some(state) = self.physics.body_state(id) else {
                     return Reply::Success(false);
                 };
-                let path = self
-                    .navigation
-                    .surface
-                    .as_ref()
-                    .and_then(|s| s.path(state.position, goal.into(), radius));
-                let found = path.is_some();
-                self.navigation.movers.insert(
+                Reply::Success(self.navigation.route(
                     id,
-                    Mover {
-                        path: path.unwrap_or_default(),
-                        next: 0,
-                        radius,
-                        speed,
-                        status: if found { "moving" } else { "unreachable" },
-                        stalled: 0,
-                    },
-                );
-                Reply::Success(found)
+                    state.position,
+                    goal.into(),
+                    speed,
+                    radius,
+                ))
             }
             Request::Status { name } => Reply::Status(
                 entity(&name)
@@ -100,7 +122,10 @@ impl SimCore {
                 let Some(id) = entity(&name).map(|rec| rec.id) else {
                     return Reply::Success(false);
                 };
-                Reply::Success(self.navigation.movers.remove(&id).is_some())
+                Reply::Success(
+                    !self.navigation.npcs.contains_key(&id)
+                        && self.navigation.movers.remove(&id).is_some(),
+                )
             }
         }
     }
@@ -154,6 +179,11 @@ impl SimCore {
                     ..Default::default()
                 },
             );
+            if self.navigation.npcs.contains_key(&actor.id)
+                && let Some(motion) = &result
+            {
+                self.face_npc(&name, Vec3::from(motion.position) - actor.pos);
+            }
             let mover = self.navigation.movers.get_mut(&actor.id).unwrap();
             let Some(result) = result else {
                 mover.status = "blocked";

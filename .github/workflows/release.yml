@@ -113,6 +113,13 @@ jobs:
           test -s docs/ios.md
           test -s docs/game-systems.md
           test -s docs/frame-timing.md
+          test -s docs/animation.md
+          test -s docs/combat.md
+          test -s docs/npcs.md
+          course=examples/third-person-3d
+          "$bin" test --headless "$course/scene.toml" --replay "$course/replay.json"
+          "$bin" test --headless "$course/scene.toml" --replay "$course/combat.json"
+          "$bin" test --headless "$course/duel.toml" --replay "$course/duel.json"
           test -s scripts/check-ios-simulator.py
           "$bin" export --android examples/platformer-2d/scene.toml --out "$tmp/android"
           test -s "$tmp/android/gradle/wrapper/gradle-wrapper.jar"
@@ -162,7 +169,7 @@ jobs:
           cp -R web "${STAGE_DIR}/${ARCHIVE_BASE}/web"
           cp LICENSE README.md ROADMAP.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
           mkdir -p "${STAGE_DIR}/${ARCHIVE_BASE}/docs"
-          cp docs/{android,ios,architecture,game-systems,frame-timing,instance-passes,fingerprints-and-telemetry}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
+          cp docs/{android,ios,architecture,animation,combat,npcs,game-systems,frame-timing,instance-passes,fingerprints-and-telemetry}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
           cp -R docs/benchmarks "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
           tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
           (cd dist && sha256sum "${ARCHIVE_BASE}.tar.gz" > "${ARCHIVE_BASE}.tar.gz.sha256")

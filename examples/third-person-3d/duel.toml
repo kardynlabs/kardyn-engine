@@ -1,0 +1,343 @@
+[scene]
+name = "signal-duel"
+mode = "3d"
+seed = 312
+gravity = [0, -18, 0]
+default_ticks = 300
+
+[camera]
+position = [0, 2.2, 6.4]
+target = [0, 0.9, 0]
+fov_deg = 49
+fit_aspect = 1.5
+
+[lighting]
+direction = [0.7, 1, 0.55]
+color = [1, 0.84, 0.68]
+intensity = 2.1
+sky_top = [0.025, 0.064, 0.22]
+sky_horizon = [1, 0.41, 0.21]
+shadows = true
+
+[post_process]
+tonemap = true
+exposure = 1.04
+ssao_intensity = 0.7
+contact_shadows = 0.58
+bloom_intensity = 0.26
+fog_color = [0.44, 0.26, 0.39]
+fog_start = 7
+fog_end = 28
+
+[[lights]]
+name = "rim"
+position = [0, 2.6, -1.4]
+color = [0.15, 0.78, 1]
+intensity = 23
+range = 7
+
+[[scripts]]
+path = "duel.ts"
+
+[[audio]]
+name = "impact"
+frequency_hz = 110
+duration_secs = 0.14
+gain = 0.38
+
+[[audio]]
+name = "tell"
+frequency_hz = 440
+duration_secs = 0.11
+gain = 0.16
+
+[[entities]]
+name = "pilot"
+tags = ["pilot"]
+health = 3
+transform = { position = [-2.3, 0.85, 0], rotation_deg = [0, -90, 0] }
+body = { body_type = "kinematic" }
+collider = { shape = "capsule", radius = 0.35, half_height = 0.5 }
+render = { primitive = "mesh", mesh = "assets/courier.glb", color = [1,1,1,1] }
+
+[entities.animation.machine]
+initial = "idle"
+blend_duration = 0.06
+parameters = { moving = false, attacking = false, hurt = false, down = false, dodge = false }
+transitions = [
+    { to = "down", when = { down = true } },
+    { to = "strike", when = { attacking = true } },
+    { to = "flinch", when = { hurt = true }, blend_duration = 0.025 },
+    { to = "roll", when = { dodge = true } },
+    { to = "walk", when = { moving = true } },
+    { to = "idle" },
+]
+
+[entities.animation.machine.states]
+idle = { clip = "idle" }
+walk = { clip = "walk" }
+strike = { clip = "strike", looping = false, speed = 1 }
+flinch = { clip = "flinch", looping = false }
+down = { clip = "down", looping = false }
+roll = { clip = "dodge", looping = false }
+
+[[entities]]
+name = "sentry"
+tags = ["sentry"]
+health = 3
+transform = { position = [2.3, 0.85, 0], rotation_deg = [0, 90, 0] }
+body = { body_type = "kinematic" }
+collider = { shape = "capsule", radius = 0.35, half_height = 0.5 }
+render = { primitive = "mesh", mesh = "assets/courier.glb", color = [1,0.085,0.18,1] }
+
+[entities.animation.machine]
+initial = "idle"
+blend_duration = 0.06
+parameters = { moving = false, attacking = false, hurt = false, down = false, dodge = false }
+transitions = [
+    { to = "down", when = { down = true } },
+    { to = "strike", when = { attacking = true } },
+    { to = "flinch", when = { hurt = true }, blend_duration = 0.025 },
+    { to = "roll", when = { dodge = true } },
+    { to = "walk", when = { moving = true } },
+    { to = "idle" },
+]
+
+[entities.animation.machine.states]
+idle = { clip = "idle" }
+walk = { clip = "walk" }
+strike = { clip = "strike", looping = false, speed = 0.68 }
+flinch = { clip = "flinch", looping = false }
+down = { clip = "down", looping = false }
+roll = { clip = "dodge", looping = false }
+
+[[entities]]
+name = "platform"
+transform = { position = [0, -0.22, 0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [5.5, 0.22, 2.6] }
+render = { primitive = "box", size = [5.5, 0.22, 2.6], color = [0.026, 0.043, 0.095, 1] }
+
+[[entities]]
+name = "mat"
+transform = { position = [0, 0, 0] }
+render = { primitive = "box", size = [5.48, 0.003, 1.18], color = [0.075, 0.15, 0.23, 1] }
+
+[[entities]]
+name = "center"
+transform = { position = [0, 0.005, 0] }
+render = { primitive = "box", size = [0.023, 0.002, 1.18], color = [0.76, 0.77, 0.8, 1] }
+
+[[entities]]
+name = "stop0"
+transform = { position = [-5.6, 0.65, 0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.12, 0.65, 2.6] }
+render = { primitive = "box", size = [0.12, 0.65, 2.6], color = [0.075, 0.15, 0.23, 1] }
+
+[[entities]]
+name = "edge0"
+transform = { position = [-5.6, 1.32, 0] }
+render = { primitive = "box", size = [0.12, 0.02, 2.6], color = [0.05, 0.95, 1, 1], emissive = [0.05, 0.95, 1] }
+
+[[entities]]
+name = "stripe0"
+transform = { position = [-2.75, 0.008, -1.19] }
+render = { primitive = "box", size = [2.74, 0.005, 0.04], color = [0.05, 0.95, 1, 1], emissive = [0.05, 0.95, 1] }
+
+[[entities]]
+name = "rail0"
+transform = { position = [-2.75, 0.008, 1.19] }
+render = { primitive = "box", size = [2.74, 0.005, 0.04], color = [0.05, 0.95, 1, 1], emissive = [0.05, 0.95, 1] }
+
+[[entities]]
+name = "tower0"
+transform = { position = [-3.35, 1.1, -3.75] }
+render = { primitive = "box", size = [0.34, 2.5, 0.42], color = [0.026, 0.043, 0.095, 1] }
+
+[[entities]]
+name = "lamp0"
+transform = { position = [-3.35, 2.4, -3.32] }
+render = { primitive = "box", size = [0.19, 0.86, 0.012], color = [0.05, 0.95, 1, 1], emissive = [0.05, 0.95, 1] }
+
+[[entities]]
+name = "stop1"
+transform = { position = [5.6, 0.65, 0] }
+body = { body_type = "static" }
+collider = { shape = "box", half_extents = [0.12, 0.65, 2.6] }
+render = { primitive = "box", size = [0.12, 0.65, 2.6], color = [0.075, 0.15, 0.23, 1] }
+
+[[entities]]
+name = "edge1"
+transform = { position = [5.6, 1.32, 0] }
+render = { primitive = "box", size = [0.12, 0.02, 2.6], color = [1, 0.11, 0.07, 1], emissive = [1, 0.11, 0.07] }
+
+[[entities]]
+name = "stripe1"
+transform = { position = [2.75, 0.008, -1.19] }
+render = { primitive = "box", size = [2.74, 0.005, 0.04], color = [1, 0.11, 0.07, 1], emissive = [1, 0.11, 0.07] }
+
+[[entities]]
+name = "rail1"
+transform = { position = [2.75, 0.008, 1.19] }
+render = { primitive = "box", size = [2.74, 0.005, 0.04], color = [1, 0.11, 0.07, 1], emissive = [1, 0.11, 0.07] }
+
+[[entities]]
+name = "tower1"
+transform = { position = [3.35, 1.1, -3.75] }
+render = { primitive = "box", size = [0.34, 2.5, 0.42], color = [0.026, 0.043, 0.095, 1] }
+
+[[entities]]
+name = "lamp1"
+transform = { position = [3.35, 2.4, -3.32] }
+render = { primitive = "box", size = [0.19, 0.86, 0.012], color = [1, 0.11, 0.07, 1], emissive = [1, 0.11, 0.07] }
+
+[[entities]]
+name = "mark0"
+transform = { position = [-4.76, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark1"
+transform = { position = [-4.08, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark2"
+transform = { position = [-3.4, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark3"
+transform = { position = [-2.72, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark4"
+transform = { position = [-2.04, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark5"
+transform = { position = [-1.36, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark6"
+transform = { position = [-0.68, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark7"
+transform = { position = [0.0, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark8"
+transform = { position = [0.68, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark9"
+transform = { position = [1.36, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark10"
+transform = { position = [2.04, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark11"
+transform = { position = [2.72, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark12"
+transform = { position = [3.4, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark13"
+transform = { position = [4.08, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "mark14"
+transform = { position = [4.76, 0.007, 1.02] }
+render = { primitive = "box", size = [0.04, 0.004, 0.11], color = [0.74, 0.76, 0.8, 1] }
+
+[[entities]]
+name = "skyline0"
+transform = { position = [-12.95, 0, -11] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.026, 0.043, 0.095, 1] }
+
+[[entities]]
+name = "skyline1"
+transform = { position = [-11.1, 2, -12] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.075, 0.15, 0.23, 1] }
+
+[[entities]]
+name = "skyline2"
+transform = { position = [-9.25, -2, -13] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.026, 0.043, 0.095, 1] }
+
+[[entities]]
+name = "skyline3"
+transform = { position = [-7.4, 1, -11] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.075, 0.15, 0.23, 1] }
+
+[[entities]]
+name = "skyline4"
+transform = { position = [-5.55, -1, -12] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.026, 0.043, 0.095, 1] }
+
+[[entities]]
+name = "skyline5"
+transform = { position = [-3.7, -2, -13] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.075, 0.15, 0.23, 1] }
+
+[[entities]]
+name = "skyline6"
+transform = { position = [-1.85, -3, -11] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.026, 0.043, 0.095, 1] }
+
+[[entities]]
+name = "skyline7"
+transform = { position = [0.0, -3.5, -12] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.075, 0.15, 0.23, 1] }
+
+[[entities]]
+name = "skyline8"
+transform = { position = [1.85, -2, -13] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.026, 0.043, 0.095, 1] }
+
+[[entities]]
+name = "skyline9"
+transform = { position = [3.7, -1, -11] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.075, 0.15, 0.23, 1] }
+
+[[entities]]
+name = "skyline10"
+transform = { position = [5.55, 2, -12] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.026, 0.043, 0.095, 1] }
+
+[[entities]]
+name = "skyline11"
+transform = { position = [7.4, -1, -13] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.075, 0.15, 0.23, 1] }
+
+[[entities]]
+name = "skyline12"
+transform = { position = [9.25, 0, -11] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.026, 0.043, 0.095, 1] }
+
+[[entities]]
+name = "skyline13"
+transform = { position = [11.1, -2, -12] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.075, 0.15, 0.23, 1] }
+
+[[entities]]
+name = "skyline14"
+transform = { position = [12.95, -1, -13] }
+render = { primitive = "box", size = [0.87, 5, 1.4], color = [0.026, 0.043, 0.095, 1] }

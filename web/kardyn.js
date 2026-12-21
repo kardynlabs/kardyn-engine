@@ -650,6 +650,19 @@ export class Player {
         ),
       spawnEntity: (spec) => p.spawnEntity(spec),
       despawnEntity: (n) => p.entities.delete(n),
+      // Native third-person controls require the Jolt runtime.
+      moveThirdPerson: () => null,
+      interactionTarget: () => null,
+      startMelee: () => false,
+      configureNpc: () => false,
+      stopNpc: () => false,
+      npcState: () => null,
+      combatState: () => null,
+      setHealth: () => false,
+      damage: () => null,
+      animationState: () => null,
+      setAnimationParameter: () => false,
+      orbitCamera: () => null,
       moveCharacter: (n, dx, dy, dz = 0, options = {}) =>
         p.moveCharacter(n, [dx, dy, dz], options),
       raycast: (ox, oy, oz, dx, dy, dz, maxDist, ignoreEntity = null) =>

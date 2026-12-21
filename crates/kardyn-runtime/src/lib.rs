@@ -1,10 +1,14 @@
 //! Reusable deterministic simulation runtime wiring core, physics, scripting,
 //! tilemaps, input replay, profiling, per-tick determinism verification, and hot reload.
 
+mod animation;
+mod combat;
 mod navigation;
 mod perception;
 mod scene_history;
 mod settings;
+mod third_person;
+use kardyn_script::third_person::{Motion, MotorInput, OrbitInput, OrbitView};
 pub use scene_history::SceneHistory;
 use settings::Settings;
 
@@ -12,6 +16,8 @@ use anyhow::{Context, Result};
 use glam::{Quat, Vec3};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use kardyn_audio::LiveAudioSink;
+use kardyn_core::animation::Parameter;
+use kardyn_core::combat::{CombatState, MeleeSpec, TargetArc};
 use kardyn_core::{
     AlphaMode, AnimationState, AudioBus, AudioBusVolumes, AudioClipDesc, AudioEvent, BodyDesc,
     BodyType, CameraDesc, ColliderDesc, ColliderShape, CollisionEvent, DebugLine, DeterministicRng,
@@ -78,6 +84,7 @@ struct TrailPoint {
 }
 
 struct EntityRecord {
+    combat: Option<Box<CombatState>>,
     emitter: Option<ParticleEmitterDesc>,
     emitter_credit: f64,
     trail: Option<TrailDesc>,
@@ -113,6 +120,7 @@ struct EntityRecord {
     alpha_cutoff: f32,
     double_sided: bool,
     animation: Option<AnimationState>,
+    machine: Option<Box<animation::Machine>>,
 }
 
 struct SimCore {
@@ -144,6 +152,7 @@ struct SimCore {
     tile_visuals: Vec<TileVisualQuad>,
     physics: PhysicsWorld,
     navigation: navigation::Navigation,
+    controls: third_person::Controls,
     assets: AssetCache,
     input: InputState,
     settings: Settings,
@@ -191,6 +200,9 @@ impl SimCore {
     }
 
     fn update_camera_follow(&mut self) {
+        if self.place_orbit() {
+            return;
+        }
         let Some(target_name) = self.camera.follow.clone() else {
             return;
         };
@@ -347,6 +359,13 @@ impl SimCore {
                     .map_err(|e| RuntimeError::Physics(name.to_string(), e.to_string()))?;
             }
             rec.static_pos = v;
+            self.controls.reset_motor(rec.id);
+            if self.navigation.npc_state(rec.id).is_some() {
+                self.navigation.movers.remove(&rec.id);
+            }
+            if let Some(state) = &mut rec.combat {
+                state.recoil = [0.; 3];
+            }
         }
         self.maybe_sync_hierarchy_for(idx);
         Ok(())
@@ -728,6 +747,7 @@ impl SimCore {
         }
         let has_parent = spec.parent.is_some();
         self.entities.push(EntityRecord {
+            combat: None,
             emitter: None,
             emitter_credit: 0.0,
             trail: None,
@@ -767,6 +787,7 @@ impl SimCore {
             alpha_cutoff: 0.5,
             double_sided: false,
             animation: None,
+            machine: None,
         });
         if has_parent {
             self.rebuild_hierarchy();
@@ -792,13 +813,9 @@ impl SimCore {
         let Some(&idx) = self.name_to_idx.get(name) else {
             return false;
         };
-        let anim = self.entities[idx]
-            .animation
-            .get_or_insert_with(AnimationState::default);
+        let record = &mut self.entities[idx];
+        let anim = record.animation.get_or_insert_with(AnimationState::default);
         let outgoing = anim.clone();
-        let prev_clip = anim.clip.clone();
-        let prev_time = anim.time;
-        let prev_looping = anim.looping;
 
         let mut clip_changed = false;
         if let Some(clip) = spec.clip {
@@ -808,7 +825,10 @@ impl SimCore {
             } else {
                 Some(trimmed.to_string())
             };
-            clip_changed = next_clip != prev_clip;
+            // An explicit clip hands control back to manual playback.
+            record.machine = None;
+            anim.machine = None;
+            clip_changed = next_clip != anim.clip;
             anim.clip = next_clip;
         }
         if let Some(playing) = spec.playing {
@@ -823,21 +843,8 @@ impl SimCore {
         if spec.reset_time {
             anim.time = 0.0;
         }
-        if let Some(bd) = spec.blend_duration
-            && bd > 0.0
-            && (clip_changed || spec.reset_time)
-        {
-            anim.previous_state = Some(Box::new(outgoing));
-            anim.previous_clip = prev_clip;
-            anim.previous_time = prev_time;
-            anim.previous_looping = prev_looping;
-            anim.blend_elapsed = 0.0;
-            anim.blend_duration = bd;
-        } else if (clip_changed || spec.reset_time) && spec.blend_duration.unwrap_or(0.0) <= 0.0 {
-            anim.previous_state = None;
-            anim.previous_clip = None;
-            anim.blend_elapsed = 0.0;
-            anim.blend_duration = 0.0;
+        if clip_changed || spec.reset_time {
+            animation::blend_from(anim, outgoing, spec.blend_duration.unwrap_or_default());
         }
         true
     }
@@ -1126,7 +1133,9 @@ impl SimCore {
             return false;
         };
         let rec = self.entities.remove(idx);
+        self.navigation.forget_npc(rec.id);
         self.navigation.movers.remove(&rec.id);
+        self.controls.forget(rec.id);
         if rec.body_type.is_some() {
             let _ = self.physics.remove_entity(rec.id);
         }
@@ -1175,6 +1184,8 @@ impl SimCore {
                     )
                 };
                 EntitySnapshot {
+                    npc: self.navigation.npc_state(rec.id).cloned().map(Box::new),
+                    combat: rec.combat.clone(),
                     id: rec.id,
                     name: rec.name.clone(),
                     tags: rec.tags.clone(),
@@ -1429,6 +1440,7 @@ impl ScriptHost for SimCore {
             let valid_3d = self.scene.scene.mode != PhysicsMode::Mode3D
                 || (Vec3::from_array(pos) - Vec3::from_array(target)).length_squared() >= 1e-6;
             if valid_3d {
+                self.controls.reset_camera();
                 self.camera.position = pos;
                 self.camera.target = target;
             }
@@ -1631,6 +1643,13 @@ impl ScriptHost for SimCore {
             self.debug_line([cx + c0, cy + s0, cz], [cx + c1, cy + s1, cz], color);
             self.debug_line([cx, cy + c0, cz + s0], [cx, cy + c1, cz + s1], color);
         }
+    }
+
+    fn move_third_person(&mut self, name: &str, input: MotorInput) -> Option<Motion> {
+        self.drive(name, input)
+    }
+    fn orbit_camera(&mut self, name: &str, input: OrbitInput) -> Option<OrbitView> {
+        self.aim_orbit(name, input)
     }
 
     fn move_character(
@@ -1839,6 +1858,21 @@ impl ScriptHost for SimCore {
 
     fn state_clear(&mut self) {
         self.persistent_state.clear();
+    }
+
+    fn animation_state(&self, name: &str) -> Option<String> {
+        let anim = self.entities[*self.name_to_idx.get(name)?]
+            .animation
+            .as_ref()?;
+        Some(anim.machine.as_ref()?.state.clone())
+    }
+
+    fn set_animation_parameter(&mut self, name: &str, key: &str, value: Parameter) -> bool {
+        self.name_to_idx
+            .get(name)
+            .and_then(|&idx| self.entities[idx].animation.as_mut())
+            .and_then(|a| a.machine.as_mut())
+            .is_some_and(|m| m.set(key, value))
     }
 
     fn set_animation(&mut self, name: &str, spec: AnimationControlSpec) -> bool {
@@ -2079,6 +2113,48 @@ impl ScriptHost for SimCore {
         request: kardyn_script::navigation::Request,
     ) -> kardyn_script::navigation::Reply {
         self.navigate(request)
+    }
+
+    fn interaction_target(&self, actor: &str, arc: TargetArc) -> Option<String> {
+        let rec = &self.entities[*self.name_to_idx.get(actor)?];
+        if rec.combat.as_ref().is_some_and(|c| c.health == Some(0)) {
+            return None;
+        }
+        self.targets(rec, &arc).into_iter().next()
+    }
+    fn start_melee(&mut self, actor: &str, spec: MeleeSpec) -> bool {
+        self.begin_swing(actor, spec)
+    }
+    fn set_health(&mut self, name: &str, points: u32) -> bool {
+        let Some(&i) = self.name_to_idx.get(name) else {
+            return false;
+        };
+        self.entities[i]
+            .combat
+            .get_or_insert_with(Default::default)
+            .set_health(points);
+        if points == 0 {
+            self.navigation.defeat_npc(self.entities[i].id);
+        }
+        true
+    }
+    fn damage(&mut self, name: &str, amount: u32) -> Option<u32> {
+        let victim = &mut self.entities[*self.name_to_idx.get(name)?];
+        let combat = victim.combat.as_mut()?;
+        let damage = combat.damage(amount)?;
+        if combat.health == Some(0) {
+            self.navigation.defeat_npc(victim.id);
+        }
+        Some(damage)
+    }
+    fn combat_state(&self, name: &str) -> Option<kardyn_script::combat::Status> {
+        let rec = &self.entities[*self.name_to_idx.get(name)?];
+        let state = rec.combat.as_deref();
+        Some(kardyn_script::combat::Status {
+            health: state.and_then(|s| s.health),
+            phase: state.map_or("idle", CombatState::phase),
+            hits: state.map(|s| s.hits.clone()).unwrap_or_default(),
+        })
     }
 
     fn spatial_query(&self, spec: kardyn_script::SpatialQuery) -> Vec<String> {
@@ -2443,6 +2519,12 @@ impl Simulation {
                 tag_index.entry(tag.clone()).or_default().push(idx);
             }
             entities.push(EntityRecord {
+                combat: ent.health.map(|points| {
+                    Box::new(CombatState {
+                        health: Some(points),
+                        ..Default::default()
+                    })
+                }),
                 emitter: ent.emitter.clone(),
                 emitter_credit: 0.0,
                 trail: ent.trail.clone(),
@@ -2477,6 +2559,7 @@ impl Simulation {
                 alpha_mode: props.alpha_mode,
                 alpha_cutoff: props.alpha_cutoff,
                 double_sided: props.double_sided,
+                machine: None,
                 animation: ent.animation.as_ref().map(|a| AnimationState {
                     clip: a.clip.clone(),
                     playing: a.playing,
@@ -2558,6 +2641,7 @@ impl Simulation {
             hierarchy_order: Vec::new(),
             tile_visuals,
             navigation: Default::default(),
+            controls: Default::default(),
             physics,
             assets: AssetCache::new(),
             input: InputState::new(),
@@ -2590,6 +2674,7 @@ impl Simulation {
         }));
         {
             let mut c = core.borrow_mut();
+            c.bind_animation_machines()?;
             c.rebuild_hierarchy();
             c.sync_hierarchy_transforms();
             c.update_camera_follow();
@@ -2609,6 +2694,7 @@ impl Simulation {
         }
         scripts.call_init()?;
         core.borrow_mut().sync_hierarchy_transforms();
+        core.borrow_mut().place_orbit();
 
         let initial_clips: Vec<AudioClipDesc> = core
             .borrow()
@@ -2975,9 +3061,17 @@ impl Simulation {
             // Keep input, UI scripts and replay ticks alive while the world is paused.
             if core.menu.as_ref().is_some_and(|menu| menu.paused()) {
                 core.last_collisions.clear();
+                // The fixed update already saw the last tick's impacts.
+                for record in &mut core.entities {
+                    if let Some(state) = &mut record.combat {
+                        state.hits.clear();
+                    }
+                }
                 break 'step Vec::new();
             }
+            core.step_npcs();
             core.step_navigation(dt);
+            core.step_combat(dt);
             let events = core.physics.step(dt, tick)?;
             core.total_collisions += events.len();
             core.last_collisions = events.clone();
@@ -2985,6 +3079,9 @@ impl Simulation {
                 if let Some(anim) = &mut rec.animation
                     && anim.playing
                 {
+                    if let Some(machine) = &rec.machine {
+                        machine.select(anim);
+                    }
                     let delta = dt * anim.speed;
                     anim.time += delta;
                     if anim.blend_duration > 0.0
@@ -3254,6 +3351,12 @@ impl Simulation {
                 tag_index.entry(tag.clone()).or_default().push(idx);
             }
             entities.push(EntityRecord {
+                combat: ent.health.map(|points| {
+                    Box::new(CombatState {
+                        health: Some(points),
+                        ..Default::default()
+                    })
+                }),
                 emitter: ent.emitter.clone(),
                 emitter_credit: 0.0,
                 trail: ent.trail.clone(),
@@ -3288,6 +3391,7 @@ impl Simulation {
                 alpha_mode: props.alpha_mode,
                 alpha_cutoff: props.alpha_cutoff,
                 double_sided: props.double_sided,
+                machine: None,
                 animation: ent.animation.as_ref().map(|a| AnimationState {
                     clip: a.clip.clone(),
                     playing: a.playing,
@@ -3353,6 +3457,7 @@ impl Simulation {
             hierarchy_order: Vec::new(),
             tile_visuals,
             navigation: Default::default(),
+            controls: Default::default(),
             physics,
             assets: AssetCache::new(),
             input: InputState::new(),
@@ -3377,6 +3482,7 @@ impl Simulation {
         }));
         {
             let mut c = core.borrow_mut();
+            c.bind_animation_machines()?;
             c.rebuild_hierarchy();
             c.sync_hierarchy_transforms();
             c.update_camera_follow();
@@ -3394,6 +3500,7 @@ impl Simulation {
         }
         scripts.call_init()?;
         core.borrow_mut().sync_hierarchy_transforms();
+        core.borrow_mut().place_orbit();
 
         Ok(Self {
             scene_path: None,

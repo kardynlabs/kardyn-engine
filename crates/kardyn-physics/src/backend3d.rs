@@ -48,6 +48,7 @@ pub struct Physics3D {
     body_to_entity: HashMap<BodyId, (EntityId, String)>,
     entity_shapes: HashMap<EntityId, Shape>,
     sensor_bodies: HashSet<BodyId>,
+    sweep_ball: Option<(f32, Shape)>,
     ignored_pairs: Arc<RwLock<HashSet<(u64, u64)>>>,
     entity_filters: Arc<RwLock<HashMap<u64, (u32, u32)>>>,
 }
@@ -92,6 +93,7 @@ impl Physics3D {
             body_to_entity: HashMap::new(),
             entity_shapes: HashMap::new(),
             sensor_bodies: HashSet::new(),
+            sweep_ball: None,
             ignored_pairs,
             entity_filters,
         })
@@ -738,6 +740,62 @@ impl Physics3D {
         .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
         self.entity_shapes.insert(id, shape);
         Ok(true)
+    }
+
+    pub fn sweep_sphere(
+        &mut self,
+        origin: Vec3,
+        delta: Vec3,
+        radius: f32,
+        exclude: Option<EntityId>,
+        layers: u32,
+    ) -> Result<f32, PhysicsError> {
+        if delta.length_squared() < 1e-12 || layers == 0 {
+            return Ok(1.);
+        }
+        // Keep just the most recent probe, even if a script varies its radius.
+        let ball = match &self.sweep_ball {
+            Some((r, ball)) if *r == radius => ball,
+            _ => {
+                &self
+                    .sweep_ball
+                    .insert((
+                        radius,
+                        Shape::new_sphere(radius)
+                            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?,
+                    ))
+                    .1
+            }
+        };
+        let cast = ShapeCast::new(ball, to_jrvec3(origin), JQuat::IDENTITY, to_jvec3(delta))
+            .collide_with_back_faces(true);
+        let mut filter = QueryFilter::new();
+        if let Some(body) = exclude.and_then(|id| self.entity_to_body.get(&id)) {
+            filter = filter.exclude_body(*body);
+        }
+        let hits = self
+            .world
+            .cast_shape_all(&cast, &filter)
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        let masks = self
+            .entity_filters
+            .read()
+            .map_err(|e| PhysicsError::Jolt3D(e.to_string()))?;
+        let mut fraction = 1.0_f32;
+        for hit in hits {
+            if self.sensor_bodies.contains(&hit.body) {
+                continue;
+            }
+            if let Some((id, _)) = self.body_to_entity.get(&hit.body)
+                && masks
+                    .get(&id.to_u64())
+                    .is_some_and(|(layer, _)| layer & layers == 0)
+            {
+                continue;
+            }
+            fraction = fraction.min(hit.fraction.max(0.));
+        }
+        Ok(fraction)
     }
 
     pub fn sweep_entity(
