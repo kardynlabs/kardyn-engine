@@ -30,11 +30,11 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in v0.11.0** Run, jump and dodge in [Beacon 03](examples/third-person-3d/README.md), then fight a rooftop sentry in [Signal Duel](examples/third-person-3d/README.md#signal-duel). The native runtime now supports [animation state machines](docs/animation.md), [melee combat](docs/combat.md) and [NPC behavior](docs/npcs.md).
+> **New in [v0.11.0](https://github.com/youhanasheriff/kardyn/releases/tag/v0.11.0)** Run, jump and dodge in [Beacon 03](examples/third-person-3d/README.md), then fight a rooftop sentry in [Signal Duel](examples/third-person-3d/README.md#signal-duel). The native runtime now supports [animation state machines](docs/animation.md), [melee combat](docs/combat.md) and [NPC behavior](docs/npcs.md).
 
 ## Install
 
-The installers download the prebuilt `kardyn` CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/youhanasheriff/kardyn/releases/latest).
+The installers download the prebuilt `kardyn` v0.11.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/youhanasheriff/kardyn/releases/tag/v0.11.0).
 
 **Linux / macOS:**
 
