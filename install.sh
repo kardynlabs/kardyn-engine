@@ -2,7 +2,7 @@
 set -eu
 
 REPO="youhanasheriff/kardyn"
-DEFAULT_VERSION="v0.8.0"
+DEFAULT_VERSION="v0.9.0"
 VERSION="${KARDYN_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${KARDYN_INSTALL_DIR:-$HOME/.local/bin}"
 
