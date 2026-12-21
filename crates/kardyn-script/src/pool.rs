@@ -458,7 +458,9 @@ mod tests {
                 Op::ReleaseAll { pool } => Reply::Count(u32::from(pool == "shots") * 2),
                 Op::Destroy { pool } => Reply::Success(pool == "shots"),
                 Op::IsActive { entity } => Reply::Success(entity == "shots#0v1"),
-                Op::PoolOf { entity } => Reply::PoolName((entity == "shots#0v1").then(|| "shots".into())),
+                Op::PoolOf { entity } => {
+                    Reply::PoolName((entity == "shots#0v1").then(|| "shots".into()))
+                }
                 Op::Stats { pool } => Reply::Stats((pool == "shots").then_some(PoolStats {
                     capacity: 4,
                     active: 1,
