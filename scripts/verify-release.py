@@ -74,6 +74,14 @@ def verify_archive(directory, tag, target, public_key, require_signed):
             if target != "wasm32":
                 for file in ("impact.toml", "impact.ts", "assets/courier.glb"):
                     read(f"examples/third-person-3d/{file}")
+        if version >= (0, 15, 0):
+            for doc in ("environment", "terrain", "particles", "profiling", "streaming",
+                        "shader-cache", "quality", "benchmarks/stress-scenes"):
+                read(f"docs/{doc}.md")
+            if target != "wasm32":
+                read("scripts/stress-scenes.py")
+                for file in ("CALDERA.md", "caldera.toml", "caldera.ts", "assets/twilight_skybox.png"):
+                    read(f"examples/sanctuary-3d/{file}")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")

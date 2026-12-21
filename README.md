@@ -44,6 +44,10 @@ Run `kardyn validate examples/citadel-3d --affected-by assets/sanctum_obelisk.gl
 
 With a source build, run `kardyn test --headless examples/third-person-3d/impact.toml` to verify [contact reactions](docs/impacts.md) with [blend trees and masked layers](docs/animation-mixing.md), [foot placement](docs/ik.md) and [animation cues](docs/animation-motion.md). Add `--physics-debug` to a capture to see collider outlines and contact normals.
 
+### Rendering and profiling in v0.15.0
+
+[Caldera](examples/sanctuary-3d/CALDERA.md) combines heightfield terrain, a local reflection probe and particle curves. Run `kardyn capture examples/sanctuary-3d/caldera.toml --ticks 60 --out caldera.png` with the native build. Use the [graphics settings](docs/quality.md), [profiler](docs/profiling.md) and [large-scene checks](docs/benchmarks/stress-scenes.md) to compare workloads on your machine.
+
 ## Install
 
 The installers download the prebuilt `kardyn` v0.13.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.13.0).

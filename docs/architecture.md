@@ -224,13 +224,15 @@ When a script fails, its hook may already have changed the world. The activity s
 
 The native animation pipeline combines [blend trees and masks](animation-mixing.md), [motion extraction and events](animation-motion.md), [inverse kinematics](ik.md) and [physics reactions](impacts.md). Use `--physics-debug` with `capture` or `inspect` to export the F2 overlay.
 
+For native scene rendering, see [terrain](terrain.md), [environment lighting](environment.md) and [particle profiles](particles.md). For desktop graphics setup, see [quality settings](quality.md), [shader caching](shader-cache.md), [asset streaming](streaming.md) and [profiling](profiling.md).
+
 ## Headless and Interactive CLI
 
 - `kardyn run <scene> [--ticks N] [--replay input.json] [--audio-out mix.wav]`: Run headlessly and optionally export an offline deterministic stereo WAV mixdown.
 - `kardyn run <scene> --window [--mute] [--save-dir PATH] [--replay input.json | --record input.json]`: Launch an interactive `winit` window with live keyboard/mouse/scroll/gamepad input (or attached replay playback), real-time stereo audio playback, brief key-press buffering between ticks, and automatic hot reload.
 - `kardyn validate <scene> [--json] [--affected-by PATH]` checks [project dependencies](project-validation.md) before packaging.
 - `kardyn test --headless <scene> [--replay input.json]`: Step a scene deterministically (including across `world.loadScene` transitions), run script assertions, verify bit-exact parity across two independent passes at every tick, and exit non-zero on failure.
-- `kardyn capture <scene> --ticks N [--replay input.json] --out frame.png`: Step the simulation and render a 4x MSAA offscreen PNG frame via `wgpu`.
+- `kardyn capture <scene> --ticks N [--replay input.json] --out frame.png`: Step the simulation and render an offscreen PNG with the selected desktop quality settings.
 - `kardyn video <scene> --out clip.mp4 [--ticks N | --duration S] [--start-tick K] [--fps N] [--replay input.json] [--no-audio]`: Deterministically render a scene animation (including live multi-scene transitions) to `.mp4`, `.webm`, `.mov`, `.mkv`, or `.gif` via `ffmpeg` (with synchronized stereo muxed audio for video containers), or to a numbered `.png` frame sequence without external dependencies.
 - `kardyn inspect <scene> --ticks N [--replay input.json]`: Dump structured JSON state (tick count, camera, lighting, post-process, point lights, entity transforms, animation state, particles, HUD items, persistent `state`, velocities, contacts, stereo audio events, logs).
 - `kardyn bench <scene> [--replay input.json] [--render]` repeats the same workload using the runtime profiler. See [timing boundaries and reference reports](benchmarks/README.md).
