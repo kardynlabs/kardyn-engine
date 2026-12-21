@@ -4,7 +4,7 @@
 mod frame_history;
 
 use crate::gamepad::GamepadPoller;
-use crate::{RenderCore, RenderError, request_best_adapter};
+use crate::{QualitySettings, RenderCore, RenderError, request_best_adapter};
 use frame_history::{DebugHudState, FrameHistory, append_debug_hud, toggle_stats};
 use glam::{EulerRot, Quat, Vec3};
 use kardyn_core::{
@@ -86,6 +86,18 @@ pub trait WindowHost {
     /// Optional extra status text (e.g. live audio backend and voice count) shown in the F3 stats HUD.
     fn debug_stats_summary(&self) -> Option<String> {
         None
+    }
+    /// Optional opt-in asynchronous texture and mesh streaming configuration.
+    /// Defaults to `None` so existing window hosts remain synchronous unless enabled.
+    fn streaming_config(&self) -> Option<crate::StreamConfig> {
+        None
+    }
+    /// Optional per-frame streaming status and prefetcher hook invoked when streaming is enabled.
+    fn on_streaming_update(
+        &mut self,
+        _status: &crate::StreamStatus,
+        _prefetcher: &crate::StreamPrefetcher,
+    ) {
     }
     fn inspect_entity(&self, snapshot: &mut WorldSnapshot, index: usize) {
         append_entity_inspector(snapshot, index, "none", false, false);
@@ -577,6 +589,7 @@ struct GpuSurfaceState {
 
 struct WindowRunner<H: WindowHost> {
     cfg: WindowConfig,
+    quality: QualitySettings,
     host: H,
     scheduler: FixedStepScheduler,
     prev_mouse_pos: [f32; 2],
@@ -592,6 +605,7 @@ struct WindowRunner<H: WindowHost> {
     frame_history: FrameHistory,
     last_frame: Instant,
     last_reload_poll: Instant,
+    stream_bridge: crate::streaming::WindowStreamBridge,
     gpu: Option<GpuSurfaceState>,
     error: Option<String>,
 }
@@ -622,7 +636,8 @@ impl<H: WindowHost> WindowRunner<H> {
             let adapter = request_best_adapter(&instance, Some(&surface)).await?;
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
-                    required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+                    required_features: adapter.features()
+                        & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::PIPELINE_CACHE),
                     label: Some("kardyn-window-device"),
                     ..Default::default()
                 })
@@ -657,7 +672,14 @@ impl<H: WindowHost> WindowRunner<H> {
         };
         surface.configure(&device, &config);
 
-        let core = RenderCore::new(device, queue, format);
+        let mut core = RenderCore::with_quality(device, queue, format, self.quality);
+        if let Some(stream_cfg) = self
+            .host
+            .streaming_config()
+            .or_else(crate::streaming::window_env_config)
+        {
+            core.enable_streaming(stream_cfg)?;
+        }
         self.gpu = Some(GpuSurfaceState {
             window,
             surface,
@@ -691,6 +713,7 @@ impl<H: WindowHost> WindowRunner<H> {
             match self.host.check_hot_reload() {
                 Ok(true) => {
                     self.scheduler.on_hot_reload(self.host.fixed_dt());
+                    gpu.core.check_asset_hot_reload();
                 }
                 Ok(false) => {}
                 Err(err) => {
@@ -776,8 +799,24 @@ impl<H: WindowHost> WindowRunner<H> {
                 .extend(self.host.collider_debug_lines());
         }
 
+        let stream_status = if gpu.core.is_streaming_enabled() {
+            gpu.core.poll_streaming();
+            let status = gpu.core.streaming_status();
+            if let (Some(status), Some(prefetcher)) = (&status, gpu.core.streaming_prefetcher()) {
+                self.host.on_streaming_update(status, &prefetcher);
+                for line in self.stream_bridge.collect_new_error_lines(status) {
+                    eprintln!("{line}");
+                }
+            }
+            status
+        } else {
+            None
+        };
         let extra_stats = if self.show_stats {
-            self.host.debug_stats_summary()
+            crate::streaming::WindowStreamBridge::format_extra_stats(
+                self.host.debug_stats_summary(),
+                stream_status.as_ref(),
+            )
         } else {
             None
         };
@@ -956,6 +995,9 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     match self.host.on_reset() {
                         Ok(()) => {
                             self.scheduler.on_reset(self.host.fixed_dt());
+                            if let Some(gpu) = self.gpu.as_mut() {
+                                gpu.core.check_asset_hot_reload();
+                            }
                         }
                         Err(err) => eprintln!("[reset] error: {err}"),
                     }
@@ -1049,12 +1091,22 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
 
 /// Launch an interactive window loop until the user closes the window or presses Escape.
 pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), RenderError> {
+    run_windowed_with_quality(cfg, host, QualitySettings::from_env())
+}
+
+/// Launch an interactive window loop with explicit desktop graphics quality settings.
+pub fn run_windowed_with_quality<H: WindowHost>(
+    cfg: WindowConfig,
+    host: H,
+    quality: QualitySettings,
+) -> Result<(), RenderError> {
     let fixed_dt = host.fixed_dt();
     let event_loop = EventLoop::new().map_err(|e| RenderError::Window(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut runner = WindowRunner {
         cfg,
+        quality: quality.sanitized(),
         pointer_lock: host.snapshot().camera.pointer_lock,
         captured: false,
         host,
@@ -1070,6 +1122,7 @@ pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), Ren
         frame_history: FrameHistory::new(),
         last_frame: Instant::now(),
         last_reload_poll: Instant::now(),
+        stream_bridge: crate::streaming::WindowStreamBridge::new(),
         gpu: None,
         error: None,
     };

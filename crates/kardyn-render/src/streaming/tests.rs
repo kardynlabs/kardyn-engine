@@ -1,0 +1,1101 @@
+use super::*;
+use kardyn_core::{
+    CameraDesc, EntityId, EntitySnapshot, LightingDesc, PhysicsMode, RenderPrimitive,
+};
+use std::fs::File;
+use std::io::BufWriter;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(name: &str) -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kardyn-stream-test-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_solid_png(path: &Path, width: u32, height: u32, rgba: [u8; 4]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let file = File::create(path).unwrap();
+    let mut enc = png::Encoder::new(BufWriter::new(file), width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().unwrap();
+    let mut buf = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..(width * height) {
+        buf.extend_from_slice(&rgba);
+    }
+    writer.write_image_data(&buf).unwrap();
+}
+
+/// Four-mip 8x8 BC7 KTX2 fixture matching `compressed::tests::fixture`.
+fn bc7_ktx2_fixture(width: u32, srgb: bool) -> Vec<u8> {
+    let mut bytes = vec![0u8; 336];
+    bytes[..12].copy_from_slice(b"\xabKTX 20\xbb\r\n\x1a\n");
+    for (i, word) in [
+        if srgb { 146u32 } else { 145 },
+        1,
+        width,
+        8,
+        0,
+        0,
+        1,
+        4,
+        0,
+        176,
+        44,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bytes[12 + i * 4..16 + i * 4].copy_from_slice(&word.to_le_bytes());
+    }
+    bytes[176..196].copy_from_slice(&[
+        44,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+        40,
+        0,
+        134,
+        1,
+        if srgb { 2 } else { 1 },
+        0,
+        3,
+        3,
+        0,
+        0,
+    ]);
+    bytes[196] = 16;
+    bytes[206] = 127;
+    bytes[216..220].fill(255);
+    for (i, offset) in [272, 256, 240, 224].into_iter().enumerate() {
+        let size = if i == 0 { 64 } else { 16 };
+        let index = ktx2::LevelIndex {
+            byte_offset: offset as u64,
+            byte_length: size as u64,
+            uncompressed_byte_length: size as u64,
+        };
+        bytes[80 + 24 * i..104 + 24 * i].copy_from_slice(&index.as_bytes());
+        let red = (i as u128 + 1) * 16;
+        let block = 64u128 | red << 7 | red << 14 | 127 << 49 | 127 << 56;
+        for chunk in bytes[offset..offset + size].as_chunks_mut::<16>().0 {
+            chunk.copy_from_slice(&block.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// Write a valid single-triangle glTF referencing an external `.bin` buffer.
+fn write_triangle_gltf(
+    dir: &Path,
+    stem: &str,
+    x_offset: f32,
+    base_color: [f32; 4],
+) -> (PathBuf, PathBuf) {
+    let bin_name = format!("{stem}.bin");
+    let bin_path = dir.join(&bin_name);
+    let gltf_path = dir.join(format!("{stem}.gltf"));
+
+    let positions: [[f32; 3]; 3] = [
+        [x_offset - 1.2, -1.2, 0.0],
+        [x_offset + 1.2, -1.2, 0.0],
+        [x_offset, 1.4, 0.0],
+    ];
+    let normals: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];
+    let indices: [u16; 3] = [0, 1, 2];
+
+    let mut bin = Vec::new();
+    for p in positions {
+        for v in p {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let norm_off = bin.len();
+    for n in normals {
+        for v in n {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let idx_off = bin.len();
+    for i in indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    std::fs::write(&bin_path, &bin).unwrap();
+
+    let min_x = x_offset - 1.2;
+    let max_x = x_offset + 1.2;
+    let json = format!(
+        r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0] }}],
+  "nodes": [{{ "mesh": 0 }}],
+  "materials": [{{
+    "doubleSided": true,
+    "pbrMetallicRoughness": {{
+      "baseColorFactor": [{}, {}, {}, {}],
+      "metallicFactor": 0.0,
+      "roughnessFactor": 0.9
+    }}
+  }}],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0, "NORMAL": 1 }},
+      "indices": 2,
+      "material": 0,
+      "mode": 4
+    }}]
+  }}],
+  "buffers": [{{ "uri": "{bin_name}", "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+    {{ "buffer": 0, "byteOffset": {norm_off}, "byteLength": 36 }},
+    {{ "buffer": 0, "byteOffset": {idx_off}, "byteLength": 6 }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [{min_x}, -1.2, 0.0], "max": [{max_x}, 1.4, 0.0] }},
+    {{ "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" }},
+    {{ "bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR" }}
+  ]
+}}"#,
+        base_color[0],
+        base_color[1],
+        base_color[2],
+        base_color[3],
+        bin.len()
+    );
+    std::fs::write(&gltf_path, json).unwrap();
+    (gltf_path, bin_path)
+}
+
+fn make_entity(
+    id: EntityId,
+    name: &str,
+    position: [f32; 3],
+    primitive: RenderPrimitive,
+    color: [f32; 4],
+    render_size: [f32; 3],
+) -> EntitySnapshot {
+    EntitySnapshot {
+        npc: None,
+        combat: None,
+        id,
+        name: name.into(),
+        tags: vec![],
+        position,
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        linear_velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        heightfield: None,
+        terrain: None,
+        primitive: Some(primitive),
+        color,
+        render_size,
+        mesh_path: None,
+        texture_path: None,
+        normal_texture_path: None,
+        metallic_roughness_texture_path: None,
+        normal_scale: 1.0,
+        emissive: [0.0; 3],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        metallic: 0.0,
+        roughness: 0.6,
+        camera_space: false,
+        cast_shadow: false,
+        alpha_mode: None,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        animation: None,
+    }
+}
+
+fn make_snapshot(name: &str, camera: CameraDesc, entities: Vec<EntitySnapshot>) -> WorldSnapshot {
+    WorldSnapshot {
+        scene_name: name.into(),
+        font: None,
+        mode: PhysicsMode::Mode3D,
+        tick: 1,
+        elapsed_secs: 0.016,
+        background: [0.04, 0.05, 0.08, 1.0],
+        camera,
+        lighting: LightingDesc {
+            direction: [0.2, 0.7, 0.8],
+            intensity: 1.4,
+            shadows: false,
+            ..Default::default()
+        },
+        post_process: Default::default(),
+        point_lights: vec![],
+        entities,
+        tile_visuals: vec![],
+        particles: vec![],
+        trails: vec![],
+        debug_lines: vec![],
+        hud: vec![],
+        collisions: vec![],
+        audio_events: vec![],
+        state: Default::default(),
+        inventories: Default::default(),
+        impacts: Default::default(),
+        components: Default::default(),
+        events: Default::default(),
+        persistent_entities: Vec::new(),
+        logs: vec![],
+    }
+}
+
+/// Controllable gate used by whitebox tests to pause and release worker threads deterministically.
+struct WorkerGate {
+    state: Mutex<(bool, usize)>,
+    cv: Condvar,
+}
+
+impl WorkerGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((false, 0)),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn wait_in_worker(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 += 1;
+        self.cv.notify_all();
+        while !guard.0 {
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn wait_until_entered(&self, count: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().unwrap();
+        while guard.1 < count {
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "timed out waiting for {count} workers to enter gate (saw {})",
+                guard.1
+            );
+            let (g, _) = self
+                .cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap();
+            guard = g;
+        }
+    }
+
+    fn release(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 = true;
+        self.cv.notify_all();
+    }
+}
+
+#[test]
+fn bounded_workers_run_off_thread_without_exceeding_max_workers() {
+    let dir = TempDirGuard::new("workers");
+    let mut paths = Vec::new();
+    for i in 0..8u8 {
+        let p = dir.path().join(format!("tex_{i}.png"));
+        write_solid_png(&p, 8, 8, [i * 25, 180, 90, 255]);
+        paths.push(p);
+    }
+
+    let main_tid = thread::current().id();
+    let live = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let off_thread_calls = Arc::new(AtomicUsize::new(0));
+    let gate = WorkerGate::new();
+
+    let mut cache = AssetCache::new();
+    let mut streamer = AssetStreamer::new(
+        StreamConfig::default()
+            .with_max_workers(2)
+            .with_max_in_flight(16),
+    )
+    .unwrap();
+
+    let live_c = Arc::clone(&live);
+    let max_c = Arc::clone(&max_seen);
+    let calls_c = Arc::clone(&off_thread_calls);
+    let gate_c = Arc::clone(&gate);
+    streamer.set_test_decode_hook(Some(Arc::new(move |_path, _kind| {
+        assert_ne!(thread::current().id(), main_tid);
+        let cur = live_c.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(cur <= 2, "exceeded max_workers=2 with {cur} live workers");
+        max_c.fetch_max(cur, Ordering::SeqCst);
+        let idx = calls_c.fetch_add(1, Ordering::SeqCst);
+        if idx < 2 {
+            gate_c.wait_in_worker();
+        }
+        live_c.fetch_sub(1, Ordering::SeqCst);
+    })));
+
+    for p in &paths {
+        assert_eq!(streamer.prefetch_texture(p), StreamSubmit::Queued);
+    }
+
+    // Both workers must become active concurrently, and never more than 2.
+    gate.wait_until_entered(2, Duration::from_secs(5));
+    let mid_status = streamer.status();
+    assert_eq!(mid_status.active_workers, 2);
+    assert_eq!(mid_status.peak_active_workers, 2);
+    assert_eq!(mid_status.queued, 6);
+
+    gate.release();
+    let report = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert!(!report.timed_out);
+    assert_eq!(report.textures_committed, 8);
+    assert_eq!(report.failed, 0);
+    assert_eq!(max_seen.load(Ordering::SeqCst), 2);
+    assert_eq!(off_thread_calls.load(Ordering::SeqCst), 8);
+
+    // Every committed texture hits AssetCache directly with matching pixels.
+    for (i, p) in paths.iter().enumerate() {
+        let (_, img) = cache.load_png(p).unwrap();
+        assert_eq!(img.width, 8);
+        assert_eq!(img.pixels[0], (i as u8) * 25);
+    }
+}
+
+#[test]
+fn bounded_in_flight_defers_excess_requests_and_drains_cleanly() {
+    let dir = TempDirGuard::new("backpressure");
+    let mut paths = Vec::new();
+    for i in 0..5u8 {
+        let p = dir.path().join(format!("item_{i}.png"));
+        write_solid_png(&p, 4, 4, [20 + i * 40, 200, 50, 255]);
+        paths.push(p);
+    }
+
+    let gate = WorkerGate::new();
+    let mut cache = AssetCache::new();
+    let mut streamer = AssetStreamer::new(
+        StreamConfig::default()
+            .with_max_workers(1)
+            .with_max_in_flight(2),
+    )
+    .unwrap();
+    let gate_c = Arc::clone(&gate);
+    streamer.set_test_decode_hook(Some(Arc::new(move |_, _| {
+        gate_c.wait_in_worker();
+    })));
+
+    assert_eq!(streamer.prefetch_texture(&paths[0]), StreamSubmit::Queued);
+    assert_eq!(streamer.prefetch_texture(&paths[1]), StreamSubmit::Queued);
+    assert_eq!(streamer.prefetch_texture(&paths[2]), StreamSubmit::Deferred);
+    assert_eq!(streamer.prefetch_texture(&paths[3]), StreamSubmit::Deferred);
+    assert_eq!(streamer.prefetch_texture(&paths[4]), StreamSubmit::Deferred);
+
+    gate.wait_until_entered(1, Duration::from_secs(5));
+    let status = streamer.status();
+    assert_eq!(status.in_flight, 2);
+    assert_eq!(status.total_deferred, 3);
+
+    gate.release();
+    let first = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert!(!first.timed_out);
+    assert_eq!(first.textures_committed, 2);
+
+    // Now slots are open; submit remaining 3 in bounded batches.
+    assert_eq!(streamer.prefetch_texture(&paths[2]), StreamSubmit::Queued);
+    assert_eq!(streamer.prefetch_texture(&paths[3]), StreamSubmit::Queued);
+    assert_eq!(streamer.prefetch_texture(&paths[4]), StreamSubmit::Deferred);
+    let second = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert_eq!(second.textures_committed, 2);
+
+    assert_eq!(streamer.prefetch_texture(&paths[4]), StreamSubmit::Queued);
+    let third = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert_eq!(third.textures_committed, 1);
+
+    let final_status = streamer.status_with_cache(&cache);
+    assert_eq!(final_status.cached_textures, 5);
+    assert_eq!(final_status.in_flight, 0);
+}
+
+#[test]
+fn deduplicates_equivalent_paths_and_cross_thread_prefetches() {
+    let dir = TempDirGuard::new("dedup");
+    let sub = dir.path().join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    let canonical_target = sub.join("brick.png");
+    write_solid_png(&canonical_target, 8, 8, [190, 70, 40, 255]);
+
+    let alias_dot = sub.join(".").join("brick.png");
+    let alias_parent = sub.join("..").join("nested").join("brick.png");
+
+    let gate = WorkerGate::new();
+    let decode_calls = Arc::new(AtomicUsize::new(0));
+    let mut cache = AssetCache::new();
+    let mut streamer = AssetStreamer::new(
+        StreamConfig::default()
+            .with_max_workers(2)
+            .with_max_in_flight(8),
+    )
+    .unwrap();
+    let gate_c = Arc::clone(&gate);
+    let calls_c = Arc::clone(&decode_calls);
+    streamer.set_test_decode_hook(Some(Arc::new(move |_, _| {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        gate_c.wait_in_worker();
+    })));
+
+    assert_eq!(
+        streamer.prefetch_texture(&canonical_target),
+        StreamSubmit::Queued
+    );
+    gate.wait_until_entered(1, Duration::from_secs(5));
+
+    assert_eq!(
+        streamer.prefetch_texture(&alias_dot),
+        StreamSubmit::AlreadyInFlight
+    );
+    assert_eq!(
+        streamer.prefetch_texture(&alias_parent),
+        StreamSubmit::AlreadyInFlight
+    );
+
+    let prefetcher = streamer.prefetcher();
+    let path_for_thread = alias_parent.clone();
+    let bg_submit = thread::spawn(move || prefetcher.prefetch_texture(&path_for_thread))
+        .join()
+        .unwrap();
+    assert_eq!(bg_submit, StreamSubmit::AlreadyInFlight);
+
+    gate.release();
+    let report = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert_eq!(report.textures_committed, 1);
+    assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+
+    let status = streamer.status_with_cache(&cache);
+    assert_eq!(status.total_deduplicated, 3);
+    assert_eq!(
+        streamer.prefetch_texture(&alias_dot),
+        StreamSubmit::AlreadyReady
+    );
+    assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn atomic_handoff_respects_commit_budget_and_discards_invalidated_in_flight_loads() {
+    let dir = TempDirGuard::new("invalidation");
+    let p1 = dir.path().join("a.png");
+    let p2 = dir.path().join("b.png");
+    write_solid_png(&p1, 4, 4, [240, 20, 20, 255]);
+    write_solid_png(&p2, 4, 4, [20, 20, 240, 255]);
+
+    // 1. Bounded commit pacing per poll().
+    let mut cache = AssetCache::new();
+    let mut streamer = AssetStreamer::new(
+        StreamConfig::default()
+            .with_max_workers(2)
+            .with_max_commits_per_poll(Some(1)),
+    )
+    .unwrap();
+    assert_eq!(streamer.prefetch_texture(&p1), StreamSubmit::Queued);
+    assert_eq!(streamer.prefetch_texture(&p2), StreamSubmit::Queued);
+
+    // Wait until both workers have completed into `ready` without draining via wait_idle.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while streamer.status().ready_to_commit < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ready queue"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let poll1 = streamer.poll(&mut cache);
+    assert_eq!(poll1.textures_committed, 1);
+    assert_eq!(poll1.remaining_ready, 1);
+    let poll2 = streamer.poll(&mut cache);
+    assert_eq!(poll2.textures_committed, 1);
+    assert_eq!(poll2.remaining_ready, 0);
+
+    // 2. In-flight invalidation discards stale worker completion instead of reviving old data.
+    let live = dir.path().join("live.png");
+    write_solid_png(&live, 4, 4, [255, 0, 0, 255]);
+    let gate = WorkerGate::new();
+    let gate_c = Arc::clone(&gate);
+    streamer.set_test_decode_hook(Some(Arc::new(move |_, _| {
+        gate_c.wait_in_worker();
+    })));
+
+    assert_eq!(streamer.prefetch_texture(&live), StreamSubmit::Queued);
+    gate.wait_until_entered(1, Duration::from_secs(5));
+    assert!(streamer.invalidate_path(&mut cache, &live));
+
+    // Release the invalidated worker: its completion must be discarded cleanly.
+    gate.release();
+    let after_inv = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert_eq!(after_inv.textures_committed, 0);
+    assert!(cache.get_cached_png(&normalize_path(&live)).is_none());
+    let st = streamer.status_with_cache(&cache);
+    assert!(st.total_stale_discarded >= 1);
+    assert_eq!(
+        streamer.asset_state(StreamAssetKind::Texture, &live),
+        AssetStreamState::NotTracked
+    );
+
+    // Rewriting and requesting after invalidation loads the fresh version cleanly.
+    streamer.set_test_decode_hook(None);
+    write_solid_png(&live, 4, 4, [10, 250, 20, 255]);
+    assert_eq!(streamer.prefetch_texture(&live), StreamSubmit::Queued);
+    let fresh = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert_eq!(fresh.textures_committed, 1);
+    let (_, img) = cache.load_png(&live).unwrap();
+    assert_eq!(&img.pixels[0..4], &[10, 250, 20, 255]);
+
+    // 3. invalidate_all clears cache and bumps epoch so in-flight jobs cannot repopulate it.
+    let gate2 = WorkerGate::new();
+    let gate2_c = Arc::clone(&gate2);
+    streamer.set_test_decode_hook(Some(Arc::new(move |_, _| {
+        gate2_c.wait_in_worker();
+    })));
+    let p3 = dir.path().join("c.png");
+    write_solid_png(&p3, 4, 4, [120, 120, 120, 255]);
+    assert_eq!(streamer.prefetch_texture(&p3), StreamSubmit::Queued);
+    gate2.wait_until_entered(1, Duration::from_secs(5));
+    streamer.invalidate_all(&mut cache);
+    gate2.release();
+    let after_clear = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert_eq!(after_clear.textures_committed, 0);
+    assert_eq!(cache.cached_counts(), (0, 0));
+}
+
+#[test]
+fn disk_change_supersedes_in_flight_job_and_discards_late_stale_completion() {
+    let dir = TempDirGuard::new("supersede");
+    let tex = dir.path().join("dynamic.png");
+    write_solid_png(&tex, 8, 8, [230, 30, 30, 255]);
+
+    let gate_v1 = WorkerGate::new();
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let mut cache = AssetCache::new();
+    let mut streamer = AssetStreamer::new(
+        StreamConfig::default()
+            .with_max_workers(2)
+            .with_max_in_flight(4),
+    )
+    .unwrap();
+
+    let gate_c = Arc::clone(&gate_v1);
+    let call_c = Arc::clone(&call_num);
+    streamer.set_test_decode_hook(Some(Arc::new(move |_, _| {
+        if call_c.fetch_add(1, Ordering::SeqCst) == 0 {
+            gate_c.wait_in_worker();
+        }
+    })));
+
+    // Start V1 on worker 0 and pause it mid-flight.
+    assert_eq!(streamer.prefetch_texture(&tex), StreamSubmit::Queued);
+    gate_v1.wait_until_entered(1, Duration::from_secs(5));
+
+    // Modify disk file to V2 (green, 16x16) while V1 is still active on worker 0.
+    thread::sleep(Duration::from_millis(25));
+    write_solid_png(&tex, 16, 16, [20, 220, 40, 255]);
+
+    // Next request sees disk stamp changed, supersedes V1, and queues V2 onto worker 1.
+    assert_eq!(streamer.prefetch_texture(&tex), StreamSubmit::Queued);
+
+    // Wait until V2 finishes and commits into AssetCache while V1 is STILL paused.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let p = streamer.poll(&mut cache);
+        if p.textures_committed == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for V2 commit");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (_, img_v2) = cache.load_png(&tex).unwrap();
+    assert_eq!((img_v2.width, img_v2.height), (16, 16));
+    assert_eq!(&img_v2.pixels[0..4], &[20, 220, 40, 255]);
+
+    // Release V1 AFTER V2 has committed: V1 must be discarded as stale and never overwrite V2.
+    gate_v1.release();
+    let drain = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert!(!drain.timed_out);
+    assert_eq!(drain.textures_committed, 0);
+
+    let st = streamer.status_with_cache(&cache);
+    assert_eq!(st.total_completed, 1);
+    assert!(st.total_stale_discarded >= 1);
+    let (_, img_after) = cache.load_png(&tex).unwrap();
+    assert_eq!((img_after.width, img_after.height), (16, 16));
+    assert_eq!(&img_after.pixels[0..4], &[20, 220, 40, 255]);
+}
+
+#[test]
+fn real_scene_streaming_matches_synchronous_reference_once_ready() {
+    let dir = TempDirGuard::new("scene_parity");
+    write_solid_png(&dir.path().join("albedo.png"), 16, 16, [25, 225, 45, 255]);
+    write_solid_png(&dir.path().join("sky.png"), 64, 32, [210, 60, 220, 255]);
+    std::fs::write(dir.path().join("bc7.ktx2"), bc7_ktx2_fixture(8, true)).unwrap();
+    write_triangle_gltf(dir.path(), "tri", -1.4, [0.95, 0.15, 0.12, 1.0]);
+
+    let cam = CameraDesc {
+        position: [0.0, 0.4, 5.2],
+        target: [0.0, 0.2, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 50.0,
+        ..Default::default()
+    };
+    let mut box_png = make_entity(
+        EntityId::new(1, 1),
+        "box_png",
+        [1.5, 0.0, 0.0],
+        RenderPrimitive::Box,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.3, 1.3, 1.3],
+    );
+    box_png.texture_path = Some("albedo.png".into());
+
+    let mut box_bc7 = make_entity(
+        EntityId::new(2, 1),
+        "box_bc7",
+        [0.1, -1.2, 0.0],
+        RenderPrimitive::Box,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+    );
+    box_bc7.texture_path = Some("bc7.ktx2".into());
+
+    let mut mesh_ent = make_entity(
+        EntityId::new(3, 1),
+        "mesh_tri",
+        [0.0, 0.2, 0.0],
+        RenderPrimitive::Mesh,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+    );
+    mesh_ent.mesh_path = Some("tri.gltf".into());
+
+    let mut snap = make_snapshot(
+        "stream-parity",
+        cam.clone(),
+        vec![box_png, box_bc7, mesh_ent],
+    );
+    snap.lighting.skybox = Some("sky.png".into());
+
+    // Default headless renderer is synchronous and deterministic.
+    let mut sync_renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    assert!(!sync_renderer.is_streaming_enabled());
+    assert!(sync_renderer.streaming_status().is_none());
+    let sync_pixels = sync_renderer
+        .render_to_rgba(&snap, &cam, 160, 120, Some(dir.path()))
+        .unwrap();
+
+    // Opt-in streaming renderer: Frame 1 returns immediately while workers are paused on a gate.
+    let mut async_renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    async_renderer
+        .enable_streaming(StreamConfig::default().with_max_workers(2))
+        .unwrap();
+    assert!(async_renderer.is_streaming_enabled());
+
+    let gate = WorkerGate::new();
+    let gate_c = Arc::clone(&gate);
+    async_renderer.set_test_decode_hook(Some(Arc::new(move |_, _| {
+        gate_c.wait_in_worker();
+    })));
+
+    let pending_pixels = async_renderer
+        .render_to_rgba(&snap, &cam, 160, 120, Some(dir.path()))
+        .unwrap();
+    let status_pending = async_renderer.streaming_status().unwrap();
+    assert_eq!(status_pending.in_flight, 4);
+    assert!(status_pending.errors.is_empty());
+    assert_ne!(
+        pending_pixels, sync_pixels,
+        "frame 1 rendered with fallback before blocked workers finished"
+    );
+
+    gate.release();
+    let wait_report = async_renderer.wait_for_streaming(Duration::from_secs(10));
+    assert!(!wait_report.timed_out);
+    assert_eq!(wait_report.textures_committed, 3);
+    assert_eq!(wait_report.meshes_committed, 1);
+    assert_eq!(wait_report.failed, 0);
+
+    let streamed_pixels = async_renderer
+        .render_to_rgba(&snap, &cam, 160, 120, Some(dir.path()))
+        .unwrap();
+    assert_eq!(
+        streamed_pixels, sync_pixels,
+        "streamed scene must match synchronous reference once all assets commit"
+    );
+}
+
+#[test]
+fn hot_reload_texture_and_gltf_bin_keeps_previous_frame_then_swaps_atomically() {
+    let dir = TempDirGuard::new("hot_reload");
+    let tex_path = dir.path().join("wall.png");
+    write_solid_png(&tex_path, 16, 16, [235, 25, 25, 255]);
+    let (gltf_path, bin_path) =
+        write_triangle_gltf(dir.path(), "mover", -1.4, [0.15, 0.9, 0.2, 1.0]);
+
+    let cam = CameraDesc {
+        position: [0.0, 0.0, 5.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 50.0,
+        ..Default::default()
+    };
+    let mut box_ent = make_entity(
+        EntityId::new(1, 1),
+        "wall",
+        [1.5, 0.0, 0.0],
+        RenderPrimitive::Box,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.3, 1.3, 1.3],
+    );
+    box_ent.texture_path = Some("wall.png".into());
+    let mut mesh_ent = make_entity(
+        EntityId::new(2, 1),
+        "mover",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Mesh,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+    );
+    mesh_ent.mesh_path = Some("mover.gltf".into());
+    let snap = make_snapshot("hot-reload", cam.clone(), vec![box_ent, mesh_ent]);
+
+    let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    renderer
+        .enable_streaming(StreamConfig::default().with_max_workers(2))
+        .unwrap();
+    let prefetch = renderer.prefetch_snapshot(&snap, Some(dir.path()));
+    assert_eq!(prefetch.queued, 2);
+    let initial = renderer.wait_for_streaming(Duration::from_secs(10));
+    assert!(!initial.timed_out);
+    assert_eq!(initial.total_committed(), 2);
+
+    let frame1 = renderer
+        .render_to_rgba(&snap, &cam, 160, 120, Some(dir.path()))
+        .unwrap();
+    let red_pixels_1 = count_pixels(&frame1, |p| p[0] > 140 && p[2] < 80);
+    let left_green_1 = count_half_pixels(&frame1, 160, true, |p| p[1] > 110 && p[0] < 90);
+    assert!(
+        red_pixels_1 > 200,
+        "expected red box on frame 1, got {red_pixels_1}"
+    );
+    assert!(
+        left_green_1 > 100,
+        "expected green mesh on left half, got {left_green_1}"
+    );
+
+    // Modify PNG to bright blue (larger dimensions too so mtime+len definitely change) and
+    // modify external .bin so the green triangle moves from left to center-top.
+    thread::sleep(Duration::from_millis(25));
+    write_solid_png(&tex_path, 24, 24, [25, 45, 240, 255]);
+    let mut bin = std::fs::read(&bin_path).unwrap();
+    let shifted: [[f32; 3]; 3] = [[-0.6, 0.6, 0.0], [0.8, 0.6, 0.0], [0.1, 2.0, 0.0]];
+    for (vi, pos) in shifted.iter().enumerate() {
+        for (ci, v) in pos.iter().enumerate() {
+            let off = (vi * 3 + ci) * 4;
+            bin[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(&bin_path, &bin).unwrap();
+
+    // Pause reload workers and render: previous valid red texture + left green mesh must stay visible.
+    let gate = WorkerGate::new();
+    let gate_c = Arc::clone(&gate);
+    renderer.set_test_decode_hook(Some(Arc::new(move |_, _| {
+        gate_c.wait_in_worker();
+    })));
+    let reload_report = renderer.check_asset_hot_reload();
+    assert_eq!(reload_report.queued, 2);
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &tex_path),
+        AssetStreamState::Reloading { .. }
+    ));
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Mesh, &gltf_path),
+        AssetStreamState::Reloading { .. }
+    ));
+
+    let frame_during_reload = renderer
+        .render_to_rgba(&snap, &cam, 160, 120, Some(dir.path()))
+        .unwrap();
+    assert_eq!(
+        frame_during_reload, frame1,
+        "scene must continue rendering last-known-good assets while hot reload decodes off-thread"
+    );
+
+    gate.release();
+    let done = renderer.wait_for_streaming(Duration::from_secs(10));
+    assert!(!done.timed_out);
+    assert_eq!(done.textures_committed, 1);
+    assert_eq!(done.meshes_committed, 1);
+
+    let frame_after_reload = renderer
+        .render_to_rgba(&snap, &cam, 160, 120, Some(dir.path()))
+        .unwrap();
+    let blue_pixels_2 = count_pixels(&frame_after_reload, |p| p[2] > 140 && p[0] < 80);
+    let red_pixels_2 = count_pixels(&frame_after_reload, |p| p[0] > 140 && p[2] < 80);
+    assert!(
+        blue_pixels_2 > 200,
+        "expected reloaded blue box, got {blue_pixels_2}"
+    );
+    assert_eq!(red_pixels_2, 0, "old red texture must be replaced");
+    assert_ne!(frame_after_reload, frame1);
+
+    let st = renderer.streaming_status().unwrap();
+    assert_eq!(st.total_reloads, 2);
+    assert!(st.errors.is_empty());
+}
+
+#[test]
+fn streaming_errors_are_visible_non_fatal_and_auto_recover_when_fixed() {
+    let dir = TempDirGuard::new("errors");
+    let missing_png = dir.path().join("eventual.png");
+    let bad_gltf = dir.path().join("broken.gltf");
+    std::fs::write(&bad_gltf, b"{ not valid gltf json").unwrap();
+    let srgb_bc7 = dir.path().join("srgb_only.ktx2");
+    std::fs::write(&srgb_bc7, bc7_ktx2_fixture(8, true)).unwrap();
+
+    let cam = CameraDesc {
+        position: [0.0, 0.0, 4.5],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 50.0,
+        ..Default::default()
+    };
+    let mut tex_box = make_entity(
+        EntityId::new(1, 1),
+        "tex_box",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Box,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.6, 1.6, 1.6],
+    );
+    tex_box.texture_path = Some("eventual.png".into());
+
+    let mut bad_mesh = make_entity(
+        EntityId::new(2, 1),
+        "bad_mesh",
+        [-1.8, 0.0, 0.0],
+        RenderPrimitive::Mesh,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+    );
+    bad_mesh.mesh_path = Some("broken.gltf".into());
+
+    let snap = make_snapshot(
+        "error-recovery",
+        cam.clone(),
+        vec![tex_box.clone(), bad_mesh],
+    );
+    let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    renderer
+        .enable_streaming(StreamConfig::default().with_max_workers(2))
+        .unwrap();
+
+    // Frame 1 triggers cold loads for both missing PNG and corrupt glTF without aborting.
+    let _ = renderer
+        .render_to_rgba(&snap, &cam, 128, 96, Some(dir.path()))
+        .unwrap();
+    let r1 = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!r1.timed_out);
+    assert_eq!(r1.failed, 2);
+
+    let st1 = renderer.streaming_status().unwrap();
+    assert_eq!(st1.errors.len(), 2);
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &missing_png),
+        AssetStreamState::Failed {
+            has_fallback: false,
+            attempts: 1,
+            ..
+        }
+    ));
+
+    // Repeated renders while files remain unchanged must NOT spam retry attempts.
+    for _ in 0..3 {
+        let _ = renderer
+            .render_to_rgba(&snap, &cam, 128, 96, Some(dir.path()))
+            .unwrap();
+    }
+    let st_repeat = renderer.streaming_status().unwrap();
+    assert_eq!(st_repeat.total_failed, 2);
+    assert_eq!(st_repeat.in_flight, 0);
+
+    // Fix eventual.png on disk: next render detects the new stamp, reloads, and clears its error.
+    write_solid_png(&missing_png, 16, 16, [20, 235, 240, 255]);
+    let _ = renderer
+        .render_to_rgba(&snap, &cam, 128, 96, Some(dir.path()))
+        .unwrap();
+    let r2 = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert_eq!(r2.textures_committed, 1);
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &missing_png),
+        AssetStreamState::Ready { .. }
+    ));
+    let px_cyan = renderer
+        .render_to_rgba(&snap, &cam, 128, 96, Some(dir.path()))
+        .unwrap();
+    let cyan_count = count_pixels(&px_cyan, |p| p[1] > 140 && p[2] > 140 && p[0] < 80);
+    assert!(
+        cyan_count > 300,
+        "expected recovered cyan box, got {cyan_count}"
+    );
+
+    // Corrupting an already-cached texture during hot reload keeps the cached cyan fallback.
+    thread::sleep(Duration::from_millis(25));
+    std::fs::write(&missing_png, b"corrupt png payload").unwrap();
+    let _ = renderer.check_asset_hot_reload();
+    let r3 = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert_eq!(r3.failed, 1);
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &missing_png),
+        AssetStreamState::Failed {
+            has_fallback: true,
+            ..
+        }
+    ));
+    let px_fallback = renderer
+        .render_to_rgba(&snap, &cam, 128, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(
+        px_fallback, px_cyan,
+        "failed hot reload must keep rendering the last known good texture"
+    );
+
+    // GPU-side upload error (sRGB BC7 assigned to linear normal map slot) stays non-fatal and visible.
+    let mut bad_normal_box = make_entity(
+        EntityId::new(3, 1),
+        "bad_normal",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Box,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.5, 1.5, 1.5],
+    );
+    bad_normal_box.normal_texture_path = Some("srgb_only.ktx2".into());
+    let bc7_snap = make_snapshot("bc7-mismatch", cam.clone(), vec![bad_normal_box]);
+    let _ = renderer
+        .render_to_rgba(&bc7_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let _ = renderer.wait_for_streaming(Duration::from_secs(5));
+    let _ = renderer
+        .render_to_rgba(&bc7_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let st_bc7 = renderer.streaming_status().unwrap();
+    assert!(
+        st_bc7
+            .errors
+            .iter()
+            .any(|e| e.path.ends_with("srgb_only.ktx2") && e.message.contains("linear")),
+        "expected visible BC7 linear mismatch error, got {:?}",
+        st_bc7.errors
+    );
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn window_stream_bridge_formats_hud_and_deduplicates_error_logs() {
+    let mut bridge = WindowStreamBridge::new();
+    let mut status = StreamStatus {
+        max_workers: 2,
+        max_in_flight: 32,
+        active_workers: 1,
+        peak_active_workers: 2,
+        queued: 1,
+        in_flight: 2,
+        ready_to_commit: 0,
+        cached_textures: 5,
+        cached_meshes: 3,
+        total_queued: 10,
+        total_completed: 8,
+        total_deduplicated: 4,
+        total_deferred: 0,
+        total_reloads: 1,
+        total_invalidated: 0,
+        total_stale_discarded: 0,
+        total_failed: 0,
+        errors: vec![],
+    };
+    assert_eq!(status.summary_line(), "stream: 8 ready | 2 loading | 0 err");
+    assert_eq!(
+        WindowStreamBridge::format_extra_stats(Some("audio: ok".into()), Some(&status)),
+        Some("audio: ok\nstream: 8 ready | 2 loading | 0 err".into())
+    );
+    assert!(bridge.collect_new_error_lines(&status).is_empty());
+
+    status.errors.push(StreamErrorRecord {
+        kind: StreamAssetKind::Texture,
+        path: PathBuf::from("/tmp/missing.png"),
+        message: "not found".into(),
+        attempts: 1,
+        has_fallback: false,
+    });
+    assert!(status.summary_line().contains("1 err (missing.png)"));
+    let first_logs = bridge.collect_new_error_lines(&status);
+    assert_eq!(first_logs.len(), 1);
+    // Identical error on subsequent frames must not repeat logs.
+    assert!(bridge.collect_new_error_lines(&status).is_empty());
+
+    // Higher attempt count logs again, and clearing errors resets deduplication state.
+    status.errors[0].attempts = 2;
+    assert_eq!(bridge.collect_new_error_lines(&status).len(), 1);
+    status.errors.clear();
+    assert!(bridge.collect_new_error_lines(&status).is_empty());
+}
+
+fn count_pixels(rgba: &[u8], pred: impl Fn(&[u8; 4]) -> bool) -> usize {
+    rgba.as_chunks::<4>().0.iter().filter(|p| pred(p)).count()
+}
+
+fn count_half_pixels(
+    rgba: &[u8],
+    width: usize,
+    left_half: bool,
+    pred: impl Fn(&[u8; 4]) -> bool,
+) -> usize {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(idx, p)| {
+            let x = idx % width;
+            let in_half = if left_half {
+                x < width / 2
+            } else {
+                x >= width / 2
+            };
+            in_half && pred(p)
+        })
+        .count()
+}
