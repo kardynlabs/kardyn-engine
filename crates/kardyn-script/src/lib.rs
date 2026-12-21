@@ -227,6 +227,8 @@ pub struct PostProcessUpdateSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParticleBurstSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<kardyn_core::particles::ParticleProfile>,
     #[serde(default)]
     pub tail_offset: [f32; 3],
     #[serde(default)]
@@ -3418,6 +3420,7 @@ fn parse_point_light_js(val: Option<Value<'_>>) -> Option<PointLightUpdateSpec> 
 
 fn parse_particle_burst_js(val: Option<Value<'_>>) -> Option<ParticleBurstSpec> {
     let mut spec = ParticleBurstSpec {
+        profile: None,
         tail_offset: [0.0; 3],
         streak_seconds: 0.0,
         camera_space: false,
@@ -3437,6 +3440,16 @@ fn parse_particle_burst_js(val: Option<Value<'_>>) -> Option<ParticleBurstSpec> 
         return Some(spec);
     }
     let obj = v.as_object()?;
+    let profile = obj.get::<_, Value>("profile").ok()?;
+    if !profile.is_undefined() {
+        let json = profile
+            .ctx()
+            .json_stringify(&profile)
+            .ok()??
+            .to_string()
+            .ok()?;
+        spec.profile = Some(serde_json::from_str(&json).ok()?);
+    }
     spec.camera_space = obj.get("cameraSpace").unwrap_or(false);
     if let Ok(v) = obj.get::<_, Value>("tailOffset")
         && !v.is_undefined()

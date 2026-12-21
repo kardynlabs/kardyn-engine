@@ -5,6 +5,7 @@ struct Uniforms {
     light_view_proj_far: mat4x4<f32>,
     spot_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
+    environment: vec4<f32>,    // xy: diffuse and specular IBL scales, z: yaw in turns, w: probe fade
 };
 
 @group(0) @binding(0)
@@ -40,7 +41,7 @@ fn fs_sky(input: SkyOut) -> @location(0) vec4<f32> {
     let far_clip = uniforms.inv_view_proj * vec4<f32>(input.ndc, 1.0, 1.0);
     let world_far = far_clip.xyz / max(abs(far_clip.w), 0.0001) * sign(far_clip.w);
     let dir = normalize(world_far - uniforms.camera_pos.xyz);
-    let u = atan2(dir.z, dir.x) / (2.0 * PI) + 0.5;
+    let u = atan2(dir.z, dir.x) / (2.0 * PI) + 0.5 - uniforms.environment.z;
     let v = acos(clamp(dir.y, -1.0, 1.0)) / PI;
     let col = textureSampleLevel(env_tex, env_sampler, vec2<f32>(u, v), 0.0).rgb;
     return vec4<f32>(col, 1.0);

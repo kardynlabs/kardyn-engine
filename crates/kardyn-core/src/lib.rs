@@ -15,10 +15,12 @@ pub mod inventory;
 pub mod menu;
 pub mod mixing;
 pub mod npc;
+pub mod particles;
 pub mod pool;
 pub mod rng;
 pub mod scene;
 pub mod snapshot;
+pub mod terrain;
 pub mod touch;
 
 pub use audio::{
@@ -35,9 +37,9 @@ pub use rng::DeterministicRng;
 pub use scene::{
     AlphaMode, AnimationDesc, BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape,
     EntityDesc, JointDesc, JointKind, LightingDesc, ParticleEmitterDesc, PhysicsMode,
-    PointLightDesc, PostProcessDesc, PrefabFile, PrefabTemplate, RenderDesc, RenderPrimitive,
-    Scene, SceneError, SceneMeta, ScriptDesc, SpriteAtlasDesc, TileColliderSpan, TileRenderCell,
-    TilemapDesc, TrailDesc, TransformDesc, ValidationIssue,
+    PointLightDesc, PostProcessDesc, PrefabFile, PrefabTemplate, ReflectionProbe, RenderDesc,
+    RenderPrimitive, Scene, SceneError, SceneMeta, ScriptDesc, SpriteAtlasDesc, TileColliderSpan,
+    TileRenderCell, TilemapDesc, TrailDesc, TransformDesc, ValidationIssue,
 };
 pub use snapshot::{
     AnimationState, CollisionEvent, DebugLine, EntitySnapshot, HudItem, ParticleSnapshot, RaySpan,

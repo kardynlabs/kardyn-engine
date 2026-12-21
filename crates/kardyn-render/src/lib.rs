@@ -11,6 +11,7 @@ use compressed::MaterialImage;
 mod lod;
 pub mod mesh;
 pub mod mobile;
+mod terrain;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod window;
 
@@ -104,13 +105,14 @@ struct MainUniforms {
     light_view_proj_far: [[f32; 4]; 4],
     spot_view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
+    environment: [f32; 4],
     light_dir: [f32; 4],
     light_color: [f32; 4],
     mode_flags: [f32; 4],
     fog_color: [f32; 4],
     fog_params: [f32; 4],
-    sky_top_col: [f32; 4],
-    sky_horizon_col: [f32; 4],
+    probe_center: [f32; 4],
+    probe_extent: [f32; 4],
     point_lights: [GpuPointLight; MAX_POINT_LIGHTS],
     decals: [[[f32; 4]; 3]; kardyn_core::scene::Decal::LIMIT],
     cluster_scale: [f32; 4],
@@ -2640,6 +2642,21 @@ impl RenderCore {
         for (canon_key, stamp, loaded) in pending_skinned_meshes {
             self.ensure_static_skinned_meshes(&canon_key, stamp, &loaded);
         }
+        // Terrain is baked in world space. Retire meshes superseded by a new
+        // transform or style so moving a grid cannot grow the GPU cache forever.
+        if !pending_heightfield_meshes.is_empty() && !self.cached_heightfields.is_empty() {
+            let active: std::collections::HashSet<_> = instanced_batches
+                .iter()
+                .map(|b| b.mesh_key.0.as_str())
+                .collect();
+            self.cached_heightfields.retain(|key| {
+                if active.contains(key.as_str()) {
+                    return true;
+                }
+                self.static_meshes.remove(&(key.clone(), 0, false));
+                false
+            });
+        }
         for (hf_key, section) in pending_heightfield_meshes {
             self.ensure_static_section(hf_key, &section);
         }
@@ -2675,15 +2692,11 @@ impl RenderCore {
             .fog_color
             .map(|c| [c[0].powf(2.2), c[1].powf(2.2), c[2].powf(2.2), 1.0])
             .unwrap_or([0.0; 4]);
-        let bg_s = snapshot.background;
-        let top_s = light.sky_top.unwrap_or([bg_s[0], bg_s[1], bg_s[2]]);
-        let hor_s = light.sky_horizon.unwrap_or([bg_s[0], bg_s[1], bg_s[2]]);
-        let sky_top_col = [
-            top_s[0].powf(2.2),
-            top_s[1].powf(2.2),
-            top_s[2].powf(2.2),
-            if has_env_sky { 1.0 } else { 0.0 },
-        ];
+        let (center, extents, fade) = light
+            .reflection_probe
+            .as_ref()
+            .map(|probe| (probe.center, probe.half_extents, probe.fade))
+            .unwrap_or_default();
         let mut decals = [[[0.; 4]; 3]; kardyn_core::scene::Decal::LIMIT];
         let mut count = 0;
         for d in pp.decals.iter().take(decals.len()) {
@@ -2701,13 +2714,6 @@ impl RenderCore {
             ];
             count += 1;
         }
-        let sky_horizon_col = [
-            hor_s[0].powf(2.2),
-            hor_s[1].powf(2.2),
-            hor_s[2].powf(2.2),
-            count as f32,
-        ];
-
         let clusters = clusters::build(
             &gpu_lights[..active_lights],
             view_proj,
@@ -2726,6 +2732,12 @@ impl RenderCore {
                 camera.position[1],
                 camera.position[2],
                 1.0,
+            ],
+            environment: [
+                light.ibl_diffuse,
+                light.ibl_specular,
+                (light.environment_yaw_deg % 360.0) / 360.0,
+                fade,
             ],
             light_dir: [light_dir.x, light_dir.y, light_dir.z, light.intensity],
             light_color: [
@@ -2747,8 +2759,10 @@ impl RenderCore {
                 if use_post { 1.0 } else { 0.0 },
                 CSM_NEAR_SPLIT_DIST,
             ],
-            sky_top_col,
-            sky_horizon_col,
+            probe_center: Vec3::from_array(center)
+                .extend(if has_env_sky { 1.0 } else { 0.0 })
+                .to_array(),
+            probe_extent: Vec3::from_array(extents).extend(count as f32).to_array(),
             point_lights: gpu_lights,
             cluster_scale: [16. / width as f32, 8. / height as f32, 0., 0.],
             clusters,
@@ -4505,6 +4519,8 @@ fn heightfield_cache_key(
     grid: &kardyn_core::ColliderShape,
     color: [f32; 4],
     material: [f32; 2],
+    style: Option<&kardyn_core::terrain::TerrainDesc>,
+    model: Mat4,
 ) -> Option<String> {
     let kardyn_core::ColliderShape::Heightfield {
         heights,
@@ -4535,6 +4551,11 @@ fn heightfield_cache_key(
     }
     for &h in heights {
         mix(&h.to_bits().to_le_bytes());
+    }
+    if let Some(style) = style {
+        for bits in style.bits().chain(model.to_cols_array().map(f32::to_bits)) {
+            mix(&bits.to_le_bytes());
+        }
     }
     Some(format!("__heightfield::{hash:016x}"))
 }
@@ -5314,15 +5335,21 @@ fn build_scene_batches(
                         }
                     }
                     RenderPrimitive::Heightfield => {
+                        let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+                        let style = ent.terrain.as_deref();
                         if let Some(grid) = ent.heightfield.as_ref()
-                            && let Some(hf_key) = heightfield_cache_key(grid, color, material)
+                            && let Some(hf_key) =
+                                heightfield_cache_key(grid, color, material, style, model)
                         {
                             let mut available = cached_heightfields.contains(&hf_key)
                                 || seen_heightfields.contains(&hf_key);
                             if !available
-                                && let Some(section) =
+                                && let Some(mut section) =
                                     mesh::build_heightfield_mesh(grid, color, material)
                             {
+                                if let Some(style) = style {
+                                    terrain::apply(&mut section, style, model);
+                                }
                                 seen_heightfields.insert(hf_key.clone());
                                 pending_heightfield_meshes.push((hf_key.clone(), section));
                                 available = true;
@@ -5359,9 +5386,7 @@ fn build_scene_batches(
                                     instanced_index.insert(group_key, i);
                                     i
                                 };
-                                let model_mat =
-                                    Mat4::from_scale_rotation_translation(scale, rot, pos)
-                                        .to_cols_array_2d();
+                                let model_mat = model.to_cols_array_2d();
                                 instanced_batches[gi].instances.push((
                                     visibility,
                                     InstanceRaw {
@@ -5632,6 +5657,7 @@ fn perspective_rh(tan_half_fov: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
 
 #[cfg(test)]
 mod tests {
+    mod environment;
     use super::*;
     use kardyn_core::{
         AnimationState, EntityId, EntitySnapshot, HudItem, LightingDesc, ParticleSnapshot,
@@ -5658,6 +5684,7 @@ mod tests {
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
             heightfield: None,
+            terrain: None,
             primitive: Some(primitive),
             color,
             render_size,
@@ -5753,6 +5780,32 @@ mod tests {
         let terrain = renderer
             .render_to_rgba(&snapshot, &camera, 128, 96, None)
             .unwrap();
+        use kardyn_core::terrain::{TerrainBand, TerrainDesc};
+        for (channel, color) in [(0, [1.0, 0.0, 0.0]), (2, [0.0, 0.0, 1.0])] {
+            let mut style = TerrainDesc::default();
+            let band = TerrainBand {
+                at: 0.0,
+                color,
+                strength: 1.0,
+            };
+            if channel == 0 {
+                style.heights.push(band);
+            } else {
+                style.slopes.push(band);
+            }
+            snapshot.entities[0].terrain = Some(Box::new(style));
+            let frame = renderer
+                .render_to_rgba(&snapshot, &camera, 128, 96, None)
+                .unwrap();
+            let pixels = frame
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[channel] > p[1].saturating_add(20) && p[channel] > p[2 - channel])
+                .count();
+            assert!(pixels > 300, "channel {channel} covered {pixels} pixels");
+            assert_eq!(renderer.core.cached_heightfields.len(), 1);
+        }
         snapshot.entities.clear();
         let empty = renderer
             .render_to_rgba(&snapshot, &camera, 128, 96, None)

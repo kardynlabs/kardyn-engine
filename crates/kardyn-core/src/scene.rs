@@ -216,6 +216,40 @@ pub struct LightingDesc {
     /// Environment IBL intensity multiplier (defaults to `1.0`).
     #[serde(default = "default_ibl_intensity")]
     pub ibl_intensity: f32,
+    /// Indirect diffuse multiplier, independent of surface reflections.
+    #[serde(default = "default_ibl_intensity", skip_serializing_if = "neutral_ibl")]
+    pub ibl_diffuse: f32,
+    /// Reflected radiance multiplier, independent of diffuse light.
+    #[serde(default = "default_ibl_intensity", skip_serializing_if = "neutral_ibl")]
+    pub ibl_specular: f32,
+    /// Rotate the sky and both environment lighting lookups around world Y.
+    #[serde(default, skip_serializing_if = "zero_yaw")]
+    pub environment_yaw_deg: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_probe: Option<ReflectionProbe>,
+}
+
+fn neutral_ibl(value: &f32) -> bool {
+    *value == 1.0
+}
+
+fn zero_yaw(value: &f32) -> bool {
+    value.to_bits() == 0
+}
+
+/// Box projection for an environment captured at the box center, in world units.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReflectionProbe {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+    /// Fraction of each half extent over which to fade back to distant reflections.
+    #[serde(default = "default_probe_fade")]
+    pub fade: f32,
+}
+
+fn default_probe_fade() -> f32 {
+    0.15
 }
 
 fn default_ibl_intensity() -> f32 {
@@ -440,6 +474,10 @@ impl Default for LightingDesc {
             sky_horizon: None,
             skybox: None,
             ibl_intensity: default_ibl_intensity(),
+            ibl_diffuse: default_ibl_intensity(),
+            ibl_specular: default_ibl_intensity(),
+            environment_yaw_deg: 0.0,
+            reflection_probe: None,
         }
     }
 }
@@ -545,6 +583,8 @@ pub struct EntityDesc {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ParticleEmitterDesc {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<crate::particles::ParticleProfile>,
     pub rate: f32,
     pub offset: [f32; 3],
     pub velocity: [f32; 3],
@@ -565,6 +605,7 @@ pub struct ParticleEmitterDesc {
 impl Default for ParticleEmitterDesc {
     fn default() -> Self {
         Self {
+            profile: None,
             rate: 30.0,
             offset: [0.0; 3],
             velocity: [0.0, 1.0, 0.0],
@@ -581,7 +622,14 @@ impl Default for ParticleEmitterDesc {
 }
 impl ParticleEmitterDesc {
     pub fn is_valid(&self) -> bool {
-        all_finite(&self.offset)
+        self.is_valid_for(PhysicsMode::Mode3D)
+    }
+
+    pub fn is_valid_for(&self, mode: PhysicsMode) -> bool {
+        self.profile
+            .as_ref()
+            .is_none_or(|p| p.is_valid_for(self.velocity, self.spread, mode))
+            && all_finite(&self.offset)
             && all_finite(&self.velocity)
             && all_finite(&self.color_start)
             && all_finite(&self.color_end)
@@ -826,11 +874,8 @@ impl ColliderShape {
                 && scale.iter().all(|s| s.is_finite() && *s > 0.0))
     }
 
-    /// Exact centered terrain vertices and upward-facing triangles shared by physics and rendering.
-    pub fn heightfield_geometry(&self) -> Option<HeightfieldGeometry> {
-        if !self.valid_heightfield() {
-            return None;
-        }
+    /// Local position at a particular collider sample, without building the mesh.
+    pub fn heightfield_vertex(&self, r: u32, c: u32) -> Option<[f32; 3]> {
         let Self::Heightfield {
             heights,
             rows,
@@ -840,14 +885,35 @@ impl ColliderShape {
         else {
             return None;
         };
+        if r >= *rows || c >= *cols {
+            return None;
+        }
+        let height = heights.get(r.checked_mul(*cols)?.checked_add(c)? as usize)?;
+        Some([
+            (c as f32 - (*cols - 1) as f32 * 0.5) * scale[0],
+            height * scale[1],
+            (r as f32 - (*rows - 1) as f32 * 0.5) * scale[2],
+        ])
+    }
+
+    /// Exact centered terrain vertices and upward-facing triangles shared by physics and rendering.
+    pub fn heightfield_geometry(&self) -> Option<HeightfieldGeometry> {
+        if !self.valid_heightfield() {
+            return None;
+        }
+        let Self::Heightfield {
+            heights,
+            rows,
+            cols,
+            ..
+        } = self
+        else {
+            return None;
+        };
         let mut vertices = Vec::with_capacity(heights.len());
         for r in 0..*rows {
             for c in 0..*cols {
-                vertices.push([
-                    (c as f32 - (*cols - 1) as f32 * 0.5) * scale[0],
-                    heights[(r * cols + c) as usize] * scale[1],
-                    (r as f32 - (*rows - 1) as f32 * 0.5) * scale[2],
-                ]);
+                vertices.push(self.heightfield_vertex(r, c)?);
             }
         }
         let mut triangles = Vec::new();
@@ -944,6 +1010,8 @@ pub enum AlphaMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderDesc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<Box<crate::terrain::TerrainDesc>>,
     /// Suppress the visual for a collision-only entity.
     #[serde(default)]
     pub hidden: bool,
@@ -1218,11 +1286,54 @@ impl Scene {
                     message: "skybox asset path must not be empty".into(),
                 });
             }
-            if !light.ibl_intensity.is_finite() || light.ibl_intensity < 0.0 {
+            for (field, strength) in [
+                ("ibl_intensity", light.ibl_intensity),
+                ("ibl_diffuse", light.ibl_diffuse),
+                ("ibl_specular", light.ibl_specular),
+            ] {
+                if !strength.is_finite() || strength < 0.0 {
+                    issues.push(ValidationIssue {
+                        path: format!("lighting.{field}"),
+                        message: "must be finite and >= 0.0".into(),
+                    });
+                }
+            }
+            if !light.environment_yaw_deg.is_finite() {
                 issues.push(ValidationIssue {
-                    path: "lighting.ibl_intensity".into(),
-                    message: "must be finite and >= 0.0".into(),
+                    path: "lighting.environment_yaw_deg".into(),
+                    message: "must be finite".into(),
                 });
+            }
+            if let Some(probe) = &light.reflection_probe {
+                if self.scene.mode != PhysicsMode::Mode3D
+                    || (light.skybox.is_none()
+                        && light.sky_top.is_none()
+                        && light.sky_horizon.is_none())
+                {
+                    issues.push(ValidationIssue {
+                        path: "lighting.reflection_probe".into(),
+                        message: "requires a 3D scene with a skybox or procedural sky".into(),
+                    });
+                }
+                if !all_finite(&probe.center) {
+                    issues.push(ValidationIssue {
+                        path: "lighting.reflection_probe.center".into(),
+                        message: "coordinates must be finite".into(),
+                    });
+                }
+                if !all_finite(&probe.half_extents) || probe.half_extents.iter().any(|&v| v <= 0.0)
+                {
+                    issues.push(ValidationIssue {
+                        path: "lighting.reflection_probe.half_extents".into(),
+                        message: "each half extent must be finite and positive".into(),
+                    });
+                }
+                if !(0.0..=1.0).contains(&probe.fade) {
+                    issues.push(ValidationIssue {
+                        path: "lighting.reflection_probe.fade".into(),
+                        message: "must be in [0, 1]".into(),
+                    });
+                }
             }
         }
 
@@ -1498,7 +1609,11 @@ impl Scene {
 
         let mut seen_names = HashSet::new();
         for (idx, entity) in self.entities.iter().enumerate() {
-            if entity.emitter.as_ref().is_some_and(|d| !d.is_valid()) {
+            if entity
+                .emitter
+                .as_ref()
+                .is_some_and(|d| !d.is_valid_for(self.scene.mode))
+            {
                 issues.push(ValidationIssue {
                     path: format!("entities[{idx}].emitter"),
                     message: "invalid emitter parameters".into(),
@@ -1764,6 +1879,19 @@ impl Scene {
             }
 
             if let Some(render) = &entity.render {
+                if let Some(terrain) = &render.terrain {
+                    let result = if render.primitive == RenderPrimitive::Heightfield {
+                        terrain.validate()
+                    } else {
+                        Err("terrain requires the heightfield render primitive".into())
+                    };
+                    if let Err(message) = result {
+                        issues.push(ValidationIssue {
+                            path: format!("{prefix}.render.terrain"),
+                            message,
+                        });
+                    }
+                }
                 if render.primitive == RenderPrimitive::Mesh && render.mesh.is_none() {
                     issues.push(ValidationIssue {
                         path: format!("{prefix}.render.mesh"),
@@ -2782,6 +2910,43 @@ half_height = -1.0
         assert!(err.contains("parent hierarchy contains a cycle"));
         assert!(err.contains("parent_bone must not be empty"));
         assert!(err.contains("parented entities cannot use a dynamic physics body"));
+    }
+
+    #[test]
+    fn environment_rejects_bad_controls_and_invalid_probe_boxes() {
+        let parse = |opts: &str| {
+            Scene::from_toml_str(&format!(
+                "[scene]\nname='environment'\nmode='3d'\n[lighting]\nskybox='room.png'\n{opts}"
+            ))
+        };
+        let valid = parse("ibl_diffuse=0.0\nibl_specular=1.5\nenvironment_yaw_deg=-90.0\nreflection_probe={center=[0,1,0],half_extents=[2,1,2]}").unwrap();
+        let light = valid.lighting.unwrap();
+        assert_eq!(light.ibl_diffuse, 0.);
+        assert_eq!(light.ibl_specular, 1.5);
+        assert_eq!(light.environment_yaw_deg, -90.);
+        assert_eq!(light.reflection_probe.unwrap().fade, 0.15);
+        let invalid = parse("ibl_diffuse=-0.1\nibl_specular=nan\nenvironment_yaw_deg=inf\nreflection_probe={center=[0,inf,0],half_extents=[1,0,1],fade=1.2}").unwrap_err().to_string();
+        for field in [
+            "ibl_diffuse",
+            "ibl_specular",
+            "environment_yaw_deg",
+            "reflection_probe.center",
+            "reflection_probe.half_extents",
+            "reflection_probe.fade",
+        ] {
+            assert!(invalid.contains(&format!("lighting.{field}")), "{invalid}");
+        }
+        for (mode, sky) in [("2d", "skybox='x.png'"), ("3d", "")] {
+            let source = format!(
+                "[scene]\nname='probe'\nmode='{mode}'\n[lighting]\n{sky}\nreflection_probe={{center=[0,0,0],half_extents=[1,1,1]}}"
+            );
+            assert!(
+                Scene::from_toml_str(&source)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lighting.reflection_probe")
+            );
+        }
     }
 
     #[test]

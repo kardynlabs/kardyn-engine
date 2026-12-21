@@ -408,6 +408,8 @@ pub struct EntitySnapshot {
     /// Shared collider grid when the entity renders a heightfield primitive.
     #[serde(default)]
     pub heightfield: Option<crate::ColliderShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<Box<crate::terrain::TerrainDesc>>,
     pub primitive: Option<RenderPrimitive>,
     pub color: [f32; 4],
     pub render_size: [f32; 3],
@@ -546,6 +548,11 @@ impl EntitySnapshot {
             && f32_slice_bit_eq(&self.linear_velocity, &other.linear_velocity)
             && f32_slice_bit_eq(&self.angular_velocity, &other.angular_velocity)
             && self.heightfield == other.heightfield
+            && self
+                .terrain
+                .iter()
+                .flat_map(|t| t.bits())
+                .eq(other.terrain.iter().flat_map(|t| t.bits()))
             && self.primitive == other.primitive
             && f32_slice_bit_eq(&self.color, &other.color)
             && f32_slice_bit_eq(&self.render_size, &other.render_size)
@@ -623,6 +630,18 @@ fn lighting_bit_eq(a: &LightingDesc, b: &LightingDesc) -> bool {
         && opt_f32_3_bit_eq(a.sky_horizon, b.sky_horizon)
         && a.skybox == b.skybox
         && a.ibl_intensity.to_bits() == b.ibl_intensity.to_bits()
+        && a.ibl_diffuse.to_bits() == b.ibl_diffuse.to_bits()
+        && a.ibl_specular.to_bits() == b.ibl_specular.to_bits()
+        && a.environment_yaw_deg.to_bits() == b.environment_yaw_deg.to_bits()
+        && match (&a.reflection_probe, &b.reflection_probe) {
+            (Some(x), Some(y)) => {
+                f32_slice_bit_eq(&x.center, &y.center)
+                    && f32_slice_bit_eq(&x.half_extents, &y.half_extents)
+                    && x.fade.to_bits() == y.fade.to_bits()
+            }
+            (None, None) => true,
+            _ => false,
+        }
 }
 
 fn point_light_bit_eq(a: &PointLightDesc, b: &PointLightDesc) -> bool {
@@ -1010,6 +1029,46 @@ mod tests {
             events: Default::default(),
             persistent_entities: Vec::new(),
             logs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn environment_snapshot_defaults_are_sparse_and_compare_every_control_by_bits() {
+        let mut base = base_snapshot();
+        let original = serde_json::to_value(&base).unwrap();
+        for key in [
+            "ibl_diffuse",
+            "ibl_specular",
+            "environment_yaw_deg",
+            "reflection_probe",
+        ] {
+            assert!(original["lighting"].get(key).is_none());
+        }
+        let legacy: WorldSnapshot = serde_json::from_value(original).unwrap();
+        assert_eq!(base.first_bit_diff(&legacy), None);
+        base.lighting.skybox = Some("room.png".into());
+        base.lighting.reflection_probe = Some(crate::ReflectionProbe {
+            center: [0.; 3],
+            half_extents: [1.; 3],
+            fade: 0.,
+        });
+        for i in 0..7 {
+            let mut changed = base.clone();
+            let light = &mut changed.lighting;
+            let probe = light.reflection_probe.as_mut().unwrap();
+            match i {
+                0 => light.ibl_diffuse = 0.5,
+                1 => light.ibl_specular = 0.,
+                2 => light.environment_yaw_deg = -0.,
+                3 => probe.center[0] = -0.,
+                4 => probe.half_extents[1] = 3.,
+                5 => probe.fade = -0.,
+                _ => light.reflection_probe = None,
+            }
+            let copy: WorldSnapshot =
+                serde_json::from_slice(&serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert_eq!(changed.first_bit_diff(&copy), None);
+            assert_eq!(base.first_bit_diff(&copy).unwrap().field, "lighting");
         }
     }
 
