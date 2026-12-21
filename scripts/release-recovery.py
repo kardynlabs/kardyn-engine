@@ -90,6 +90,34 @@ class Api:
         return content
 
 
+def release_list(api):
+    # The tag endpoint only returns published releases. Authenticated enumeration
+    # also exposes drafts when the caller has release write permission.
+    releases = []
+    for page in range(1, 21):
+        batch = api.get(f"releases?per_page=100&page={page}")
+        require(isinstance(batch, list), "Unexpected release listing")
+        releases.extend(batch)
+        if len(batch) < 100:
+            require(len({r["id"] for r in releases}) == len(releases), "Duplicate release IDs")
+            return releases
+    raise RuntimeError("Release history exceeds audit bound")
+
+
+def matching_release(releases, tag):
+    matches = [r for r in releases if r["tag_name"] == tag]
+    require(len(matches) <= 1, "Multiple releases match recovery tag")
+    return matches[0] if matches else None
+
+
+def draft_identity(release, tag, sha, draft_id):
+    require(type(draft_id) is int and draft_id > 0 and release["id"] == draft_id
+            and release["tag_name"] == tag and release["draft"] is True
+            and release["prerelease"] is False and release["published_at"] is None
+            and release["author"]["login"] == "github-actions[bot]"
+            and release["target_commitish"] == sha, "Recovery draft identity changed")
+
+
 def resolve_tag(api, tag):
     ref = api.get("git/ref/tags/" + tag, optional=True)
     if ref is None:
@@ -214,6 +242,8 @@ def attempts(api, source, current):
         artifacts = api.items(f"actions/runs/{run['id']}/artifacts", "artifacts")
         jobs = api.items(f"actions/runs/{run['id']}/jobs?filter=all", "jobs")
         if any(a["name"] == receipt for a in artifacts) or any(j["name"] == receipt for j in jobs):
+            require(not any(j["name"] == "publish" and j.get("steps") for j in jobs),
+                    "Prior recovery publication started; manual reconciliation required")
             seen.add(run["id"])
     require(len(seen) < 2, "Automatic attempt limit reached; refusing further work")
     return len(seen) + 1
@@ -221,11 +251,13 @@ def attempts(api, source, current):
 
 def select(api, current, now=None, draft_id=None):
     now = now or datetime.now(timezone.utc)
+    releases = release_list(api)
+    own_draft = api.get(f"releases/{draft_id}") if draft_id is not None else None
     prior_tag = "v0.12.0"
     prior_sha = resolve_tag(api, prior_tag)
     require(prior_sha == PRIOR_SHA, "Prior trust anchor changed")
     for tag in TAGS:
-        release = api.get("releases/tags/" + tag, optional=True)
+        release = matching_release(releases, tag)
         if release is not None and release["id"] != draft_id:
             published(release, tag)
             prior_tag, prior_sha = tag, resolve_tag(api, tag)
@@ -234,13 +266,16 @@ def select(api, current, now=None, draft_id=None):
                 require(prior_sha == BASE_SHA, "Historical release tag moved")
             continue
         if draft_id is not None:
-            require(release is not None and release["id"] == draft_id and release["draft"]
-                    and release["tag_name"] == tag and release["author"]["login"] == "github-actions[bot]",
+            require(release is not None and release["id"] == draft_id,
                     "Recovery draft identity changed")
         sha = resolve_tag(api, tag)
         if sha is None:
             return None  # Never skip ahead, or create a missing tag.
-        previous = api.get("releases/tags/" + prior_tag)
+        if draft_id is not None:
+            draft_identity(own_draft, tag, sha, draft_id)
+            draft_identity(release, tag, sha, draft_id)
+        previous = matching_release(releases, prior_tag)
+        require(previous is not None, "Prior public release missing")
         published(previous, prior_tag)
         require(prior_sha is not None and sha != prior_sha, "Release is not newer than prior release")
         if tag == TAGS[0]:
@@ -321,33 +356,74 @@ def verify_assets(plan, source, assets):
                         "Packaged Mach-O architecture differs from target")
 
 
+def asset_manifest(release, plan, assets):
+    remote = release["assets"]
+    require(len(remote) == 15 and {a["name"] for a in remote} == all_filenames(plan["tag"])
+            and all(type(a["id"]) is int and a["id"] > 0 for a in remote)
+            and len({a["id"] for a in remote}) == len(remote), "Draft upload incomplete")
+    manifest = []
+    for asset in remote:
+        path = assets / asset["name"]
+        with path.open("rb") as content:
+            digest = "sha256:" + hashlib.file_digest(content, "sha256").hexdigest()
+        require(asset["state"] == "uploaded" and asset["size"] == path.stat().st_size
+                and asset.get("digest") == digest, "Draft asset bytes changed")
+        manifest.append((asset["id"], asset["name"], asset["size"], asset["state"], asset["digest"]))
+    return sorted(manifest)
+
+
 def publish(api, plan, source, assets, current):
     verify_assets(plan, source, assets)
     recheck(api, plan, current)
-    subprocess.run(["gh", "release", "create", plan["tag"], *map(str, sorted(assets.iterdir())),
-                    "--repo", REPO, "--verify-tag", "--target", plan["sha"], "--draft",
-                    "--title", "Kardyn " + plan["tag"], "--generate-notes"], check=True)
-    draft = api.get("releases/tags/" + plan["tag"])
-    require(draft["draft"] and draft["target_commitish"] == plan["sha"], "Unexpected recovery draft")
-    remote = draft["assets"]
-    require(len(remote) == 15 and {a["name"] for a in remote} == all_filenames(plan["tag"])
-            and all(a["state"] == "uploaded" and a["size"] == (assets / a["name"]).stat().st_size
-                    for a in remote), "Draft upload incomplete")
-    # Verify bytes served by GitHub as well as the local packages before making anything public.
+    require(matching_release(release_list(api), plan["tag"]) is None,
+            "A release already exists for recovery tag")
+    # Capture the create response: no later lookup by tag may select our draft.
+    created = subprocess.run([
+        "gh", "api", "--method", "POST", f"repos/{REPO}/releases",
+        "-f", "tag_name=" + plan["tag"], "-f", "target_commitish=" + plan["sha"],
+        "-f", "name=Kardyn " + plan["tag"], "-F", "draft=true",
+        "-F", "prerelease=false", "-F", "generate_release_notes=true"],
+        check=True, capture_output=True, text=True)
+    draft = json.loads(created.stdout)
+    draft_id = draft["id"]
+    draft_identity(draft, plan["tag"], plan["sha"], draft_id)
+    draft = api.get(f"releases/{draft_id}")
+    draft_identity(draft, plan["tag"], plan["sha"], draft_id)
+    require(not draft["assets"], "New recovery draft already has assets")
+    for path in sorted(assets.iterdir()):
+        subprocess.run([
+            "gh", "api", "--method", "POST",
+            f"https://uploads.github.com/repos/{REPO}/releases/{draft_id}/assets?name="
+            + urllib.parse.quote(path.name, safe=""),
+            "-H", "Content-Type: application/octet-stream", "--input", str(path), "--silent"],
+            check=True)
+    draft = api.get(f"releases/{draft_id}")
+    draft_identity(draft, plan["tag"], plan["sha"], draft_id)
+    manifest = asset_manifest(draft, plan, assets)
+    # Verify exact bytes served by GitHub before making anything public.
     with tempfile.TemporaryDirectory() as temp:
         downloaded = Path(temp)
-        for asset in remote:
-            path = downloaded / asset["name"]
+        for asset_id, name, size, state, digest in manifest:
+            path = downloaded / name
             with path.open("wb") as dest:
                 subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
-                                f"repos/{REPO}/releases/assets/{asset['id']}"], stdout=dest, check=True)
+                                f"repos/{REPO}/releases/assets/{asset_id}"], stdout=dest, check=True)
+            with path.open("rb") as content:
+                require(path.stat().st_size == size
+                        and "sha256:" + hashlib.file_digest(content, "sha256").hexdigest() == digest,
+                        "Downloaded draft asset bytes changed")
         verify_assets(plan, source, downloaded)
-    recheck(api, plan, current, draft_id=draft["id"])
-    subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{REPO}/releases/{draft['id']}",
+    recheck(api, plan, current, draft_id=draft_id)
+    final = api.get(f"releases/{draft_id}")
+    draft_identity(final, plan["tag"], plan["sha"], draft_id)
+    require(asset_manifest(final, plan, assets) == manifest, "Verified draft assets changed")
+    subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{REPO}/releases/{draft_id}",
                     "-F", "draft=false", "-f", "make_latest=true", "--silent"], check=True)
-    public = api.get("releases/tags/" + plan["tag"])
-    require(public["id"] == draft["id"], "Published release identity changed")
+    public = api.get(f"releases/{draft_id}")
+    require(public["id"] == draft_id and public["target_commitish"] == plan["sha"],
+            "Published release identity changed")
     published(public, plan["tag"])
+    require(asset_manifest(public, plan, assets) == manifest, "Published release assets changed")
 
 
 def main():

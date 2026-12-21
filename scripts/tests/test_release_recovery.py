@@ -65,11 +65,19 @@ class FakeApi:
             return {"ref": "refs/tags/" + tag, "object": {"sha": self.tags[tag], "type": "commit"}}
         if path == "git/ref/heads/main":
             return {"object": {"sha": self.main, "type": "commit"}}
+        if path.startswith("releases?per_page=100&page="):
+            page = int(path.rsplit("=", 1)[1])
+            return copy.deepcopy(list(self.releases.values())[(page - 1) * 100:page * 100])
         if path.startswith("releases/tags/"):
             tag = path.removeprefix("releases/tags/")
-            if tag not in self.releases:
-                assert optional
-            return self.releases.get(tag)
+            release = self.releases.get(tag)
+            if release is None or release["draft"]:
+                assert optional, "Drafts are unavailable from the published tag endpoint"
+                return None
+            return copy.deepcopy(release)
+        if path.startswith("releases/"):
+            release_id = int(path.removeprefix("releases/"))
+            return copy.deepcopy(next(r for r in self.releases.values() if r["id"] == release_id))
         if path.startswith("compare/"):
             older, newer = path.removeprefix("compare/").split("...")
             return {"status": "identical" if older == newer else self.comparison_status,
@@ -242,6 +250,48 @@ class RecoveryPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "attempt limit"):
             self.select()
 
+    def test_release_enumeration_is_paginated_and_bounded(self):
+        api = r.Api()
+        first = [{"id": i, "tag_name": f"old-{i}"} for i in range(100)]
+        last = [{"id": 101, "tag_name": "v0.13.0", "draft": True}]
+        with patch.object(api, "get", side_effect=[first, last]) as get:
+            self.assertEqual(r.matching_release(r.release_list(api), "v0.13.0"), last[0])
+            self.assertEqual(get.call_args.args[0], "releases?per_page=100&page=2")
+        with patch.object(api, "get", return_value=first):
+            with self.assertRaisesRegex(RuntimeError, "audit bound"):
+                r.release_list(api)
+        with patch.object(api, "get", return_value=[last[0], last[0]]):
+            with self.assertRaisesRegex(RuntimeError, "Duplicate"):
+                r.release_list(api)
+        with self.assertRaisesRegex(RuntimeError, "Multiple"):
+            r.matching_release(last + [{"id": 102, "tag_name": "v0.13.0"}], "v0.13.0")
+
+    def test_started_prior_publication_requires_manual_reconciliation(self):
+        self.api.reserve(101)
+        self.api.history_jobs[101] = [{"name": "publish", "steps": [{"name": "checkout"}],
+                                       "conclusion": "failure"}]
+        with self.assertRaisesRegex(RuntimeError, "publication started"):
+            self.select()
+
+    def test_recheck_refuses_numeric_draft_with_changed_identity(self):
+        plan = self.select()
+        self.api.reserve(CURRENT)
+        for changes in ({"id": 45}, {"tag_name": "v0.14.0"}, {"prerelease": True},
+                        {"target_commitish": "a" * 40}, {"author": {"login": "intruder"}}):
+            with self.subTest(changes=changes):
+                draft = public_release(plan["tag"], 44)
+                draft.update(draft=True, published_at=None, target_commitish=plan["sha"])
+                self.api.releases[plan["tag"]] = draft
+                original_get = self.api.get
+                def get(path, optional=False):
+                    value = original_get(path, optional)
+                    if path == "releases/44":
+                        value.update(changes)
+                    return value
+                with patch.object(self.api, "get", side_effect=get):
+                    with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                        r.recheck(self.api, plan, CURRENT, draft_id=44)
+
     def test_reservation_alone_and_job_name_alone_each_count_once(self):
         for artifact, job in ((True, False), (False, True), (True, True)):
             with self.subTest(artifact=artifact, job=job):
@@ -336,19 +386,28 @@ class PublicationTests(unittest.TestCase):
             (self.assets / name).write_bytes(b"asset")
         self.api = FakeApi()
         self.draft = public_release(self.plan["tag"], 44)
-        self.draft.update(draft=True, target_commitish=r.BASE_SHA)
-        for index, asset in enumerate(self.draft["assets"]):
-            asset.update(id=index, size=5)
+        self.draft.update(draft=True, published_at=None, target_commitish=r.BASE_SHA)
+        for index, asset in enumerate(self.draft["assets"], 1):
+            asset.update(id=index, size=5, digest="sha256:" + hashlib.sha256(b"asset").hexdigest())
+        self.remote_assets = copy.deepcopy(self.draft["assets"])
+        self.draft["assets"] = []
+        self.api.reserve(CURRENT)
         self.commands = []
 
     def execute(self, command, **kwargs):
         self.commands.append(command)
-        if command[:3] == ["gh", "release", "create"]:
-            self.api.releases[self.plan["tag"]] = self.draft
+        if command[:4] == ["gh", "api", "--method", "POST"]:
+            if command[4] == f"repos/{r.REPO}/releases":
+                self.api.releases[self.plan["tag"]] = self.draft
+                return subprocess.CompletedProcess(command, 0, stdout=json.dumps(self.draft))
+            name = command[4].split("?name=")[1]
+            asset = next((a for a in self.remote_assets if a["name"] == name), None)
+            if asset is not None:
+                self.draft["assets"].append(copy.deepcopy(asset))
         elif "stdout" in kwargs:
             kwargs["stdout"].write(b"asset")
         elif "PATCH" in command:
-            self.draft["draft"] = False
+            self.draft.update(draft=False, published_at="2026-12-22T00:00:00Z")
 
     def publish(self):
         r.publish(self.api, self.plan, ROOT, self.assets, CURRENT)
@@ -361,8 +420,11 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(recheck.call_count, 2)
         self.assertEqual(recheck.call_args.kwargs, {"draft_id": 44})
         create = self.commands[0]
-        self.assertIn("--draft", create)
-        self.assertIn("--verify-tag", create)
+        self.assertEqual(create[:5], ["gh", "api", "--method", "POST", f"repos/{r.REPO}/releases"])
+        self.assertIn("draft=true", create)
+        self.assertIn("generate_release_notes=true", create)
+        self.assertTrue(all("/releases/44/assets?name=" in c[4]
+                            for c in self.commands if "--input" in c))
         self.assertNotIn("--clobber", " ".join(" ".join(c) for c in self.commands))
         self.assertIn("PATCH", self.commands[-1])
         self.assertIn("repos/" + r.REPO + "/releases/44", self.commands[-1])
@@ -384,13 +446,100 @@ class PublicationTests(unittest.TestCase):
             with self.subTest(partial=partial):
                 self.setUp()
                 if partial:
-                    self.draft["assets"].pop()
+                    self.remote_assets.pop()
                 with patch.object(r, "verify_assets", side_effect=[None, RuntimeError("remote mismatch")]), \
                         patch.object(r, "recheck"), patch.object(r.subprocess, "run", side_effect=self.execute):
                     with self.assertRaises(RuntimeError):
                         self.publish()
                 self.assertTrue(self.draft["draft"])
                 self.assertFalse(any("PATCH" in c for c in self.commands))
+
+    def test_real_recheck_accepts_numeric_draft_when_tag_endpoint_cannot_return_it(self):
+        with patch.object(r, "verify_assets"), patch.object(r.subprocess, "run", side_effect=self.execute):
+            self.publish()
+        self.assertFalse(self.draft["draft"])
+        self.assertIn("releases/44", self.api.calls)
+        self.assertNotIn("releases/tags/" + self.plan["tag"], self.api.calls)
+
+    def test_existing_draft_or_public_release_is_never_overwritten(self):
+        for draft in (True, False):
+            with self.subTest(draft=draft):
+                self.api.releases[self.plan["tag"]] = copy.deepcopy(self.draft)
+                self.api.releases[self.plan["tag"]]["draft"] = draft
+                with patch.object(r, "verify_assets"), patch.object(r, "recheck"), \
+                        patch.object(r.subprocess, "run") as execute:
+                    with self.assertRaisesRegex(RuntimeError, "already exists"):
+                        self.publish()
+                    execute.assert_not_called()
+
+    def test_final_draft_identity_and_asset_mutations_prevent_patch(self):
+        mutations = [lambda d: d.update(id=45), lambda d: d.update(tag_name="v0.14.0"),
+                     lambda d: d.update(target_commitish="a" * 40),
+                     lambda d: d.update(prerelease=True), lambda d: d.update(draft=False),
+                     lambda d: d.update(published_at="2026-12-22T00:00:00Z"),
+                     lambda d: d["author"].update(login="intruder"),
+                     lambda d: d["assets"].pop(),
+                     lambda d: d["assets"][0].update(id=900),
+                     lambda d: d["assets"][0].update(name="unexpected"),
+                     lambda d: d["assets"][0].update(size=6),
+                     lambda d: d["assets"][0].update(state="new"),
+                     lambda d: d["assets"][0].update(digest="sha256:" + "0" * 64)]
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                self.setUp()
+                def recheck(api, plan, current, draft_id=None):
+                    if draft_id is not None:
+                        mutate(self.draft)
+                with patch.object(r, "verify_assets"), patch.object(r, "recheck", side_effect=recheck), \
+                        patch.object(r.subprocess, "run", side_effect=self.execute):
+                    with self.assertRaises((RuntimeError, StopIteration)):
+                        self.publish()
+                self.assertFalse(any("PATCH" in c for c in self.commands))
+
+    def test_wrong_create_identity_is_never_uploaded_or_published(self):
+        for changes in ({"id": 0}, {"id": "44"}, {"tag_name": "v0.14.0"},
+                        {"target_commitish": "a" * 40}, {"prerelease": True},
+                        {"author": {"login": "intruder"}}):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.draft.update(changes)
+                with patch.object(r, "verify_assets"), patch.object(r, "recheck"), \
+                        patch.object(r.subprocess, "run", side_effect=self.execute):
+                    with self.assertRaises(RuntimeError):
+                        self.publish()
+                self.assertEqual(len(self.commands), 1)
+
+    def test_create_or_upload_failure_stops_without_retry_or_patch(self):
+        for upload in (False, True):
+            with self.subTest(upload=upload):
+                self.setUp()
+                failed = []
+                def execute(command, **kwargs):
+                    if ("--input" in command) == upload:
+                        self.commands.append(command)
+                        failed.append(command)
+                        raise subprocess.CalledProcessError(1, command)
+                    return self.execute(command, **kwargs)
+                with patch.object(r, "verify_assets"), patch.object(r, "recheck"), \
+                        patch.object(r.subprocess, "run", side_effect=execute):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.publish()
+                self.assertEqual(len(failed), 1)
+                self.assertEqual(len(self.commands), 2 if upload else 1)
+                self.assertFalse(any("PATCH" in c for c in self.commands))
+
+    def test_remote_bytes_must_match_local_bytes_even_with_mocked_verifier(self):
+        def execute(command, **kwargs):
+            if "stdout" in kwargs:
+                self.commands.append(command)
+                kwargs["stdout"].write(b"other")
+                return
+            return self.execute(command, **kwargs)
+        with patch.object(r, "verify_assets"), patch.object(r, "recheck"), \
+                patch.object(r.subprocess, "run", side_effect=execute):
+            with self.assertRaisesRegex(RuntimeError, "bytes changed"):
+                self.publish()
+        self.assertFalse(any("PATCH" in c for c in self.commands))
 
     def test_tagged_verifier_is_called_with_all_signatures_required_and_arch_checked(self):
         for target, cpu in zip(r.MACS, (0x0100000C, 0x01000007)):
