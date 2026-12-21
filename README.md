@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.8.0"><img src="https://img.shields.io/badge/release-v0.8.0-38BDF8?style=flat-square" alt="Release v0.8.0" /></a>
+  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/release-v0.9.0-38BDF8?style=flat-square" alt="Release v0.9.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-KCL%20v1.0-22C55E?style=flat-square" alt="Kardyn Community License" /></a>
   <a href="#core-capabilities"><img src="https://img.shields.io/badge/engine-wgpu%20%7C%20Box2D%20%7C%20Jolt-F97316?style=flat-square" alt="Engine Stack" /></a>
   <a href="https://youhanasheriff.github.io/kardyn/"><img src="https://img.shields.io/badge/live%20demo-play%20in%20browser-8B5CF6?style=flat-square" alt="Playable Browser Demos" /></a>
@@ -19,7 +19,7 @@
   &nbsp;&middot;&nbsp;
   <a href="#showcase">Showcase</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.8.0">Releases</a>
+  <a href="https://github.com/youhanasheriff/kardyn/releases/tag/v0.9.0">Releases</a>
   &nbsp;&middot;&nbsp;
   <a href="#license">License</a>
 </p>
@@ -30,13 +30,11 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **Status (`v0.8.0`)** Build [desktop menus](docs/architecture.md#desktop-menus) with buttons, sliders and per-scene fonts. Check captures against a reference PNG and [benchmark a replay](docs/benchmarks/README.md) with versioned JSON reports. Try the pause menu in [Relay 07](examples/relay-3d/README.md) or explore the [playable browser examples](https://youhanasheriff.github.io/kardyn/).
-
-> **v0.9.0 preview** Build from source to [import glTF scenes](docs/architecture.md#portable-gltf-import), [edit transforms](docs/architecture.md#desktop-scene-editor) and export games for [Android](docs/android.md) and [iOS](docs/ios.md). This build also protects saves and interrupted exports and reduces memory use during repeated script reloads. The installers still target the published release.
+> **New in [v0.9.0](https://github.com/youhanasheriff/kardyn/releases/tag/v0.9.0)** Import [glTF scenes](docs/architecture.md#portable-gltf-import) from Blender or Sculta, [edit transforms](docs/architecture.md#desktop-scene-editor) and export games for [Android](docs/android.md) and [iOS](docs/ios.md). The mobile runtime fits HUD text around touch controls and reuses graphics resources when you rotate the screen or return to a game. The iOS host does not yet play audio.
 
 ## Install
 
-Install the prebuilt `kardyn` binary in one command:
+The installers download the prebuilt `kardyn` v0.9.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/youhanasheriff/kardyn/releases/tag/v0.9.0).
 
 **Linux / macOS:**
 
@@ -59,10 +57,12 @@ kardyn capture my-game/scene.toml --ticks 60 --out preview.png
 kardyn run my-game/scene.toml --window
 ```
 
-Installer options:
-- `KARDYN_VERSION=latest` installs the newest published release tag (defaults to `v0.8.0`).
+**Installer options**
+
+- Set `KARDYN_VERSION` to a specific tag or use `KARDYN_VERSION=latest` for the newest published release.
 - `KARDYN_INSTALL_DIR=/custom/bin` changes the install location (defaults to `~/.local/bin` on Unix and `%USERPROFILE%\.kardyn\bin` on Windows).
-- Prebuilt signed binaries ship for **Linux `x86_64`**, **macOS `aarch64` and `x86_64`**, and **Windows `x86_64`** (plus a **`wasm32`** bundle) on the [v0.8.0 release](https://github.com/youhanasheriff/kardyn/releases/tag/v0.8.0) with SHA-256 checksums and Ed25519 signatures verifiable against [`keys/kardyn-release.pub`](keys/kardyn-release.pub) via `kardyn verify`.
+
+Native downloads support Linux (x86_64), macOS (Apple silicon and Intel) and Windows (x86_64). The separate wasm32 archive contains the browser runtime. All archives have SHA-256 checksums. See [signature verification](docs/fingerprints-and-telemetry.md#optional-release-signatures) for the native executables.
 
 ### Development telemetry
 
@@ -127,7 +127,7 @@ Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`exampl
 - **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 3-layer 2048x2048 shadow array (2-cascade CSM directional shadows + primary spotlight perspective shadow map with four bilinear PCF samples), retained static GPU mesh cache with hardware instancing, GPU skeletal skinning via joint-matrix storage buffers, equirectangular skybox dome with 5-mip prefiltered diffuse/specular IBL and grounded hemisphere ambient attenuation, Screen-Space Ambient Occlusion (SSAO), back-to-front sorted `blend` alpha transparency and `mask` alpha cutoff, 6-plane 3D frustum culling, up to 64 clustered Cook-Torrance PBR point and cone spotlights, atmospheric distance fog with solar in-scattering, `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive maps, billboard particles, world-space debug gizmos (`world.debug.*`), anti-aliased TrueType HUD text and framed panels (`world.ui.*`), and interactive `--window` debug tools (`F1` free-fly camera, `F2` collider wireframes, `F3` stats HUD, `F5`/`F6` pause and single-step).
 - **TypeScript Scripting on QuickJS-ng**: In-process TypeScript transpilation with relative imports, transactional hot reload, deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process/parent mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
 - **Spatial Stereo Audio**: WAV and OGG/Vorbis decoding, equal-power camera-oriented 3D panning (`world.playSoundAt`), looping music channel (`world.playMusic`), runtime `master`/`sfx`/`music` bus volumes (`world.setAudioBusVolume`), offline stereo WAV export and video audio muxing, plus live PulseAudio/PipeWire, ALSA, CoreAudio (macOS), and WASAPI (Windows) stereo output in `--window` mode.
-- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.8.0-wasm32.tar.gz`).
+- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.9.0-wasm32.tar.gz`).
 
 ## Scene & Script Example
 
@@ -192,7 +192,7 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
 
 ## Running the Included Examples
 
-Clone this repository (or unpack the `v0.8.0` archive) and run any example directly with `kardyn`:
+Clone this repository (or unpack the `v0.9.0` archive) and run any example directly with `kardyn`:
 
 ```bash
 # Play 3D or 2D Flappy Bird interactively with live audio and hot reload
@@ -251,7 +251,7 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | Command | Description |
 | --- | --- |
 | `kardyn run <scene> [--ticks N] [--audio-out mix.wav]` | Run headlessly and optionally export a deterministic stereo WAV mixdown. |
-| `kardyn run <scene.toml> --editor` | [Select, move, rotate and scale scene entities](docs/architecture.md#desktop-scene-editor) in a native window. Available from source after v0.8.0. |
+| `kardyn run <scene.toml> --editor` | [Select, move, rotate and scale scene entities](docs/architecture.md#desktop-scene-editor) in a native window. |
 | `kardyn run <scene> --window [--mute] [--replay\|--record file]` | Open a `winit` + `wgpu` interactive window with live audio and hot reload. |
 | `kardyn test --headless <scene> [--replay file]` | Step deterministically, run script assertions, and check bit-exact parity across two passes. |
 | `kardyn capture <scene> --ticks N --out frame.png` | Render an offscreen PNG via `wgpu`. Add `--compare baseline.png` for a [visual regression check](#compare-captures). |
@@ -261,7 +261,7 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | `kardyn export --native <scene> --out <binary> [--title <title>]` | Export a standalone single-binary native game with an embedded SHA-256 verified payload. |
 | `kardyn video <scene> --out clip.mp4 [--ticks N] [--fps 60]` | Export deterministic MP4, WebM, MOV, MKV, GIF, or raw PNG sequences with stereo audio. |
 | `kardyn inspect <scene> --ticks N` | Output structured JSON state (entities, lights, post-process, debug lines, audio, logs). |
-| `kardyn import <file.gltf or file.glb> --out <dir>` | [Create or update a portable 3D scene](docs/architecture.md#portable-gltf-import) from Blender or Sculta. Available from source after v0.8.0. |
+| `kardyn import <file.gltf or file.glb> --out <dir>` | [Create or update a portable 3D scene](docs/architecture.md#portable-gltf-import) from Blender or Sculta. |
 | `kardyn bench <scene> [--replay input.json] [--warmup N] [--samples N] [--render]` | [Benchmark complete runs](docs/benchmarks/README.md) with deterministic checks, JSON timings and optional offscreen frame percentiles. |
 | `kardyn profile <scene> --ticks N` | Measure script ms, physics ms, and simulation throughput (ticks/sec). |
 | `kardyn init <dir> --mode 2d\|3d` | Scaffold a runnable project with `scene.toml`, `script.ts`, `tsconfig.json`, `sdk/kardyn.d.ts`, `AGENTS.md`, `.mcp.json`, and `.agents/skills/`. |
@@ -305,7 +305,7 @@ A pixel counts once if any red, green, blue or alpha channel changes by more tha
 
 See [docs/architecture.md](docs/architecture.md) for deep technical details and completed Milestones 1 through 8.
 
-## Roadmap (Post-v0.8.0)
+## Roadmap
 
 The [ordered roadmap](ROADMAP.md) covers rendering, physics and navigation, Android and iOS, production game systems, and creator tooling. Each track links to the GitHub issues for upcoming work.
 
