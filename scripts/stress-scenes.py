@@ -45,11 +45,19 @@ def exercise(opts, mode, directory):
             "--samples", str(opts.samples), "--warmup", "1"]
     if opts.render:
         args += ["--render", "--width", "640", "--height", "360"]
-    result = subprocess.run(args, capture_output=True, text=True, timeout=opts.timeout,
-                            env={**os.environ, "KARDYN_TELEMETRY": "0"})
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=opts.timeout,
+                                env={**os.environ, "KARDYN_TELEMETRY": "0"})
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"{mode} benchmark exceeded {opts.timeout} seconds") from None
+    except OSError as error:
+        raise SystemExit(f"Could not start {opts.bin}: {error}") from None
     if result.returncode:
         raise SystemExit(result.stderr or f"{mode} benchmark failed")
-    report = json.loads(result.stdout)
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise SystemExit(f"{mode} benchmark returned invalid JSON") from None
     if (not report["verification"]["deterministic"]
             or report["verification"]["ticks_checked"] != opts.ticks
             or len(report["samples"]) != opts.samples
