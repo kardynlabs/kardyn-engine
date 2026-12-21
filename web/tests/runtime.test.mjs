@@ -446,3 +446,96 @@ for (const dir of JSON.parse(process.env.KARDYN_WEB_EXPORTS || "[]"))
       "click restarts flight",
     );
   });
+
+test("actions keep a single press across a keyboard and mouse handoff", () => {
+  const p = new Player(scene(), fakeCanvas());
+  const input = p.world.input;
+  assert.ok(input.bindAction("fire", ["Space", "MouseLeft"]));
+  assert.equal(input.bindAction("fire", [""]), false);
+  p.down.add("Space");
+  assert.ok(input.wasActionPressed("fire"));
+  p.step();
+  p.down.delete("Space");
+  p.down.add("MouseLeft");
+  assert.ok(input.isActionDown("fire"));
+  assert.equal(input.wasActionPressed("fire"), false);
+  assert.equal(input.wasActionReleased("fire"), false);
+  p.step();
+  p.down.clear();
+  assert.ok(input.wasActionReleased("fire"));
+  assert.ok(input.bindAction("fire", []));
+  p.down.add("Space");
+  assert.equal(input.isActionDown("fire"), false);
+});
+
+test("settings survive a restart and keep the last value on storage failure", (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+  });
+  const files = new Map();
+  const storage = {
+    getItem: (k) => files.get(k),
+    setItem: (k, v) => files.set(k, v),
+  };
+  Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true });
+  const prefs = () => new Player(scene(), fakeCanvas()).world.settings;
+  assert.equal(prefs().get("jump"), null);
+  assert.ok(prefs().set("jump", "KeyJ"));
+  assert.equal(prefs().set("jump", "é".repeat(2049)), false);
+  const linked = scene();
+  linked.scene.name = "level2";
+  const next = new Player(linked, fakeCanvas()).world.settings;
+  const other = new Player(linked, fakeCanvas(), new URL("https://example.org/another-game/"));
+  assert.equal(other.world.settings.get("jump"), null);
+  assert.equal(next.get("jump"), "KeyJ");
+  storage.setItem = () => { throw new Error("full"); };
+  assert.equal(next.set("jump", "KeyK"), false);
+  assert.equal(next.get("jump"), "KeyJ");
+});
+
+test("music ramps from the current gain and spatial sounds use the inner radius", async () => {
+  const p = new Player(scene(), fakeCanvas());
+  const calls = [], gains = [], pans = [];
+  p.clips.set("song", { buffer: {}, gain: 1 });
+  p.audio = {
+    currentTime: 2,
+    createGain() {
+      const gain = {
+        setValueAtTime: (v, t) => calls.push(["set", v, t]),
+        linearRampToValueAtTime: (v, t) => calls.push(["ramp", v, t]),
+        cancelScheduledValues: (t) => calls.push(["cancel", t]),
+      };
+      gains.push(gain);
+      return { gain, connect() {} };
+    },
+    createStereoPanner() {
+      const pan = {};
+      pans.push(pan);
+      return { pan, connect() {} };
+    },
+    createBufferSource: () => ({
+      playbackRate: {}, connect() {}, start() {},
+      stop: (t) => calls.push(["stop", t]),
+    }),
+  };
+  p.world.playMusic("song", 1, true, 1, 2);
+  await Promise.resolve();
+  p.audio.currentTime = 3;
+  p.world.stopMusic(0.5);
+  assert.deepEqual(calls, [
+    ["set", 0, 2], ["ramp", 1, 4], ["cancel", 3],
+    ["set", 0.5, 3], ["ramp", 0, 3.5], ["stop", 3.5],
+  ]);
+  p.world.playMusic("song");
+  p.world.stopMusic();
+  await Promise.resolve();
+  assert.equal(p.music, null);
+  assert.deepEqual(calls.at(-1), ["stop", undefined]);
+  p.world.playSoundAt("song", [2, 4, 10], 1, 1, 10, 2);
+  p.world.playSoundAt("song", [-6, 4, 10], 1, 1, 10, 2);
+  await Promise.resolve();
+  assert.deepEqual(gains.slice(1).map((g) => g.value), [1, 0.25]);
+  assert.deepEqual(pans.map((p) => p.value), [1, -1]);
+});

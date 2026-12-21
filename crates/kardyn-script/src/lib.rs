@@ -380,10 +380,19 @@ pub trait ScriptHost {
         _volume: f32,
         _pitch: f32,
         _max_distance: f32,
+        _radius: f32,
     ) {
     }
-    fn play_music(&mut self, _clip: String, _volume: f32, _looping: bool, _pitch: f32) {}
-    fn stop_music(&mut self) {}
+    fn play_music(
+        &mut self,
+        _clip: String,
+        _volume: f32,
+        _looping: bool,
+        _pitch: f32,
+        _fade_secs: f32,
+    ) {
+    }
+    fn stop_music(&mut self, _fade_secs: f32) {}
     fn set_audio_bus_volume(&mut self, _bus: &str, _volume: f32) -> bool {
         false
     }
@@ -460,6 +469,19 @@ pub trait ScriptHost {
         _color: [f32; 4],
         _align: &str,
     ) {
+    }
+    fn bind_action(&mut self, _name: String, _keys: Vec<String>) -> bool {
+        false
+    }
+    fn action_state(&self, _name: &str) -> (bool, bool) {
+        (false, false)
+    }
+    fn rumble(&mut self, _strength: f32, _seconds: f32) {}
+    fn setting(&self, _key: &str) -> Option<String> {
+        None
+    }
+    fn set_setting(&mut self, _key: String, _value: String) -> bool {
+        false
     }
     fn is_key_down(&self, _key: &str) -> bool {
         false
@@ -904,20 +926,22 @@ impl ScriptHost for SwitchableHost {
         volume: f32,
         pitch: f32,
         max_distance: f32,
+        radius: f32,
     ) {
         if let Some(h) = &self.live {
             h.borrow_mut()
-                .play_sound_at(clip, position, volume, pitch, max_distance);
+                .play_sound_at(clip, position, volume, pitch, max_distance, radius);
         }
     }
-    fn play_music(&mut self, clip: String, volume: f32, looping: bool, pitch: f32) {
+    fn play_music(&mut self, clip: String, volume: f32, looping: bool, pitch: f32, fade_secs: f32) {
         if let Some(h) = &self.live {
-            h.borrow_mut().play_music(clip, volume, looping, pitch);
+            h.borrow_mut()
+                .play_music(clip, volume, looping, pitch, fade_secs);
         }
     }
-    fn stop_music(&mut self) {
+    fn stop_music(&mut self, fade_secs: f32) {
         if let Some(h) = &self.live {
-            h.borrow_mut().stop_music();
+            h.borrow_mut().stop_music(fade_secs);
         }
     }
     fn set_audio_bus_volume(&mut self, bus: &str, volume: f32) -> bool {
@@ -1035,6 +1059,30 @@ impl ScriptHost for SwitchableHost {
         if let Some(host) = &self.live {
             host.borrow_mut().hud_text(x, y, text, scale, color, align);
         }
+    }
+    fn bind_action(&mut self, name: String, keys: Vec<String>) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().bind_action(name, keys))
+    }
+    fn action_state(&self, name: &str) -> (bool, bool) {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().action_state(name))
+            .unwrap_or_default()
+    }
+    fn rumble(&mut self, strength: f32, seconds: f32) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().rumble(strength, seconds);
+        }
+    }
+    fn setting(&self, key: &str) -> Option<String> {
+        self.live.as_ref().and_then(|h| h.borrow().setting(key))
+    }
+    fn set_setting(&mut self, key: String, value: String) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_setting(key, value))
     }
     fn is_key_down(&self, key: &str) -> bool {
         self.live
@@ -1665,6 +1713,65 @@ fn install_in_ctx<'js>(
         .map_err(js_err)?;
         input_obj.set("scrollDelta", f).map_err(js_err)?;
     }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String, keys: Vec<String>| {
+            h.borrow_mut().bind_action(name, keys)
+        })
+        .map_err(js_err)?;
+        input_obj.set("bindAction", f).map_err(js_err)?;
+    }
+    for method in ["isActionDown", "wasActionPressed", "wasActionReleased"] {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: String| {
+            let (now, prev) = h.borrow().action_state(&name);
+            match method {
+                "wasActionPressed" => now && !prev,
+                "wasActionReleased" => !now && prev,
+                _ => now,
+            }
+        })
+        .map_err(js_err)?;
+        input_obj.set(method, f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |strength: f64, seconds: f64| {
+            h.borrow_mut().rumble(strength as f32, seconds as f32);
+        })
+        .map_err(js_err)?;
+        input_obj.set("rumble", f).map_err(js_err)?;
+    }
+    {
+        let settings = Object::new(ctx.clone()).map_err(js_err)?;
+        let h = host.clone();
+        settings
+            .set(
+                "get",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
+                        match h.borrow().setting(&key) {
+                            Some(s) => Ok(rquickjs::String::from_str(ctx, &s)?.into_value()),
+                            None => Ok(Value::new_null(ctx)),
+                        }
+                    },
+                )
+                .map_err(js_err)?,
+            )
+            .map_err(js_err)?;
+        let h = host.clone();
+        settings
+            .set(
+                "set",
+                Function::new(ctx.clone(), move |key: String, value: String| {
+                    h.borrow_mut().set_setting(key, value)
+                })
+                .map_err(js_err)?,
+            )
+            .map_err(js_err)?;
+        bridge.set("settings", settings).map_err(js_err)?;
+    }
     bridge.set("input", input_obj).map_err(js_err)?;
 
     let ui_obj = Object::new(ctx.clone()).map_err(js_err)?;
@@ -2180,18 +2287,21 @@ fn install_in_ctx<'js>(
         let f = Function::new(
             ctx.clone(),
             move |clip: String,
-                  px: f64,
-                  py: f64,
-                  pz: f64,
+                  position: Vec<f32>,
                   vol: rquickjs::function::Opt<f64>,
                   pitch: rquickjs::function::Opt<f64>,
-                  max_dist: rquickjs::function::Opt<f64>| {
+                  max_dist: rquickjs::function::Opt<f64>,
+                  radius: rquickjs::function::Opt<f64>| {
+                let Ok(position) = position.try_into() else {
+                    return;
+                };
                 h.borrow_mut().play_sound_at(
                     clip,
-                    [px as f32, py as f32, pz as f32],
+                    position,
                     vol.0.unwrap_or(1.0) as f32,
                     pitch.0.unwrap_or(1.0) as f32,
                     max_dist.0.unwrap_or(20.0) as f32,
+                    radius.0.unwrap_or(0.) as f32,
                 );
             },
         )
@@ -2205,12 +2315,14 @@ fn install_in_ctx<'js>(
             move |clip: String,
                   vol: rquickjs::function::Opt<f64>,
                   looping: rquickjs::function::Opt<bool>,
-                  pitch: rquickjs::function::Opt<f64>| {
+                  pitch: rquickjs::function::Opt<f64>,
+                  fade: rquickjs::function::Opt<f64>| {
                 h.borrow_mut().play_music(
                     clip,
                     vol.0.unwrap_or(0.6) as f32,
                     looping.0.unwrap_or(true),
                     pitch.0.unwrap_or(1.0) as f32,
+                    fade.0.unwrap_or(0.) as f32,
                 );
             },
         )
@@ -2219,8 +2331,8 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move || {
-            h.borrow_mut().stop_music();
+        let f = Function::new(ctx.clone(), move |fade: rquickjs::function::Opt<f64>| {
+            h.borrow_mut().stop_music(fade.0.unwrap_or(0.) as f32);
         })
         .map_err(js_err)?;
         bridge.set("stopMusic", f).map_err(js_err)?;
@@ -2651,16 +2763,15 @@ fn install_in_ctx<'js>(
                 p[0], p[1], p[2], r, c[0], c[1], c[2], c[3],
             );
         };
-        globalThis.__kardyn_world.playSoundAt = function(clip, pos, volume, pitch, maxDistance) {
+        globalThis.__kardyn_world.playSoundAt = function(clip, pos, volume, pitch, maxDistance, radius) {
             const p = pos || [0, 0, 0];
             globalThis.__kardyn_bridge._playSoundAt(
                 clip,
-                p[0] || 0,
-                p[1] || 0,
-                p[2] || 0,
+                [p[0] || 0, p[1] || 0, p[2] || 0],
                 volume === undefined ? 1.0 : volume,
                 pitch === undefined ? 1.0 : pitch,
                 maxDistance === undefined ? 20.0 : maxDistance,
+                radius === undefined ? 0.0 : radius,
             );
         };
         globalThis.__kardyn_world.moveCharacter = function(name, dx, dy, dz, options) {

@@ -6,6 +6,7 @@
 //! CoreAudio on macOS, or WASAPI on Windows, degrading cleanly to a silent no-op sink on
 //! headless/CI hosts without an audio output device.
 
+use kardyn_core::audio::MusicFade;
 use kardyn_core::{
     AudioBus, AudioBusVolumes, AudioClipDesc, AudioError, AudioEvent, decode_audio_file,
     stereo_pan_gains,
@@ -47,6 +48,7 @@ struct Voice {
     gain_r: f32,
     looping: bool,
     is_music: bool,
+    fade: MusicFade,
 }
 
 /// Pure-Rust real-time polyphonic software mixer with linear resampling and soft limiting.
@@ -141,10 +143,17 @@ impl LiveAudioMixer {
             return;
         }
         if event.is_music {
-            self.voices.retain(|v| !v.is_music);
             if event.clip.is_empty() {
+                self.voices.retain_mut(|v| {
+                    if !v.is_music {
+                        return true;
+                    }
+                    v.fade.stop(event.fade_secs, self.sample_rate);
+                    !v.fade.finished()
+                });
                 return;
             }
+            self.voices.retain(|v| !v.is_music);
         }
         let Some(samples) = self.clips.get(&event.clip) else {
             return;
@@ -174,6 +183,7 @@ impl LiveAudioMixer {
             gain_r: gain * pr,
             looping: event.looping,
             is_music: event.is_music,
+            fade: MusicFade::new(event.fade_secs, self.sample_rate),
         });
     }
 
@@ -210,13 +220,19 @@ impl LiveAudioMixer {
                 } else {
                     0.0
                 };
-                let sample = (s0 + (s1 - s0) * frac) * bus_gain;
+                let mut sample = (s0 + (s1 - s0) * frac) * bus_gain;
+                if v.is_music {
+                    sample *= v.fade.next_gain();
+                }
                 out[f * 2] += sample * v.gain_l;
                 out[f * 2 + 1] += sample * v.gain_r;
                 v.pos += v.step;
+                if v.fade.finished() {
+                    break;
+                }
             }
 
-            if !v.looping && (finished || (v.pos as usize) >= len) {
+            if v.fade.finished() || (!v.looping && (finished || (v.pos as usize) >= len)) {
                 self.voices.swap_remove(i);
             } else {
                 i += 1;
@@ -845,6 +861,56 @@ mod linux_alsa {
 mod tests {
     use super::*;
     use kardyn_core::write_wav_mono_i16;
+
+    #[test]
+    fn music_envelope_counts_output_frames_across_loops_blocks_and_stops() {
+        let mut mixer = LiveAudioMixer::new(8000);
+        mixer.clips.insert("test".into(), Arc::new(vec![0.5; 3]));
+        let mut music = AudioEvent::one_shot(0, "test".into(), 1., 2.);
+        music.pan = -1.;
+        music.is_music = true;
+        music.looping = true;
+        music.fade_secs = 0.001;
+        mixer.trigger(&music);
+        let render = |m: &mut LiveAudioMixer, count: usize| {
+            let mut output = vec![0.; 2 * count];
+            m.render_stereo_f32(&mut output);
+            output
+                .into_iter()
+                .step_by(2)
+                .map(|v| v / 0.425)
+                .collect::<Vec<_>>()
+        };
+        let mut samples = render(&mut mixer, 3);
+        samples.extend(render(&mut mixer, 6));
+        for (i, value) in samples.iter().enumerate() {
+            assert!((value - i as f32 / 8.).abs() < 1e-6);
+        }
+        let mut stop = music.clone();
+        stop.clip.clear();
+        mixer.trigger(&stop);
+        assert_eq!(render(&mut mixer, 1), [1.]);
+        let tail = render(&mut mixer, 7);
+        assert_eq!(tail[3], 0.5);
+        assert_eq!(mixer.active_voice_count(), 0);
+        assert_eq!(render(&mut mixer, 1), [0.]);
+        mixer.trigger(&music);
+        render(&mut mixer, 4);
+        mixer.trigger(&stop);
+        assert_eq!(render(&mut mixer, 1), [0.5]);
+        music.fade_secs = 0.;
+        mixer.trigger(&music);
+        assert_eq!(render(&mut mixer, 1), [1.]);
+        mixer.set_bus_volume(AudioBus::Music, 0.5);
+        assert_eq!(render(&mut mixer, 1), [0.5]);
+        let mut sfx = music.clone();
+        sfx.is_music = false;
+        mixer.trigger(&sfx);
+        stop.fade_secs = 0.;
+        mixer.trigger(&stop);
+        assert_eq!(mixer.active_voice_count(), 1);
+        assert_eq!(render(&mut mixer, 1), [1.]);
+    }
 
     #[test]
     fn mixer_plays_polyphonic_tones_resamples_wav_and_limits_voices() {

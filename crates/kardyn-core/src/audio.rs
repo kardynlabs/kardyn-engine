@@ -143,9 +143,75 @@ pub struct AudioEvent {
     /// True when this event targets the dedicated music channel (`clip == ""` stops active music).
     #[serde(default)]
     pub is_music: bool,
+    /// Seconds to ramp in, or out for an empty music clip. Zero is immediate.
+    #[serde(default, skip_serializing_if = "zero_fade")]
+    pub fade_secs: f32,
     /// Optional deterministic bus-volume update (`(bus, linear_volume)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bus_change: Option<(AudioBus, f32)>,
+}
+
+fn zero_fade(seconds: &f32) -> bool {
+    *seconds == 0.0
+}
+
+/// Gain at the next output frame, independent of clip pitch, cursor and loop count.
+#[derive(Clone, Copy, Debug)]
+pub struct MusicFade {
+    from: f32,
+    frames: u64,
+    elapsed: u64,
+    stopping: bool,
+}
+
+impl MusicFade {
+    fn frames(seconds: f32, rate: u32) -> u64 {
+        if seconds.is_finite() && seconds > 0.0 {
+            (seconds * rate as f32).round().max(1.0) as u64
+        } else {
+            0
+        }
+    }
+
+    pub fn new(seconds: f32, rate: u32) -> Self {
+        Self {
+            from: 0.0,
+            frames: Self::frames(seconds, rate),
+            elapsed: 0,
+            stopping: false,
+        }
+    }
+
+    pub fn stop(&mut self, seconds: f32, rate: u32) {
+        self.from = self.gain();
+        self.frames = Self::frames(seconds, rate);
+        self.elapsed = 0;
+        self.stopping = true;
+    }
+
+    pub fn finished(&self) -> bool {
+        self.stopping && self.elapsed >= self.frames
+    }
+
+    fn gain(&self) -> f32 {
+        if self.elapsed >= self.frames {
+            return if self.stopping { 0.0 } else { 1.0 };
+        }
+        let t = (self.elapsed as f64 / self.frames as f64) as f32;
+        if self.stopping {
+            self.from * (1.0 - t)
+        } else {
+            t
+        }
+    }
+
+    pub fn next_gain(&mut self) -> f32 {
+        let value = self.gain();
+        if self.elapsed < self.frames {
+            self.elapsed += 1;
+        }
+        value
+    }
 }
 
 impl AudioEvent {
@@ -160,6 +226,7 @@ impl AudioEvent {
             position: None,
             looping: false,
             is_music: false,
+            fade_secs: 0.0,
             bus_change: None,
         }
     }
@@ -180,6 +247,7 @@ impl AudioEvent {
             position: None,
             looping: false,
             is_music: false,
+            fade_secs: 0.0,
             bus_change: Some((bus, clamped)),
         }
     }
@@ -194,6 +262,25 @@ pub fn compute_spatial_pan_and_gain(
     listener_up: [f32; 3],
     max_distance: f32,
 ) -> (f32, f32) {
+    spatial_with_radius(
+        source,
+        listener_pos,
+        listener_target,
+        listener_up,
+        max_distance,
+        0.0,
+    )
+}
+
+/// Preserve full volume within a source radius. Beyond it use the usual quadratic falloff.
+pub fn spatial_with_radius(
+    source: [f32; 3],
+    listener_pos: [f32; 3],
+    listener_target: [f32; 3],
+    listener_up: [f32; 3],
+    max_distance: f32,
+    radius: f32,
+) -> (f32, f32) {
     let src = Vec3::from_array(source);
     let pos = Vec3::from_array(listener_pos);
     let target = Vec3::from_array(listener_target);
@@ -204,7 +291,12 @@ pub fn compute_spatial_pan_and_gain(
     let to_src = src - pos;
     let dist = to_src.length();
     let range = max_distance.max(0.1);
-    let norm = (dist / range).clamp(0.0, 1.0);
+    let radius = if (0.0..range).contains(&radius) {
+        radius
+    } else {
+        0.0
+    };
+    let norm = ((dist - radius) / (range - radius)).clamp(0.0, 1.0);
     let attenuation = (1.0 - norm) * (1.0 - norm);
     let pan = if dist > 1e-4 {
         (to_src / dist).dot(right).clamp(-1.0, 1.0)
@@ -568,7 +660,8 @@ pub fn mix_events_stereo_pcm(
                    clip: &AudioClipDesc,
                    start_idx: usize,
                    end_idx: usize,
-                   looping: bool| {
+                   mut stops: &[&AudioEvent]| {
+        let looping = ev.is_music && ev.looping;
         let pitch = ev.pitch.clamp(0.25, 4.0) as f64;
         let base_amp = (clip.gain * ev.volume.clamp(0.0, 2.0)).clamp(0.0, 2.0);
         let (gl, gr) = stereo_pan_gains(ev.pan);
@@ -578,7 +671,19 @@ pub fn mix_events_stereo_pcm(
         }
         let mut current_bus = bus_volumes_at(start_idx);
         let mut next_bus_cursor = bus_timeline.partition_point(|&(f, _, _)| f <= start_idx);
-        let mut advance_bus = |frame_idx: usize| -> f32 {
+        let mut fade = MusicFade::new(ev.fade_secs, sample_rate);
+        let mut frame_gain = |frame_idx: usize| -> Option<f32> {
+            while let Some(stop) = stops.first() {
+                let stop_frame = (stop.tick as f64 * fixed_dt as f64 * sample_rate as f64) as usize;
+                if stop_frame > frame_idx {
+                    break;
+                }
+                fade.stop(stop.fade_secs, sample_rate);
+                stops = &stops[1..];
+            }
+            if fade.finished() {
+                return None;
+            }
             while next_bus_cursor < bus_timeline.len()
                 && bus_timeline[next_bus_cursor].0 <= frame_idx
             {
@@ -586,7 +691,12 @@ pub fn mix_events_stereo_pcm(
                 current_bus.set(b, v);
                 next_bus_cursor += 1;
             }
-            current_bus.effective_gain(ev.is_music)
+            let gain = (base_amp * current_bus.effective_gain(ev.is_music)).clamp(0.0, 1.0);
+            Some(if ev.is_music {
+                gain * fade.next_gain()
+            } else {
+                gain
+            })
         };
         if let Some(wav) = decoded_assets.get(clip.name.as_str()) {
             if wav.samples.is_empty() {
@@ -602,8 +712,7 @@ pub fn mix_events_stereo_pcm(
             };
             for i in 0..render_len {
                 let idx = start_idx + i;
-                let bus_gain = advance_bus(idx);
-                let amp = (base_amp * bus_gain).clamp(0.0, 1.0);
+                let Some(amp) = frame_gain(idx) else { break };
                 let mut src_pos = i as f64 * ratio;
                 if looping {
                     src_pos %= src_len;
@@ -631,8 +740,7 @@ pub fn mix_events_stereo_pcm(
             };
             for i in 0..render_len {
                 let idx = start_idx + i;
-                let bus_gain = advance_bus(idx);
-                let amp = (base_amp * bus_gain).clamp(0.0, 1.0);
+                let Some(amp) = frame_gain(idx) else { break };
                 let phase_i = if looping { i % one_len.max(1) } else { i };
                 let t = phase_i as f64 / sample_rate as f64;
                 let env = if looping {
@@ -662,7 +770,7 @@ pub fn mix_events_stereo_pcm(
             clip,
             start_idx,
             total_frames,
-            false,
+            &[],
         );
     }
 
@@ -676,12 +784,21 @@ pub fn mix_events_stereo_pcm(
             continue;
         };
         let start_idx = ((ev.tick as f64 * fixed_dt as f64) * sample_rate as f64) as usize;
-        let end_idx = music_events
-            .get(i + 1)
-            .map(|next| ((next.tick as f64 * fixed_dt as f64) * sample_rate as f64) as usize)
-            .unwrap_or(sim_end_frame);
+        let rest = &music_events[i + 1..];
+        let stops = rest.iter().take_while(|e| e.clip.is_empty()).count();
+        let end_idx = rest
+            .get(stops)
+            .map(|next| (next.tick as f64 * fixed_dt as f64 * sample_rate as f64) as usize)
+            .unwrap_or(sim_end_frame)
+            .min(sim_end_frame);
         mix_one(
-            &mut mix_l, &mut mix_r, ev, clip, start_idx, end_idx, ev.looping,
+            &mut mix_l,
+            &mut mix_r,
+            ev,
+            clip,
+            start_idx,
+            end_idx,
+            &rest[..stops],
         );
     }
 
@@ -747,6 +864,63 @@ fn write_wav_i16(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_music_events_and_invalid_fades_are_immediate() {
+        let json = r#"{"tick":0,"clip":"song","pitch":1,"volume":1,"is_music":true}"#;
+        let ev: AudioEvent = serde_json::from_str(json).unwrap();
+        assert_eq!(ev.fade_secs, 0.);
+        assert!(!serde_json::to_string(&ev).unwrap().contains("fade_secs"));
+        for duration in [0., -1., f32::NAN, f32::INFINITY] {
+            let mut fade = MusicFade::new(duration, 48000);
+            assert_eq!(fade.next_gain(), 1.);
+            fade.stop(duration, 48000);
+            assert!(fade.finished());
+        }
+    }
+
+    #[test]
+    fn offline_music_fades_at_output_rate_and_stays_silent_after_stop() {
+        let clip = AudioClipDesc {
+            name: "tone".into(),
+            path: None,
+            frequency_hz: 2.,
+            duration_secs: 1.,
+            gain: 0.5,
+        };
+        let mut start = AudioEvent::one_shot(0, "tone".into(), 1., 1.);
+        start.looping = true;
+        start.is_music = true;
+        start.fade_secs = 0.25;
+        let mut stop = start.clone();
+        stop.tick = 2;
+        stop.clip.clear();
+        let pcm = mix_events_stereo_pcm(8000, 0.25, 4, &[clip], &[start, stop], None).unwrap();
+        // 2 Hz peaks at 0.125, 0.375 and 0.625 seconds.
+        let full = pcm[6000].abs();
+        assert!(full > 10000);
+        assert!((2 * pcm[2000].abs() - full).abs() <= 2);
+        assert!((2 * pcm[10000].abs() - full).abs() <= 2);
+        assert!(pcm[12000..].iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn spatial_radius_holds_gain_then_falls_to_zero() {
+        let sample = |x, radius| {
+            spatial_with_radius(
+                [x, 0., 0.],
+                [0.; 3],
+                [0., 0., -1.],
+                [0., 1., 0.],
+                10.,
+                radius,
+            )
+        };
+        assert_eq!(sample(-2., 2.), (-1., 1.));
+        assert_eq!(sample(6., 2.), (1., 0.25));
+        assert_eq!(sample(10., 2.), (1., 0.));
+        assert_eq!(sample(5., 10.), sample(5., 0.));
+    }
 
     #[test]
     fn mixes_audio_events_deterministically_and_preserves_long_tail() {

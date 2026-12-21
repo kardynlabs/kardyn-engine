@@ -1,8 +1,11 @@
 //! Interactive `winit` + `wgpu` swapchain runtime loop with fixed-timestep stepping,
 //! focus-safe input buffering, timestep-synchronized hot reload, and fault isolation.
 
+mod frame_history;
+
 use crate::gamepad::GamepadPoller;
 use crate::{RenderCore, RenderError, request_best_adapter};
+use frame_history::{DebugHudState, FrameHistory, append_debug_hud, toggle_stats};
 use glam::{EulerRot, Quat, Vec3};
 use kardyn_core::{
     CameraDesc, DebugLine, HudItem, PhysicsMode, SimClock, TextAlign, WorldSnapshot,
@@ -31,6 +34,11 @@ pub struct WindowConfig {
 
 /// Callback interface driving the simulation from the interactive window loop.
 pub trait WindowHost {
+    /// Optional presentation-only controller pulse for the last completed tick.
+    fn take_rumble(&mut self) -> Option<(f32, f32)> {
+        None
+    }
+
     /// A tool can reserve the debug shortcuts and request viewport coordinates.
     fn owns_shortcuts(&self) -> bool {
         false
@@ -308,6 +316,7 @@ struct WindowRunner<H: WindowHost> {
     show_inspector: bool,
     inspector_index: usize,
     ema_frame_ms: f32,
+    frame_history: FrameHistory,
     last_frame: Instant,
     last_reload_poll: Instant,
     gpu: Option<GpuSurfaceState>,
@@ -393,7 +402,9 @@ impl<H: WindowHost> WindowRunner<H> {
         let now = Instant::now();
         let frame_dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
-        let frame_ms = (frame_dt * 1000.0).clamp(0.1, 250.0);
+        let raw_frame_ms = frame_dt * 1000.0;
+        self.frame_history.push(raw_frame_ms);
+        let frame_ms = raw_frame_ms.clamp(0.1, 250.0);
         self.ema_frame_ms = if self.ema_frame_ms <= 0.0 {
             frame_ms
         } else {
@@ -491,6 +502,9 @@ impl<H: WindowHost> WindowRunner<H> {
                     self.paused_on_error = true;
                     break;
                 }
+                if let Some((strength, seconds)) = self.host.take_rumble() {
+                    self.gamepad.rumble(strength, seconds);
+                }
             }
         }
 
@@ -544,55 +558,27 @@ impl<H: WindowHost> WindowRunner<H> {
                 .extend(self.host.collider_debug_lines());
         }
 
-        if self.show_stats || self.free_cam.is_some() || self.show_colliders || self.user_paused {
-            let fps = (1000.0 / self.ema_frame_ms.max(0.1)).round() as u32;
-            let mut lines = Vec::new();
-            if self.show_stats {
-                lines.push(format!(
-                    "{fps} FPS ({:.1} ms)  tick {}  entities {}",
-                    self.ema_frame_ms,
-                    snapshot.tick,
-                    snapshot.entities.len()
-                ));
-                if let Some(extra) = self.host.debug_stats_summary() {
-                    lines.push(extra);
-                }
-            }
-            let mut badges = Vec::new();
-            if self.user_paused {
-                badges.push("PAUSED [F5/F6]");
-            }
-            if self.free_cam.is_some() {
-                badges.push("FREECAM [F1]");
-            }
-            if self.show_colliders {
-                badges.push("COLLIDERS [F2]");
-            }
-            if self.show_stats {
-                badges.push("STATS [F3]");
-            }
-            if !badges.is_empty() {
-                lines.push(badges.join("  |  "));
-            }
-            let panel_h = 0.032 + lines.len() as f32 * 0.034;
-            snapshot.hud.push(HudItem::Panel {
-                x: 0.56,
-                y: 0.015,
-                w: 0.425,
-                h: panel_h,
-                fill_color: [0.05, 0.07, 0.11, 0.82],
-                border_color: [0.28, 0.72, 0.98, 0.9],
-                border_px: 1.5,
-            });
-            snapshot.hud.push(HudItem::Text {
-                x: 0.972,
-                y: 0.025,
-                text: lines.join("\n"),
-                scale: 0.78,
-                color: [0.92, 0.96, 1.0, 1.0],
-                align: TextAlign::Right,
-            });
-        }
+        let extra_stats = if self.show_stats {
+            self.host.debug_stats_summary()
+        } else {
+            None
+        };
+        append_debug_hud(
+            &mut snapshot.hud,
+            &DebugHudState {
+                show_stats: self.show_stats,
+                free_cam: self.free_cam.is_some(),
+                show_colliders: self.show_colliders,
+                user_paused: self.user_paused,
+                ema_frame_ms: self.ema_frame_ms,
+                tick: snapshot.tick,
+                entity_count: snapshot.entities.len(),
+                extra_stats: extra_stats.as_deref(),
+                viewport_width: gpu.config.width,
+                viewport_height: gpu.config.height,
+            },
+            &self.frame_history,
+        );
         let asset_root = self.host.asset_root().or(self.cfg.asset_root.as_deref());
 
         let mut encoder = gpu
@@ -798,7 +784,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                             return;
                         }
                         KeyCode::F3 => {
-                            self.show_stats = !self.show_stats;
+                            toggle_stats(&mut self.show_stats);
                             return;
                         }
                         KeyCode::F4 => {
@@ -899,6 +885,7 @@ pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), Ren
         show_inspector: false,
         inspector_index: 0,
         ema_frame_ms: 16.6,
+        frame_history: FrameHistory::new(),
         last_frame: Instant::now(),
         last_reload_poll: Instant::now(),
         gpu: None,

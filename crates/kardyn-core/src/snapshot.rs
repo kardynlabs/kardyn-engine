@@ -844,6 +844,9 @@ impl WorldSnapshot {
                         && opt_f32_3_bit_eq(a.position, b.position)
                         && a.looping == b.looping
                         && a.is_music == b.is_music
+                        && a.fade_secs.to_bits() == b.fade_secs.to_bits()
+                        && a.bus_change.map(|(bus, v)| (bus, v.to_bits()))
+                            == b.bus_change.map(|(bus, v)| (bus, v.to_bits()))
                 })
         {
             return Some(SnapshotDiff {

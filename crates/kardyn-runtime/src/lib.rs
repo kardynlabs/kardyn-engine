@@ -4,7 +4,9 @@
 mod navigation;
 mod perception;
 mod scene_history;
+mod settings;
 pub use scene_history::SceneHistory;
+use settings::Settings;
 
 use anyhow::{Context, Result};
 use glam::{Quat, Vec3};
@@ -17,7 +19,6 @@ use kardyn_core::{
     ParticleEmitterDesc, ParticleSnapshot, PhysicsMode, PointLightDesc, PostProcessDesc, RaySpan,
     RaycastHit, RenderPrimitive, RoundImpact, RoundSpec, Scene, SimClock, SnapshotDiff, TextAlign,
     TileVisualQuad, TrailDesc, TrailSegment, TransformDesc, WorldSnapshot,
-    compute_spatial_pan_and_gain,
 };
 use kardyn_physics::{CharacterMoveOptions, PhysicsWorld};
 use kardyn_render::AssetCache;
@@ -145,6 +146,8 @@ struct SimCore {
     navigation: navigation::Navigation,
     assets: AssetCache,
     input: InputState,
+    settings: Settings,
+    pending_rumble: Option<(f32, f32)>,
     has_replay: bool,
     is_test: bool,
     last_collisions: Vec<CollisionEvent>,
@@ -1703,11 +1706,12 @@ impl ScriptHost for SimCore {
         volume: f32,
         pitch: f32,
         max_distance: f32,
+        radius: f32,
     ) {
         if !position.iter().all(|v| v.is_finite()) || !volume.is_finite() || !pitch.is_finite() {
             return;
         }
-        let (pan, atten) = compute_spatial_pan_and_gain(
+        let (pan, atten) = kardyn_core::audio::spatial_with_radius(
             position,
             self.camera.position,
             self.camera.target,
@@ -1717,6 +1721,7 @@ impl ScriptHost for SimCore {
             } else {
                 20.0
             },
+            radius,
         );
         let eff_vol = (volume.max(0.0) * atten).clamp(0.0, 2.0);
         if eff_vol <= 1e-4 {
@@ -1731,11 +1736,12 @@ impl ScriptHost for SimCore {
             position: Some(position),
             looping: false,
             is_music: false,
+            fade_secs: 0.0,
             bus_change: None,
         });
     }
 
-    fn play_music(&mut self, clip: String, volume: f32, looping: bool, pitch: f32) {
+    fn play_music(&mut self, clip: String, volume: f32, looping: bool, pitch: f32, fade_secs: f32) {
         if !volume.is_finite() || !pitch.is_finite() {
             return;
         }
@@ -1748,11 +1754,16 @@ impl ScriptHost for SimCore {
             position: None,
             looping,
             is_music: true,
+            fade_secs: if fade_secs.is_finite() {
+                fade_secs.max(0.)
+            } else {
+                0.
+            },
             bus_change: None,
         });
     }
 
-    fn stop_music(&mut self) {
+    fn stop_music(&mut self, fade_secs: f32) {
         self.push_audio_event(AudioEvent {
             tick: self.clock.tick(),
             clip: String::new(),
@@ -1762,6 +1773,11 @@ impl ScriptHost for SimCore {
             position: None,
             looping: false,
             is_music: true,
+            fade_secs: if fade_secs.is_finite() {
+                fade_secs.max(0.)
+            } else {
+                0.
+            },
             bus_change: None,
         });
     }
@@ -1967,6 +1983,30 @@ impl ScriptHost for SimCore {
                 align: TextAlign::parse(align),
             });
         }
+    }
+
+    fn bind_action(&mut self, name: String, keys: Vec<String>) -> bool {
+        self.input.bind_action(name, keys)
+    }
+    fn action_state(&self, name: &str) -> (bool, bool) {
+        self.input.action_state(name)
+    }
+    fn rumble(&mut self, strength: f32, seconds: f32) {
+        if !self.has_replay
+            && !self.is_test
+            && strength.is_finite()
+            && seconds.is_finite()
+            && strength >= 0.
+            && seconds >= 0.
+        {
+            self.pending_rumble = Some((strength.min(1.), seconds.min(5.)));
+        }
+    }
+    fn setting(&self, key: &str) -> Option<String> {
+        self.settings.get(key)
+    }
+    fn set_setting(&mut self, key: String, value: String) -> bool {
+        self.settings.set(key, value)
     }
 
     fn is_key_down(&self, key: &str) -> bool {
@@ -2531,6 +2571,12 @@ impl Simulation {
             record_full_audio,
             recorded_audio_events: Vec::new(),
             persistent_state: BTreeMap::new(),
+            pending_rumble: None,
+            settings: Settings::load(if is_test || replay.is_some() {
+                None
+            } else {
+                storage.directory(base_dir)
+            }),
             storage: if is_test {
                 SaveStorage::Memory
             } else {
@@ -2890,8 +2936,16 @@ impl Simulation {
     ) -> Result<Vec<CollisionEvent>> {
         let (tick, dt) = {
             let mut core = self.core.borrow_mut();
+            if let Some(log) = &self.replay {
+                let tick = core.clock.tick() + 1;
+                anyhow::ensure!(
+                    log.apply_bindings(tick, &mut core.input),
+                    "invalid action bindings at tick {tick}"
+                );
+            }
             let tick = core.clock.advance_tick();
             if let Some(rec) = &mut self.recorder {
+                rec.record_bindings(tick, &core.input);
                 rec.record_full_if_changed(tick, &keys_down, &axes, mouse_pos, scroll_delta);
             }
             core.input
@@ -3032,6 +3086,7 @@ impl Simulation {
             prev_logs,
             prev_state,
             prev_saves,
+            settings,
         ) = {
             let core = self.core.borrow();
             (
@@ -3045,6 +3100,7 @@ impl Simulation {
                 core.logs.clone(),
                 core.persistent_state.clone(),
                 core.save_slots.clone(),
+                core.settings.clone(),
             )
         };
 
@@ -3061,6 +3117,7 @@ impl Simulation {
             prev_logs,
             prev_state,
             prev_saves,
+            settings,
             self.core.borrow().storage.clone(),
             history.clone(),
             scripts,
@@ -3106,6 +3163,7 @@ impl Simulation {
         prev_logs: Vec<String>,
         persistent_state: BTreeMap<String, String>,
         save_slots: BTreeMap<String, BTreeMap<String, String>>,
+        settings: Settings,
         storage: SaveStorage,
         scene_history: Option<SceneHistory>,
         script_snapshot: Option<ScriptSnapshot>,
@@ -3308,6 +3366,8 @@ impl Simulation {
             record_full_audio,
             recorded_audio_events: prev_recorded_audio,
             persistent_state,
+            settings,
+            pending_rumble: None,
             storage,
             save_slots,
             scene_history,
@@ -3785,6 +3845,10 @@ impl InteractiveHost {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl WindowHost for InteractiveHost {
+    fn take_rumble(&mut self) -> Option<(f32, f32)> {
+        self.sim.core.borrow_mut().pending_rumble.take()
+    }
+
     fn has_menu(&self) -> bool {
         self.sim.has_menu()
     }
@@ -4059,6 +4123,74 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_controls_settings_and_audio_survive_slot_load_but_isolate_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scene.toml");
+        std::fs::write(
+            &path,
+            r#"
+[scene]
+name = "bindings"
+mode = "2d"
+seed = 41
+[[entities]]
+name = "hero"
+[[scripts]]
+path = "game.ts"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("game.ts"),
+            r#"
+export function onInit(w) {
+  w.assert(w.settings.get("absent") === null, "missing setting");
+  w.assert(w.input.bindAction("jump", [w.settings.get("jumpKey") ?? "Space","GamepadSouth"]), "bind");
+  if (w.hasReplay || w.isTest) w.assert(w.settings.get("volume") === null, "isolated settings");
+}
+export function onFixedUpdate(w) {
+  if (w.tick === 1) {
+    w.assert(w.input.isActionDown("jump") && w.input.wasActionPressed("jump"), "press");
+    w.assert(w.saveSlot("settings"), "save");
+    w.assert(w.settings.set("volume", "0.4"), "write");
+    w.assert(w.loadSlot("settings") && w.settings.get("volume") === "0.4", "independent");
+    w.input.rumble(2, 0.2);
+    w.playMusic("theme", 1, true, 1, 0.5);
+  } else if (w.tick === 2) {
+    w.assert(w.input.wasActionReleased("jump"), "release");
+    w.stopMusic(0.25);
+  }
+}"#,
+        )
+        .unwrap();
+        let mut prefs = Settings::load(Some(dir.path().join(".kardyn-saves")));
+        assert!(prefs.set("jumpKey".into(), "KeyJ".into()));
+        let mut sim = Simulation::from_scene_file(&path).unwrap();
+        sim.enable_recording();
+        sim.step_once_with_input(["KeyJ".to_owned()].into(), BTreeMap::new())
+            .unwrap();
+        assert_eq!(sim.core.borrow_mut().pending_rumble.take(), Some((1., 0.2)));
+        sim.step_once_with_input(BTreeSet::new(), BTreeMap::new())
+            .unwrap();
+        let audio = sim.recorded_audio_events();
+        assert_eq!(audio[0].fade_secs, 0.5);
+        assert_eq!(audio[1].fade_secs, 0.25);
+        let fresh = Simulation::from_scene_file(&path).unwrap();
+        assert_eq!(
+            fresh.core.borrow().setting("volume").as_deref(),
+            Some("0.4")
+        );
+        let replay = sim.take_recorded_log().unwrap();
+        assert!(!serde_json::to_string(&replay).unwrap().contains("jumpKey"));
+        let mut isolated =
+            Simulation::from_scene_file_with_options(&path, true, Some(replay)).unwrap();
+        assert_eq!(isolated.core.borrow().setting("volume"), None);
+        assert_eq!(isolated.core.borrow().setting("jumpKey"), None);
+        isolated.step_ticks(2).unwrap();
+        assert_eq!(isolated.core.borrow().pending_rumble, None);
+    }
 
     #[test]
     fn relay_fits_phone_views_and_picking_matches_projection() {

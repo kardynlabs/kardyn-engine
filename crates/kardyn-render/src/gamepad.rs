@@ -1,9 +1,60 @@
-//! Zero-dependency non-blocking gamepad poller for interactive windows.
+//! Native non-blocking gamepad poller for interactive windows.
 //!
 //! On Linux, reads standard 8-byte joystick events from `/dev/input/js0..js3` using `O_NONBLOCK`.
 //! On non-Linux platforms or when no controller is attached, degrades cleanly to a no-op.
 
+#[cfg(target_os = "linux")]
+mod rumble;
+
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(target_os = "linux")]
+fn capabilities(index: usize, kind: &str) -> String {
+    std::fs::read_to_string(format!(
+        "/sys/class/input/js{index}/device/capabilities/{kind}"
+    ))
+    .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn has_bits(mask: &str, bits: std::ops::Range<usize>) -> bool {
+    // sysfs prints hexadecimal words most significant first.
+    let words: Vec<_> = mask.split_whitespace().rev().collect();
+    let width = usize::BITS as usize;
+    let mut bits = bits;
+    bits.any(|bit| {
+        words
+            .get(bit / width)
+            .and_then(|w| usize::from_str_radix(w, 16).ok())
+            .is_some_and(|w| w & (1 << (bit % width)) != 0)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn controller_priority(keys: &str) -> Option<u8> {
+    if has_bits(keys, 0x120..0x140) {
+        Some(0)
+    } else if has_bits(keys, 0x110..0x120) {
+        // A mouse exposed as js0 would otherwise prevent a later pad from connecting.
+        None
+    } else {
+        Some(1)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn recognizes_gamepad_mouse_and_rumble_masks() {
+    let mask = |bit: usize| {
+        let width = usize::BITS as usize;
+        format!("{:x}{}", 1usize << (bit % width), " 0".repeat(bit / width))
+    };
+    assert_eq!(controller_priority(&mask(0x130)), Some(0));
+    assert_eq!(controller_priority(&mask(0x110)), None);
+    assert_eq!(controller_priority(""), Some(1));
+    assert!(has_bits(&mask(0x50), 0x50..0x51));
+    assert!(!has_bits(&mask(0x51), 0x50..0x51));
+}
 
 /// Live polled controller button and analog axis state.
 #[derive(Debug, Default)]
@@ -13,6 +64,8 @@ pub struct GamepadPoller {
     #[cfg(target_os = "linux")]
     file: Option<std::fs::File>,
     #[cfg(target_os = "linux")]
+    feedback: Option<rumble::Worker>,
+    #[cfg(target_os = "linux")]
     last_probe: Option<std::time::Instant>,
 }
 
@@ -21,6 +74,15 @@ impl GamepadPoller {
         let mut poller = Self::default();
         poller.try_connect();
         poller
+    }
+
+    pub fn rumble(&self, strength: f32, seconds: f32) {
+        #[cfg(target_os = "linux")]
+        if let Some(worker) = &self.feedback {
+            worker.send(strength, seconds);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (strength, seconds);
     }
 
     pub fn buttons_down(&self) -> &BTreeSet<String> {
@@ -35,16 +97,24 @@ impl GamepadPoller {
     fn try_connect(&mut self) {
         use std::os::unix::fs::OpenOptionsExt;
 
-        const O_NONBLOCK: i32 = 0o4000;
         self.last_probe = Some(std::time::Instant::now());
-        for idx in 0..4 {
+        // Some virtual mice also expose js0. Prefer a device advertising
+        // joystick or gamepad buttons, retaining the fallback for older pads.
+        let mut candidates: Vec<_> = (0..4)
+            .filter_map(|idx| controller_priority(&capabilities(idx, "key")).map(|p| (p, idx)))
+            .collect();
+        candidates.sort_unstable();
+        for (_, idx) in candidates {
             let path = format!("/dev/input/js{idx}");
             if let Ok(file) = std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(O_NONBLOCK)
+                .custom_flags(libc::O_NONBLOCK)
                 .open(path)
             {
                 self.file = Some(file);
+                if has_bits(&capabilities(idx, "ff"), 0x50..0x51) {
+                    self.feedback = rumble::Worker::connect(idx);
+                }
                 return;
             }
         }
@@ -94,6 +164,7 @@ impl GamepadPoller {
         }
         if disconnected {
             self.file = None;
+            self.feedback = None;
             self.buttons_down.clear();
             self.axes.clear();
         }
