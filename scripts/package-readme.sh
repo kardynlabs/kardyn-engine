@@ -42,5 +42,7 @@ cat <<'GUIDE'
 
 Start with [architecture](docs/architecture.md) and [game systems](docs/game-systems.md). The native runtime supports [inventory and equipment](docs/inventory.md), [abilities](docs/abilities.md), [animation](docs/animation.md) and [combat](docs/combat.md).
 
+For multi-scene games, see [components and events](docs/components.md), [entity pools](docs/entity-pools.md), [scene transitions](docs/scene-transitions.md) and [project validation](docs/project-validation.md).
+
 See [release verification and telemetry](docs/fingerprints-and-telemetry.md) and the [license](LICENSE).
 GUIDE
