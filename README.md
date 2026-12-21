@@ -199,7 +199,7 @@ export function onFixedUpdate(world: WorldApi, dt: number): void {
 
 ## Running the Included Examples
 
-Clone this repository (or unpack the `v0.11.0` archive) and run any example directly with `kardyn`:
+Use the CLI and examples from the same release. For a source checkout, run `cargo build --release --locked --bin kardyn` and use `target/release/kardyn` for the commands below.
 
 ```bash
 # Native character scenes. In the duel, move with A/D, roll with Q and strike with J.

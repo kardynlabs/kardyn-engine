@@ -2389,6 +2389,18 @@ impl Simulation {
         Self::from_scene_file_with_config(path, SimulationConfig::default())
     }
 
+    /// Record from a clean start. Isolate slots and preferences before any script runs,
+    /// so replaying the input log does not depend on an existing player's progress.
+    pub fn from_scene_file_for_recording(path: impl AsRef<Path>) -> Result<Self> {
+        let mut sim = Self::from_scene_file_with_storage(
+            path,
+            SimulationConfig::default(),
+            SaveStorage::Memory,
+        )?;
+        sim.enable_recording();
+        Ok(sim)
+    }
+
     pub fn from_scene_file_with_options(
         path: impl AsRef<Path>,
         is_test: bool,
@@ -2831,6 +2843,8 @@ impl Simulation {
         self.replay.is_some()
     }
 
+    /// Start logging inputs in the current session without changing existing state or storage.
+    /// Use [`Self::from_scene_file_for_recording`] for a clean start isolated from player data.
     pub fn enable_recording(&mut self) {
         let core = self.core.borrow();
         self.recorder = Some(InputLog::new(

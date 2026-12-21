@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import re
 from pathlib import Path
 import subprocess
 import tarfile
@@ -23,6 +24,9 @@ def require(condition, message):
 
 
 def verify_archive(directory, tag, target, public_key, require_signed):
+    match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+][0-9A-Za-z.+-]+)?", tag)
+    require(match, "Expected a version tag such as v0.12.0")
+    version = tuple(map(int, match.groups()))
     base = f"kardyn-{tag}-{target}"
     windows = "windows" in target
     archive = directory / (base + (".zip" if windows else ".tar.gz"))
@@ -41,12 +45,23 @@ def verify_archive(directory, tag, target, public_key, require_signed):
 
         def read(path):
             name = base + "/" + path
+            require(name in names, f"Missing {name}")
             data = package.read(name) if windows else package.extractfile(name).read()
             require(data, f"Empty {name}")
             return data
 
-        read("README.md")
+        guide = read("README.md")
         read("LICENSE")
+        if version >= (0, 12, 0):
+            require(guide.splitlines()[0] == f"# Kardyn {tag}".encode(), f"Wrong guide in {archive.name}")
+            for doc in ("inventory", "abilities", "animation", "combat", "architecture",
+                        "game-systems", "frame-timing", "fingerprints-and-telemetry"):
+                read(f"docs/{doc}.md")
+            if target != "wasm32":
+                for file in ("README.md", "scene.toml", "duel.toml", "script.ts", "equipment.ts",
+                             "abilities.ts", "replay.json", "combat.json", "equipment.json",
+                             "abilities.json", "ability-drill.json", "duel.json"):
+                    read(f"examples/third-person-3d/{file}")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")

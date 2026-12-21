@@ -44,7 +44,7 @@ author, identify a player's runtime or establish license compliance.
 
 ### Release signatures
 
-Official desktop releases require signed binaries. The publish job checks the four native signatures against the repository key, checks all five archive digests and compiles the bundled WebAssembly module. To repeat these checks, download all assets into an empty directory and run the following from a trusted checkout with Python 3.11 or newer, OpenSSL 3 and Node.js.
+Official desktop releases require signed binaries. The publish job checks the four native signatures against the repository key, checks all five archive digests and compiles the bundled WebAssembly module. From v0.12.0 onward it also checks the bundled guide version, required documentation and native sample scripts and replays. To repeat these checks, download all assets into an empty directory and run the following from a trusted checkout with Python 3.11 or newer, OpenSSL 3 and Node.js.
 
 ```sh
 python3 scripts/verify-release.py downloads v0.12.0 --require-signed

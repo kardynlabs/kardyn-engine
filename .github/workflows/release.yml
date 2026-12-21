@@ -171,7 +171,8 @@ jobs:
           trap 'rm -rf "${STAGE_DIR}"' EXIT
           mkdir -p "${STAGE_DIR}/${ARCHIVE_BASE}" dist
           cp -R web "${STAGE_DIR}/${ARCHIVE_BASE}/web"
-          cp LICENSE README.md ROADMAP.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
+          cp LICENSE ROADMAP.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
+          bash scripts/package-readme.sh "${VERSION}" wasm32 > "${STAGE_DIR}/${ARCHIVE_BASE}/README.md"
           mkdir -p "${STAGE_DIR}/${ARCHIVE_BASE}/docs"
           cp docs/{android,ios,architecture,abilities,animation,combat,npcs,inventory,game-systems,frame-timing,instance-passes,fingerprints-and-telemetry}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
           cp -R docs/benchmarks "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
