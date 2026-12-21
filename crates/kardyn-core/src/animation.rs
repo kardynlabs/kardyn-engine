@@ -65,6 +65,9 @@ pub struct Transition {
     pub when: BTreeMap<String, Condition>,
     #[serde(default)]
     pub on_finish: bool,
+    /// Match the normalized phase of two looping clips at the transition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sync_phase: bool,
     #[serde(default)]
     pub blend_duration: Option<f32>,
 }
@@ -92,6 +95,9 @@ impl Condition {
 pub struct MachineState {
     pub state: String,
     pub parameters: BTreeMap<String, Parameter>,
+    /// Fraction of clip time lost to rounding at the previous fixed tick.
+    #[serde(default)]
+    pub time_remainder: f32,
 }
 
 impl MachineState {

@@ -273,3 +273,162 @@ fn courier_replay_drives_all_five_clips_and_the_roll_clears_the_floor() {
     assert!(upside_down);
     assert_eq!(seen.len(), 5);
 }
+
+#[test]
+fn gait_sync_preserves_fractional_phase_across_loops_of_different_lengths() {
+    let source = ACTOR.replace("to = \"race\"", "to = \"race\", sync_phase = true");
+    let mut sim = Simulation::from_scene(parse(&source).unwrap(), &dir()).unwrap();
+    speed(&sim, 2.);
+    sim.step_ticks(40).unwrap();
+    let before = playback(&sim);
+    let phase = before.time.rem_euclid(0.52) / 0.52;
+    speed(&sim, 6.);
+    sim.step_once().unwrap();
+    let after = playback(&sim);
+    assert_eq!(after.clip.as_deref(), Some("run"));
+    assert!((after.time - (phase * 0.4 + 1. / 60.)).abs() < 1e-5);
+    assert_eq!(after.previous_time, before.time);
+    speed(&sim, 2.);
+    sim.step_once().unwrap();
+    assert!((playback(&sim).time - 1. / 60.).abs() < 1e-5);
+}
+
+#[test]
+fn resetting_time_discards_the_previous_machine_clock_remainder() {
+    let mut fresh = sim();
+    let mut sim = sim();
+    sim.step_ticks(45).unwrap();
+    let state = playback(&sim);
+    assert_ne!(state.machine.as_ref().unwrap().time_remainder, 0.);
+    assert!(sim.core.borrow_mut().set_animation_control(
+        "actor",
+        AnimationControlSpec {
+            reset_time: true,
+            ..Default::default()
+        }
+    ));
+    sim.step_once().unwrap();
+    fresh.step_once().unwrap();
+    assert!(playback(&sim).bit_eq(&playback(&fresh)));
+}
+
+#[test]
+fn two_second_one_shots_exit_on_the_same_tick_on_node_and_skinned_rigs() {
+    let source = r#"
+[[entities]]
+name = "courier"
+render = { primitive = "mesh", mesh = "third-person-3d/assets/courier.glb" }
+[entities.animation.machine]
+initial = "start"
+transitions = [{ from = "start", to = "end", on_finish = true, sync_phase = true }]
+[entities.animation.machine.states]
+start = { clip = "idle", looping = false }
+end = { clip = "walk" }
+
+[[entities]]
+name = "arm"
+render = { primitive = "mesh", mesh = "animated-3d/assets/robot_arm.gltf" }
+[entities.animation.machine]
+initial = "start"
+transitions = [{ from = "start", to = "end", on_finish = true, sync_phase = true }]
+[entities.animation.machine.states]
+start = { clip = "wave", looping = false }
+end = { clip = "salute" }
+"#;
+    for hz in [30, 60, 120, 240] {
+        let mut scene = parse(source).unwrap();
+        scene.scene.fixed_dt = 1. / hz as f32;
+        let mut sim = Simulation::from_scene(scene, dir().parent().unwrap()).unwrap();
+        sim.step_ticks(2 * hz).unwrap();
+        for entity in &sim.core.borrow().entities {
+            let anim = entity.animation.as_ref().unwrap();
+            assert_eq!(anim.machine.as_ref().unwrap().state, "start");
+        }
+        sim.step_once().unwrap();
+        for entity in &sim.core.borrow().entities {
+            let anim = entity.animation.as_ref().unwrap();
+            assert_eq!(
+                anim.machine.as_ref().unwrap().state,
+                "end",
+                "{} at {hz} Hz",
+                entity.name
+            );
+            assert_eq!(anim.time, sim.fixed_dt());
+        }
+    }
+}
+
+#[test]
+fn synchronized_fades_follow_each_mesh_clock_and_bone_socket() {
+    let rigs = [
+        ("third-person-3d/assets/courier.glb", "walk", "run", "fistR"),
+        (
+            "animated-3d/assets/robot_arm.gltf",
+            "wave",
+            "salute",
+            "ElbowJoint",
+        ),
+    ];
+    let examples = dir().join("..");
+    let mut source = String::new();
+    for (i, (mesh, from, to, bone)) in rigs.iter().enumerate() {
+        source.push_str(&format!(
+            r#"
+[[entities]]
+name = "actor{i}"
+render = {{ primitive = "mesh", mesh = "{mesh}" }}
+[entities.animation.machine]
+initial = "slow"
+parameters = {{ fast = false }}
+blend_duration = 0.1
+transitions = [
+  {{ to = "fast", sync_phase = true, when = {{ fast = true }} }},
+  {{ to = "slow", sync_phase = true }},
+]
+[entities.animation.machine.states]
+slow = {{ clip = "{from}" }}
+fast = {{ clip = "{to}", speed = 1.5 }}
+
+[[entities]]
+name = "socket{i}"
+parent = "actor{i}"
+parent_bone = "{bone}"
+"#
+        ));
+    }
+    let mut sim = Simulation::from_scene(parse(&source).unwrap(), &examples).unwrap();
+    // 0.75 s is past the first loop on the courier, but still mid-wave on the arm.
+    sim.step_ticks(45).unwrap();
+    for name in ["actor0", "actor1"] {
+        assert!(
+            sim.core
+                .borrow_mut()
+                .set_animation_parameter(name, "fast", Parameter::Flag(true))
+        );
+    }
+    let mut cache = AssetCache::new();
+    let meshes = rigs.map(|(mesh, ..)| cache.load_gltf(&examples.join(mesh)).unwrap().1);
+    assert!(!meshes[0].supports_gpu_skinning());
+    assert!(meshes[1].supports_gpu_skinning());
+    for tick in 1..=7 {
+        sim.step_once().unwrap();
+        let core = sim.core.borrow();
+        for (i, (_, from, to, bone)) in rigs.iter().enumerate() {
+            let mesh = &meshes[i];
+            let anim = core.entities[2 * i].animation.as_ref().unwrap();
+            let period = mesh.animation_duration(from).unwrap();
+            let phase = 0.75_f32.rem_euclid(period) / period;
+            let expected_time =
+                phase * mesh.animation_duration(to).unwrap() + tick as f32 * 1.5 / 60.;
+            assert_eq!(anim.clip.as_deref(), Some(*to));
+            assert!((anim.time - expected_time).abs() < 1e-6);
+            assert_eq!(anim.previous_clip.as_deref(), (tick < 6).then_some(*from));
+            let (position, _, _) = mesh.evaluate_node_transform(bone, Some(anim)).unwrap();
+            assert!(
+                core.entities[2 * i + 1]
+                    .static_pos
+                    .abs_diff_eq(position, 1e-5)
+            );
+        }
+    }
+}

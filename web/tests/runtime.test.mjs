@@ -259,6 +259,25 @@ test("FPS character sweep, raycast with ignore, spawn/despawn and look axes", ()
   assert.equal(p.world.combatState("player"), null);
   assert.equal(p.world.configureNpc("guard", {speed: 2, radius: 0.3}), false);
   assert.equal(p.world.npcState("guard"), null);
+  assert.equal(p.world.isPaused(), false);
+  assert.equal(p.world.loadSlotStatus("kit"), "unavailable");
+  assert.equal(p.world.loadSlot("kit"), false);
+  assert.equal(p.world.saveSlot("kit"), false);
+  const skills = p.world.abilities;
+  assert.equal(skills.define("player", "bolt", {cooldownTicks: 1, damage: 1}), false);
+  assert.equal(skills.cast("player", "bolt"), null);
+  assert.equal(skills.cooldown("player", "bolt"), null);
+  assert.equal(skills.apply("player", {id: "ward", durationTicks: 2}), false);
+  assert.equal(skills.remove("player", "ward"), false);
+  assert.equal(skills.status("player", "ward"), null);
+  assert.equal(skills.modifier("player", "meleeArmor"), 0);
+  const bag = p.world.inventory;
+  assert.equal(bag.configure("player", {capacity: 1, items: {kit: {}}}), false);
+  assert.equal(bag.add("player", "kit"), false);
+  assert.equal(bag.inspect("player"), null);
+  assert.equal(bag.count("player", "kit"), 0);
+  assert.equal(bag.equipped("player", "hand"), null);
+  assert.equal(bag.modifier("player", "damage"), 0);
   assert.equal(p.world.stopNpc("guard"), false);
   assert.equal(p.world.setHealth("player", 10), false);
   assert.equal(p.world.damage("player", 1), null);
@@ -550,4 +569,23 @@ test("music ramps from the current gain and spatial sounds use the inner radius"
   await Promise.resolve();
   assert.deepEqual(gains.slice(1).map((g) => g.value), [1, 0.25]);
   assert.deepEqual(pans.map((p) => p.value), [1, -1]);
+});
+
+test("post-step feedback sees collisions on the current tick", () => {
+  const player = new Player(scene([
+    entity("a", [0, 0, 0], { shape: "sphere", radius: 1 }, "dynamic"),
+    entity("b", [0, 1, 0], { shape: "sphere", radius: 1 }),
+  ]), fakeCanvas());
+  const events = [];
+  player.hooks = [{
+    onFixedUpdate() { events.push("input"); },
+    onCollision() { events.push("collision"); },
+    onAfterFixedUpdate(world, dt) {
+      assert.equal(world.tick, 1);
+      assert.equal(dt, player.dt);
+      events.push("feedback");
+    },
+  }];
+  player.step();
+  assert.deepEqual(events, ["input", "collision", "feedback"]);
 });

@@ -2,12 +2,15 @@
 
 Sprint down the dark lane and jump the orange hurdle. Try the stairs on the left, dodge sideways and circle the beacon with target lock on. Back up to a wall or turn beside the striped barrier to test camera clearance.
 
-Run from the unpacked v0.11.0 native archive or the repository root. For a source checkout, build with `cargo build --locked -p kardyn-cli --bin kardyn` and use `target/debug/kardyn` in place of `./kardyn`. On Windows use `.\kardyn.exe`.
+Run from a matching native archive or the repository root. Equipment and abilities require a build from this checkout. For a source checkout, build with `cargo build --locked -p kardyn-cli --bin kardyn` and use `target/debug/kardyn` in place of `./kardyn`. On Windows use `.\kardyn.exe`.
 
 ```sh
 ./kardyn run examples/third-person-3d/scene.toml --window
 ./kardyn test --headless examples/third-person-3d/scene.toml --replay examples/third-person-3d/replay.json
 ./kardyn test --headless examples/third-person-3d/scene.toml --replay examples/third-person-3d/combat.json
+./kardyn test --headless examples/third-person-3d/scene.toml --replay examples/third-person-3d/equipment.json
+./kardyn test --headless examples/third-person-3d/scene.toml --replay examples/third-person-3d/abilities.json
+./kardyn test --headless examples/third-person-3d/scene.toml --replay examples/third-person-3d/ability-drill.json --ticks 390
 ```
 
 | Action | Keyboard and mouse | Linux gamepad |
@@ -20,14 +23,28 @@ Run from the unpacked v0.11.0 native archive or the repository root. For a sourc
 | Dodge | Q | East button |
 | Arm or rearm drone | F | North button |
 | Strike | J or left click | West button |
+| Ignite | K | Left stick click |
+| Overdrive | L | Right stick click |
 | Toggle beacon or drone lock | E | Right bumper |
 | Reset or exit | F8 or Escape | |
 
+## Inventory and equipment
+
+Press **G** beside the orange cube at the start. Press **H** to equip the pulse gauntlet. The right fist lights up and each strike deals two damage. Press **V** to toggle the lift vest, which raises jump speed from 7 to 8. Press **I** to open or close the kit panel. To drop the pulse at your position, remove it with H and press **X**. G picks it up again within two units.
+
+The course saves changes to `beacon-kit` and restores the equipment and any dropped pulse when you restart. Tests and input replays ignore that slot. The [equipment replay](equipment.json) clears the drone on the second strike at tick 220. See [inventory and equipment](../../docs/inventory.md) for stack limits, transfers and save behavior.
+
 ## Training drill
 
-Jump the hurdle and face the hovering drone to the right of the beacon. Press F within 3.2 units to arm it. The camera swings to the side. Hold W to close the gap and press J within 1.45 units. Each punch knocks the drone back, so step in again before the next attack. Three hits clear the drill. Press F near the drone to repeat it.
+Jump the hurdle and face the hovering drone to the right of the beacon. Press F within 3.2 units to arm it. The camera swings to the side. Hold W to close the gap and press J within 1.45 units. Each punch knocks the drone back, so step in again before the next attack. Three unarmed hits clear the drill. Press F near the drone to repeat it.
 
 The [combat replay](combat.json) lands strikes on ticks 139, 172 and 205. The [movement replay](replay.json) covers the course without arming the drone. See [character interaction and melee](../../docs/combat.md) for targeting, attack timing and damage.
+
+## Abilities
+
+Arm the drone with F, then press **K** while facing it within four units. Ignite burns the drone for one damage every half second for 1.5 seconds. Press **L** to activate Overdrive for one second. Each strike that connects during that window gets one extra damage, including strikes with the pulse gauntlet. The two bars show separate two-second cooldowns.
+
+The [ability replay](abilities.json) ignites the drone on tick 100. A burn pulse takes one health on tick 129 and the boosted punch takes the last two on tick 139. The [extended drill](ability-drill.json) restarts on tick 178, tries to cast during cooldown and casts again on tick 231. Burn alone finishes the second round on tick 320. Both defeats power down the drone and tip it onto the lane. The HUD and sounds use `onAfterFixedUpdate` to react on the damage tick. See [abilities and status effects](../../docs/abilities.md) to change the timing, add stacks or silence a caster.
 
 ## Signal Duel
 
@@ -84,6 +101,7 @@ Omit the camera call for a fixed view. The motor uses the active camera heading 
 - Walk and sprint default to 4 and 7 units per second. Acceleration and braking default to 32 units per second squared. Turning is limited to 12 radians per second. Set `turnSpeed` to zero to control rotation separately.
 - Jump speed defaults to 6 units per second. The course uses 7. Gravity defaults to the scene's downward acceleration. The default step height is 0.3 units and the maximum slope is 45 degrees.
 - Jump and dodge require a new press on the ground. Jump takes priority. A dodge holds the starting direction, or camera forward at rest, at 10 units per second for 0.18 seconds. The 0.6 second cooldown starts on the press. A wall stops the dodge.
+- Set `lockStopDistance` to limit inward movement toward the current orbit target on the horizontal plane. The motor still allows strafing and retreat. The default is zero. Beacon 03 uses 1.09 units with the standard glove and 1.16 with the pulse equipped.
 - Read `velocity` for actual motion after collisions, plus `grounded`, `dodging`, `hitWall` and `hitCeiling`. A second move on the same character in one tick returns `null`. Teleporting with `setPosition` clears momentum.
 
 ### Orbit without a character

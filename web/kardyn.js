@@ -591,6 +591,7 @@ export class Player {
         mouseDelta: () => ({ ...p.delta }),
         scrollDelta: () => ({ ...p.scroll }),
       },
+      isPaused: () => false,
       ui: Object.fromEntries(
         ["rect", "panel", "bar", "text"]
           .map((k) => [k, (...args) => p.hud.push([k, args])])
@@ -657,6 +658,27 @@ export class Player {
       configureNpc: () => false,
       stopNpc: () => false,
       npcState: () => null,
+      abilities: {
+        define: () => false,
+        cast: () => null,
+        cooldown: () => null,
+        apply: () => false,
+        remove: () => false,
+        status: () => null,
+        modifier: () => 0,
+      },
+      inventory: {
+        configure: () => false,
+        add: () => false,
+        remove: () => false,
+        transfer: () => false,
+        equip: () => false,
+        unequip: () => false,
+        inspect: () => null,
+        count: () => 0,
+        equipped: () => null,
+        modifier: () => 0,
+      },
       combatState: () => null,
       setHealth: () => false,
       damage: () => null,
@@ -722,6 +744,9 @@ export class Player {
         return true;
       },
       getAudioBusVolume: (b) => p.buses[b] ?? 1,
+      saveSlot: () => false,
+      loadSlot: () => false,
+      loadSlotStatus: () => "unavailable",
       loadScene: (path) => {
         const target = new URL(path.replace(/\.toml$/, ".json"), p.assetBase);
         if (!p.scene.scene.scenes.includes(path)) return false;
@@ -1318,6 +1343,7 @@ export class Player {
     }
     this.particles = this.particles.filter((p) => p.life > 0);
     this.shake[1] -= this.dt;
+    this.hooks.forEach((h) => h.onAfterFixedUpdate?.(this.world, this.dt));
     this.previousDown = new Set(this.down);
     this.pressed.clear();
     this.released.clear();

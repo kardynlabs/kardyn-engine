@@ -359,3 +359,32 @@ fn courier_cannot_walk_through_or_step_over_the_high_hurdle() {
     let p = position(&sim, "courier");
     assert!((0.6..0.7).contains(&p.z) && p.y < 0.9, "{p}");
 }
+
+#[test]
+fn lock_stop_limits_only_inward_motion_for_the_locked_character() {
+    let mut sim = scene(
+        "",
+        r#"
+export function onFixedUpdate(w) {
+  const t = w.tick;
+  const view = w.orbitCamera("hero", {lockTarget: t <= 33 ? "target" : null});
+  w.assert(!w.moveThirdPerson("hero", {lockStopDistance: -1}), "invalid stop distance");
+  const m = w.moveThirdPerson("hero", {
+    yaw: view.targetYaw ?? Math.PI/2, speed: 6, acceleration: 600,
+    forward: t === 33 ? -1 : 1, right: t === 32 ? 1 : 0, lockStopDistance: 1.25
+  });
+  w.assert(!m.hitWall, "soft stop must not report a wall");
+}
+"#,
+    );
+    sim.step_ticks(31).unwrap();
+    let stopped = position(&sim, "hero");
+    assert!((stopped.x - 2.75).abs() < 1e-4);
+    sim.step_once().unwrap();
+    let side = position(&sim, "hero");
+    assert!((side.x - stopped.x).abs() < 1e-4 && side.z > 0.06);
+    sim.step_once().unwrap();
+    assert!(position(&sim, "hero").x < 2.66);
+    sim.step_ticks(2).unwrap();
+    assert!(position(&sim, "hero").x > 2.8);
+}

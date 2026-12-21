@@ -147,6 +147,8 @@ export interface ThirdPersonInput {
   dodgeCooldown?: number;
   /** Radians per second. Set to zero to leave orientation to the game. */
   turnSpeed?: number;
+  /** Minimum horizontal approach distance while locked. Zero disables the limit. */
+  lockStopDistance?: number;
   stepHeight?: number;
   maxSlopeDeg?: number;
 }
@@ -354,6 +356,44 @@ export interface TargetArc {
   occluders?: number;
 }
 
+export interface EffectSpec {
+  id: string;
+  durationTicks: number;
+  maxStacks?: number;
+  pulse?: { intervalTicks: number; damage: number };
+  silence?: boolean;
+  /** meleeDamage and meleeArmor affect native contact. Other keys are game-defined. */
+  modifiers?: Record<string, number>;
+}
+
+export interface AbilitySpec {
+  cooldownTicks: number;
+  /** Omit to cast on the owner. */
+  target?: TargetArc;
+  damage?: number;
+  effect?: EffectSpec;
+}
+
+export interface ActiveEffect {
+  spec: EffectSpec;
+  stacks: number;
+  remainingTicks: number;
+  nextPulseTicks: number | null;
+}
+
+/** Native 2D and 3D. Durations count unpaused simulation ticks including the cast tick. */
+export interface AbilityApi {
+  define(actor: string, id: string, spec: AbilitySpec): boolean;
+  /** Returns the affected entity, or null if the cast failed. */
+  cast(actor: string, id: string): string | null;
+  /** Unknown actor or ability returns null. A ready timer returns zero. */
+  cooldown(actor: string, id: string): number | null;
+  apply(actor: string, effect: EffectSpec): boolean;
+  remove(actor: string, id: string): boolean;
+  status(actor: string, id: string): ActiveEffect | null;
+  modifier(actor: string, key: string): number;
+}
+
 export interface MeleeSpec {
   hitbox: TargetArc;
   damage: number;
@@ -438,15 +478,50 @@ export interface ParticleBurstSpec {
   gravityScale?: number;
 }
 
+export interface InventoryCatalog {
+  /** Number of backpack stacks, from 1 to 256. */
+  capacity: number;
+  items: Record<string, {
+    maxStack?: number;
+    slot?: string;
+    modifiers?: Record<string, number>;
+  }>;
+}
+
+export interface InventoryView {
+  capacity: number;
+  stacks: { item: string; count: number }[];
+  equipped: Record<string, string | undefined>;
+  modifiers: Record<string, number | undefined>;
+}
+
+/** Native 2D and 3D. Mutations are atomic. Counts exclude worn equipment. */
+export interface InventoryApi {
+  configure(owner: string, catalog: InventoryCatalog): boolean;
+  add(owner: string, item: string, count?: number): boolean;
+  remove(owner: string, item: string, count?: number): boolean;
+  transfer(from: string, to: string, item: string, count?: number): boolean;
+  equip(owner: string, slot: string, item: string): boolean;
+  unequip(owner: string, slot: string): boolean;
+  inspect(owner: string): InventoryView | null;
+  count(owner: string, item: string): number;
+  equipped(owner: string, slot: string): string | null;
+  modifier(owner: string, key: string): number;
+}
+
 export interface WorldApi {
   readonly tick: number;
   readonly dt: number;
   readonly elapsedSecs: number;
   readonly hasReplay: boolean;
   readonly isTest: boolean;
+  /** A native menu is currently suspending gameplay. */
+  isPaused(): boolean;
   readonly input: InputApi;
   readonly ui: HudApi;
   readonly state: StateApi;
+  readonly inventory: InventoryApi;
+  readonly abilities: AbilityApi;
   /** Small string preferences independent of save slots. Tests and replays use memory. */
   readonly settings: {
     get(key: string): string | null;
@@ -509,9 +584,12 @@ export interface WorldApi {
   setAudioBusVolume(bus: AudioBus, volume: number): boolean;
   getAudioBusVolume(bus: AudioBus): number;
   loadScene(relativePath: string): boolean;
-  /** Returns false for an invalid slot or failed write. Tool sessions keep slots in memory. */
+  /** Returns false for an invalid slot or failed write. Native tools and input replays keep slots in memory. */
   saveSlot(slot: string): boolean;
+  /** Register saved inventory owners first. A failed native load preserves current progress. */
   loadSlot(slot: string): boolean;
+  /** Loads once. Initialize new progress only for a missing slot. */
+  loadSlotStatus(slot: string): "loaded" | "missing" | "invalid" | "unavailable";
   /** Name of the active machine state at the last completed tick, or null for manual playback. */
   animationState(name: string): string | null;
   /** Update a declared input. Transitions run after onFixedUpdate. */
@@ -584,5 +662,7 @@ export interface WorldApi {
 export interface KardynScript {
   onInit?(world: WorldApi): void;
   onFixedUpdate?(world: WorldApi, dt: number): void;
+  /** After combat, physics, animation and collision callbacks on each unpaused tick. */
+  onAfterFixedUpdate?(world: WorldApi, dt: number): void;
   onCollision?(world: WorldApi, event: CollisionEvent): void;
 }

@@ -91,17 +91,26 @@ impl SimCore {
                 continue;
             };
             if swing.phase() == "active" {
+                let bonus = state.abilities.modifier("meleeDamage");
                 let actor = &self.entities[index];
                 let spec = &swing.spec;
                 for name in self.targets(actor, &spec.hitbox) {
                     let target = self.name_to_idx[&name];
                     let other = &self.entities[target];
-                    if other.combat.as_ref().and_then(|s| s.health).unwrap_or(0) == 0
-                        || !swing.struck.insert(other.id)
-                    {
+                    let Some(defender) = other.combat.as_deref() else {
+                        continue;
+                    };
+                    if defender.health.unwrap_or(0) == 0 || !swing.struck.insert(other.id) {
                         continue;
                     }
-                    impacts.push((index, target, spec.damage, spec.knockback));
+                    let armor = defender.abilities.modifier("meleeArmor");
+                    let amount = i64::from(spec.damage) + i64::from(bonus) - i64::from(armor);
+                    impacts.push((
+                        index,
+                        target,
+                        amount.clamp(0, u32::MAX.into()) as u32,
+                        spec.knockback,
+                    ));
                 }
             }
             swing.elapsed += 1;

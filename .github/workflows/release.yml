@@ -59,7 +59,7 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Prepare optional release signing key
+      - name: Prepare release signing key
         id: signing
         shell: bash
         env:
@@ -71,10 +71,9 @@ jobs:
             umask 077
             printf '%s\n' "${SIGNING_KEY}" > "${key_path}"
             echo "key_file=${key_path}" >> "${GITHUB_OUTPUT}"
-            echo "signed=true" >> "${GITHUB_OUTPUT}"
           else
-            echo "signed=false" >> "${GITHUB_OUTPUT}"
-            echo "::notice::KARDYN_RELEASE_SIGNING_KEY secret is not configured; building unsigned archive."
+            echo "::error::Configure KARDYN_RELEASE_SIGNING_KEY before publishing a release."
+            exit 1
           fi
 
       - name: Build and package release archive
@@ -116,9 +115,14 @@ jobs:
           test -s docs/animation.md
           test -s docs/combat.md
           test -s docs/npcs.md
+          test -s docs/inventory.md
+          test -s docs/abilities.md
           course=examples/third-person-3d
           "$bin" test --headless "$course/scene.toml" --replay "$course/replay.json"
           "$bin" test --headless "$course/scene.toml" --replay "$course/combat.json"
+          "$bin" test --headless "$course/scene.toml" --replay "$course/equipment.json"
+          "$bin" test --headless "$course/scene.toml" --replay "$course/abilities.json"
+          "$bin" test --headless "$course/scene.toml" --replay "$course/ability-drill.json" --ticks 390
           "$bin" test --headless "$course/duel.toml" --replay "$course/duel.json"
           test -s scripts/check-ios-simulator.py
           "$bin" export --android examples/platformer-2d/scene.toml --out "$tmp/android"
@@ -169,7 +173,7 @@ jobs:
           cp -R web "${STAGE_DIR}/${ARCHIVE_BASE}/web"
           cp LICENSE README.md ROADMAP.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
           mkdir -p "${STAGE_DIR}/${ARCHIVE_BASE}/docs"
-          cp docs/{android,ios,architecture,animation,combat,npcs,game-systems,frame-timing,instance-passes,fingerprints-and-telemetry}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
+          cp docs/{android,ios,architecture,abilities,animation,combat,npcs,inventory,game-systems,frame-timing,instance-passes,fingerprints-and-telemetry}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
           cp -R docs/benchmarks "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
           tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
           (cd dist && sha256sum "${ARCHIVE_BASE}.tar.gz" > "${ARCHIVE_BASE}.tar.gz.sha256")
@@ -212,6 +216,7 @@ jobs:
             VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
             TAG="v${VERSION}"
           fi
+          python3 scripts/verify-release.py release-assets "$TAG" --require-signed
           echo "Publishing assets to release ${TAG}:"
           ls -lh release-assets/
           if gh release view "${TAG}" >/dev/null 2>&1; then

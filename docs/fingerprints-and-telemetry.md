@@ -42,7 +42,15 @@ to require a match with a specific executable.
 A manifest can be rewritten. A content match alone cannot authenticate the
 author, identify a player's runtime or establish license compliance.
 
-### Optional release signatures
+### Release signatures
+
+Official desktop releases require signed binaries. The publish job checks the four native signatures against the repository key, checks all five archive digests and compiles the bundled WebAssembly module. To repeat these checks, download all assets into an empty directory and run the following from a trusted checkout with Python 3.11 or newer, OpenSSL 3 and Node.js.
+
+```sh
+python3 scripts/verify-release.py downloads v0.12.0 --require-signed
+```
+
+Local builds can be unsigned. Omit `--require-signed` to allow missing signatures for those builds.
 
 Set `KARDYN_SIGNING_KEY_FILE` to a private Ed25519 PEM key kept outside the
 repository before running `scripts/package-release.sh` with OpenSSL 3.

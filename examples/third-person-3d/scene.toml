@@ -55,6 +55,8 @@ transitions = [
     { to = "strike", when = { attacking = true }, blend_duration = 0.05 },
     { to = "dodge", when = { dodging = true }, blend_duration = 0.03 },
     { to = "jump", when = { grounded = false }, blend_duration = 0.06 },
+    { from = "walk", to = "run", sync_phase = true, when = { speed = { min = 4.5 } } },
+    { from = "run", to = "walk", sync_phase = true, when = { speed = { min = 0.1, max = 4.5 } } },
     { to = "run", when = { speed = { min = 4.5 } } },
     { to = "walk", when = { speed = { min = 0.1 } } },
     { to = "idle" },
@@ -80,13 +82,12 @@ tags = ["training"]
 health = 0
 transform = { position = [1.45, 1.17, -4.35] }
 body = { body_type = "kinematic" }
-collider = { shape = "sphere", radius = 0.43, layer = 4 }
+collider = { shape = "sphere", radius = 0.4, layer = 4 }
 render = { primitive = "sphere", size = [0.4, 0.4, 0.4], color = [0.83, 0.86, 0.91, 1], metallic = 0.24 }
 
 [[entities]]
 name = "aim"
-parent = "drone"
-transform = { position = [0, 0.47, 0] }
+transform = { position = [1.45, 1.64, -4.35] }
 
 [[entities]]
 name = "lens"
@@ -123,6 +124,12 @@ name = "armed"
 frequency_hz = 587
 duration_secs = 0.14
 gain = 0.23
+
+[[audio]]
+name = "shutdown"
+frequency_hz = 220
+duration_secs = 0.21
+gain = 0.21
 
 [[audio]]
 name = "strike"
@@ -506,3 +513,21 @@ render = { primitive = "box", size = [0.23, 1.65, 3.15], color = [0.84, 0.88, 0.
 name = "stripe"
 transform = { position = [4.2, 1.83, 2] }
 render = { primitive = "box", size = [0.023, 0.19, 3.15], color = [1, 0.27, 0.04, 1] }
+
+[[entities]]
+name = "pulse"
+tags = ["pickup"]
+transform = { position = [1.1, 0.72, 5.25], rotation_deg = [15, 35, 30] }
+body = { body_type = "kinematic" }
+collider = { shape = "sphere", radius = 0.22, layer = 8, is_sensor = true }
+render = { primitive = "box", size = [0.31, 0.31, 0.31], color = [0.98, 0.3, 0.015, 1], emissive = [1.7, 0.28, 0.01] }
+
+[[entities]]
+name = "pulse_band"
+parent = "pulse"
+render = { primitive = "box", size = [0.34, 0.13, 0.34], color = [0.04, 0.08, 0.12, 1], metallic = 0.62 }
+
+[[entities]]
+name = "pulse_light"
+parent = "pulse"
+render = { primitive = "box", size = [0.35, 0.034, 0.35], color = [0.1, 0.9, 1, 1], emissive = [0.04, 2, 2.3] }

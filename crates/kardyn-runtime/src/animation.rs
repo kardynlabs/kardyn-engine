@@ -41,6 +41,7 @@ impl SimCore {
             anim.machine = Some(Box::new(MachineState {
                 state: desc.initial.clone(),
                 parameters: desc.parameters.clone(),
+                time_remainder: 0.,
             }));
             record.machine = Some(Box::new(Machine {
                 desc: desc.clone(),
@@ -52,10 +53,25 @@ impl SimCore {
 }
 
 impl Machine {
-    pub(super) fn select(&self, anim: &mut AnimationState) {
+    pub(super) fn advance(&self, anim: &mut AnimationState, dt: f32) {
+        self.select(anim);
+        let Some(active) = &mut anim.machine else {
+            return;
+        };
+        // Preserve the sub-ULP part of each step. Rounding each addition to f32
+        // otherwise leaves a two-second clip just short of its end at tick 120.
+        let time = f64::from(anim.time)
+            + f64::from(active.time_remainder)
+            + f64::from(dt) * f64::from(anim.speed);
+        let time = time.min(f64::from(f32::MAX));
+        anim.time = time as f32;
+        active.time_remainder = (time - f64::from(anim.time)) as f32;
+    }
+
+    fn select(&self, anim: &mut AnimationState) {
         let Some(active) = &anim.machine else { return };
         let duration = self.durations[&active.state];
-        let finished = !anim.looping && anim.time + 1e-6 >= duration;
+        let finished = !anim.looping && anim.time >= duration;
         let Some(rule) = self.desc.select(active, finished) else {
             return;
         };
@@ -64,10 +80,15 @@ impl Machine {
         anim.machine = outgoing.machine.take();
         if let Some(active) = &mut anim.machine {
             active.state.clone_from(&rule.to);
+            active.time_remainder = 0.;
         }
         anim.clip = Some(next.clip.clone());
         anim.speed = next.speed;
         anim.looping = next.looping;
+        if rule.sync_phase && outgoing.looping && next.looping && duration > 0. {
+            let phase = outgoing.time.rem_euclid(duration) / duration;
+            anim.time = phase * self.durations[&rule.to];
+        }
         blend_from(
             anim,
             outgoing,
