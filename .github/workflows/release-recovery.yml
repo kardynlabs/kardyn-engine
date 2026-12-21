@@ -1,0 +1,139 @@
+name: Release recovery
+
+# Temporary: remove this schedule after v0.15.0 has been verified.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: approved-release-recovery
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'kardynlabs/kardyn-engine' && github.event_name == 'schedule' && github.run_attempt == 1 && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      needed: ${{ steps.plan.outputs.needed }}
+      source_run: ${{ steps.plan.outputs.source_run }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Select an eligible approved release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-recovery.py plan --plan plan.json
+      - name: Reserve this source run attempt before requesting a Mac runner
+        if: steps.plan.outputs.needed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-source-${{ steps.plan.outputs.source_run }}
+          path: plan.json
+          if-no-files-found: error
+          retention-days: 90
+
+  recover-macos:
+    name: recovery-source-${{ needs.plan.outputs.source_run }}
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: recovery-source-${{ needs.plan.outputs.source_run }}
+          path: reservation
+      - name: Recheck eligibility before building
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-recovery.py recheck --plan reservation/plan.json
+      - name: Check out the immutable release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: release-source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build and sign only missing Mac packages
+        env:
+          SIGNING_KEY: ${{ secrets.KARDYN_RELEASE_SIGNING_KEY }}
+          CARGO_TERM_COLOR: always
+        run: bash scripts/build-release-recovery.sh "$GITHUB_WORKSPACE/reservation/plan.json" "$GITHUB_WORKSPACE/release-source" "$GITHUB_WORKSPACE/recovered"
+      - name: Remove temporary signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kardyn-recovery-signing.key"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recovered-macos-${{ needs.plan.outputs.source_run }}
+          path: recovered/*
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    needs: [plan, recover-macos]
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: recovery-source-${{ needs.plan.outputs.source_run }}
+          path: reservation
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: release-source
+          persist-credentials: false
+      - name: Fetch only the exact retained original artifact IDs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-recovery.py download --plan reservation/plan.json --assets original-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: recovered-macos-${{ needs.plan.outputs.source_run }}
+          path: recovered-assets
+      - name: Assemble packages without replacing retained assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir release-assets
+          for asset in original-assets/* recovered-assets/*; do
+            test ! -e "release-assets/$(basename "$asset")"
+            cp "$asset" release-assets/
+          done
+          cp release-source/keys/kardyn-release.pub release-assets/
+      - name: Verify signed packages and publish a complete draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-recovery.py publish --plan reservation/plan.json --source release-source --assets release-assets
