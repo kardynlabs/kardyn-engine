@@ -9,10 +9,11 @@ members = [
     "crates/kardyn-runtime",
     "crates/kardyn-cli",
     "crates/kardyn-wasm",
+    "crates/kardyn-mobile",
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license-file = "LICENSE"
 authors = ["Youhana Sheriff <youhanasheriff@gmail.com>"]

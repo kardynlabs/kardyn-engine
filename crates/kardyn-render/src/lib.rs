@@ -10,6 +10,8 @@ mod occlusion;
 use compressed::MaterialImage;
 mod lod;
 pub mod mesh;
+pub mod mobile;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod window;
 
 use bytemuck::{Pod, Zeroable};
@@ -26,9 +28,14 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 
 pub use assets::{AssetCache, LoadedMesh, MeshSection, RgbaImage, SkinnedMeshSection};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use window::{WindowConfig, WindowHost, append_entity_inspector, run_windowed};
 
-const SHADOW_MAP_SIZE: u32 = 2048;
+const SHADOW_MAP_SIZE: u32 = if cfg!(any(target_os = "android", target_os = "ios")) {
+    1024
+} else {
+    2048
+};
 
 const ENV_MIP_LEVELS: u32 = 5;
 const CSM_NEAR_EXTENT: f32 = 12.0;
@@ -462,7 +469,9 @@ impl RenderCore {
         color_format: wgpu::TextureFormat,
     ) -> Self {
         // Select once per device. Pipelines and targets must agree for every pass.
-        let samples = if std::env::var("KARDYN_MSAA").as_deref() == Ok("1") {
+        let samples = if cfg!(any(target_os = "android", target_os = "ios"))
+            || std::env::var("KARDYN_MSAA").as_deref() == Ok("1")
+        {
             1
         } else {
             4
@@ -2305,24 +2314,8 @@ impl RenderCore {
         font: Option<&str>,
         asset_root: Option<&Path>,
     ) -> Result<(), RenderError> {
-        let stamp = font.map(|rel| {
-            let path = resolve_asset_path(rel, asset_root);
-            let fingerprint = assets::mtime_fingerprint(&[&path]);
-            (path, fingerprint)
-        });
-        if stamp == self.font_stamp {
+        let Some((atlas, stamp)) = changed_font(font, asset_root, self.font_stamp.as_ref())? else {
             return Ok(());
-        }
-        // Replace both glyph metrics and texture only after the new file decodes.
-        let atlas = if let Some((path, _)) = &stamp {
-            let bytes = std::fs::read(path).map_err(|source| RenderError::AssetIo {
-                path: path.display().to_string(),
-                source,
-            })?;
-            FontAtlas::from_ttf_bytes(&bytes)
-                .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", path.display())))?
-        } else {
-            FontAtlas::embedded_default()
         };
         upload_font(&self.queue, &self.hud_atlas_tex, &atlas);
         self.font_atlas = atlas;
@@ -4334,6 +4327,33 @@ fn create_material_bg(
     })
 }
 
+fn changed_font(
+    font: Option<&str>,
+    asset_root: Option<&Path>,
+    active: Option<&assets::AssetStamp>,
+) -> Result<Option<(FontAtlas, Option<assets::AssetStamp>)>, RenderError> {
+    let stamp = font.map(|rel| {
+        let path = resolve_asset_path(rel, asset_root);
+        let fingerprint = assets::mtime_fingerprint(&[&path]);
+        (path, fingerprint)
+    });
+    if stamp.as_ref() == active {
+        return Ok(None);
+    }
+    // Replace both glyph metrics and texture only after the new file decodes.
+    let atlas = if let Some((path, _)) = &stamp {
+        let bytes = std::fs::read(path).map_err(|source| RenderError::AssetIo {
+            path: path.display().to_string(),
+            source,
+        })?;
+        FontAtlas::from_ttf_bytes(&bytes)
+            .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", path.display())))?
+    } else {
+        FontAtlas::embedded_default()
+    };
+    Ok(Some((atlas, stamp)))
+}
+
 fn upload_font(queue: &wgpu::Queue, hud_atlas_tex: &wgpu::Texture, font_atlas: &FontAtlas) {
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -4569,7 +4589,7 @@ fn build_scene_batches(
     let mut frame_maps: HashMap<String, (String, u64, MaterialImage)> = HashMap::new();
     let mut frame_meshes: HashMap<&str, (String, u64, Arc<LoadedMesh>)> = HashMap::new();
     let cam_pos = Vec3::from_array(camera.position);
-    let projection_scale = viewport[1] as f32 / (camera.fov_deg.to_radians() * 0.5).tan();
+    let projection_scale = viewport[1] as f32 / camera.tan_half_fov(aspect);
     let camera_rot = Quat::from_mat4(
         &look_at_rh(
             cam_pos,
@@ -5510,7 +5530,7 @@ fn build_spot_light_view_proj(pos: Vec3, dir: Vec3, cone_deg: f32, range: f32) -
     let up = if d.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
     let view = look_at_rh(pos, pos + d, up);
     let fov_rad = (cone_deg * 2.0).clamp(4.0, 170.0).to_radians();
-    let proj = perspective_rh(fov_rad, 1.0, 0.25, range.max(1.0));
+    let proj = perspective_rh((fov_rad * 0.5).tan(), 1.0, 0.25, range.max(1.0));
     proj * view
 }
 
@@ -5521,7 +5541,7 @@ fn build_projection_matrix(mode: PhysicsMode, cam: &CameraDesc, aspect: f32) -> 
             let half_w = half_h * aspect;
             orthographic_rh(-half_w, half_w, -half_h, half_h, -10.0, 10.0)
         }
-        PhysicsMode::Mode3D => perspective_rh(cam.fov_deg.to_radians(), aspect, 0.1, 200.0),
+        PhysicsMode::Mode3D => perspective_rh(cam.tan_half_fov(aspect), aspect, 0.1, 200.0),
     }
 }
 
@@ -5547,7 +5567,7 @@ pub fn build_view_proj(mode: PhysicsMode, cam: &CameraDesc, aspect: f32) -> Mat4
             let target = Vec3::from_array(cam.target);
             let up = Vec3::from_array(cam.up).normalize_or(Vec3::Y);
             let view = look_at_rh(eye, target, up);
-            let proj = perspective_rh(cam.fov_deg.to_radians(), aspect, 0.1, 200.0);
+            let proj = perspective_rh(cam.tan_half_fov(aspect), aspect, 0.1, 200.0);
             proj * view
         }
     }
@@ -5598,8 +5618,8 @@ fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
     ])
 }
 
-fn perspective_rh(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let h = 1.0 / (fov_y_rad * 0.5).tan();
+fn perspective_rh(tan_half_fov: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let h = 1.0 / tan_half_fov;
     let w = h / aspect;
     let r = far / (near - far);
     Mat4::from_cols_array_2d(&[

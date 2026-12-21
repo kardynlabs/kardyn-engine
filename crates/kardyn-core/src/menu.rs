@@ -1,4 +1,4 @@
-//! Retained desktop controls. Layout and hit testing use the same pixel bounds.
+//! Retained controls. Layout and hit testing use the same pixel bounds.
 use crate::InputState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -231,6 +231,8 @@ pub struct Menu {
     drag: Option<String>,
     values: BTreeMap<String, u8>,
     dpi_milli: u16,
+    #[serde(default)]
+    insets: [u32; 4],
 }
 
 impl Menu {
@@ -248,6 +250,7 @@ impl Menu {
             drag: None,
             values: BTreeMap::new(),
             dpi_milli: 1000,
+            insets: [0; 4],
         };
         menu.focus = menu
             .layout(800, 600)
@@ -262,7 +265,9 @@ impl Menu {
     }
 
     pub fn layout(&self, width: u32, height: u32) -> Layout<'_> {
-        let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+        let [left, top, right, bottom] = self.insets.map(|n| n as f32);
+        let width = (width as f32 - left - right).max(1.);
+        let height = (height as f32 - top - bottom).max(1.);
         let dpi = self.dpi_milli as f32 / 1000.;
         let scale = dpi
             .min(height / (self.spec.height as f32 + 32.))
@@ -270,8 +275,8 @@ impl Menu {
         let w = (self.spec.width as f32 * scale).min(width - 32. * scale);
         let h = self.spec.height as f32 * scale;
         let panel = Bounds {
-            x: (width - w) * 0.5,
-            y: (height - h) * 0.5,
+            x: left + (width - w) * 0.5,
+            y: top + (height - h) * 0.5,
             w,
             h,
         };
@@ -298,6 +303,8 @@ impl Menu {
             .copied()
             .filter(|value| value.is_finite() && *value > 0.)
             .unwrap_or(1.);
+        self.insets = ["uiInsetLeft", "uiInsetTop", "uiInsetRight", "uiInsetBottom"]
+            .map(|name| input.axes().get(name).copied().unwrap_or_default().round() as u32);
         self.dpi_milli = (dpi.clamp(0.5, 8.) * 1000.).round() as u16;
     }
 

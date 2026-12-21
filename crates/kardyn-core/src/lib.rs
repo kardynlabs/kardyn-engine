@@ -8,6 +8,7 @@ pub mod menu;
 pub mod rng;
 pub mod scene;
 pub mod snapshot;
+pub mod touch;
 
 pub use audio::{
     AudioBus, AudioBusVolumes, AudioClipDesc, AudioError, AudioEvent, DecodedAudio,

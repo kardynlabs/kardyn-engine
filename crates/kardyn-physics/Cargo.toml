@@ -14,3 +14,6 @@ gltf.workspace = true
 kardyn-core = { path = "../kardyn-core" }
 oxijolt.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+oxijolt = { workspace = true, features = ["bindgen"] }

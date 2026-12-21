@@ -186,7 +186,8 @@ export function onFixedUpdate(w: WorldApi) {
     gold,
     "right",
   );
-  w.ui.text(0.063, 0.14, "P   /   PAUSE", 0.62, white);
+  const touch = w.input.axis("touchControls") > 0;
+  if (!touch) w.ui.text(0.063, 0.14, "P   /   PAUSE", 0.62, white);
   if (launched < 3) {
     w.ui.rect(0.31, 0.864, 0.38, 0.025, [0.01, 0.03, 0.055, 1]);
     w.ui.rect(0.443, 0.864, 0.114, 0.025, gold);
@@ -199,7 +200,9 @@ export function onFixedUpdate(w: WorldApi) {
       ? "RELAY COMPLETE"
       : launched === 3
         ? "COURIERS IN TRANSIT"
-        : "SPACE   /   HIT THE ORANGE ZONE",
+        : touch
+          ? "TAP A IN THE ORANGE ZONE"
+          : "SPACE   /   HIT THE ORANGE ZONE",
     0.85,
     finished ? mint : white,
     "center",

@@ -1,0 +1,55 @@
+plugins { id 'com.android.application' version '9.4.1' }
+
+def abi = providers.gradleProperty('kardynAbi').getOrElse('arm64-v8a')
+if (!(abi in ['arm64-v8a','x86_64'])) throw new GradleException('Unsupported ABI')
+android {
+    namespace 'dev.kardyn'
+    compileSdk = 37
+    defaultConfig {
+        applicationId = providers.gradleProperty('kardynApplicationId').getOrElse('dev.kardyn.game')
+        minSdk = 26
+        targetSdk = 37
+        versionCode = 1
+        versionName = '1.0'
+        ndk { abiFilters abi }
+    }
+}
+
+def rust = tasks.register('buildRust', Exec) {
+    workingDir rootDir
+    commandLine 'bash', 'build-rust.sh', abi
+    inputs.property 'abi', abi
+    inputs.dir rootProject.file('engine/crates')
+    inputs.files rootProject.file('engine/Cargo.toml'), rootProject.file('engine/Cargo.lock'), rootProject.file('build-rust.sh')
+    outputs.file file("src/main/jniLibs/$abi/libkardyn_mobile.so")
+}
+tasks.named('preBuild').configure { dependsOn rust }
+
+android {
+    defaultConfig.testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
+    testOptions.managedDevices.localDevices {
+        kardynTablet36 {
+            device = 'Pixel Tablet'
+            apiLevel = 36
+            systemImageSource = 'google_apis'
+            testedAbi = 'x86_64'
+        }
+        kardynPhone37 {
+            device = 'Pixel 7'
+            apiLevel = 37
+            systemImageSource = 'google_apis'
+            testedAbi = 'x86_64'
+        }
+        kardynPixel {
+            device = 'Pixel 6'
+            apiLevel = 36
+            systemImageSource = 'google_apis'
+            testedAbi = "x86_64"
+        }
+    }
+}
+
+dependencies {
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
+}
