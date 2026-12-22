@@ -2,19 +2,32 @@ use kardyn_core::{Scene, TransformDesc, WorldSnapshot};
 use kardyn_runtime::Simulation;
 use std::path::Path;
 
-fn ridge() -> &'static str {
-    include_str!("../../../docs/terrain.md")
+fn ridge_from_guide(guide: &str) -> String {
+    // Normalize both the Markdown fences and the multiline TOML that tests edit.
+    guide
+        .replace("\r\n", "\n")
         .split_once("```toml\n")
-        .unwrap()
+        .expect("terrain guide must include a TOML example")
         .1
         .split_once("\n```")
-        .unwrap()
+        .expect("terrain TOML example must have a closing fence")
         .0
+        .to_owned()
+}
+
+fn ridge() -> String {
+    ridge_from_guide(include_str!("../../../docs/terrain.md"))
+}
+
+#[test]
+fn terrain_example_normalizes_windows_line_endings() {
+    let guide = "```toml\r\n[[entities]]\r\nname = \"hills\"\r\n```\r\n";
+    assert_eq!(ridge_from_guide(guide), "[[entities]]\nname = \"hills\"");
 }
 
 #[test]
 fn heightfield_snapshot_preserves_world_style_and_detects_changes() {
-    let scene = Scene::from_toml_str(ridge()).unwrap();
+    let scene = Scene::from_toml_str(&ridge()).unwrap();
     let sim = Simulation::from_scene(scene, Path::new(".")).unwrap();
     let snapshot = sim.snapshot();
     let mut copy: WorldSnapshot =
