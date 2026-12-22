@@ -1,10 +1,12 @@
 //! Native non-blocking gamepad poller for interactive windows.
 //!
 //! On Linux, reads standard 8-byte joystick events from `/dev/input/js*` using `O_NONBLOCK`.
-//! On non-Linux platforms or when no controller is attached, degrades cleanly to a no-op.
+//! On Windows, polls one XInput controller. Other platforms degrade to a no-op.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod rumble;
+#[cfg(any(target_os = "windows", test))]
+mod xinput;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,14 +65,16 @@ pub struct GamepadPoller {
     axes: BTreeMap<String, f32>,
     #[cfg(target_os = "linux")]
     file: Option<std::fs::File>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     feedback: Option<rumble::Worker>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     last_probe: Option<std::time::Instant>,
     #[cfg(target_os = "linux")]
     event: [u8; 8],
     #[cfg(target_os = "linux")]
     event_len: usize,
+    #[cfg(target_os = "windows")]
+    controller: xinput::Controller,
 }
 
 impl GamepadPoller {
@@ -81,11 +85,11 @@ impl GamepadPoller {
     }
 
     pub fn rumble(&self, strength: f32, seconds: f32) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(worker) = &self.feedback {
             worker.send(strength, seconds);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = (strength, seconds);
     }
 
@@ -135,8 +139,13 @@ impl GamepadPoller {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     fn try_connect(&mut self) {}
+
+    #[cfg(target_os = "windows")]
+    fn try_connect(&mut self) {
+        self.poll();
+    }
 
     /// Drain pending non-blocking controller events and update button/axis state.
     #[cfg(target_os = "linux")]
@@ -172,7 +181,32 @@ impl GamepadPoller {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    pub fn poll(&mut self) {
+        if self.controller.index().is_none() {
+            if self
+                .last_probe
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+            {
+                return;
+            }
+            self.last_probe = Some(std::time::Instant::now());
+        }
+        let previous = self.controller.index();
+        self.controller
+            .poll(&mut self.buttons_down, &mut self.axes, xinput::read);
+        let current = self.controller.index();
+        if current != previous {
+            // Finish stopping the old slot before a later connection can reuse it.
+            self.feedback = None;
+            self.last_probe = Some(std::time::Instant::now());
+            if let Some(index) = current {
+                self.feedback = rumble::Worker::connect(index as usize);
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     pub fn poll(&mut self) {}
 }
 

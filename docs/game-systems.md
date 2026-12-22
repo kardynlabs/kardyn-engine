@@ -24,9 +24,9 @@ An action stays down while any bound button is held. Switching from keyboard to 
 
 A scene can bind 256 actions with up to 16 inputs each. Names and keys must be nonempty and at most 64 UTF-8 bytes. Invalid bindings return `false` and leave the old binding intact.
 
-### Linux rumble
+### Controller rumble
 
-Interactive Linux windows use the first accessible gamepad among `js0` through `js3`. Vibration requires a matching writable input event device with rumble support. The latest pulse replaces any active pulse. Strength caps at 1 and duration at 5 seconds. Zero cancels, and negative or non-finite arguments are ignored. Unsupported devices, other platforms, tests and replays skip vibration.
+On Linux, interactive windows scan `/dev/input/js*` and prefer gamepads. Vibration requires a matching writable input event device with rumble support. On Windows, the engine uses one [XInput controller](input-profiles.md#native-controller-support) and drives both vibration motors. The latest pulse replaces any active pulse. Strength caps at 1 and duration at 5 seconds. Zero cancels, and negative or non-finite arguments are ignored. Unsupported devices, other platforms, tests and replays skip vibration.
 
 For a hardware check, run `kardyn run examples/relay-3d/scene.toml --window`. Press the south button as the marker enters the orange band. A hit should produce a short pulse. Unplug the pad and continue with Space, then reconnect and try again after the next device scan.
 

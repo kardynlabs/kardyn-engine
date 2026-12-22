@@ -13,7 +13,7 @@ Run from a matching native archive or the repository root. Equipment and abiliti
 ./kardyn test --headless examples/third-person-3d/scene.toml --replay examples/third-person-3d/ability-drill.json --ticks 390
 ```
 
-| Action | Keyboard and mouse | Linux gamepad |
+| Action | Keyboard and mouse | Linux or Windows XInput gamepad |
 | --- | --- | --- |
 | Move | WASD or arrow keys | Left stick or D-pad |
 | Orbit | Click in the window, then move the mouse | Right stick |
@@ -55,7 +55,7 @@ Run the second scene for a side-view fight on a rooftop. Both fighters have thre
 ./kardyn test --headless examples/third-person-3d/duel.toml --replay examples/third-person-3d/duel.json
 ```
 
-| Action | Keyboard and mouse | Linux gamepad |
+| Action | Keyboard and mouse | Linux or Windows XInput gamepad |
 | --- | --- | --- |
 | Move | A or D | Left stick |
 | Roll away | A and Q | Left and East button |

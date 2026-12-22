@@ -32,7 +32,9 @@ trait Output {
 #[derive(Debug)]
 pub(super) struct Worker {
     latest: Arc<AtomicU32>,
-    wake: SyncSender<()>,
+    wake: Option<SyncSender<()>>,
+    #[cfg(target_os = "windows")]
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Worker {
@@ -40,7 +42,7 @@ impl Worker {
         let (wake, rx) = mpsc::sync_channel(1);
         let latest = Arc::new(AtomicU32::new(0));
         let mailbox = latest.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("gamepad-rumble".into())
             .spawn(move || {
                 if let Some(device) = Device::open(index) {
@@ -48,7 +50,14 @@ impl Worker {
                 }
             })
             .ok()?;
-        Some(Self { latest, wake })
+        #[cfg(not(target_os = "windows"))]
+        let _ = thread;
+        Some(Self {
+            latest,
+            wake: Some(wake),
+            #[cfg(target_os = "windows")]
+            thread: Some(thread),
+        })
     }
 
     pub fn send(&self, strength: f32, seconds: f32) {
@@ -58,7 +67,21 @@ impl Worker {
                 1 << 31 | (u32::from(pulse.millis) << 16) | u32::from(pulse.magnitude),
                 Ordering::Release,
             );
-            let _ = self.wake.try_send(());
+            if let Some(wake) = &self.wake {
+                let _ = wake.try_send(());
+            }
+        }
+    }
+}
+
+// XInput effects have no kernel-managed duration. Wait for the worker's final
+// stop before its controller slot can be reused by a newly connected worker.
+#[cfg(target_os = "windows")]
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.wake.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -99,11 +122,13 @@ fn serve(mut output: impl Output, latest: Arc<AtomicU32>, rx: Receiver<()>) {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Device {
     file: std::fs::File,
     effect_id: i16,
 }
 
+#[cfg(target_os = "linux")]
 impl Device {
     fn open(index: usize) -> Option<Self> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -152,6 +177,7 @@ impl Device {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Output for Device {
     fn start(&mut self, pulse: Pulse) -> bool {
         use std::os::fd::AsRawFd;
@@ -204,6 +230,31 @@ impl Output for Device {
     }
 }
 
+#[cfg(target_os = "windows")]
+struct Device {
+    index: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl Device {
+    fn open(index: usize) -> Option<Self> {
+        (index < 4).then_some(Self {
+            index: index as u32,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Output for Device {
+    fn start(&mut self, pulse: Pulse) -> bool {
+        super::xinput::set_rumble(self.index, pulse.magnitude)
+    }
+
+    fn stop(&mut self) {
+        super::xinput::set_rumble(self.index, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,8 +285,10 @@ mod tests {
         let (wake, rx) = mpsc::sync_channel(1);
         let latest = Arc::new(AtomicU32::new(0));
         let worker = Worker {
-            wake,
+            wake: Some(wake),
             latest: latest.clone(),
+            #[cfg(target_os = "windows")]
+            thread: None,
         };
         worker.send(0.3, 0.2);
         worker.send(1., 5.);

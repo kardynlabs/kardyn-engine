@@ -2,13 +2,20 @@
 
 A native settings menu with three mixer levels, a preview toggle and a tone selector. The menu pauses gameplay while the ordinary HUD and input continue to update. The scene synthesizes both sounds locally.
 
-From the engine checkout, run the development build.
+From the extracted desktop archive, run either scene with the bundled CLI. On Windows, use `.\kardyn.exe` in place of `./kardyn`.
+
+```sh
+./kardyn run examples/soundcheck-2d/scene.toml --window
+./kardyn run examples/soundcheck-2d/profile.toml --window
+```
+
+From a source checkout, use Cargo.
 
 ```sh
 cargo run --locked -p kardyn-cli --bin kardyn -- run examples/soundcheck-2d/scene.toml --window
 ```
 
-Use Tab or Up and Down to move focus. Press Left or Right to adjust a level or choose a tone. Enter and Space activate controls. On a supported Linux controller, use the D-pad and South. You can also click or drag the sliders.
+Use Tab or Up and Down to move focus. Press Left or Right to adjust a level or choose a tone. Enter and Space activate controls. On a supported Linux or Windows XInput controller, use the D-pad and South. You can also click or drag the sliders.
 
 - **Apply** saves all five settings. If writing fails, the menu stays open with the edited values so you can retry.
 - **Reset** previews the defaults. Choose Apply to save them.

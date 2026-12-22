@@ -298,7 +298,7 @@ export interface InputApi {
   isActionDown(name: string): boolean;
   wasActionPressed(name: string): boolean;
   wasActionReleased(name: string): boolean;
-  /** Linux controller pulse. Strength 0..1, seconds 0..5, capped at the maximum.
+  /** Controller pulse on Linux and Windows XInput. Strength 0..1, seconds 0..5, capped at the maximum.
    * Zero cancels. Negative or non-finite values are ignored. Unsupported hosts do nothing. */
   rumble(strength: number, durationSeconds: number): void;
   isKeyDown(key: string): boolean;

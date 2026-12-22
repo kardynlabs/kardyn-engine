@@ -6,7 +6,7 @@ The three white balls with cyan visors start on the left. Each chest hit release
 
 Press P to pause. Drag the master volume slider or use Left and Right. Tab cycles through the slider, Resume and Reset sound. Enter activates the selected button. Press P again to resume.
 
-On Linux with a compatible controller, use the south button to shoot and Start to pause or resume. A chest hit triggers a 100 ms pulse. Resuming saves the master volume for the next session. Tests and replays use isolated preferences. See [controls and preferences](../../docs/game-systems.md).
+On Linux or Windows with a compatible controller, use the south button to shoot and Start to pause or resume. A chest hit triggers a 100 ms pulse. Resuming saves the master volume for the next session. Tests and replays use isolated preferences. See [controls and preferences](../../docs/game-systems.md).
 
 Run these commands in the unpacked native release or the repository root.
 
