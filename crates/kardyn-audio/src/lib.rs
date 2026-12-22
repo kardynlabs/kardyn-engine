@@ -6,12 +6,17 @@
 //! CoreAudio on macOS, or WASAPI on Windows, degrading cleanly to a silent no-op sink on
 //! headless/CI hosts without an audio output device.
 
+pub use kardyn_core::audio::{
+    StreamAudioConfig, StreamAudioStats, WavStreamHeader, inspect_wav_header,
+};
+
 use kardyn_core::audio::{AuxEffectSpec, BusFilterSpec, LIVE_MASTER_HEADROOM, SoftwareMixer};
 use kardyn_core::{AudioBus, AudioClipDesc, AudioError, AudioEvent};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 use thiserror::Error;
 
 pub const DEFAULT_LIVE_SAMPLE_RATE: u32 = 44_100;
@@ -49,8 +54,18 @@ pub struct LiveAudioMixer {
 
 impl LiveAudioMixer {
     pub fn new(sample_rate: u32) -> Self {
+        Self::with_stream_config(sample_rate, StreamAudioConfig::default())
+    }
+
+    /// Create a live mixer with custom bounded disk-streaming settings.
+    pub fn with_stream_config(sample_rate: u32, stream_config: StreamAudioConfig) -> Self {
         Self {
-            inner: SoftwareMixer::new(sample_rate, LIVE_MASTER_HEADROOM, true),
+            inner: SoftwareMixer::new_streaming(
+                sample_rate,
+                LIVE_MASTER_HEADROOM,
+                true,
+                stream_config,
+            ),
         }
     }
 
@@ -92,6 +107,16 @@ impl LiveAudioMixer {
 
     pub fn loaded_clip_count(&self) -> usize {
         self.inner.loaded_clip_count()
+    }
+
+    pub fn stream_stats(&self) -> StreamAudioStats {
+        self.inner.stream_stats()
+    }
+
+    /// Wait off the audio callback thread until active disk-streamed voices have filled their
+    /// bounded ring buffers or reached EOF/error.
+    pub fn wait_for_stream_prefill(&self, timeout: Duration) -> bool {
+        self.inner.wait_for_stream_prefill(timeout)
     }
 
     pub fn clear_voices(&mut self) {
@@ -238,6 +263,13 @@ impl LiveAudioSink {
             .lock()
             .map(|m| m.active_voice_count())
             .unwrap_or(0)
+    }
+
+    pub fn stream_stats(&self) -> StreamAudioStats {
+        self.mixer
+            .lock()
+            .map(|m| m.stream_stats())
+            .unwrap_or_default()
     }
 }
 
@@ -780,6 +812,7 @@ mod tests {
                 frequency_hz: 440.0,
                 duration_secs: 0.1,
                 gain: 0.6,
+                stream: false,
             },
             AudioClipDesc {
                 name: "chime".into(),
@@ -787,6 +820,7 @@ mod tests {
                 frequency_hz: 440.0,
                 duration_secs: 0.1,
                 gain: 0.8,
+                stream: false,
             },
         ];
 
@@ -892,6 +926,7 @@ mod tests {
             frequency_hz: 440.0,
             duration_secs: 0.1,
             gain: 0.7,
+            stream: false,
         }];
         let mut mixer = LiveAudioMixer::new(48_000);
         mixer.load_clips(&clips, None).unwrap();
@@ -968,6 +1003,7 @@ mod tests {
                 frequency_hz: 440.0,
                 duration_secs: 0.1,
                 gain: 0.5,
+                stream: false,
             },
             AudioClipDesc {
                 name: "calm".into(),
@@ -975,6 +1011,7 @@ mod tests {
                 frequency_hz: 220.0,
                 duration_secs: 1.0,
                 gain: 0.35,
+                stream: false,
             },
             AudioClipDesc {
                 name: "combat".into(),
@@ -982,6 +1019,7 @@ mod tests {
                 frequency_hz: 330.0,
                 duration_secs: 1.0,
                 gain: 0.35,
+                stream: false,
             },
             AudioClipDesc {
                 name: "ui_click".into(),
@@ -989,6 +1027,7 @@ mod tests {
                 frequency_hz: 1_400.0,
                 duration_secs: 0.05,
                 gain: 0.35,
+                stream: false,
             },
         ];
 

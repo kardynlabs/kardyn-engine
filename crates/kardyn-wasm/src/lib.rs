@@ -164,6 +164,7 @@ pub extern "C" fn kardyn_mix_tone_rms(freq_hz: f32, duration_secs: f32, sample_r
         frequency_hz: freq_hz,
         duration_secs,
         gain: 0.6,
+        stream: false,
     }];
     let mut mixer = LiveAudioMixer::new(sample_rate);
     if mixer.load_clips(&clips, None).is_err() {
@@ -266,6 +267,7 @@ pub extern "C" fn kardyn_mix_stereo_tone_f32(
         frequency_hz: freq_hz,
         duration_secs,
         gain: 0.65,
+        stream: false,
     }];
     let mut mixer = LiveAudioMixer::new(sample_rate);
     if mixer.load_clips(&clips, None).is_err() {

@@ -40,6 +40,8 @@ enum Kind {
 struct Node {
     kinds: BTreeSet<Kind>,
     dependencies: BTreeSet<PathBuf>,
+    eager_audio: bool,
+    streamed_audio: bool,
 }
 
 /// Compare declared paths with the canonical files a standalone bundle can carry.
@@ -211,9 +213,31 @@ impl<'a> Graph<'a> {
         {
             add(skybox, Kind::Texture)?;
         }
+        drop(add);
         for clip in &scene.audio {
             if let Some(path) = &clip.path {
-                add(path, Kind::Audio)?;
+                ensure!(
+                    !self.strict || !Path::new(path).is_absolute(),
+                    "use a scene-relative path for '{path}'"
+                );
+                let file = self.link(owner, &base.join(path), Kind::Audio)?;
+                if clip.stream {
+                    // Generic audio decoding also accepts Vorbis under a WAV filename.
+                    // Check the same container and sample formats as the live worker.
+                    let already_checked = self
+                        .nodes
+                        .get(&file)
+                        .is_some_and(|node| node.streamed_audio);
+                    if !already_checked {
+                        kardyn_core::audio::inspect_wav_header(&file)
+                            .with_context(|| format!("invalid streamed audio '{path}'"))?;
+                    }
+                    if let Some(node) = self.nodes.get_mut(&file) {
+                        node.streamed_audio = true;
+                    }
+                } else if let Some(node) = self.nodes.get_mut(&file) {
+                    node.eager_audio = true;
+                }
             }
         }
 
@@ -331,17 +355,17 @@ struct Report {
     affected: Option<Vec<String>>,
 }
 
-fn check_asset(path: &Path, kinds: &BTreeSet<Kind>) -> Result<()> {
-    if kinds.contains(&Kind::Texture) {
+fn check_asset(path: &Path, node: &Node) -> Result<()> {
+    if node.kinds.contains(&Kind::Texture) {
         assets::decode_png_file(path)?;
     }
-    if kinds.contains(&Kind::Mesh) {
+    if node.kinds.contains(&Kind::Mesh) {
         assets::decode_gltf_file(path)?;
     }
-    if kinds.contains(&Kind::Audio) {
+    if node.kinds.contains(&Kind::Audio) && (node.eager_audio || !node.streamed_audio) {
         kardyn_core::decode_audio_file(path)?;
     }
-    if kinds.contains(&Kind::Font) {
+    if node.kinds.contains(&Kind::Font) {
         FontAtlas::from_ttf_bytes(&std::fs::read(path)?).map_err(anyhow::Error::msg)?;
     }
     Ok(())
@@ -383,7 +407,7 @@ pub fn validate(opts: Options) -> Result<()> {
                 graph.relative(previous)?
             );
         }
-        check_asset(path, &node.kinds).with_context(|| format!("invalid asset '{name}'"))?;
+        check_asset(path, node).with_context(|| format!("invalid asset '{name}'"))?;
         let bytes = path.metadata()?.len();
         report.total_bytes += bytes;
         report.files.insert(

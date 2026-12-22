@@ -88,7 +88,7 @@ After a scene has emitted audio or mixer settings, a successful scene change rec
 ## Compatibility and limits
 
 - In v0.15.0, synthesized tones had different envelopes in live playback and WAV export. Both now use the offline timing model for one-shots. Pitch changes frequency while duration stays fixed. One-shots decay linearly from the start. Looping tones sustain a continuous sine wave. For a specific attack or loop envelope, supply a WAV or OGG file.
-- Audio files decode to mono in memory before stereo panning. Multi-voice summation can round differently from earlier exports. Compare audio levels and timing when upgrading.
+- Audio sources mix down to mono before stereo panning. Multi-voice summation can round differently from earlier exports. Compare audio levels and timing when upgrading.
 - Video windows recover settled mixer settings from events before the start tick. A window does not reconstruct earlier voices, partial ramps or effect tails.
-- Long tracks still load into memory. Disk streaming needs a decoder outside the audio callback, bounded buffers, preloading and sample-accurate seeking.
+- For long 8-bit or 16-bit PCM WAV tracks, add `stream = true` to the clip in `[[audio]]`. [Native WAV streaming](audio-streaming.md) uses bounded buffers during live playback. Offline WAV and video exports still decode the full clip. Leave streaming off for OGG Vorbis and short effects.
 - Browser exports lack the new buses, filters, effects and transitions. Mobile device verification remains deferred.

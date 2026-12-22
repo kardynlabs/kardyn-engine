@@ -1,11 +1,16 @@
 //! Headless-safe deterministic audio clip definitions, WAV/OGG decoding, bus volumes, event log, and offline mixer.
 
+pub mod stream;
+
+pub use stream::{StreamAudioConfig, StreamAudioStats, WavStreamHeader, inspect_wav_header};
+
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 
 pub const AUDIO_BUS_COUNT: usize = 6;
@@ -54,6 +59,8 @@ pub enum AudioError {
     InvalidWav { path: String, message: String },
     #[error("unsupported or invalid OGG Vorbis file {path}: {message}")]
     InvalidOgg { path: String, message: String },
+    #[error("unsupported streaming audio source {path}: {message}")]
+    UnsupportedStream { path: String, message: String },
 }
 
 /// Logical mixer bus for runtime volume scaling, filtering, and aux sends.
@@ -645,7 +652,7 @@ impl AudioMixerState {
     }
 }
 
-/// Audio clip declaration in a scene file (synthesized tone or PCM WAV asset).
+/// Audio clip declaration in a scene file (synthesized tone or PCM WAV/OGG asset).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioClipDesc {
@@ -658,6 +665,13 @@ pub struct AudioClipDesc {
     pub duration_secs: f32,
     #[serde(default = "default_gain")]
     pub gain: f32,
+    /// Opt in to bounded native disk streaming for long PCM WAV files instead of eager decode.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stream: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_freq() -> f32 {
@@ -2032,6 +2046,11 @@ pub enum MixerClipData {
         duration_secs: f32,
         gain: f32,
     },
+    Stream {
+        clip_index: usize,
+        sample_rate: u32,
+        total_frames: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -2047,6 +2066,7 @@ struct MixerVoice {
     is_music: bool,
     sub_bus: usize,
     fade: MusicFade,
+    stream_state: Option<stream::StreamVoiceState>,
 }
 
 impl MixerVoice {
@@ -2070,6 +2090,18 @@ impl MixerVoice {
                 p / (*sample_rate).max(1) as f64
             }
             MixerClipData::Synth { .. } => pos / mixer_sample_rate.max(1) as f64,
+            MixerClipData::Stream {
+                sample_rate,
+                total_frames,
+                ..
+            } => {
+                let p = if self.looping && *total_frames > 0 {
+                    pos.rem_euclid(*total_frames as f64)
+                } else {
+                    pos
+                };
+                p / (*sample_rate).max(1) as f64
+            }
         }
     }
 }
@@ -2092,6 +2124,7 @@ pub struct SoftwareMixer {
     bus_filters: [BusFilterState; AUDIO_BUS_COUNT],
     bus_send_ramps: [ParamRamp; AUDIO_SUB_BUS_COUNT],
     aux_effect: AuxEffectProcessor,
+    stream_engine: Option<stream::StreamEngine>,
 }
 
 impl SoftwareMixer {
@@ -2109,7 +2142,20 @@ impl SoftwareMixer {
             bus_filters: std::array::from_fn(|_| BusFilterState::new(rate)),
             bus_send_ramps: [ParamRamp::constant(0.0); AUDIO_SUB_BUS_COUNT],
             aux_effect: AuxEffectProcessor::new(rate),
+            stream_engine: None,
         }
+    }
+
+    /// Create a live mixer capable of native opt-in disk streaming for `stream = true` WAV clips.
+    pub fn new_streaming(
+        sample_rate: u32,
+        output_scale: f32,
+        soft_limit: bool,
+        config: StreamAudioConfig,
+    ) -> Self {
+        let mut mixer = Self::new(sample_rate, output_scale, soft_limit);
+        mixer.stream_engine = Some(stream::StreamEngine::new(config));
+        mixer
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -2124,7 +2170,42 @@ impl SoftwareMixer {
         self.clips.len()
     }
 
+    /// Diagnostics snapshot for bounded disk audio streaming.
+    pub fn stream_stats(&self) -> StreamAudioStats {
+        let active_streams = self
+            .voices
+            .iter()
+            .filter(|v| v.stream_state.is_some())
+            .count();
+        self.stream_engine
+            .as_ref()
+            .map(|engine| engine.stats(active_streams))
+            .unwrap_or_default()
+    }
+
+    /// Wait off the audio callback thread until currently active streamed voices fill their
+    /// ring buffers or reach EOF/error. Returns `true` when ready before `timeout`.
+    pub fn wait_for_stream_prefill(&self, timeout: Duration) -> bool {
+        let Some(engine) = self.stream_engine.as_ref() else {
+            return true;
+        };
+        let mut slots = [(0usize, 0u64); stream::MAX_CONFIGURED_ACTIVE_STREAMS];
+        let mut count = 0usize;
+        for voice in &self.voices {
+            if let Some(sv) = voice.stream_state
+                && count < slots.len()
+            {
+                slots[count] = (sv.slot_index, sv.generation);
+                count += 1;
+            }
+        }
+        engine.wait_for_prefill(&slots[..count], timeout)
+    }
+
     pub fn clear_voices(&mut self) {
+        if let Some(engine) = self.stream_engine.as_mut() {
+            engine.cancel_all_slots();
+        }
         self.voices.clear();
     }
 
@@ -2139,7 +2220,7 @@ impl SoftwareMixer {
     }
 
     pub fn reset_all(&mut self) {
-        self.voices.clear();
+        self.clear_voices();
         self.reset_effects();
     }
 
@@ -2215,16 +2296,119 @@ impl SoftwareMixer {
         );
     }
 
+    fn remove_voice(&mut self, index: usize) {
+        let removed = self.voices.remove(index);
+        if let Some(sv) = removed.stream_state
+            && let Some(engine) = self.stream_engine.as_mut()
+        {
+            engine.cancel_slot(sv.slot_index);
+        }
+    }
+
+    fn retain_voices(&mut self, mut keep: impl FnMut(&mut MixerVoice) -> bool) {
+        let mut idx = 0;
+        while idx < self.voices.len() {
+            if keep(&mut self.voices[idx]) {
+                idx += 1;
+            } else {
+                self.remove_voice(idx);
+            }
+        }
+    }
+
+    fn allocate_stream_slot(&mut self) -> Option<usize> {
+        let engine = self.stream_engine.as_ref()?;
+        let max_slots = engine.max_active_streams();
+        if max_slots == 0 || !engine.has_active_pool() {
+            return None;
+        }
+        for slot_idx in 0..max_slots {
+            let in_use = self
+                .voices
+                .iter()
+                .any(|v| v.stream_state.is_some_and(|sv| sv.slot_index == slot_idx));
+            if !in_use {
+                return Some(slot_idx);
+            }
+        }
+        let victim_idx = self
+            .voices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.stream_state.is_some())
+            .min_by(|(idx_a, a), (idx_b, b)| {
+                let rank = |v: &MixerVoice| -> u8 {
+                    if v.is_music && v.fade.is_stopping() {
+                        0
+                    } else if !v.is_music {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| a.fade.gain().total_cmp(&b.fade.gain()))
+                    .then_with(|| idx_a.cmp(idx_b))
+            })
+            .map(|(idx, _)| idx)?;
+        let victim = self.voices.remove(victim_idx);
+        victim.stream_state.map(|sv| sv.slot_index)
+    }
+
     /// Decode and load all declared scene audio clips.
+    ///
+    /// When constructed with [`SoftwareMixer::new_streaming`], clips with `stream = true`
+    /// inspect only their WAV header and small priming prefix instead of decoding the full file.
     /// Replaces previously loaded clips and clears active voices.
     pub fn load_clips(
         &mut self,
         clips: &[AudioClipDesc],
         asset_root: Option<&Path>,
     ) -> Result<(), AudioError> {
+        let streaming_enabled = self.stream_engine.is_some();
+        let prime_frames = self
+            .stream_engine
+            .as_ref()
+            .map(|engine| engine.config().prime_frames)
+            .unwrap_or(0);
         let mut loaded = HashMap::with_capacity(clips.len());
+        let mut stream_metas = Vec::new();
         for clip in clips {
-            let data = if let Some(rel) = &clip.path {
+            let data = if clip.stream {
+                let Some(rel) = clip.path.as_deref().filter(|p| !p.trim().is_empty()) else {
+                    return Err(AudioError::UnsupportedStream {
+                        path: clip.name.clone(),
+                        message: "streaming clips require a non-empty WAV file path".to_string(),
+                    });
+                };
+                let full = match asset_root {
+                    Some(root) if !Path::new(rel).is_absolute() => root.join(rel),
+                    _ => Path::new(rel).to_path_buf(),
+                };
+                if streaming_enabled {
+                    let meta = stream::load_wav_stream_clip(&full, clip.gain, prime_frames)?;
+                    let clip_index = stream_metas.len();
+                    let sample_rate = meta.header.sample_rate.max(1);
+                    let total_frames = meta.header.total_frames;
+                    stream_metas.push(meta);
+                    MixerClipData::Stream {
+                        clip_index,
+                        sample_rate,
+                        total_frames,
+                    }
+                } else {
+                    let mut decoded = decode_audio_file(&full)?;
+                    let gain = clip.gain.clamp(0.0, 4.0);
+                    for s in &mut decoded.samples {
+                        *s *= gain;
+                    }
+                    MixerClipData::Pcm {
+                        samples: Arc::new(decoded.samples),
+                        sample_rate: decoded.sample_rate.max(1),
+                    }
+                }
+            } else if let Some(rel) = &clip.path {
                 let full = match asset_root {
                     Some(root) if !Path::new(rel).is_absolute() => root.join(rel),
                     _ => Path::new(rel).to_path_buf(),
@@ -2247,13 +2431,16 @@ impl SoftwareMixer {
             };
             loaded.insert(clip.name.clone(), data);
         }
+        if let Some(engine) = self.stream_engine.as_mut() {
+            engine.replace_clips(stream_metas)?;
+        }
         self.clips = loaded;
         self.voices.clear();
         Ok(())
     }
 
     pub fn stop_all_music_immediate(&mut self) {
-        self.voices.retain(|v| !v.is_music);
+        self.retain_voices(|v| !v.is_music);
     }
 
     /// Trigger an [`AudioEvent`] (clip playback, music transition, bus ramp, filter, or aux send).
@@ -2303,11 +2490,12 @@ impl SoftwareMixer {
         }
 
         if event.is_music && event.clip.is_empty() && music_transition.is_none() {
-            self.voices.retain_mut(|v| {
+            let rate = self.sample_rate;
+            self.retain_voices(|v| {
                 if !v.is_music {
                     return true;
                 }
-                v.fade.stop(event.fade_secs, self.sample_rate);
+                v.fade.stop(event.fade_secs, rate);
                 !v.fade.finished()
             });
             return;
@@ -2315,14 +2503,14 @@ impl SoftwareMixer {
 
         let Some(clip_data) = self.clips.get(&event.clip).cloned() else {
             if event.is_music && music_transition.is_none() {
-                self.voices.retain(|v| !v.is_music);
+                self.retain_voices(|v| !v.is_music);
             }
             return;
         };
-        if let MixerClipData::Pcm { samples, .. } = &clip_data
-            && samples.is_empty()
-        {
-            return;
+        match &clip_data {
+            MixerClipData::Pcm { samples, .. } if samples.is_empty() => return,
+            MixerClipData::Stream { total_frames, .. } if *total_frames == 0 => return,
+            _ => {}
         }
         if !event.volume.is_finite() || event.volume <= 0.0 {
             // Legacy playMusic replaces the current track even when the new one is silent.
@@ -2367,18 +2555,18 @@ impl SoftwareMixer {
                 None
             };
 
+            let rate = self.sample_rate;
             let (in_fade_secs, delay_frames) = match mode {
                 MusicTransitionMode::Replace => {
-                    self.voices.retain(|v| !v.is_music);
+                    self.retain_voices(|v| !v.is_music);
                     (event.fade_secs, 0u64)
                 }
                 MusicTransitionMode::Crossfade => {
-                    self.voices.retain_mut(|v| {
+                    self.retain_voices(|v| {
                         if !v.is_music {
                             return true;
                         }
-                        v.fade
-                            .stop_with_curve(event.fade_secs, self.sample_rate, curve);
+                        v.fade.stop_with_curve(event.fade_secs, rate, curve);
                         !v.fade.finished()
                     });
                     (event.fade_secs, 0u64)
@@ -2390,16 +2578,16 @@ impl SoftwareMixer {
                         .any(|v| v.is_music && !v.fade.is_delayed());
                     if has_active && event.fade_secs.is_finite() && event.fade_secs > 0.0 {
                         let half = event.fade_secs * 0.5;
-                        self.voices.retain_mut(|v| {
+                        self.retain_voices(|v| {
                             if !v.is_music {
                                 return true;
                             }
-                            v.fade.stop_with_curve(half, self.sample_rate, curve);
+                            v.fade.stop_with_curve(half, rate, curve);
                             !v.fade.finished()
                         });
-                        (half, MusicFade::frames(half, self.sample_rate))
+                        (half, MusicFade::frames(half, rate))
                     } else {
-                        self.voices.retain(|v| !v.is_music);
+                        self.retain_voices(|v| !v.is_music);
                         (event.fade_secs, 0u64)
                     }
                 }
@@ -2435,6 +2623,21 @@ impl SoftwareMixer {
                             return;
                         }
                     }
+                    MixerClipData::Stream {
+                        sample_rate,
+                        total_frames,
+                        ..
+                    } => {
+                        let len = *total_frames as f64;
+                        let pos = t_secs * (*sample_rate as f64);
+                        if event.looping {
+                            initial_pos = pos.rem_euclid(len);
+                        } else if pos < len {
+                            initial_pos = pos.max(0.0);
+                        } else {
+                            return;
+                        }
+                    }
                 }
             }
 
@@ -2452,7 +2655,7 @@ impl SoftwareMixer {
                             .then_with(|| a.fade.gain().total_cmp(&b.fade.gain()))
                     })
                 {
-                    self.voices.remove(drop_idx);
+                    self.remove_voice(drop_idx);
                 } else {
                     break;
                 }
@@ -2461,20 +2664,66 @@ impl SoftwareMixer {
 
         if self.voices.len() >= self.max_voices {
             if let Some(pos) = self.voices.iter().position(|v| !v.is_music) {
-                self.voices.remove(pos);
+                self.remove_voice(pos);
             } else if let Some(pos) = self
                 .voices
                 .iter()
                 .position(|v| v.is_music && v.fade.is_stopping())
             {
-                self.voices.remove(pos);
+                self.remove_voice(pos);
             } else {
-                self.voices.remove(0);
+                self.remove_voice(0);
             }
         }
 
+        let stream_state = match &clip_data {
+            MixerClipData::Stream {
+                clip_index,
+                total_frames,
+                ..
+            } => {
+                let Some(slot_index) = self.allocate_stream_slot() else {
+                    return;
+                };
+                let Some(engine) = self.stream_engine.as_mut() else {
+                    return;
+                };
+                let start_frame = initial_pos.floor() as u64;
+                let start_frac = initial_pos - start_frame as f64;
+                let prime_len = if start_frame == 0 {
+                    engine.clip_prime(*clip_index).len() as u64
+                } else {
+                    0
+                };
+                let worker_start_frame = if start_frame == 0 {
+                    if prime_len >= *total_frames {
+                        if event.looping { 0 } else { *total_frames }
+                    } else {
+                        prime_len
+                    }
+                } else {
+                    start_frame
+                };
+                let generation =
+                    engine.start_slot(slot_index, *clip_index, worker_start_frame, event.looping);
+                Some(stream::StreamVoiceState {
+                    slot_index,
+                    generation,
+                    clip_index: *clip_index,
+                    start_frac,
+                    prime_len,
+                    total_frames: *total_frames,
+                    buffering: false,
+                    last_output_sample: 0.0,
+                    resume_ramp_pos: 0,
+                    resume_ramp_len: 0,
+                })
+            }
+            _ => None,
+        };
+
         let step = match &clip_data {
-            MixerClipData::Pcm { sample_rate, .. } => {
+            MixerClipData::Pcm { sample_rate, .. } | MixerClipData::Stream { sample_rate, .. } => {
                 (*sample_rate as f64 / self.sample_rate as f64) * pitch
             }
             MixerClipData::Synth { .. } => 1.0,
@@ -2493,6 +2742,7 @@ impl SoftwareMixer {
             is_music: event.is_music,
             sub_bus,
             fade,
+            stream_state,
         });
     }
 
@@ -2626,6 +2876,145 @@ impl SoftwareMixer {
                     {
                         if wrote_any {
                             bus_has_voice[v.sub_bus] = true;
+                        }
+                        self.voices.swap_remove(i);
+                        continue;
+                    }
+                }
+                MixerClipData::Stream { .. } => {
+                    let Some(mut sv) = v.stream_state else {
+                        self.voices.swap_remove(i);
+                        continue;
+                    };
+                    if let Some(engine) = self.stream_engine.as_ref() {
+                        let prime = engine.clip_prime(sv.clip_index);
+                        let slot = engine.slot(sv.slot_index);
+                        let resume_watermark = engine.resume_watermark();
+                        let refill_wake_watermark = engine.refill_wake_watermark();
+                        let flush_stride = (slot.capacity() / 4).max(1) as u64;
+                        let mut need_wake = false;
+                        let mut new_read_pos: Option<u64> = None;
+                        let mut last_committed_rp: Option<u64> = None;
+
+                        for f in 0..frames {
+                            if v.is_music && v.fade.is_delayed() {
+                                let _ = v.fade.next_gain();
+                                continue;
+                            }
+
+                            let rel_pos = sv.start_frac + v.rendered_frames as f64 * v.step;
+                            let idx0 = rel_pos.floor() as u64;
+                            let idx1 = idx0 + 1;
+                            let frac = (rel_pos - idx0 as f64) as f32;
+
+                            match stream::sample_stream_pair(
+                                prime,
+                                sv.prime_len,
+                                sv.total_frames,
+                                v.looping,
+                                slot,
+                                sv.generation,
+                                idx0,
+                                idx1,
+                                &mut sv.buffering,
+                                resume_watermark,
+                                &mut new_read_pos,
+                            ) {
+                                stream::StreamSample::Ready(s0, s1) => {
+                                    let mut sample = s0 + (s1 - s0) * frac;
+                                    if sv.resume_ramp_pos < sv.resume_ramp_len {
+                                        let t = (sv.resume_ramp_pos as f32 + 1.0)
+                                            / sv.resume_ramp_len as f32;
+                                        sample *= t;
+                                        sv.resume_ramp_pos += 1;
+                                    }
+                                    sv.last_output_sample = sample;
+                                    if v.is_music {
+                                        sample *= v.fade.next_gain();
+                                    }
+                                    dst[f * 2] += sample * v.gain_l;
+                                    dst[f * 2 + 1] += sample * v.gain_r;
+                                    wrote_any = true;
+                                    v.rendered_frames += 1;
+                                    if let Some(rp) = new_read_pos
+                                        && last_committed_rp.is_none_or(|prev| {
+                                            rp.saturating_sub(prev) >= flush_stride
+                                        })
+                                    {
+                                        slot.commit_read_pos(rp);
+                                        last_committed_rp = Some(rp);
+                                        if slot.available_for_consumer() <= refill_wake_watermark {
+                                            need_wake = true;
+                                        }
+                                    }
+                                    if v.is_music && v.fade.finished() {
+                                        finished = true;
+                                        break;
+                                    }
+                                }
+                                stream::StreamSample::Underrun { entered } => {
+                                    if entered {
+                                        engine.record_underrun_event();
+                                        sv.resume_ramp_pos = 0;
+                                        sv.resume_ramp_len =
+                                            stream::STREAM_UNDERRUN_RESUME_RAMP_FRAMES;
+                                    }
+                                    engine.record_underrun_frame();
+                                    need_wake = true;
+                                    let mut sample = if sv.last_output_sample.abs() > 1e-6 {
+                                        sv.last_output_sample *= stream::STREAM_UNDERRUN_DECAY;
+                                        sv.last_output_sample
+                                    } else {
+                                        sv.last_output_sample = 0.0;
+                                        0.0
+                                    };
+                                    if v.is_music {
+                                        let fg = if v.fade.is_stopping() {
+                                            v.fade.next_gain()
+                                        } else {
+                                            v.fade.gain()
+                                        };
+                                        sample *= fg;
+                                    }
+                                    if sample != 0.0 {
+                                        dst[f * 2] += sample * v.gain_l;
+                                        dst[f * 2 + 1] += sample * v.gain_r;
+                                        wrote_any = true;
+                                    }
+                                    if v.is_music && v.fade.finished() {
+                                        finished = true;
+                                        break;
+                                    }
+                                }
+                                stream::StreamSample::Finished => {
+                                    finished = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(rp) = new_read_pos
+                            && last_committed_rp != Some(rp)
+                        {
+                            slot.commit_read_pos(rp);
+                            if slot.available_for_consumer() <= refill_wake_watermark {
+                                need_wake = true;
+                            }
+                        }
+                        if need_wake && !finished {
+                            engine.wake_worker();
+                        }
+                    } else {
+                        finished = true;
+                    }
+
+                    v.stream_state = Some(sv);
+                    if finished || (v.is_music && v.fade.finished()) {
+                        if wrote_any {
+                            bus_has_voice[v.sub_bus] = true;
+                        }
+                        if let Some(engine) = self.stream_engine.as_ref() {
+                            engine.cancel_slot_fast(sv.slot_index, sv.generation);
                         }
                         self.voices.swap_remove(i);
                         continue;
@@ -2892,6 +3281,11 @@ pub fn mix_events_stereo_pcm(
                 sample_rate: src_rate,
             } => (samples.len() as f64 / (*src_rate).max(1) as f64) / pitch,
             MixerClipData::Synth { duration_secs, .. } => (*duration_secs).max(0.0) as f64,
+            MixerClipData::Stream {
+                total_frames,
+                sample_rate: src_rate,
+                ..
+            } => (*total_frames as f64 / (*src_rate).max(1) as f64) / pitch,
         };
         max_end_secs = max_end_secs.max(start_sec + clip_dur);
     }
@@ -3020,6 +3414,7 @@ mod tests {
             frequency_hz: 2.,
             duration_secs: 1.,
             gain: 0.5,
+            stream: false,
         };
         let mut start = AudioEvent::one_shot(0, "tone".into(), 1., 1.);
         start.looping = true;
@@ -3063,6 +3458,7 @@ mod tests {
             frequency_hz: 520.0,
             duration_secs: 1.5,
             gain: 0.5,
+            stream: false,
         }];
         let events = vec![
             AudioEvent::one_shot(60, "long_bell".into(), 1.0, 1.0),
@@ -3092,6 +3488,7 @@ mod tests {
             frequency_hz: 440.0,
             duration_secs: 0.1,
             gain: 1.0,
+            stream: false,
         }];
         let events = vec![AudioEvent::one_shot(0, "beep".into(), 1.0, 1.0)];
         let mixed = mix_events_pcm(22050, 1.0 / 60.0, 10, &clips, &events, Some(&dir)).unwrap();
@@ -3163,6 +3560,7 @@ mod tests {
             frequency_hz: 440.0,
             duration_secs: 0.2,
             gain: 0.6,
+            stream: false,
         }];
         let mut right_ev = AudioEvent::one_shot(0, "tone".into(), 1.0, 1.0);
         right_ev.pan = 1.0;
@@ -3205,6 +3603,7 @@ mod tests {
             frequency_hz: 440.0,
             duration_secs: 0.25,
             gain: 0.8,
+            stream: false,
         }];
         let full_events = vec![AudioEvent::one_shot(0, "tone".into(), 1.0, 1.0)];
         let muted_events = vec![
@@ -3898,6 +4297,7 @@ mod tests {
                     frequency_hz: 440.0,
                     duration_secs: 0.5,
                     gain: 0.5,
+                    stream: false,
                 },
                 AudioClipDesc {
                     name: "hit".into(),
@@ -3905,6 +4305,7 @@ mod tests {
                     frequency_hz: 1_200.0,
                     duration_secs: 0.15,
                     gain: 0.6,
+                    stream: false,
                 },
             ];
             m.load_clips(&clips, None).unwrap();
@@ -4023,5 +4424,213 @@ mod tests {
                     })
         }));
         assert!(sliced.iter().any(|e| e.tick == 10 && e.clip == "hit"));
+    }
+
+    #[test]
+    fn audio_clip_desc_stream_serde_defaults_false_and_round_trips() {
+        let legacy: AudioClipDesc =
+            serde_json::from_str(r#"{"name":"hit","path":"hit.wav"}"#).unwrap();
+        assert!(!legacy.stream);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("stream"));
+
+        let streamed: AudioClipDesc =
+            serde_json::from_str(r#"{"name":"bgm","path":"bgm.wav","stream":true}"#).unwrap();
+        assert!(streamed.stream);
+        let streamed_json = serde_json::to_string(&streamed).unwrap();
+        assert!(streamed_json.contains("\"stream\":true"));
+        let round_tripped: AudioClipDesc = serde_json::from_str(&streamed_json).unwrap();
+        assert_eq!(round_tripped, streamed);
+    }
+
+    #[test]
+    fn streaming_underrun_holds_position_decays_to_silence_and_resumes_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "kardyn_stream_underrun_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rate = 16_000u32;
+        let wav_path = dir.join("ramp.wav");
+        let total_frames = 12_000usize;
+        let raw: Vec<i16> = (0..total_frames)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                ((std::f32::consts::TAU * 320.0 * t).sin() * 18_000.0) as i16
+            })
+            .collect();
+        write_wav_mono_i16(&wav_path, rate, &raw).unwrap();
+
+        let clip = AudioClipDesc {
+            name: "bgm".into(),
+            path: Some("ramp.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.8,
+            stream: true,
+        };
+        let cfg = StreamAudioConfig {
+            max_active_streams: 2,
+            ring_capacity_samples: 2_048,
+            chunk_frames: 512,
+            prime_frames: 0,
+            resume_watermark_samples: 256,
+        };
+        let mut mixer = SoftwareMixer::new_streaming(rate, 1.0, false, cfg);
+        mixer
+            .load_clips(std::slice::from_ref(&clip), Some(&dir))
+            .unwrap();
+
+        let mut eager = SoftwareMixer::new(rate, 1.0, false);
+        eager.load_clips(&[clip], Some(&dir)).unwrap();
+
+        let mut ev = AudioEvent::one_shot(0, "bgm".into(), 1.0, 1.0);
+        ev.is_music = true;
+        ev.looping = true;
+        ev.pan = -1.0;
+
+        mixer.trigger(&ev);
+        eager.trigger(&ev);
+        assert!(mixer.wait_for_stream_prefill(Duration::from_secs(2)));
+
+        // Render initial buffered frames and verify exact PCM parity.
+        let mut first_stream = vec![0.0f32; 512 * 2];
+        let mut first_eager = vec![0.0f32; 512 * 2];
+        mixer.render_stereo_f32(&mut first_stream);
+        eager.render_stereo_f32(&mut first_eager);
+        assert_eq!(first_stream, first_eager);
+
+        // Pause the background worker and drain past the ring buffer to trigger deterministic underrun.
+        mixer
+            .stream_engine
+            .as_ref()
+            .unwrap()
+            .set_worker_paused_for_test(true);
+
+        let mut drained = vec![0.0f32; 4_096 * 2];
+        mixer.render_stereo_f32(&mut drained);
+        assert!(
+            drained
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+        let stats_under = mixer.stream_stats();
+        assert!(stats_under.underrun_events >= 1);
+        assert!(stats_under.underrun_frames > 0);
+        assert_eq!(mixer.active_voice_count(), 1);
+        assert_eq!(stats_under.active_streams, 1);
+
+        // Additional render during underrun stays silent without dropping the voice.
+        let mut silent_block = vec![99.0f32; 256 * 2];
+        mixer.render_stereo_f32(&mut silent_block);
+        assert!(silent_block.iter().all(|&s| s == 0.0));
+        assert_eq!(mixer.active_voice_count(), 1);
+
+        // Record exact held source frame position before resuming.
+        let held_frames = mixer.voices[0].rendered_frames as usize;
+
+        // Unpause worker, wait for buffer refill, and verify clean resume from the held frame.
+        mixer
+            .stream_engine
+            .as_ref()
+            .unwrap()
+            .set_worker_paused_for_test(false);
+        assert!(mixer.wait_for_stream_prefill(Duration::from_secs(2)));
+
+        let mut resumed = vec![0.0f32; 512 * 2];
+        mixer.render_stereo_f32(&mut resumed);
+        assert!(resumed.iter().any(|&s| s.abs() > 0.1));
+
+        // Advance eager mixer to the exact held frame and check samples after the 64-frame micro-fade.
+        let remaining_to_held = held_frames - 512;
+        if remaining_to_held > 0 {
+            let mut skip = vec![0.0f32; remaining_to_held * 2];
+            eager.render_stereo_f32(&mut skip);
+        }
+        let mut expected_after = vec![0.0f32; 512 * 2];
+        eager.render_stereo_f32(&mut expected_after);
+        let ramp = stream::STREAM_UNDERRUN_RESUME_RAMP_FRAMES as usize;
+        for f in ramp..512 {
+            assert!(
+                (resumed[f * 2] - expected_after[f * 2]).abs() < 1e-6,
+                "post-underrun sample drift at frame {f}: got {} expected {}",
+                resumed[f * 2],
+                expected_after[f * 2]
+            );
+        }
+
+        // Stopping a music stream with a fade during an active underrun still finishes and reaps it.
+        mixer
+            .stream_engine
+            .as_ref()
+            .unwrap()
+            .set_worker_paused_for_test(true);
+        let mut drain_again = vec![0.0f32; 4_096 * 2];
+        mixer.render_stereo_f32(&mut drain_again);
+        let mut stop_ev = AudioEvent::one_shot(1, String::new(), 0.0, 1.0);
+        stop_ev.is_music = true;
+        stop_ev.fade_secs = 0.02; // 320 frames
+        mixer.trigger(&stop_ev);
+        let mut stop_out = vec![0.0f32; 512 * 2];
+        mixer.render_stereo_f32(&mut stop_out);
+        assert_eq!(mixer.active_voice_count(), 0);
+        assert_eq!(mixer.stream_stats().active_streams, 0);
+
+        mixer
+            .stream_engine
+            .as_ref()
+            .unwrap()
+            .set_worker_paused_for_test(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_export_handles_stream_flagged_clips_deterministically() {
+        let dir = std::env::temp_dir().join(format!(
+            "kardyn_offline_stream_flag_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rate = 16_000u32;
+        let wav_path = dir.join("theme.wav");
+        let raw: Vec<i16> = (0..4_000)
+            .map(|i| ((i as f32 * 0.15).sin() * 14_000.0) as i16)
+            .collect();
+        write_wav_mono_i16(&wav_path, rate, &raw).unwrap();
+
+        let eager_clip = AudioClipDesc {
+            name: "theme".into(),
+            path: Some("theme.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.6,
+            stream: false,
+        };
+        let mut stream_clip = eager_clip.clone();
+        stream_clip.stream = true;
+
+        let mut ev = AudioEvent::one_shot(0, "theme".into(), 0.9, 1.0);
+        ev.is_music = true;
+        ev.looping = true;
+
+        let a = mix_events_stereo_pcm(
+            rate,
+            1.0 / 50.0,
+            20,
+            &[eager_clip],
+            &[ev.clone()],
+            Some(&dir),
+        )
+        .unwrap();
+        let b =
+            mix_events_stereo_pcm(rate, 1.0 / 50.0, 20, &[stream_clip], &[ev], Some(&dir)).unwrap();
+        assert_eq!(a, b);
+        assert!(a.iter().any(|&s| s.abs() > 2_000));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

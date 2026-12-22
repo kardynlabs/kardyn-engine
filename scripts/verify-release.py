@@ -84,7 +84,7 @@ def verify_archive(directory, tag, target, public_key, require_signed):
                     read(f"examples/sanctuary-3d/{file}")
         if version >= (0, 16, 0):
             for doc in ("menu-controls", "input-profiles", "top-down-2d", "audio-mixing",
-                        "text-input", "localization"):
+                        "audio-streaming", "text-input", "localization"):
                 read(f"docs/{doc}.md")
             if target != "wasm32":
                 for file in ("README.md", "scene.toml", "script.ts", "replay.json",
