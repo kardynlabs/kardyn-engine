@@ -4119,6 +4119,12 @@ impl Simulation {
                 }
                 ColliderShape::Heightfield { rows, cols, .. } => {
                     // Show the true extents even on large grids. Limit the overlay to 40 spans per axis.
+                    // Jolt bakes the entity's load-time transform.scale into the static mesh shape;
+                    // live set_scale, preview_transform and parent scale updates only affect visuals.
+                    let collider_scale = rec
+                        .source_index
+                        .and_then(|i| core.scene.entities.get(i))
+                        .map_or(Vec3::ONE, |e| e.transform.scale_vec());
                     let last_r = rows - 1;
                     let last_c = cols - 1;
                     let dr = last_r.div_ceil(40);
@@ -4126,7 +4132,7 @@ impl Simulation {
                     let vertex = |r, c| {
                         col.shape
                             .heightfield_vertex(r, c)
-                            .map(|v| pos + rot * (Vec3::from(v) * rec.scale))
+                            .map(|v| pos + rot * (Vec3::from(v) * collider_scale))
                     };
                     for r in (0..last_r).step_by(dr as usize).chain([last_r]) {
                         for c in (0..last_c).step_by(dc as usize).chain([last_c]) {

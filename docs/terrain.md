@@ -29,7 +29,7 @@ slopes = [
 ]
 ```
 
-The grid is centered on the entity. Samples run across X, then along Z. Collider scale sets the X spacing, height multiplier and Z spacing. Changing the terrain style leaves collision geometry unchanged.
+The grid is centered on the entity. Samples run across X, then along Z. Collider scale sets the X spacing, height multiplier and Z spacing. At load time, the static physics collider bakes the entity's initial `transform.scale` into the grid. Live scale updates from scripts (`setScale`), editor transform previews or parent transforms scale only the rendered terrain mesh and world-space terrain shading; they do not rebuild the physics collider until the scene reloads. Live position and rotation updates move and rotate the static body with the entity. Changing the terrain style leaves collision geometry unchanged.
 
 - `tile_size` sets the world distances along X and Z per texture repeat. Both values must be finite and at least 0.0001. World projection keeps texture coordinates aligned across translated or rotated grids. It affects all material maps. Omit this field for one repeat per grid cell.
 - `heights` uses vertex elevation along world Y, including the entity transform.
@@ -41,4 +41,4 @@ Use enough grid samples to resolve sharp transitions. Adjacent grids need matchi
 
 ## Inspecting collisions
 
-Use F2 in a window or `kardyn capture examples/sanctuary-3d/caldera.toml --ticks 60 --physics-debug --out grid.png`. Cyan lines follow the height samples in world space, including the entity transform. Large grids use up to 40 spans per axis in the overlay. Physics and rendering still use the full-resolution grid.
+Use F2 in a window or `kardyn capture examples/sanctuary-3d/caldera.toml --ticks 60 --physics-debug --out grid.png`. Cyan lines follow the height samples in world space using the static collider's current position and rotation and its load-time `transform.scale`. If live `setScale`, editor preview or parent scaling changes the rendered scale, the overlay keeps showing the actual physics collider shape. Large grids use up to 40 spans per axis in the overlay. Physics and rendering still use the full-resolution grid.
