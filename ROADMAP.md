@@ -1,6 +1,6 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The v0.15.0 focus is rendering, graphics settings, asset streaming and profiling on native desktop builds. Defer mobile stability work and further editor changes.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The v0.16.0 development focus is native UI, audio and input. The latest stable release is v0.15.0. Defer mobile stability work and further editor changes.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
@@ -35,8 +35,8 @@ Deferred. Revisit mobile save persistence and device verification in a later mil
 
 ## Track 4. Production game systems
 
-1. **Responsive UI** [#18](https://github.com/kardynlabs/kardyn-engine/issues/18). [Desktop menus](docs/architecture.md#desktop-menus) use Rust flex and grid layouts, keyboard and pointer input and per-scene fonts [#5](https://github.com/kardynlabs/kardyn-engine/issues/5). Android routes touch through the same layout using the safe area.
-2. **Controls and persistence**. [Named actions and preferences](docs/game-systems.md) support keyboard, mouse and controller bindings, Linux rumble [#7](https://github.com/kardynlabs/kardyn-engine/issues/7) and player settings independent of save slots.
+1. **Responsive UI** [#18](https://github.com/kardynlabs/kardyn-engine/issues/18). [Desktop menus](docs/architecture.md#desktop-menus) use Rust flex and grid layouts, keyboard and pointer input and per-scene fonts [#5](https://github.com/kardynlabs/kardyn-engine/issues/5). The [Soundcheck example](examples/soundcheck-2d/README.md) exercises [toggles, choices and controller focus](docs/menu-controls.md) alongside the HUD. Check physical devices separately from synthetic touch tests. Text entry, scrolling and localization remain open.
+2. **Controls and persistence**. [Named actions and preferences](docs/game-systems.md) support keyboard, mouse and controller bindings, Linux rumble [#7](https://github.com/kardynlabs/kardyn-engine/issues/7) and player settings independent of save slots. [Input profiles](docs/input-profiles.md) add digital rebinding and map switching. Test physical reconnects on Linux and add controller backends for other desktop platforms.
 3. **Audio**. The [Rust mixer](docs/game-systems.md#music-and-spatial-sound) supports music fades [#6](https://github.com/kardynlabs/kardyn-engine/issues/6) and full-volume radii for spatial sounds.
 4. **Character gameplay**. [Beacon 03](examples/third-person-3d/README.md) covers third-person movement, camera collision and [animation transitions](docs/animation.md). [Signal Duel](examples/third-person-3d/README.md#signal-duel) exercises [melee timing](docs/combat.md) and [NPC decisions](docs/npcs.md). The controller requires native 3D. Native 2D and 3D games share combat, NPCs, [inventory and equipment](docs/inventory.md) and [abilities and status effects](docs/abilities.md).
 5. **Multiplayer**. Build Rust networking primitives for input exchange and state snapshots. Keep packet processing out of scripts.
@@ -46,4 +46,4 @@ Deferred. Revisit mobile save persistence and device verification in a later mil
 1. **Performance and assets** [#22](https://github.com/kardynlabs/kardyn-engine/issues/22). [Replay benchmarks](docs/benchmarks/README.md) report simulation timings and optional offscreen frame percentiles in v0.8.0. [Portable glTF import](docs/architecture.md#portable-gltf-import) keeps Blender and Sculta assets in separate revisions and protects edits on reimport.
 2. **Regression checks**. Native captures support pixel-diff thresholds [#10](https://github.com/kardynlabs/kardyn-engine/issues/10). Inspect spikes in the [F3 history graph](docs/frame-timing.md) [#9](https://github.com/kardynlabs/kardyn-engine/issues/9).
 3. **Scene editing**. The [desktop scene editor](docs/architecture.md#desktop-scene-editor) previews local transforms and writes focused changes back to `scene.toml` on explicit save.
-4. **Playable projects**. Ship a top-down 2D starter [#8](https://github.com/kardynlabs/kardyn-engine/issues/8) and build original games in Kardyn. Use them to test the full workflow, including WebGPU and WebAssembly parity for browser physics and skeletal animation.
+4. **Playable projects**. Use the [top-down 2D starter](docs/top-down-2d.md) ([#8](https://github.com/kardynlabs/kardyn-engine/issues/8)) and original games to test the full workflow, including WebGPU and WebAssembly parity for browser physics and skeletal animation.

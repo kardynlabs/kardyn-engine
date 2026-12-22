@@ -546,6 +546,36 @@ pub trait ScriptHost {
     fn bind_action(&mut self, _name: String, _keys: Vec<String>) -> bool {
         false
     }
+    fn define_input_profile(
+        &mut self,
+        _name: String,
+        _bindings: kardyn_core::input::ActionBindings,
+    ) -> bool {
+        false
+    }
+    fn switch_input_profile(&mut self, _name: &str) -> bool {
+        false
+    }
+    fn rebind_input_profile(
+        &mut self,
+        _profile: &str,
+        _action: String,
+        _keys: Vec<String>,
+    ) -> bool {
+        false
+    }
+    fn active_input_profile(&self) -> String {
+        "default".into()
+    }
+    fn input_profile_names(&self) -> Vec<String> {
+        vec!["default".into()]
+    }
+    fn export_input_profiles(&self) -> String {
+        String::new()
+    }
+    fn import_input_profiles(&mut self, _json: &str) -> bool {
+        false
+    }
     fn action_state(&self, _name: &str) -> (bool, bool) {
         (false, false)
     }
@@ -1223,6 +1253,48 @@ impl ScriptHost for SwitchableHost {
         self.live
             .as_ref()
             .is_some_and(|h| h.borrow_mut().bind_action(name, keys))
+    }
+    fn define_input_profile(
+        &mut self,
+        name: String,
+        bindings: kardyn_core::input::ActionBindings,
+    ) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().define_input_profile(name, bindings))
+    }
+    fn switch_input_profile(&mut self, name: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().switch_input_profile(name))
+    }
+    fn rebind_input_profile(&mut self, profile: &str, action: String, keys: Vec<String>) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().rebind_input_profile(profile, action, keys))
+    }
+    fn active_input_profile(&self) -> String {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().active_input_profile())
+            .unwrap_or_else(|| "default".into())
+    }
+    fn input_profile_names(&self) -> Vec<String> {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().input_profile_names())
+            .unwrap_or_default()
+    }
+    fn export_input_profiles(&self) -> String {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().export_input_profiles())
+            .unwrap_or_default()
+    }
+    fn import_input_profiles(&mut self, json: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().import_input_profiles(json))
     }
     fn action_state(&self, name: &str) -> (bool, bool) {
         self.live
@@ -1954,6 +2026,91 @@ fn install_in_ctx<'js>(
         })
         .map_err(js_err)?;
         input_obj.set("bindAction", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        input_obj
+            .set(
+                "_defineProfileJson",
+                Function::new(ctx.clone(), move |name: String, json: String| {
+                    if json.len() > 2 * 1024 * 1024 {
+                        return false;
+                    }
+                    serde_json::from_str::<kardyn_core::input::ActionBindings>(&json)
+                        .is_ok_and(|bindings| h.borrow_mut().define_input_profile(name, bindings))
+                })
+                .map_err(js_err)?,
+            )
+            .map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        input_obj
+            .set(
+                "switchProfile",
+                Function::new(ctx.clone(), move |name: String| {
+                    h.borrow_mut().switch_input_profile(&name)
+                })
+                .map_err(js_err)?,
+            )
+            .map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        input_obj
+            .set(
+                "rebindProfile",
+                Function::new(
+                    ctx.clone(),
+                    move |profile: String, action: String, keys: Vec<String>| {
+                        h.borrow_mut().rebind_input_profile(&profile, action, keys)
+                    },
+                )
+                .map_err(js_err)?,
+            )
+            .map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        input_obj
+            .set(
+                "activeProfile",
+                Function::new(ctx.clone(), move || h.borrow().active_input_profile())
+                    .map_err(js_err)?,
+            )
+            .map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        input_obj
+            .set(
+                "profiles",
+                Function::new(ctx.clone(), move || h.borrow().input_profile_names())
+                    .map_err(js_err)?,
+            )
+            .map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        input_obj
+            .set(
+                "exportProfiles",
+                Function::new(ctx.clone(), move || h.borrow().export_input_profiles())
+                    .map_err(js_err)?,
+            )
+            .map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        input_obj
+            .set(
+                "importProfiles",
+                Function::new(ctx.clone(), move |json: String| {
+                    h.borrow_mut().import_input_profiles(&json)
+                })
+                .map_err(js_err)?,
+            )
+            .map_err(js_err)?;
     }
     for method in ["isActionDown", "wasActionPressed", "wasActionReleased"] {
         let h = host.clone();
@@ -3047,6 +3204,19 @@ fn install_in_ctx<'js>(
         globalThis.__kardyn_world.tick = 0;
         globalThis.__kardyn_world.dt = 0;
         globalThis.__kardyn_world.elapsedSecs = 0;
+        globalThis.__kardyn_world.input = Object.create(globalThis.__kardyn_bridge.input);
+        globalThis.__kardyn_world.input.defineProfile = function(name, bindings) {
+            if (typeof name !== "string" || bindings === null || typeof bindings !== "object" || Array.isArray(bindings)) return false;
+            try {
+                const json = JSON.stringify(bindings, (_, value) => {
+                    if (typeof value === "undefined" || typeof value === "function" || typeof value === "symbol")
+                        throw new TypeError("Expected input bindings");
+                    return value;
+                });
+                return globalThis.__kardyn_bridge.input._defineProfileJson(name, json);
+            } catch (_) { return false; }
+        };
+
         globalThis.__kardyn_world.hasReplay = false;
         globalThis.__kardyn_world.isTest = false;
         {

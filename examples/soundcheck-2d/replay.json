@@ -1,0 +1,29 @@
+{
+  "scene": "soundcheck-2d",
+  "seed": 160,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    {"tick":1,"keys_down":["ArrowLeft"]},
+    {"tick":2,"keys_down":[]},
+    {"tick":9,"keys_down":["Tab"]},
+    {"tick":10,"keys_down":[]},
+    {"tick":11,"keys_down":["ArrowRight"]},
+    {"tick":12,"keys_down":[]},
+    {"tick":19,"keys_down":["GamepadDPadDown"]},
+    {"tick":20,"keys_down":[]},
+    {"tick":21,"keys_down":["GamepadDPadLeft"]},
+    {"tick":22,"keys_down":[]},
+    {"tick":25,"keys_down":["GamepadDPadDown"]},
+    {"tick":26,"keys_down":[]},
+    {"tick":27,"keys_down":["GamepadSouth"]},
+    {"tick":28,"keys_down":[]},
+    {"tick":31,"keys_down":["GamepadDPadDown"]},
+    {"tick":32,"keys_down":[]},
+    {"tick":33,"keys_down":["GamepadDPadRight"]},
+    {"tick":34,"keys_down":[]},
+    {"tick":37,"keys_down":["GamepadDPadDown"]},
+    {"tick":38,"keys_down":[]},
+    {"tick":39,"keys_down":["GamepadSouth"]},
+    {"tick":40,"keys_down":[]}
+  ]
+}

@@ -24,9 +24,45 @@ fn step() -> u8 {
     5
 }
 
+/// Built-in palettes. The default preserves the original menu appearance.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+    Contrast,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceOption {
+    pub value: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Widget {
+    /// A reusable theme and enabled-state scope; it consumes no layout space.
+    Panel {
+        #[serde(default)]
+        theme: Theme,
+        #[serde(default)]
+        disabled: bool,
+        child: Box<Widget>,
+    },
+    Toggle {
+        id: String,
+        text: String,
+        value: bool,
+    },
+    Choice {
+        id: String,
+        text: String,
+        value: String,
+        options: Vec<ChoiceOption>,
+    },
     Flex {
         #[serde(default)]
         row: bool,
@@ -63,7 +99,10 @@ pub enum Widget {
 impl Widget {
     pub fn id(&self) -> Option<&str> {
         match self {
-            Self::Button { id, .. } | Self::Slider { id, .. } => Some(id),
+            Self::Button { id, .. }
+            | Self::Slider { id, .. }
+            | Self::Toggle { id, .. }
+            | Self::Choice { id, .. } => Some(id),
             _ => None,
         }
     }
@@ -74,6 +113,29 @@ impl Widget {
         }
         *remaining -= 1;
         let text = match self {
+            Self::Panel { child, .. } => return child.validate(depth + 1, remaining, ids),
+            Self::Toggle { text, .. } => text,
+            Self::Choice {
+                text,
+                value,
+                options,
+                ..
+            } => {
+                let mut values = BTreeSet::new();
+                if options.is_empty()
+                    || options.len() > 256
+                    || !options.iter().all(|option| {
+                        !option.value.trim().is_empty()
+                            && option.value.len() <= 64
+                            && option.text.len() <= 256
+                            && values.insert(&option.value)
+                    })
+                    || !options.iter().any(|option| option.value == *value)
+                {
+                    return false;
+                }
+                text
+            }
             Self::Flex {
                 children, weights, ..
             } => {
@@ -105,8 +167,22 @@ impl Widget {
             })
     }
 
-    fn place<'a>(&'a self, bounds: Bounds, scale: f32, cells: &mut Vec<Cell<'a>>) {
+    fn place<'a>(
+        &'a self,
+        bounds: Bounds,
+        scale: f32,
+        theme: Theme,
+        enabled: bool,
+        cells: &mut Vec<Cell<'a>>,
+    ) {
         match self {
+            Self::Panel {
+                theme,
+                disabled,
+                child,
+            } => {
+                child.place(bounds, scale, *theme, enabled && !disabled, cells);
+            }
             Self::Flex {
                 row,
                 gap,
@@ -143,7 +219,7 @@ impl Widget {
                             ..bounds
                         }
                     };
-                    child.place(rect, scale, cells);
+                    child.place(rect, scale, theme, enabled, cells);
                     offset += length + gap;
                 }
             }
@@ -167,6 +243,8 @@ impl Widget {
                             h,
                         },
                         scale,
+                        theme,
+                        enabled,
                         cells,
                     );
                 }
@@ -174,6 +252,8 @@ impl Widget {
             _ => cells.push(Cell {
                 widget: self,
                 bounds,
+                theme,
+                enabled,
             }),
         }
     }
@@ -207,6 +287,8 @@ impl Bounds {
 }
 
 pub struct Cell<'a> {
+    pub theme: Theme,
+    pub enabled: bool,
     pub widget: &'a Widget,
     pub bounds: Bounds,
 }
@@ -222,6 +304,8 @@ pub struct Layout<'a> {
 pub enum Action {
     Press { id: String },
     Change { id: String, value: u8 },
+    Toggle { id: String, value: bool },
+    Select { id: String, value: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,11 +336,12 @@ impl Menu {
             dpi_milli: 1000,
             insets: [0; 4],
         };
-        menu.focus = menu
-            .layout(800, 600)
-            .cells
-            .iter()
-            .find_map(|cell| cell.widget.id().map(str::to_owned));
+        menu.focus = menu.layout(800, 600).cells.iter().find_map(|cell| {
+            cell.enabled
+                .then(|| cell.widget.id())
+                .flatten()
+                .map(str::to_owned)
+        });
         Some(menu)
     }
 
@@ -266,8 +351,22 @@ impl Menu {
 
     pub fn layout(&self, width: u32, height: u32) -> Layout<'_> {
         let [left, top, right, bottom] = self.insets.map(|n| n as f32);
-        let width = (width as f32 - left - right).max(1.);
-        let height = (height as f32 - top - bottom).max(1.);
+        let left = left.min(width as f32);
+        let top = top.min(height as f32);
+        let width = (width as f32 - left - right).max(0.);
+        let height = (height as f32 - top - bottom).max(0.);
+        if width == 0. || height == 0. {
+            return Layout {
+                panel: Bounds {
+                    x: left,
+                    y: top,
+                    w: 0.,
+                    h: 0.,
+                },
+                scale: 0.,
+                cells: Vec::new(),
+            };
+        }
         let dpi = self.dpi_milli as f32 / 1000.;
         let scale = dpi
             .min(height / (self.spec.height as f32 + 32.))
@@ -281,14 +380,34 @@ impl Menu {
             h,
         };
         let mut cells = Vec::new();
-        self.spec
-            .root
-            .place(panel.inset(24. * scale), scale, &mut cells);
+        self.spec.root.place(
+            panel.inset(24. * scale),
+            scale,
+            self.theme(),
+            true,
+            &mut cells,
+        );
         Layout {
             panel,
             scale,
             cells,
         }
+    }
+
+    pub fn theme(&self) -> Theme {
+        match self.spec.root {
+            Widget::Panel { theme, .. } => theme,
+            _ => Theme::Dark,
+        }
+    }
+
+    pub fn checked(&self, id: &str, initial: bool) -> bool {
+        self.value(id, u8::from(initial)) != 0
+    }
+
+    pub fn choice_index(&self, id: &str, initial: &str, options: &[ChoiceOption]) -> usize {
+        let initial = options.iter().position(|o| o.value == initial).unwrap_or(0);
+        usize::from(self.value(id, initial as u8)).min(options.len().saturating_sub(1))
     }
 
     pub fn value(&self, id: &str, initial: u8) -> u8 {
@@ -323,7 +442,17 @@ impl Menu {
         if !input.is_mouse_down("left") {
             self.drag = None;
         }
-        let key = |k| input.was_key_pressed(k);
+        let key = |k| {
+            input.was_key_pressed(k)
+                || match k {
+                    "ArrowDown" => input.was_key_pressed("GamepadDPadDown"),
+                    "ArrowUp" => input.was_key_pressed("GamepadDPadUp"),
+                    "ArrowLeft" => input.was_key_pressed("GamepadDPadLeft"),
+                    "ArrowRight" => input.was_key_pressed("GamepadDPadRight"),
+                    "Enter" => input.was_key_pressed("GamepadSouth"),
+                    _ => false,
+                }
+        };
         if self.drag.is_none()
             && !input.was_mouse_pressed("left")
             && ![
@@ -344,6 +473,7 @@ impl Menu {
         let controls: Vec<_> = layout
             .cells
             .iter()
+            .filter(|cell| cell.enabled && cell.bounds.w > 0. && cell.bounds.h > 0.)
             .filter_map(|cell| Some((cell.widget.id()?, cell)))
             .collect();
         if controls.is_empty() {
@@ -357,7 +487,11 @@ impl Menu {
             .position(|(id, _)| Some(*id) == self.focus.as_deref())
             .unwrap_or(0);
         if key("Tab") || key("ArrowDown") || key("ArrowUp") {
-            let backwards = key("ArrowUp") || (key("Tab") && input.is_key_down("Shift"));
+            let backwards = key("ArrowUp")
+                || (key("Tab")
+                    && (input.is_key_down("Shift")
+                        || input.is_key_down("ShiftLeft")
+                        || input.is_key_down("ShiftRight")));
             let next = if backwards {
                 active + controls.len() - 1
             } else {
@@ -381,9 +515,45 @@ impl Menu {
             Widget::Slider { value, step, .. } => Some((self.value(&id, *value), *step)),
             _ => None,
         };
+        let widget = cell.widget.clone();
         if click {
             self.focus = Some(id.clone());
             self.drag = slider.map(|_| id.clone());
+        }
+        let activate = click || key("Enter") || key("Space");
+        let adjust = key("ArrowLeft") || key("ArrowRight");
+        match &widget {
+            Widget::Toggle { value, .. } if activate || adjust => {
+                let old = self.checked(&id, *value);
+                let value = if key("ArrowLeft") {
+                    false
+                } else if key("ArrowRight") {
+                    true
+                } else {
+                    !old
+                };
+                if value == old {
+                    return None;
+                }
+                self.values.insert(id.clone(), u8::from(value));
+                return Some(Action::Toggle { id, value });
+            }
+            Widget::Choice { value, options, .. } if activate || adjust => {
+                let old = self.choice_index(&id, value, options);
+                let next = if key("ArrowLeft") {
+                    (old + options.len() - 1) % options.len()
+                } else {
+                    (old + 1) % options.len()
+                };
+                if next == old {
+                    return None;
+                }
+                let value = options[next].value.clone();
+                self.values.insert(id.clone(), next as u8);
+                return Some(Action::Select { id, value });
+            }
+            Widget::Toggle { .. } | Widget::Choice { .. } => return None,
+            _ => {}
         }
         if let Some((old, step)) = slider {
             let value = if self.drag.as_ref() == Some(&id) {
@@ -540,5 +710,272 @@ mod tests {
         assert_eq!(step(&["MouseLeft"], 0.), None);
         assert_eq!(step(&["MouseLeft"], 0.5), None);
         assert_eq!(menu.value("vol", 95), 0);
+    }
+
+    fn settings() -> Menu {
+        make(json!({"kind":"panel","theme":"contrast","child":{
+            "kind":"flex","children":[
+                {"kind":"panel","disabled":true,"child":{"kind":"button","id":"locked","text":"Locked"}},
+                {"kind":"toggle","id":"sound","text":"Sound","value":false},
+                {"kind":"choice","id":"quality","text":"Quality","value":"low","options":[
+                    {"value":"low","text":"Low"},{"value":"high","text":"High"}]},
+                {"kind":"slider","id":"vol","text":"Volume","value":50},
+                {"kind":"button","id":"apply","text":"Apply"}
+            ]}})).unwrap()
+    }
+
+    fn key(menu: &mut Menu, input: &mut InputState, keys: &[&str]) -> Option<Action> {
+        input.advance(
+            keys.iter().map(|k| k.to_string()).collect(),
+            BTreeMap::new(),
+        );
+        menu.update(input)
+    }
+
+    #[test]
+    fn keyboard_toggle_choice_cycle_and_serialized_values() {
+        let mut menu = settings();
+        let mut input = InputState::new();
+        assert_eq!(menu.theme(), Theme::Contrast);
+        assert_eq!(menu.focus.as_deref(), Some("sound"));
+        assert_eq!(
+            key(&mut menu, &mut input, &["Space"]),
+            Some(Action::Toggle {
+                id: "sound".into(),
+                value: true
+            })
+        );
+        assert_eq!(key(&mut menu, &mut input, &["Space"]), None);
+        key(&mut menu, &mut input, &["Tab"]);
+        assert_eq!(
+            key(&mut menu, &mut input, &["ArrowLeft"]),
+            Some(Action::Select {
+                id: "quality".into(),
+                value: "high".into()
+            })
+        );
+        assert_eq!(
+            key(&mut menu, &mut input, &["Enter"]),
+            Some(Action::Select {
+                id: "quality".into(),
+                value: "low".into()
+            })
+        );
+        key(&mut menu, &mut input, &["ShiftLeft", "Tab"]);
+        assert_eq!(menu.focus.as_deref(), Some("sound"));
+        assert_eq!(key(&mut menu, &mut input, &["ArrowRight"]), None);
+        assert_eq!(
+            key(&mut menu, &mut input, &["ArrowLeft"]),
+            Some(Action::Toggle {
+                id: "sound".into(),
+                value: false
+            })
+        );
+        let restored: Menu = serde_json::from_str(&serde_json::to_string(&menu).unwrap()).unwrap();
+        assert_eq!(menu, restored);
+        assert_eq!(
+            serde_json::to_value(Action::Select {
+                id: "q".into(),
+                value: "low".into()
+            })
+            .unwrap(),
+            json!({"kind":"select","id":"q","value":"low"})
+        );
+        assert_eq!(
+            serde_json::to_value(Action::Toggle {
+                id: "s".into(),
+                value: true
+            })
+            .unwrap(),
+            json!({"kind":"toggle","id":"s","value":true})
+        );
+    }
+
+    #[test]
+    fn gamepad_focus_skips_disabled_and_adjusts_all_value_controls() {
+        let mut menu = settings();
+        let mut input = InputState::new();
+        assert_eq!(
+            key(&mut menu, &mut input, &["GamepadSouth"]),
+            Some(Action::Toggle {
+                id: "sound".into(),
+                value: true
+            })
+        );
+        assert_eq!(key(&mut menu, &mut input, &["GamepadSouth"]), None);
+        key(&mut menu, &mut input, &["GamepadDPadDown"]);
+        assert_eq!(menu.focus.as_deref(), Some("quality"));
+        assert_eq!(
+            key(&mut menu, &mut input, &["GamepadDPadRight"]),
+            Some(Action::Select {
+                id: "quality".into(),
+                value: "high".into()
+            })
+        );
+        key(&mut menu, &mut input, &["GamepadDPadDown"]);
+        assert_eq!(
+            key(&mut menu, &mut input, &["GamepadDPadLeft"]),
+            Some(Action::Change {
+                id: "vol".into(),
+                value: 45
+            })
+        );
+        key(&mut menu, &mut input, &["GamepadDPadDown"]);
+        assert_eq!(
+            key(&mut menu, &mut input, &["GamepadSouth"]),
+            Some(Action::Press { id: "apply".into() })
+        );
+        key(&mut menu, &mut input, &["GamepadDPadDown"]);
+        assert_eq!(menu.focus.as_deref(), Some("sound"));
+        key(&mut menu, &mut input, &["GamepadDPadUp"]);
+        assert_eq!(menu.focus.as_deref(), Some("apply"));
+    }
+
+    #[test]
+    fn pointer_new_controls_and_disabled_regions_follow_resized_layout() {
+        for (w, h, dpi) in [
+            (800, 600, 1.),
+            (180, 120, 2.),
+            (2560, 1440, 2.5),
+            (320, 800, 1.5),
+        ] {
+            let mut menu = settings();
+            let mut input = InputState::new();
+            let axes = BTreeMap::from([
+                ("uiWidth".into(), w as f32),
+                ("uiHeight".into(), h as f32),
+                ("uiScale".into(), dpi),
+            ]);
+            input.advance(BTreeSet::new(), axes.clone());
+            menu.sync_scale(&input);
+            let cells: Vec<_> = menu.layout(w, h).cells.iter().map(|c| c.bounds).collect();
+            for (i, expected) in [
+                (0, None),
+                (
+                    1,
+                    Some(Action::Toggle {
+                        id: "sound".into(),
+                        value: true,
+                    }),
+                ),
+                (
+                    2,
+                    Some(Action::Select {
+                        id: "quality".into(),
+                        value: "high".into(),
+                    }),
+                ),
+            ] {
+                input.advance(BTreeSet::new(), axes.clone());
+                menu.update(&input);
+                let b = cells[i];
+                input.advance_full(
+                    BTreeSet::from(["MouseLeft".into()]),
+                    axes.clone(),
+                    [(b.x + b.w * 0.5) / w as f32, (b.y + b.h * 0.5) / h as f32],
+                    [0.; 2],
+                );
+                assert_eq!(menu.update(&input), expected);
+                input.advance(BTreeSet::from(["MouseLeft".into()]), axes.clone());
+                assert_eq!(menu.update(&input), None);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_choice_and_theme_specs_are_rejected() {
+        let base = json!({"kind":"choice","id":"q","text":"Q","value":"a","options":[{"value":"a","text":"A"}]});
+        for options in [
+            json!([]),
+            json!([{"value":"b","text":"B"}]),
+            json!([{"value":"a","text":"A"},{"value":"a","text":"Duplicate"}]),
+            json!([{"value":" ","text":"Blank"}]),
+            json!([{"value":"a","text":"A","typo":true}]),
+            json!(
+                (0..257)
+                    .map(|i| json!({"value":format!("{i}"),"text":"X"}))
+                    .collect::<Vec<_>>()
+            ),
+        ] {
+            let mut spec = base.clone();
+            spec["options"] = options;
+            assert!(make(spec).is_none());
+        }
+        assert!(make(json!({"kind":"panel","theme":"unknown","child":base})).is_none());
+        let menu = make(json!({"kind":"panel","disabled":true,"child":base})).unwrap();
+        assert_eq!(menu.focus, None);
+    }
+
+    #[test]
+    fn touch_toggle_is_edge_triggered_and_cancel_does_not_reactivate() {
+        use crate::touch::{Phase, Touch, TouchInput, Viewport};
+        let mut menu =
+            make(json!({"kind":"toggle","id":"t","text":"Touch","value":false})).unwrap();
+        let mut touch = TouchInput::default();
+        touch.resize(Viewport {
+            width: 800,
+            height: 600,
+            scale: 1.,
+            insets: [0.; 4],
+        });
+        touch.set_menu(true);
+        let mut input = InputState::new();
+        let mut update = |touch: &mut TouchInput, menu: &mut Menu| {
+            let frame = touch.frame(1);
+            input.advance_full(
+                frame.keys_down,
+                frame.axes,
+                frame.mouse_pos,
+                frame.scroll_delta,
+            );
+            menu.update(&input)
+        };
+        touch.event(Touch {
+            id: 1,
+            phase: Phase::Down,
+            position: [400., 300.],
+        });
+        assert_eq!(
+            update(&mut touch, &mut menu),
+            Some(Action::Toggle {
+                id: "t".into(),
+                value: true
+            })
+        );
+        touch.event(Touch {
+            id: 2,
+            phase: Phase::Down,
+            position: [400., 300.],
+        });
+        assert_eq!(update(&mut touch, &mut menu), None);
+        touch.event(Touch {
+            id: 1,
+            phase: Phase::Cancel,
+            position: [400., 300.],
+        });
+        assert_eq!(update(&mut touch, &mut menu), None);
+        touch.event(Touch {
+            id: 2,
+            phase: Phase::Move,
+            position: [400., 300.],
+        });
+        assert_eq!(update(&mut touch, &mut menu), None);
+        assert!(menu.checked("t", false));
+    }
+
+    #[test]
+    fn exhausted_safe_area_has_no_visible_or_interactive_controls() {
+        let mut menu = settings();
+        for (width, height) in [(0, 600), (800, 0), (0, 0)] {
+            assert!(menu.layout(width, height).cells.is_empty());
+        }
+        let mut input = InputState::new();
+        input.advance(
+            BTreeSet::from(["Enter".into()]),
+            BTreeMap::from([("uiInsetLeft".into(), 900.), ("uiInsetBottom".into(), 900.)]),
+        );
+        assert_eq!(menu.update(&input), None);
+        assert!(menu.layout(800, 600).cells.is_empty());
+        assert!(menu.layout(800, 600).panel.x <= 800.);
     }
 }

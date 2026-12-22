@@ -136,6 +136,15 @@ https://github.com/user-attachments/assets/616bc484-7672-47db-8490-425e2b78a835
 
 Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`examples/stack-3d`](examples/stack-3d), [`examples/gltf-3d`](examples/gltf-3d), and [`examples/animated-3d`](examples/animated-3d).
 
+### In development for v0.16.0
+
+Build this branch to try the [top-down 2D starter](docs/top-down-2d.md) and [Soundcheck](examples/soundcheck-2d/README.md). The native SDK adds [menu controls](docs/menu-controls.md) and [input profiles](docs/input-profiles.md). The v0.15.0 installers above still provide the stable CLI.
+
+```sh
+cargo run --locked -p kardyn-cli --bin kardyn -- init relay-garden --template top-down-2d
+cargo run --locked -p kardyn-cli --bin kardyn -- run examples/soundcheck-2d/scene.toml --window
+```
+
 ## Core Capabilities
 
 - **Deterministic Fixed-Timestep Core**: Simulation runs without a window or GPU, driven by a fixed clock, seeded PRNG, and sparse JSON keyboard/mouse/scroll/gamepad input logs. Re-running any scene verifies bit-exact parity across every tick, including across `world.loadScene` transitions and `world.saveSlot` / `world.loadSlot` checkpoints.

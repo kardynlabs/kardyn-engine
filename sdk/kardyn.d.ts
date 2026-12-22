@@ -271,8 +271,29 @@ export interface PostProcessSpec {
 
 export type MouseButton = "left" | "right" | "middle" | "MouseLeft" | "MouseRight" | "MouseMiddle";
 
+/** Action names mapped to OR-combined native key, mouse, or gamepad button names. */
+export type InputBindings = Record<string, string[]>;
+export interface InputProfiles {
+  version: 1;
+  active: string;
+  profiles: Record<string, InputBindings>;
+}
+
 export interface InputApi {
-  /** Replace the digital bindings for an action. An empty list clears it. */
+  /** Define or replace a complete profile atomically. Up to 16 profiles and 256 actions each. */
+  defineProfile(name: string, bindings: InputBindings): boolean;
+  /** Apply a profile immediately. Changed actions have no synthetic edges this tick. */
+  switchProfile(name: string): boolean;
+  /** Rebind an existing profile. [] removes the action. */
+  rebindProfile(profile: string, action: string, keys: string[]): boolean;
+  activeProfile(): string;
+  /** Sorted profile names. New states start with "default". */
+  profiles(): string[];
+  /** Versioned JSON suitable for explicit persistence via settings or application storage. */
+  exportProfiles(): string;
+  /** Atomically replace all profiles from version 1 JSON. Invalid input leaves state intact. */
+  importProfiles(json: string): boolean;
+  /** Replace digital bindings in the active profile and resync changed edges this tick. [] clears it. */
   bindAction(name: string, keys: string[]): boolean;
   isActionDown(name: string): boolean;
   wasActionPressed(name: string): boolean;
@@ -296,7 +317,13 @@ export interface InputApi {
 export type TextAlign = "left" | "center" | "right";
 export type AudioBus = "master" | "sfx" | "music";
 
+export type MenuTheme = "dark" | "light" | "contrast";
+export interface MenuChoiceOption { value: string; text: string }
+
 export type MenuWidget =
+  | { kind: "panel"; theme?: MenuTheme; disabled?: boolean; child: MenuWidget }
+  | { kind: "toggle"; id: string; text: string; value: boolean }
+  | { kind: "choice"; id: string; text: string; value: string; options: MenuChoiceOption[] }
   | { kind: "flex"; row?: boolean; gap?: number; weights?: number[]; children: MenuWidget[] }
   | { kind: "grid"; columns: number; gap?: number; children: MenuWidget[] }
   | { kind: "label"; text: string; size?: number }
@@ -313,12 +340,14 @@ export interface MenuSpec {
 
 export type MenuAction =
   | { kind: "press"; id: string }
-  | { kind: "change"; id: string; value: number };
+  | { kind: "change"; id: string; value: number }
+  | { kind: "toggle"; id: string; value: boolean }
+  | { kind: "select"; id: string; value: string };
 
 export interface HudApi {
   /** Native only. Set once when opening. Pass null to close. */
   setMenu(spec: MenuSpec | null): boolean;
-  /** The action for this tick, with slider values in whole percent. */
+  /** The action for this tick: press, slider percent, toggle boolean or selected choice value. */
   menuAction(): MenuAction | null;
   clear(): void;
   rect(x: number, y: number, w: number, h: number, color?: [number, number, number, number]): void;

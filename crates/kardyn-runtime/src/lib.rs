@@ -2194,6 +2194,31 @@ impl ScriptHost for SimCore {
     fn bind_action(&mut self, name: String, keys: Vec<String>) -> bool {
         self.input.bind_action(name, keys)
     }
+    fn define_input_profile(
+        &mut self,
+        name: String,
+        bindings: kardyn_core::input::ActionBindings,
+    ) -> bool {
+        self.input.define_profile(name, bindings)
+    }
+    fn switch_input_profile(&mut self, name: &str) -> bool {
+        self.input.switch_profile(name)
+    }
+    fn rebind_input_profile(&mut self, profile: &str, action: String, keys: Vec<String>) -> bool {
+        self.input.rebind_profile(profile, action, keys)
+    }
+    fn active_input_profile(&self) -> String {
+        self.input.active_profile().into()
+    }
+    fn input_profile_names(&self) -> Vec<String> {
+        self.input.profile_names()
+    }
+    fn export_input_profiles(&self) -> String {
+        self.input.export_profiles()
+    }
+    fn import_input_profiles(&mut self, json: &str) -> bool {
+        self.input.import_profiles(json)
+    }
     fn action_state(&self, name: &str) -> (bool, bool) {
         self.input.action_state(name)
     }
@@ -4547,6 +4572,8 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod input_profiles_tests;
 
     #[test]
     fn script_controls_settings_and_audio_survive_slot_load_but_isolate_replays() {

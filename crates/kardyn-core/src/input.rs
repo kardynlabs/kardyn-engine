@@ -52,7 +52,10 @@ pub struct InputFrame {
     pub scroll_delta: [f32; 2],
 }
 
-type ActionBindings = BTreeMap<String, Vec<String>>;
+mod profiles;
+pub use profiles::InputProfiles;
+
+pub type ActionBindings = BTreeMap<String, Vec<String>>;
 
 /// Sparse keyframe-based input log for deterministic replay.
 ///
@@ -196,6 +199,9 @@ pub fn normalize_mouse_button(button: &str) -> &str {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputState {
     bindings: ActionBindings,
+    profiles: BTreeMap<String, ActionBindings>,
+    active_profile: String,
+    resynced_actions: BTreeSet<String>,
     current_keys: BTreeSet<String>,
     previous_keys: BTreeSet<String>,
     axes: BTreeMap<String, f32>,
@@ -208,6 +214,9 @@ impl Default for InputState {
     fn default() -> Self {
         Self {
             bindings: BTreeMap::new(),
+            profiles: [("default".into(), BTreeMap::new())].into(),
+            active_profile: "default".into(),
+            resynced_actions: BTreeSet::new(),
             current_keys: BTreeSet::new(),
             previous_keys: BTreeSet::new(),
             axes: BTreeMap::new(),
@@ -236,6 +245,7 @@ impl InputState {
         mouse_pos: [f32; 2],
         scroll_delta: [f32; 2],
     ) {
+        self.resynced_actions.clear();
         self.previous_keys = std::mem::replace(&mut self.current_keys, keys_down);
         self.axes = axes;
         self.previous_mouse_pos = self.current_mouse_pos;
@@ -272,18 +282,22 @@ impl InputState {
             && keys.iter().all(|k| !k.is_empty() && k.len() <= 64)
     }
 
-    /// Replacing a binding evaluates both ticks with the new keys so rebinding
-    /// a held key never fabricates a press. Empty bindings remove the action.
+    /// Replace a binding and resynchronize its edges for this tick.
+    /// Empty bindings remove the action. Invalid changes leave state intact.
     pub fn bind_action(&mut self, action: String, keys: Vec<String>) -> bool {
         if !Self::valid_binding(&action, &keys) {
             return false;
         }
+        if !keys.is_empty() && self.bindings.len() >= 256 && !self.bindings.contains_key(&action) {
+            return false;
+        }
+        let changed = self.bindings.get(&action).map(Vec::as_slice).unwrap_or(&[]) != keys;
+        if changed {
+            self.resynced_actions.insert(action.clone());
+        }
         if keys.is_empty() {
             self.bindings.remove(&action);
         } else {
-            if self.bindings.len() >= 256 && !self.bindings.contains_key(&action) {
-                return false;
-            }
             self.bindings.insert(action, keys);
         }
         true
@@ -294,10 +308,13 @@ impl InputState {
         let Some(keys) = self.bindings.get(action) else {
             return (false, false);
         };
-        (
-            keys.iter().any(|k| self.current_keys.contains(k)),
-            keys.iter().any(|k| self.previous_keys.contains(k)),
-        )
+        let now = keys.iter().any(|k| self.current_keys.contains(k));
+        let previous = if self.resynced_actions.contains(action) {
+            now
+        } else {
+            keys.iter().any(|k| self.previous_keys.contains(k))
+        };
+        (now, previous)
     }
 
     pub fn is_key_down(&self, key: &str) -> bool {

@@ -1,6 +1,6 @@
 //! Native non-blocking gamepad poller for interactive windows.
 //!
-//! On Linux, reads standard 8-byte joystick events from `/dev/input/js0..js3` using `O_NONBLOCK`.
+//! On Linux, reads standard 8-byte joystick events from `/dev/input/js*` using `O_NONBLOCK`.
 //! On non-Linux platforms or when no controller is attached, degrades cleanly to a no-op.
 
 #[cfg(target_os = "linux")]
@@ -67,6 +67,10 @@ pub struct GamepadPoller {
     feedback: Option<rumble::Worker>,
     #[cfg(target_os = "linux")]
     last_probe: Option<std::time::Instant>,
+    #[cfg(target_os = "linux")]
+    event: [u8; 8],
+    #[cfg(target_os = "linux")]
+    event_len: usize,
 }
 
 impl GamepadPoller {
@@ -100,7 +104,18 @@ impl GamepadPoller {
         self.last_probe = Some(std::time::Instant::now());
         // Some virtual mice also expose js0. Prefer a device advertising
         // joystick or gamepad buttons, retaining the fallback for older pads.
-        let mut candidates: Vec<_> = (0..4)
+        let mut candidates: Vec<_> = std::fs::read_dir("/dev/input")
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                entry
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix("js")?
+                    .parse::<usize>()
+                    .ok()
+            })
             .filter_map(|idx| controller_priority(&capabilities(idx, "key")).map(|p| (p, idx)))
             .collect();
         candidates.sort_unstable();
@@ -126,8 +141,6 @@ impl GamepadPoller {
     /// Drain pending non-blocking controller events and update button/axis state.
     #[cfg(target_os = "linux")]
     pub fn poll(&mut self) {
-        use std::io::{ErrorKind, Read};
-
         if self.file.is_none() {
             let should_retry = self
                 .last_probe
@@ -141,37 +154,59 @@ impl GamepadPoller {
             return;
         };
 
-        let mut buf = [0u8; 8];
-        let mut disconnected = false;
-        loop {
-            match file.read_exact(&mut buf) {
-                Ok(()) => {
-                    let value = i16::from_le_bytes([buf[4], buf[5]]);
-                    let ev_type = buf[6] & !0x80; // strip JS_EVENT_INIT
-                    let number = buf[7];
-                    match ev_type {
-                        1 => apply_button(&mut self.buttons_down, number, value != 0),
-                        2 => apply_axis(&mut self.buttons_down, &mut self.axes, number, value),
-                        _ => {}
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
+        let disconnected = drain_events(
+            file,
+            &mut self.buttons_down,
+            &mut self.axes,
+            &mut self.event,
+            &mut self.event_len,
+        );
         if disconnected {
             self.file = None;
             self.feedback = None;
             self.buttons_down.clear();
             self.axes.clear();
+            self.event = [0; 8];
+            self.event_len = 0;
+            self.last_probe = Some(std::time::Instant::now());
         }
     }
 
     #[cfg(not(target_os = "linux"))]
     pub fn poll(&mut self) {}
+}
+
+/// Keep partial events across polls and retry signals without dropping a live device.
+#[cfg(any(target_os = "linux", test))]
+fn drain_events(
+    reader: &mut impl std::io::Read,
+    buttons: &mut BTreeSet<String>,
+    axes: &mut BTreeMap<String, f32>,
+    event: &mut [u8; 8],
+    event_len: &mut usize,
+) -> bool {
+    use std::io::ErrorKind;
+    loop {
+        match reader.read(&mut event[*event_len..]) {
+            Ok(0) => return true,
+            Ok(n) => {
+                *event_len += n;
+                if *event_len < event.len() {
+                    continue;
+                }
+                let value = i16::from_le_bytes([event[4], event[5]]);
+                match event[6] & !0x80 {
+                    1 => apply_button(buttons, event[7], value != 0),
+                    2 => apply_axis(buttons, axes, event[7], value),
+                    _ => {}
+                }
+                *event_len = 0;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return false,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -256,6 +291,87 @@ fn apply_axis(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_events_and_signals_preserve_a_live_controller() {
+        use std::io::{Error, ErrorKind, Read};
+        struct Chunks(Vec<Result<Vec<u8>, ErrorKind>>);
+        impl Read for Chunks {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.remove(0) {
+                    Ok(bytes) => {
+                        output[..bytes.len()].copy_from_slice(&bytes);
+                        Ok(bytes.len())
+                    }
+                    Err(kind) => Err(Error::from(kind)),
+                }
+            }
+        }
+        let mut buttons = BTreeSet::new();
+        let mut axes = BTreeMap::new();
+        let mut event = [0; 8];
+        let mut len = 0;
+        let mut reader = Chunks(vec![
+            Err(ErrorKind::Interrupted),
+            Ok(vec![0, 0, 0]),
+            Err(ErrorKind::WouldBlock),
+        ]);
+        assert!(!drain_events(
+            &mut reader,
+            &mut buttons,
+            &mut axes,
+            &mut event,
+            &mut len
+        ));
+        assert_eq!(len, 3);
+        let mut reader = Chunks(vec![Ok(vec![0, 1, 0, 0x81, 0]), Err(ErrorKind::WouldBlock)]);
+        assert!(!drain_events(
+            &mut reader,
+            &mut buttons,
+            &mut axes,
+            &mut event,
+            &mut len
+        ));
+        assert!(buttons.contains("GamepadSouth"));
+        assert_eq!(len, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hot_unplug_clears_all_state_and_reconnection_starts_clean() {
+        use std::io::Write;
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        fn connect(pad: &mut GamepadPoller) -> UnixStream {
+            let (reader, writer) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            pad.file = Some(std::fs::File::from(OwnedFd::from(reader)));
+            pad.last_probe = Some(std::time::Instant::now());
+            writer
+        }
+        let mut pad = GamepadPoller::default();
+        let mut device = connect(&mut pad);
+        device
+            .write_all(&[0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 255, 127, 2, 0])
+            .unwrap();
+        pad.poll();
+        assert!(pad.buttons_down().contains("GamepadSouth"));
+        assert_eq!(pad.axes()["gamepad_lx"], 1.0);
+        device.write_all(&[0, 0, 0]).unwrap();
+        pad.poll();
+        assert_eq!(pad.event_len, 3);
+        drop(device);
+        pad.poll();
+        assert!(pad.file.is_none());
+        assert!(pad.buttons_down().is_empty());
+        assert!(pad.axes().is_empty());
+        assert_eq!(pad.event_len, 0);
+        let mut device = connect(&mut pad);
+        device.write_all(&[0, 0, 0, 0, 1, 0, 0x81, 1]).unwrap();
+        pad.poll();
+        assert!(pad.buttons_down().contains("GamepadEast"));
+        assert!(!pad.buttons_down().contains("GamepadSouth"));
+        assert!(pad.axes().is_empty());
+    }
 
     #[test]
     fn gamepad_mapping_applies_deadzone_and_dpad_buttons() {

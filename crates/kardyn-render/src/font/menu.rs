@@ -1,12 +1,91 @@
 //! Menu chrome and single-line labels share the HUD's font atlas.
 use super::*;
-use kardyn_core::menu::{Bounds, Menu, Widget};
+use kardyn_core::menu::{Bounds, Menu, Theme, Widget};
 
 const INK: [f32; 4] = [0.006, 0.014, 0.028, 1.];
 const PAPER: [f32; 4] = [0.94, 0.98, 1., 1.];
 const PANEL: [f32; 4] = [0.045, 0.082, 0.13, 1.];
 const TILE: [f32; 4] = [0.1, 0.17, 0.235, 1.];
 const ACCENT: [f32; 4] = [0.16, 0.94, 0.74, 1.];
+
+#[derive(Clone, Copy)]
+struct Palette {
+    ink: [f32; 4],
+    paper: [f32; 4],
+    panel: [f32; 4],
+    tile: [f32; 4],
+    accent: [f32; 4],
+    muted: [f32; 4],
+    track: [f32; 4],
+}
+impl Palette {
+    fn for_theme(theme: Theme) -> Self {
+        match theme {
+            Theme::Dark => Self {
+                ink: INK,
+                paper: PAPER,
+                panel: PANEL,
+                tile: TILE,
+                accent: ACCENT,
+                muted: [0.47, 0.65, 0.76, 1.],
+                track: [0.13, 0.19, 0.27, 1.],
+            },
+            Theme::Light => Self {
+                ink: [1., 1., 1., 1.],
+                paper: [0.02, 0.04, 0.08, 1.],
+                panel: [0.96, 0.97, 1., 1.],
+                tile: [0.83, 0.88, 0.94, 1.],
+                accent: [0.03, 0.25, 0.55, 1.],
+                muted: [0.28, 0.34, 0.42, 1.],
+                track: [0.6, 0.67, 0.76, 1.],
+            },
+            Theme::Contrast => Self {
+                ink: [0., 0., 0., 1.],
+                paper: [1.; 4],
+                panel: [0., 0., 0., 1.],
+                tile: [0.08, 0.08, 0.08, 1.],
+                accent: [1., 1., 0., 1.],
+                muted: [0.75, 0.75, 0.75, 1.],
+                track: [0.45, 0.45, 0.45, 1.],
+            },
+        }
+    }
+}
+
+/// Clip geometry and texture coordinates together, including tiny slider thumbs.
+fn clipped(
+    clip: Bounds,
+    b: Bounds,
+    color: [f32; 4],
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    emit: &mut impl FnMut(Bounds, [f32; 4], [f32; 2], [f32; 2]),
+) {
+    let x = b.x.max(clip.x);
+    let y = b.y.max(clip.y);
+    let right = (b.x + b.w).min(clip.x + clip.w);
+    let bottom = (b.y + b.h).min(clip.y + clip.h);
+    if right <= x || bottom <= y {
+        return;
+    }
+    let uv = |x: f32, y: f32| {
+        [
+            uv0[0] + (uv1[0] - uv0[0]) * (x - b.x) / b.w,
+            uv0[1] + (uv1[1] - uv0[1]) * (y - b.y) / b.h,
+        ]
+    };
+    emit(
+        Bounds {
+            x,
+            y,
+            w: right - x,
+            h: bottom - y,
+        },
+        color,
+        uv(x, y),
+        uv(right, bottom),
+    );
+}
 
 pub(super) fn paint(
     menu: &Menu,
@@ -15,6 +94,14 @@ pub(super) fn paint(
     atlas: &FontAtlas,
     mut emit: impl FnMut(Bounds, [f32; 4], [f32; 2], [f32; 2]),
 ) {
+    let viewport = Bounds {
+        x: 0.,
+        y: 0.,
+        w: width as f32,
+        h: height as f32,
+    };
+    let mut emit = |b, color, uv0, uv1| clipped(viewport, b, color, uv0, uv1, &mut emit);
+    let palette = Palette::for_theme(menu.theme());
     let layout = menu.layout(width, height);
     let scale = layout.scale;
     let panel = layout.panel;
@@ -28,20 +115,30 @@ pub(super) fn paint(
         },
         [0., 0.003, 0.01, 0.56],
     );
-    rect(panel, PANEL);
+    rect(panel, palette.panel);
     rect(
         Bounds {
             h: (4. * scale).min(panel.h),
             ..panel
         },
-        ACCENT,
+        palette.accent,
     );
     for cell in layout.cells {
         let r = cell.bounds;
-        let focused = cell
-            .widget
-            .id()
-            .is_some_and(|id| menu.focus.as_deref() == Some(id));
+        let palette = Palette::for_theme(cell.theme);
+        let mut emit = |b, mut color: [f32; 4], uv0, uv1| {
+            if !cell.enabled {
+                for (i, channel) in color.iter_mut().enumerate().take(3) {
+                    *channel = (*channel + palette.panel[i]) * 0.5;
+                }
+            }
+            clipped(r, b, color, uv0, uv1, &mut emit);
+        };
+        let focused = cell.enabled
+            && cell
+                .widget
+                .id()
+                .is_some_and(|id| menu.focus.as_deref() == Some(id));
         let mut rect = |b: Bounds, c| emit(b, c, SOLID_UV, SOLID_UV);
         let label =
             |text: &str,
@@ -88,19 +185,26 @@ pub(super) fn paint(
         match cell.widget {
             Widget::Label { text, size } => {
                 let color = if *size <= 15 {
-                    [0.47, 0.65, 0.76, 1.]
+                    palette.muted
                 } else {
-                    PAPER
+                    palette.paper
                 };
                 label(text, r, *size as f32, color, TextAlign::Left, &mut emit);
             }
             Widget::Button { text, .. } => {
-                rect(r, if focused { ACCENT } else { TILE });
+                rect(
+                    r,
+                    if focused {
+                        palette.accent
+                    } else {
+                        palette.tile
+                    },
+                );
                 label(
                     text,
                     r.inset(6. * scale),
                     18.,
-                    if focused { INK } else { PAPER },
+                    if focused { palette.ink } else { palette.paper },
                     TextAlign::Center,
                     &mut emit,
                 );
@@ -109,9 +213,16 @@ pub(super) fn paint(
                 id, text, value, ..
             } => {
                 let pct = menu.value(id, *value);
-                rect(r, if focused { ACCENT } else { TILE });
+                rect(
+                    r,
+                    if focused {
+                        palette.accent
+                    } else {
+                        palette.tile
+                    },
+                );
                 if focused {
-                    rect(r.inset(2. * scale), TILE);
+                    rect(r.inset(2. * scale), palette.tile);
                 }
                 let inner = r.inset(16. * scale);
                 let track = Bounds {
@@ -120,8 +231,8 @@ pub(super) fn paint(
                     ..inner
                 };
                 let fill = track.w * pct as f32 / 100.;
-                rect(track, [0.13, 0.19, 0.27, 1.]);
-                rect(Bounds { w: fill, ..track }, ACCENT);
+                rect(track, palette.track);
+                rect(Bounds { w: fill, ..track }, palette.accent);
                 let half = (4. * scale).min(inner.h * 0.1).min(inner.w * 0.1);
                 rect(
                     Bounds {
@@ -130,14 +241,21 @@ pub(super) fn paint(
                         w: 2. * half,
                         h: track.h + 2. * half,
                     },
-                    PAPER,
+                    palette.paper,
                 );
                 let caption = Bounds {
                     w: inner.w * 0.7,
                     h: inner.h * 0.6,
                     ..inner
                 };
-                label(text, caption, 17., PAPER, TextAlign::Left, &mut emit);
+                label(
+                    text,
+                    caption,
+                    17.,
+                    palette.paper,
+                    TextAlign::Left,
+                    &mut emit,
+                );
                 let number = Bounds {
                     x: inner.x + inner.w * 0.7,
                     w: inner.w * 0.3,
@@ -147,12 +265,106 @@ pub(super) fn paint(
                     &format!("{pct}%"),
                     number,
                     17.,
-                    ACCENT,
+                    palette.accent,
                     TextAlign::Right,
                     &mut emit,
                 );
             }
-            Widget::Flex { .. } | Widget::Grid { .. } => unreachable!("layout only emits leaves"),
+            Widget::Toggle { id, text, value } => {
+                rect(
+                    r,
+                    if focused {
+                        palette.accent
+                    } else {
+                        palette.tile
+                    },
+                );
+                if focused {
+                    rect(r.inset(2. * scale), palette.tile);
+                }
+                let inner = r.inset(8. * scale);
+                let caption = Bounds {
+                    w: inner.w * 0.65,
+                    ..inner
+                };
+                label(
+                    text,
+                    caption,
+                    17.,
+                    palette.paper,
+                    TextAlign::Left,
+                    &mut emit,
+                );
+                let state = if menu.checked(id, *value) {
+                    "[ ON ]"
+                } else {
+                    "[ OFF ]"
+                };
+                let state_bounds = Bounds {
+                    x: inner.x + caption.w,
+                    w: inner.w - caption.w,
+                    ..inner
+                };
+                label(
+                    state,
+                    state_bounds,
+                    17.,
+                    palette.accent,
+                    TextAlign::Right,
+                    &mut emit,
+                );
+            }
+            Widget::Choice {
+                id,
+                text,
+                value,
+                options,
+            } => {
+                rect(
+                    r,
+                    if focused {
+                        palette.accent
+                    } else {
+                        palette.tile
+                    },
+                );
+                if focused {
+                    rect(r.inset(2. * scale), palette.tile);
+                }
+                let inner = r.inset(8. * scale);
+                let caption = Bounds {
+                    w: inner.w * 0.42,
+                    ..inner
+                };
+                label(
+                    text,
+                    caption,
+                    17.,
+                    palette.paper,
+                    TextAlign::Left,
+                    &mut emit,
+                );
+                let selection = format!(
+                    "< {} >",
+                    options[menu.choice_index(id, value, options)].text
+                );
+                let state_bounds = Bounds {
+                    x: inner.x + inner.w * 0.46,
+                    w: inner.w * 0.54,
+                    ..inner
+                };
+                label(
+                    &selection,
+                    state_bounds,
+                    17.,
+                    palette.accent,
+                    TextAlign::Right,
+                    &mut emit,
+                );
+            }
+            Widget::Panel { .. } | Widget::Flex { .. } | Widget::Grid { .. } => {
+                unreachable!("layout only emits leaves")
+            }
         }
     }
 }
@@ -189,5 +401,111 @@ mod tests {
             assert!((fraction * glyph.width - r.w).abs() < 0.001);
         });
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn themed_controls_clip_every_primitive_to_their_hit_region() {
+        use kardyn_core::{InputState, menu::ChoiceOption};
+        use std::collections::{BTreeMap, BTreeSet};
+        let atlas = FontAtlas::embedded_default();
+        for theme in [Theme::Dark, Theme::Light, Theme::Contrast] {
+            for widget in [
+                Widget::Slider {
+                    id: "s".into(),
+                    text: "A long slider caption".into(),
+                    value: 0,
+                    step: 5,
+                },
+                Widget::Slider {
+                    id: "s".into(),
+                    text: "A long slider caption".into(),
+                    value: 100,
+                    step: 5,
+                },
+                Widget::Toggle {
+                    id: "t".into(),
+                    text: "A long toggle caption".into(),
+                    value: true,
+                },
+                Widget::Choice {
+                    id: "q".into(),
+                    text: "A long choice caption".into(),
+                    value: "x".into(),
+                    options: vec![ChoiceOption {
+                        value: "x".into(),
+                        text: "An overflowing selection".into(),
+                    }],
+                },
+            ] {
+                for (w, h, dpi) in [(120, 300, 1.), (1200, 300, 2.5), (320, 640, 1.5)] {
+                    let mut menu = Menu::new(MenuSpec {
+                        width: 8,
+                        height: 120,
+                        pause: false,
+                        root: Widget::Panel {
+                            theme,
+                            disabled: false,
+                            child: Box::new(widget.clone()),
+                        },
+                    })
+                    .unwrap();
+                    let mut input = InputState::new();
+                    input.advance(BTreeSet::new(), BTreeMap::from([("uiScale".into(), dpi)]));
+                    menu.sync_scale(&input);
+                    let b = menu.layout(w, h).cells[0].bounds;
+                    let mut count = 0;
+                    paint(&menu, w, h, &atlas, |r, _, uv0, uv1| {
+                        count += 1;
+                        assert!([r.x, r.y, r.w, r.h].into_iter().all(f32::is_finite));
+                        assert!(
+                            r.x >= 0.
+                                && r.y >= 0.
+                                && r.x + r.w <= w as f32
+                                && r.y + r.h <= h as f32
+                        );
+                        assert!(uv0.into_iter().chain(uv1).all(f32::is_finite));
+                        if count > 3 {
+                            assert!(r.x >= b.x && r.y >= b.y);
+                            assert!(r.x + r.w <= b.x + b.w && r.y + r.h <= b.y + b.h);
+                        }
+                    });
+                    assert!(count > 4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_preserves_uv_fraction_and_empty_views_emit_nothing() {
+        let clip = Bounds {
+            x: 10.,
+            y: 20.,
+            w: 5.,
+            h: 5.,
+        };
+        let b = Bounds {
+            x: 5.,
+            y: 15.,
+            w: 20.,
+            h: 20.,
+        };
+        clipped(clip, b, PAPER, [0., 0.], [1., 1.], &mut |r, _, uv0, uv1| {
+            assert_eq!([r.x, r.y, r.w, r.h], [10., 20., 5., 5.]);
+            assert_eq!(uv0, [0.25, 0.25]);
+            assert_eq!(uv1, [0.5, 0.5]);
+        });
+        let menu = Menu::new(MenuSpec {
+            width: 100,
+            height: 100,
+            pause: false,
+            root: Widget::Label {
+                text: "Hidden".into(),
+                size: 18,
+            },
+        })
+        .unwrap();
+        paint(&menu, 0, 0, &FontAtlas::embedded_default(), |_, _, _, _| {
+            panic!("zero viewport")
+        });
     }
 }
