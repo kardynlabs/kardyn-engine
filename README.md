@@ -46,7 +46,7 @@ With a source build, run `kardyn test --headless examples/third-person-3d/impact
 
 ### Rendering and profiling in v0.15.0
 
-[Caldera](examples/sanctuary-3d/CALDERA.md) combines heightfield terrain, a local reflection probe and particle curves. Run `kardyn capture examples/sanctuary-3d/caldera.toml --ticks 60 --out caldera.png` with the native build. Use the [graphics settings](docs/quality.md), [profiler](docs/profiling.md) and [large-scene checks](docs/benchmarks/stress-scenes.md) to compare workloads on your machine.
+[Caldera](examples/sanctuary-3d/CALDERA.md) combines heightfield terrain, a local reflection probe and particle curves. With a source build, run `kardyn capture examples/sanctuary-3d/caldera.toml --ticks 60 --out caldera.png`. Use the [graphics settings](docs/quality.md), [profiler](docs/profiling.md) and [large-scene checks](docs/benchmarks/stress-scenes.md) to compare workloads on your machine.
 
 ## Install
 
