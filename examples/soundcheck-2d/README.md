@@ -21,6 +21,7 @@ The three levels are percentages. Master scales both Music and Effects. With Pre
 ```sh
 cargo run --locked -p kardyn-cli --bin kardyn -- test --headless examples/soundcheck-2d/scene.toml --replay examples/soundcheck-2d/replay.json
 cargo test --locked -p kardyn-runtime --test soundcheck
+cargo run --locked -p kardyn-cli --bin kardyn -- run examples/soundcheck-2d/scene.toml --replay examples/soundcheck-2d/replay.json --audio-out soundcheck.wav
 ```
 
-The bundled replay applies 75% master, 65% music and 65% effects, disables previews and selects Bass. Recording and replay use isolated preferences. Tests also rotate the viewport during a touch drag and simulate a failed save in a temporary directory. These tests use synthetic inputs. See [native menu controls](../../docs/menu-controls.md) for the layout rules and platform limits.
+The bundled replay applies 75% master, 65% music and 65% effects, disables previews and selects Bass. The last command writes the preview tones to a stereo WAV without opening an audio device. Recording and replay use isolated preferences. Tests also rotate the viewport during a touch drag and simulate a failed save in a temporary directory. These tests use synthetic inputs. See [native menu controls](../../docs/menu-controls.md) for the layout rules and platform limits.

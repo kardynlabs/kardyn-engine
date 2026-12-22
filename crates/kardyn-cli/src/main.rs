@@ -100,7 +100,7 @@ enum Command {
         /// Record live inputs with in-memory saves and preferences (requires --window).
         #[arg(long)]
         record: Option<PathBuf>,
-        /// Optional path to render triggered audio events to a mono WAV file (headless only).
+        /// Optional path to render triggered audio events to a stereo WAV file (headless only).
         #[arg(long)]
         audio_out: Option<PathBuf>,
         /// Disable real-time audio device playback in --window mode.

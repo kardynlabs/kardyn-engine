@@ -192,3 +192,33 @@ fn keyboard_and_controller_sample_replay_applies_the_mix() {
             .any(|c| matches!(c.widget, Widget::Choice{ value,.. } if value == "bass"))
     );
 }
+
+#[test]
+fn preview_toggle_controls_rendered_sound_without_muting_the_mix() {
+    for preview in [true, false] {
+        let mut sim = Simulation::from_scene_file_for_recording(scene()).unwrap();
+        sim.enable_audio_recording();
+        for _ in 0..3 {
+            press(&mut sim, "Tab");
+        }
+        if !preview {
+            press(&mut sim, "Enter");
+        }
+        press(&mut sim, "ArrowUp");
+        press(&mut sim, "ArrowLeft");
+        sim.step_ticks(30).unwrap();
+        assert_eq!(menu(&sim.snapshot()).value("sfx", 70), 65);
+        let pcm = kardyn_core::mix_events_stereo_pcm(
+            22_050,
+            sim.fixed_dt(),
+            sim.snapshot().tick,
+            &sim.audio_clips(),
+            &sim.recorded_audio_events(),
+            None,
+        )
+        .unwrap();
+        assert!(!pcm.is_empty());
+        assert_eq!(pcm.iter().any(|&sample| sample != 0), preview);
+        assert!(pcm.chunks_exact(2).all(|frame| frame[0] == frame[1]));
+    }
+}
