@@ -431,6 +431,98 @@ impl AssetCache {
             .insert(canonical.clone(), (stamp, deps, mesh.clone()));
         Ok(((canonical, stamp), mesh))
     }
+
+    pub(crate) fn get_cached_material(
+        &self,
+        canonical: &Path,
+    ) -> Option<(u64, super::MaterialImage)> {
+        if canonical
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"))
+        {
+            self.bc7
+                .get(canonical)
+                .map(|(stamp, img)| (*stamp, super::MaterialImage::Bc7(img.clone())))
+        } else {
+            self.textures
+                .get(canonical)
+                .map(|(stamp, img)| (*stamp, super::MaterialImage::Rgba(img.clone())))
+        }
+    }
+
+    pub(crate) fn get_cached_png(&self, canonical: &Path) -> Option<(u64, Arc<RgbaImage>)> {
+        self.textures
+            .get(canonical)
+            .map(|(stamp, img)| (*stamp, img.clone()))
+    }
+
+    pub(crate) fn get_cached_mesh(
+        &self,
+        canonical: &Path,
+    ) -> Option<(u64, &[PathBuf], Arc<LoadedMesh>)> {
+        self.meshes
+            .get(canonical)
+            .map(|(stamp, deps, mesh)| (*stamp, deps.as_slice(), mesh.clone()))
+    }
+
+    pub(crate) fn insert_png(&mut self, canonical: PathBuf, stamp: u64, img: Arc<RgbaImage>) {
+        self.textures.insert(canonical, (stamp, img));
+    }
+
+    pub(crate) fn insert_bc7(
+        &mut self,
+        canonical: PathBuf,
+        stamp: u64,
+        img: Arc<super::compressed::Bc7>,
+    ) {
+        self.bc7.insert(canonical, (stamp, img));
+    }
+
+    pub(crate) fn insert_mesh(
+        &mut self,
+        canonical: PathBuf,
+        stamp: u64,
+        deps: Vec<PathBuf>,
+        mesh: Arc<LoadedMesh>,
+    ) {
+        self.meshes.insert(canonical, (stamp, deps, mesh));
+    }
+
+    pub(crate) fn remove_texture(&mut self, canonical: &Path) -> bool {
+        self.textures.remove(canonical).is_some() | self.bc7.remove(canonical).is_some()
+    }
+
+    pub(crate) fn remove_mesh(&mut self, canonical: &Path) -> bool {
+        let key_str = canonical.display().to_string();
+        self.preloaded.remove(&key_str);
+        self.meshes.remove(canonical).is_some()
+    }
+
+    pub(crate) fn clear_assets(&mut self) {
+        self.textures.clear();
+        self.bc7.clear();
+        self.meshes.clear();
+        self.preloaded.clear();
+    }
+
+    pub(crate) fn cached_counts(&self) -> (usize, usize) {
+        (self.textures.len() + self.bc7.len(), self.meshes.len())
+    }
+
+    pub(crate) fn cached_texture_entries(&self) -> Vec<(PathBuf, u64)> {
+        self.textures
+            .iter()
+            .map(|(p, (s, _))| (p.clone(), *s))
+            .chain(self.bc7.iter().map(|(p, (s, _))| (p.clone(), *s)))
+            .collect()
+    }
+
+    pub(crate) fn cached_mesh_entries(&self) -> Vec<(PathBuf, u64, Vec<PathBuf>)> {
+        self.meshes
+            .iter()
+            .map(|(p, (s, deps, _))| (p.clone(), *s, deps.clone()))
+            .collect()
+    }
 }
 
 pub(crate) fn mtime_fingerprint(paths: &[&Path]) -> u64 {
@@ -546,7 +638,9 @@ pub fn decode_gltf_file(path: &Path) -> Result<LoadedMesh, RenderError> {
     decode_gltf_file_with_deps(path).map(|(m, _)| m)
 }
 
-fn decode_gltf_file_with_deps(path: &Path) -> Result<(LoadedMesh, Vec<PathBuf>), RenderError> {
+pub(crate) fn decode_gltf_file_with_deps(
+    path: &Path,
+) -> Result<(LoadedMesh, Vec<PathBuf>), RenderError> {
     let (doc, buffers, images) = gltf::import(path)
         .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", path.display())))?;
 

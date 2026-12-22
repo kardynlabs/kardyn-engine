@@ -1,7 +1,22 @@
 // Type definitions for the Kardyn scripting runtime.
 
+/** Native particle controls shared by emitters and bursts. */
+export interface ParticleProfile {
+  /** Half-angle from 0 to 180 degrees about velocity. Spread varies speed by ±spread. */
+  coneDeg?: number;
+  /** World or camera-space acceleration in units per second squared. */
+  wind?: [number, number, number];
+  /** Nonnegative exponential damping in inverse seconds. */
+  drag?: number;
+  /** Up to eight absolute sizes at increasing normalized ages strictly between 0 and 1. */
+  sizeCurve?: { at: number; value: number }[];
+  /** Up to eight RGBA values at increasing normalized ages strictly between 0 and 1. */
+  colorCurve?: { at: number; value: [number, number, number, number] }[];
+}
+
 /** Continuous particles. Offset and velocity use entity local space; lifetimes use seconds. */
 export interface ParticleEmitterDesc {
+  profile?: ParticleProfile;
   /** Particles per second, accumulated on fixed simulation ticks. */
   rate?: number;
   offset?: [number, number, number];
@@ -528,6 +543,7 @@ export interface PointLightSpec {
 }
 
 export interface ParticleBurstSpec {
+  profile?: ParticleProfile;
   /** Render a 3D ribbon from this offset to each particle. */
   tailOffset?: [number, number, number];
   /** Extend each 3D ribbon backwards along its velocity by this duration. */

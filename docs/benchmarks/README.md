@@ -13,6 +13,14 @@ KARDYN_MSAA=1 kardyn bench examples/fps-3d/scene.toml \
 
 Each invocation writes one [version 1 JSON report](bench.schema.json) to stdout. Errors go to stderr and return a nonzero exit status. Use a new file when redirecting output. Shell redirection truncates an existing file even if validation fails.
 
+See [large-scene checks](stress-scenes.md) for a repeatable 2D and 3D workload with adjustable entity counts.
+
+### Comparing graphics settings
+
+Check `render.quality` and `render.msaa_samples` in each report. Two captures can have the same output size while shading different numbers of pixels. The preset is the starting point. The scale, internal dimensions and sample count reflect the resolved settings. See [desktop quality](../quality.md) for precedence.
+
+`render.shader_cache` reports pipeline counts, cache status and byte counts for this renderer. Its initialization time covers the [shader cache session](../shader-cache.md) outside the measured frames. A pipeline created with caching enabled does not guarantee a cache hit. See [profiling](../profiling.md) for GPU timing and memory coverage.
+
 ## What runs
 
 1. The scene supplies the fixed timestep, seed and default tick count. Use `--seed` to check the seed and `--ticks` to override the duration of each run. Omit `--replay` for empty input. The runtime validates replay scene, seed and timestep.

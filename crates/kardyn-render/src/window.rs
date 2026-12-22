@@ -4,7 +4,7 @@
 mod frame_history;
 
 use crate::gamepad::GamepadPoller;
-use crate::{RenderCore, RenderError, request_best_adapter};
+use crate::{QualitySettings, RenderCore, RenderError, request_best_adapter};
 use frame_history::{DebugHudState, FrameHistory, append_debug_hud, toggle_stats};
 use glam::{EulerRot, Quat, Vec3};
 use kardyn_core::{
@@ -86,6 +86,18 @@ pub trait WindowHost {
     /// Optional extra status text (e.g. live audio backend and voice count) shown in the F3 stats HUD.
     fn debug_stats_summary(&self) -> Option<String> {
         None
+    }
+    /// Optional opt-in asynchronous texture and mesh streaming configuration.
+    /// Defaults to `None` so existing window hosts remain synchronous unless enabled.
+    fn streaming_config(&self) -> Option<crate::StreamConfig> {
+        None
+    }
+    /// Optional per-frame streaming status and prefetcher hook invoked when streaming is enabled.
+    fn on_streaming_update(
+        &mut self,
+        _status: &crate::StreamStatus,
+        _prefetcher: &crate::StreamPrefetcher,
+    ) {
     }
     fn inspect_entity(&self, snapshot: &mut WorldSnapshot, index: usize) {
         append_entity_inspector(snapshot, index, "none", false, false);
@@ -577,6 +589,7 @@ struct GpuSurfaceState {
 
 struct WindowRunner<H: WindowHost> {
     cfg: WindowConfig,
+    quality: QualitySettings,
     host: H,
     scheduler: FixedStepScheduler,
     prev_mouse_pos: [f32; 2],
@@ -592,6 +605,7 @@ struct WindowRunner<H: WindowHost> {
     frame_history: FrameHistory,
     last_frame: Instant,
     last_reload_poll: Instant,
+    stream_bridge: crate::streaming::WindowStreamBridge,
     gpu: Option<GpuSurfaceState>,
     error: Option<String>,
 }
@@ -622,7 +636,8 @@ impl<H: WindowHost> WindowRunner<H> {
             let adapter = request_best_adapter(&instance, Some(&surface)).await?;
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
-                    required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+                    required_features: adapter.features()
+                        & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::PIPELINE_CACHE),
                     label: Some("kardyn-window-device"),
                     ..Default::default()
                 })
@@ -657,7 +672,14 @@ impl<H: WindowHost> WindowRunner<H> {
         };
         surface.configure(&device, &config);
 
-        let core = RenderCore::new(device, queue, format);
+        let mut core = RenderCore::with_quality(device, queue, format, self.quality);
+        if let Some(stream_cfg) = self
+            .host
+            .streaming_config()
+            .or_else(crate::streaming::window_env_config)
+        {
+            core.enable_streaming(stream_cfg)?;
+        }
         self.gpu = Some(GpuSurfaceState {
             window,
             surface,
@@ -691,6 +713,7 @@ impl<H: WindowHost> WindowRunner<H> {
             match self.host.check_hot_reload() {
                 Ok(true) => {
                     self.scheduler.on_hot_reload(self.host.fixed_dt());
+                    gpu.core.check_asset_hot_reload();
                 }
                 Ok(false) => {}
                 Err(err) => {
@@ -776,52 +799,133 @@ impl<H: WindowHost> WindowRunner<H> {
                 .extend(self.host.collider_debug_lines());
         }
 
-        let extra_stats = if self.show_stats {
-            self.host.debug_stats_summary()
-        } else {
-            None
+        let frame_input = WindowRenderFrameInput {
+            width: gpu.config.width,
+            height: gpu.config.height,
+            show_stats: self.show_stats,
+            free_cam: self.free_cam.is_some(),
+            show_colliders: self.show_colliders,
+            user_paused: self.scheduler.is_user_paused(),
+            ema_frame_ms: self.ema_frame_ms,
+            fallback_asset_root: self.cfg.asset_root.as_deref(),
         };
-        append_debug_hud(
-            &mut snapshot.hud,
-            &DebugHudState {
-                show_stats: self.show_stats,
-                free_cam: self.free_cam.is_some(),
-                show_colliders: self.show_colliders,
-                user_paused: self.scheduler.is_user_paused(),
-                ema_frame_ms: self.ema_frame_ms,
-                tick: snapshot.tick,
-                entity_count: snapshot.entities.len(),
-                extra_stats: extra_stats.as_deref(),
-                viewport_width: gpu.config.width,
-                viewport_height: gpu.config.height,
-            },
+        if let Err(err) = render_window_frame(
+            &mut gpu.core,
+            &mut self.host,
+            &mut self.stream_bridge,
             &self.frame_history,
-        );
-        let asset_root = self.host.asset_root().or(self.cfg.asset_root.as_deref());
-
-        let mut encoder = gpu
-            .core
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kardyn-window-encoder"),
-            });
-
-        if let Err(err) = gpu.core.render_into_view(
-            &mut encoder,
             &view,
-            gpu.config.width,
-            gpu.config.height,
-            &snapshot,
+            &mut snapshot,
             &cam,
-            asset_root,
+            &frame_input,
         ) {
             eprintln!("[render] error: {err}");
             return;
         }
 
-        gpu.core.queue.submit(Some(encoder.finish()));
         gpu.core.queue.present(frame);
     }
+}
+
+struct WindowRenderFrameInput<'a> {
+    width: u32,
+    height: u32,
+    show_stats: bool,
+    free_cam: bool,
+    show_colliders: bool,
+    user_paused: bool,
+    ema_frame_ms: f32,
+    fallback_asset_root: Option<&'a Path>,
+}
+
+fn prepare_window_frame_streaming_and_hud<H: WindowHost>(
+    core: &mut RenderCore,
+    host: &mut H,
+    stream_bridge: &mut crate::streaming::WindowStreamBridge,
+    frame_history: &FrameHistory,
+    snapshot: &mut WorldSnapshot,
+    input: &WindowRenderFrameInput<'_>,
+) -> Option<crate::StreamStatus> {
+    let stream_status = if core.is_streaming_enabled() {
+        core.poll_streaming();
+        let status = core.streaming_status();
+        if let (Some(status), Some(prefetcher)) = (&status, core.streaming_prefetcher()) {
+            host.on_streaming_update(status, &prefetcher);
+            for line in stream_bridge.collect_new_error_lines(status) {
+                eprintln!("{line}");
+            }
+        }
+        status
+    } else {
+        None
+    };
+    let extra_stats = if input.show_stats {
+        crate::streaming::WindowStreamBridge::format_extra_stats(
+            host.debug_stats_summary(),
+            stream_status.as_ref(),
+        )
+    } else {
+        None
+    };
+    append_debug_hud(
+        &mut snapshot.hud,
+        &DebugHudState {
+            show_stats: input.show_stats,
+            free_cam: input.free_cam,
+            show_colliders: input.show_colliders,
+            user_paused: input.user_paused,
+            ema_frame_ms: input.ema_frame_ms,
+            tick: snapshot.tick,
+            entity_count: snapshot.entities.len(),
+            extra_stats: extra_stats.as_deref(),
+            viewport_width: input.width,
+            viewport_height: input.height,
+        },
+        frame_history,
+    );
+    stream_status
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_window_frame<H: WindowHost>(
+    core: &mut RenderCore,
+    host: &mut H,
+    stream_bridge: &mut crate::streaming::WindowStreamBridge,
+    frame_history: &FrameHistory,
+    view: &wgpu::TextureView,
+    snapshot: &mut WorldSnapshot,
+    camera: &CameraDesc,
+    input: &WindowRenderFrameInput<'_>,
+) -> Result<(), RenderError> {
+    prepare_window_frame_streaming_and_hud(
+        core,
+        host,
+        stream_bridge,
+        frame_history,
+        snapshot,
+        input,
+    );
+    let asset_root = host.asset_root().or(input.fallback_asset_root);
+
+    let mut encoder = core
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kardyn-window-encoder"),
+        });
+
+    core.render_into_view_with_streaming_poll(
+        &mut encoder,
+        view,
+        input.width,
+        input.height,
+        snapshot,
+        camera,
+        asset_root,
+        false,
+    )?;
+
+    core.queue.submit(Some(encoder.finish()));
+    Ok(())
 }
 
 impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
@@ -956,6 +1060,9 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     match self.host.on_reset() {
                         Ok(()) => {
                             self.scheduler.on_reset(self.host.fixed_dt());
+                            if let Some(gpu) = self.gpu.as_mut() {
+                                gpu.core.check_asset_hot_reload();
+                            }
                         }
                         Err(err) => eprintln!("[reset] error: {err}"),
                     }
@@ -1049,12 +1156,22 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
 
 /// Launch an interactive window loop until the user closes the window or presses Escape.
 pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), RenderError> {
+    run_windowed_with_quality(cfg, host, QualitySettings::from_env())
+}
+
+/// Launch an interactive window loop with explicit desktop graphics quality settings.
+pub fn run_windowed_with_quality<H: WindowHost>(
+    cfg: WindowConfig,
+    host: H,
+    quality: QualitySettings,
+) -> Result<(), RenderError> {
     let fixed_dt = host.fixed_dt();
     let event_loop = EventLoop::new().map_err(|e| RenderError::Window(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut runner = WindowRunner {
         cfg,
+        quality: quality.sanitized(),
         pointer_lock: host.snapshot().camera.pointer_lock,
         captured: false,
         host,
@@ -1070,6 +1187,7 @@ pub fn run_windowed<H: WindowHost>(cfg: WindowConfig, host: H) -> Result<(), Ren
         frame_history: FrameHistory::new(),
         last_frame: Instant::now(),
         last_reload_poll: Instant::now(),
+        stream_bridge: crate::streaming::WindowStreamBridge::new(),
         gpu: None,
         error: None,
     };
@@ -1374,5 +1492,398 @@ mod tests {
         assert!(!sched.toggle_user_pause());
         let r5 = sched.advance_frame(&mut host, 0.002, &frame_input, |_, _| {});
         assert_eq!(r5.steps_executed, 0);
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+            let dir = std::env::temp_dir().join(format!(
+                "kardyn-window-test-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_test_png(path: &Path, rgba: [u8; 4]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 4, 4);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        let mut data = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            data.extend_from_slice(&rgba);
+        }
+        writer.write_image_data(&data).unwrap();
+    }
+
+    fn empty_test_snapshot() -> WorldSnapshot {
+        WorldSnapshot {
+            scene_name: "window-stream-test".into(),
+            font: None,
+            mode: PhysicsMode::Mode3D,
+            tick: 1,
+            elapsed_secs: 0.016,
+            background: [0.04, 0.06, 0.1, 1.0],
+            camera: CameraDesc::default(),
+            lighting: Default::default(),
+            post_process: Default::default(),
+            point_lights: vec![],
+            entities: vec![],
+            tile_visuals: vec![],
+            particles: vec![],
+            trails: vec![],
+            debug_lines: vec![],
+            hud: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            inventories: Default::default(),
+            impacts: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: vec![],
+            logs: vec![],
+        }
+    }
+
+    fn wait_until_ready(core: &RenderCore, expected_ready: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = core.streaming_status().expect("streaming enabled");
+            if st.ready_to_commit >= expected_ready && st.queued == 0 && st.active_workers == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected_ready} ready completions; status={st:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    struct StreamingSpyHost {
+        updates: Vec<crate::StreamStatus>,
+        prefetch_on_update: Option<(usize, PathBuf)>,
+    }
+
+    impl WindowHost for StreamingSpyHost {
+        fn fixed_dt(&self) -> f32 {
+            1.0 / 60.0
+        }
+
+        fn step_tick(&mut self, _: &BTreeSet<String>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn check_hot_reload(&mut self) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        fn snapshot(&self) -> WorldSnapshot {
+            empty_test_snapshot()
+        }
+
+        fn on_streaming_update(
+            &mut self,
+            status: &crate::StreamStatus,
+            prefetcher: &crate::StreamPrefetcher,
+        ) {
+            let call_idx = self.updates.len();
+            self.updates.push(status.clone());
+            if let Some((target_idx, path)) = &self.prefetch_on_update
+                && *target_idx == call_idx
+            {
+                let _ = prefetcher.prefetch_texture(path);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    let st = prefetcher.status();
+                    if st.queued == 0 && st.active_workers == 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+
+        fn on_reset(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn on_exit(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn hud_contains(hud: &[HudItem], needle: &str) -> bool {
+        hud.iter().any(|item| match item {
+            HudItem::Text { text, .. } => text.contains(needle),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn prepare_window_frame_streaming_updates_host_and_f3_hud_once_per_poll() {
+        let dir = TempDir::new("prepare-poll");
+        let p1 = dir.path().join("a.png");
+        let p2 = dir.path().join("b.png");
+        let p3 = dir.path().join("c.png");
+        write_test_png(&p1, [255, 40, 40, 255]);
+        write_test_png(&p2, [40, 255, 40, 255]);
+        write_test_png(&p3, [40, 40, 255, 255]);
+
+        let mut renderer = crate::HeadlessRenderer::new().unwrap();
+        renderer
+            .enable_streaming(
+                crate::StreamConfig::default()
+                    .with_max_workers(1)
+                    .with_max_commits_per_poll(Some(1)),
+            )
+            .unwrap();
+        let prefetcher = renderer.streaming_prefetcher().unwrap();
+        assert_eq!(
+            prefetcher.prefetch_texture(&p1),
+            crate::StreamSubmit::Queued
+        );
+        assert_eq!(
+            prefetcher.prefetch_texture(&p2),
+            crate::StreamSubmit::Queued
+        );
+        assert_eq!(
+            prefetcher.prefetch_texture(&p3),
+            crate::StreamSubmit::Queued
+        );
+        wait_until_ready(&renderer.core, 3);
+
+        let mut host = StreamingSpyHost {
+            updates: Vec::new(),
+            prefetch_on_update: None,
+        };
+        let mut bridge = crate::streaming::WindowStreamBridge::new();
+        let history = FrameHistory::new();
+        let input = WindowRenderFrameInput {
+            width: 320,
+            height: 200,
+            show_stats: true,
+            free_cam: false,
+            show_colliders: false,
+            user_paused: false,
+            ema_frame_ms: 16.6,
+            fallback_asset_root: Some(dir.path()),
+        };
+
+        let mut snap = empty_test_snapshot();
+        let status = prepare_window_frame_streaming_and_hud(
+            &mut renderer.core,
+            &mut host,
+            &mut bridge,
+            &history,
+            &mut snap,
+            &input,
+        )
+        .expect("streaming status");
+
+        assert_eq!(status.cached_textures, 1);
+        assert_eq!(status.ready_to_commit, 2);
+        assert_eq!(host.updates.len(), 1);
+        assert_eq!(host.updates[0], status);
+        assert!(
+            hud_contains(&snap.hud, "stream: 1 ready | 2 loading | 0 err"),
+            "F3 HUD should reflect the single pre-render poll, got {:?}",
+            snap.hud
+        );
+    }
+
+    #[test]
+    fn headless_render_to_rgba_polls_streaming_once_per_frame() {
+        let dir = TempDir::new("headless-poll");
+        let p1 = dir.path().join("a.png");
+        let p2 = dir.path().join("b.png");
+        let p3 = dir.path().join("c.png");
+        write_test_png(&p1, [255, 40, 40, 255]);
+        write_test_png(&p2, [40, 255, 40, 255]);
+        write_test_png(&p3, [40, 40, 255, 255]);
+
+        let mut renderer = crate::HeadlessRenderer::new().unwrap();
+        renderer
+            .enable_streaming(
+                crate::StreamConfig::default()
+                    .with_max_workers(1)
+                    .with_max_commits_per_poll(Some(1)),
+            )
+            .unwrap();
+        assert_eq!(renderer.prefetch_texture(&p1), crate::StreamSubmit::Queued);
+        assert_eq!(renderer.prefetch_texture(&p2), crate::StreamSubmit::Queued);
+        assert_eq!(renderer.prefetch_texture(&p3), crate::StreamSubmit::Queued);
+        wait_until_ready(&renderer.core, 3);
+
+        let snap = empty_test_snapshot();
+        for expected_committed in 1..=3usize {
+            let _ = renderer
+                .render_to_rgba(&snap, &snap.camera, 64, 64, Some(dir.path()))
+                .unwrap();
+            let st = renderer.streaming_status().unwrap();
+            assert_eq!(st.cached_textures, expected_committed);
+            assert_eq!(st.ready_to_commit, 3 - expected_committed);
+        }
+    }
+
+    #[test]
+    fn window_render_frame_polls_streaming_once_and_preserves_host_and_hud_visibility() {
+        let dir = TempDir::new("window-single-poll");
+        let p1 = dir.path().join("a.png");
+        let p2 = dir.path().join("b.png");
+        let p3 = dir.path().join("c.png");
+        let p4 = dir.path().join("d.png");
+        write_test_png(&p1, [255, 40, 40, 255]);
+        write_test_png(&p2, [40, 255, 40, 255]);
+        write_test_png(&p3, [40, 40, 255, 255]);
+        write_test_png(&p4, [240, 220, 40, 255]);
+
+        let mut renderer = crate::HeadlessRenderer::new().unwrap();
+        renderer
+            .enable_streaming(
+                crate::StreamConfig::default()
+                    .with_max_workers(1)
+                    .with_max_commits_per_poll(Some(1)),
+            )
+            .unwrap();
+        let prefetcher = renderer.streaming_prefetcher().unwrap();
+        assert_eq!(
+            prefetcher.prefetch_texture(&p1),
+            crate::StreamSubmit::Queued
+        );
+        assert_eq!(
+            prefetcher.prefetch_texture(&p2),
+            crate::StreamSubmit::Queued
+        );
+        assert_eq!(
+            prefetcher.prefetch_texture(&p3),
+            crate::StreamSubmit::Queued
+        );
+        wait_until_ready(&renderer.core, 3);
+
+        let target = renderer
+            .core
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("kardyn-window-single-poll-target"),
+                size: wgpu::Extent3d {
+                    width: 320,
+                    height: 200,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: renderer.core.color_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut host = StreamingSpyHost {
+            updates: Vec::new(),
+            // On frame 3 (call index 2), prefetch a 4th asset and wait for decode inside
+            // on_streaming_update to verify it is not prematurely committed in the same frame.
+            prefetch_on_update: Some((2, p4.clone())),
+        };
+        let mut bridge = crate::streaming::WindowStreamBridge::new();
+        let history = FrameHistory::new();
+        let input = WindowRenderFrameInput {
+            width: 320,
+            height: 200,
+            show_stats: true,
+            free_cam: false,
+            show_colliders: false,
+            user_paused: false,
+            ema_frame_ms: 16.6,
+            fallback_asset_root: Some(dir.path()),
+        };
+
+        for frame_idx in 0..3usize {
+            let expected_committed = frame_idx + 1;
+            let expected_remaining = 3 - expected_committed;
+            let mut snap = empty_test_snapshot();
+            let cam = snap.camera.clone();
+            render_window_frame(
+                &mut renderer.core,
+                &mut host,
+                &mut bridge,
+                &history,
+                &view,
+                &mut snap,
+                &cam,
+                &input,
+            )
+            .unwrap();
+
+            assert_eq!(host.updates.len(), expected_committed);
+            assert_eq!(host.updates[frame_idx].cached_textures, expected_committed);
+            assert_eq!(host.updates[frame_idx].ready_to_commit, expected_remaining);
+            let expected_hud = format!(
+                "stream: {expected_committed} ready | {expected_remaining} loading | 0 err"
+            );
+            assert!(
+                hud_contains(&snap.hud, &expected_hud),
+                "frame {frame_idx} F3 HUD should match {expected_hud:?}, got {:?}",
+                snap.hud
+            );
+
+            let post_status = renderer.streaming_status().unwrap();
+            assert_eq!(
+                post_status.cached_textures, expected_committed,
+                "render_window_frame must commit at most max_commits_per_poll assets per frame"
+            );
+            if frame_idx < 2 {
+                assert_eq!(post_status.ready_to_commit, expected_remaining);
+            } else {
+                // Frame 3 prefetched p4 inside on_streaming_update and waited for decode;
+                // it must wait until frame 4 rather than committing during frame 3's render.
+                assert_eq!(post_status.ready_to_commit, 1);
+            }
+        }
+
+        // Frame 4 commits the 4th texture prefetched during frame 3's on_streaming_update.
+        let mut snap = empty_test_snapshot();
+        let cam = snap.camera.clone();
+        render_window_frame(
+            &mut renderer.core,
+            &mut host,
+            &mut bridge,
+            &history,
+            &view,
+            &mut snap,
+            &cam,
+            &input,
+        )
+        .unwrap();
+        assert_eq!(host.updates.len(), 4);
+        assert_eq!(host.updates[3].cached_textures, 4);
+        assert_eq!(host.updates[3].ready_to_commit, 0);
+        assert!(hud_contains(
+            &snap.hud,
+            "stream: 4 ready | 0 loading | 0 err"
+        ));
+        let final_status = renderer.streaming_status().unwrap();
+        assert_eq!(final_status.cached_textures, 4);
+        assert_eq!(final_status.ready_to_commit, 0);
     }
 }

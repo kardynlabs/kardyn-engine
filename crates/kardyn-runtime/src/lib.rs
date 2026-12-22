@@ -62,6 +62,7 @@ const MAX_DEBUG_LINES: usize = 4096;
 const MAX_HUD_ITEMS: usize = 256;
 
 struct LiveParticle {
+    profile: Option<Rc<kardyn_core::particles::ParticleProfile>>,
     tail_offset: Vec3,
     streak_seconds: f32,
     camera_space: bool,
@@ -117,6 +118,7 @@ struct EntityRecord {
     collider: Option<ColliderDesc>,
     primitive: Option<RenderPrimitive>,
     color: [f32; 4],
+    terrain: Option<Box<kardyn_core::terrain::TerrainDesc>>,
     render_size: [f32; 3],
     mesh_path: Option<String>,
     texture_path: Option<String>,
@@ -798,6 +800,7 @@ impl SimCore {
                 render_prim
             }),
             color: spec.color,
+            terrain: None,
             render_size: mesh.map_or(render_size, |r| r.size.unwrap_or([1.0; 3])),
             mesh_path: mesh.and_then(|r| r.mesh.clone()),
             texture_path: None,
@@ -1011,6 +1014,11 @@ impl SimCore {
             rec.emitter_credit += f64::from(desc.rate) * f64::from(dt);
             let count = rec.emitter_credit.floor().min(MAX_PARTICLES as f64) as usize;
             rec.emitter_credit = rec.emitter_credit.fract();
+            if count == 0 {
+                continue;
+            }
+            let profile = desc.profile.clone().map(Rc::new);
+            let base = Vec3::from_array(desc.velocity);
             for _ in 0..count {
                 let jitter = Vec3::new(
                     self.rng.next_f32() * 2.0 - 1.0,
@@ -1020,12 +1028,17 @@ impl SimCore {
                 if self.particles.len() >= MAX_PARTICLES {
                     self.particles.remove(0);
                 }
+                let velocity = profile
+                    .as_ref()
+                    .and_then(|p| p.sample_cone(base, desc.spread, self.scene.scene.mode, jitter))
+                    .unwrap_or_else(|| base + jitter * desc.spread);
                 self.particles.push(LiveParticle {
+                    profile: profile.clone(),
                     tail_offset: Vec3::ZERO,
                     streak_seconds: 0.0,
                     camera_space: false,
                     position: pos + rot * (Vec3::from_array(desc.offset) * rec.scale),
-                    velocity: rot * (Vec3::from_array(desc.velocity) + jitter * desc.spread),
+                    velocity: rot * velocity,
                     color: desc.color_start,
                     color_end: desc.color_end,
                     size: desc.size_start,
@@ -1083,6 +1096,10 @@ impl SimCore {
             || !spec.lifetime.is_finite()
             || spec.lifetime <= 0.0
             || !spec.gravity_scale.is_finite()
+            || spec
+                .profile
+                .as_ref()
+                .is_some_and(|p| !p.is_valid_for(spec.velocity, spec.spread, self.scene.scene.mode))
         {
             return false;
         }
@@ -1090,6 +1107,7 @@ impl SimCore {
         let base_pos = Vec3::from_array(spec.position);
         let base_vel = Vec3::from_array(spec.velocity);
         let is_2d = self.scene.scene.mode == PhysicsMode::Mode2D;
+        let profile = spec.profile.map(Rc::new);
 
         for _ in 0..count {
             if self.particles.len() >= MAX_PARTICLES {
@@ -1102,15 +1120,25 @@ impl SimCore {
             } else {
                 self.rng.next_f32() * 2.0 - 1.0
             };
-            let jitter_dir = Vec3::new(rx, ry, rz).normalize_or(Vec3::Y);
-            let jitter_mag = self.rng.next_f32() * spec.spread;
+            let magnitude = self.rng.next_f32();
             let life_jitter = 0.75 + self.rng.next_f32() * 0.5;
+            let velocity = profile
+                .as_ref()
+                .and_then(|p| {
+                    let samples = Vec3::new(rx, ry, magnitude * 2.0 - 1.0);
+                    p.sample_cone(base_vel, spec.spread, self.scene.scene.mode, samples)
+                })
+                .unwrap_or_else(|| {
+                    let jitter_dir = Vec3::new(rx, ry, rz).normalize_or(Vec3::Y);
+                    base_vel + jitter_dir * (magnitude * spec.spread)
+                });
             self.particles.push(LiveParticle {
+                profile: profile.clone(),
                 tail_offset: Vec3::from_array(spec.tail_offset),
                 streak_seconds: spec.streak_seconds,
                 camera_space: spec.camera_space,
                 position: base_pos,
-                velocity: base_vel + jitter_dir * jitter_mag,
+                velocity,
                 color: spec.color,
                 color_end: [spec.color[0], spec.color[1], spec.color[2], 0.0],
                 size_end: spec.size * 0.45,
@@ -1243,6 +1271,7 @@ impl SimCore {
                         .filter(|s| matches!(s, ColliderShape::Heightfield { .. })),
                     primitive: rec.primitive,
                     color: rec.color,
+                    terrain: rec.terrain.clone(),
                     render_size: rec.render_size,
                     mesh_path: rec.mesh_path.clone(),
                     texture_path: rec.texture_path.clone(),
@@ -1267,15 +1296,26 @@ impl SimCore {
             .particles
             .iter()
             .map(|p| {
-                let life_left = (1.0 - (p.age / p.lifetime).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let age = (p.age / p.lifetime).clamp(0.0, 1.0);
+                let life_left = (1.0 - age).clamp(0.0, 1.0);
+                let mut color = std::array::from_fn(|i| {
+                    p.color_end[i] + (p.color[i] - p.color_end[i]) * life_left
+                });
+                let mut size = p.size_end + (p.size - p.size_end) * life_left;
+                if let Some(profile) = &p.profile {
+                    if !profile.color_curve.is_empty() {
+                        color = profile.color_at(age, p.color, p.color_end);
+                    }
+                    if !profile.size_curve.is_empty() {
+                        size = profile.size_at(age, p.size, p.size_end);
+                    }
+                }
                 ParticleSnapshot {
                     tail_offset: (p.tail_offset - p.velocity * p.streak_seconds).to_array(),
                     camera_space: p.camera_space,
                     position: p.position.to_array(),
-                    color: std::array::from_fn(|i| {
-                        p.color_end[i] + (p.color[i] - p.color_end[i]) * life_left
-                    }),
-                    size: p.size_end + (p.size - p.size_end) * life_left,
+                    color,
+                    size,
                 }
             })
             .collect();
@@ -2009,7 +2049,10 @@ impl ScriptHost for SimCore {
     }
 
     fn set_emitter(&mut self, name: &str, spec: Option<ParticleEmitterDesc>) -> bool {
-        if spec.as_ref().is_some_and(|d| !d.is_valid()) {
+        if spec
+            .as_ref()
+            .is_some_and(|d| !d.is_valid_for(self.scene.scene.mode))
+        {
             return false;
         }
         let Some(&idx) = self.name_to_idx.get(name) else {
@@ -2711,6 +2754,7 @@ impl Simulation {
                 collider: ent.collider.clone(),
                 primitive: props.primitive,
                 color: props.color,
+                terrain: ent.render.as_ref().and_then(|r| r.terrain.clone()),
                 render_size: props.render_size,
                 mesh_path: props.mesh_path,
                 texture_path: props.texture_path,
@@ -3270,6 +3314,9 @@ impl Simulation {
             let gravity = Vec3::from_array(core.scene.scene.gravity);
             for p in &mut core.particles {
                 p.velocity += gravity * (p.gravity_scale * dt);
+                if let Some(profile) = &p.profile {
+                    p.velocity = profile.apply_forces(p.velocity, dt);
+                }
                 p.position += p.velocity * dt;
                 p.age += dt;
             }
@@ -3569,6 +3616,7 @@ impl Simulation {
                 collider: ent.collider.clone(),
                 primitive: props.primitive,
                 color: props.color,
+                terrain: ent.render.as_ref().and_then(|r| r.terrain.clone()),
                 render_size: props.render_size,
                 mesh_path: props.mesh_path,
                 texture_path: props.texture_path,
@@ -4069,9 +4117,42 @@ impl Simulation {
                     push(&mut lines, pos - u * e, pos + u * e, color);
                     push(&mut lines, pos - v * e, pos + v * e, color);
                 }
-                ColliderShape::Heightfield { .. }
-                | ColliderShape::ConvexHull { .. }
-                | ColliderShape::TriMesh { .. } => {
+                ColliderShape::Heightfield { rows, cols, .. } => {
+                    // Show the true extents even on large grids. Limit the overlay to 40 spans per axis.
+                    // Jolt bakes the entity's load-time transform.scale into the static mesh shape;
+                    // live set_scale, preview_transform and parent scale updates only affect visuals.
+                    let collider_scale = rec
+                        .source_index
+                        .and_then(|i| core.scene.entities.get(i))
+                        .map_or(Vec3::ONE, |e| e.transform.scale_vec());
+                    let last_r = rows - 1;
+                    let last_c = cols - 1;
+                    let dr = last_r.div_ceil(40);
+                    let dc = last_c.div_ceil(40);
+                    let vertex = |r, c| {
+                        col.shape
+                            .heightfield_vertex(r, c)
+                            .map(|v| pos + rot * (Vec3::from(v) * collider_scale))
+                    };
+                    for r in (0..last_r).step_by(dr as usize).chain([last_r]) {
+                        for c in (0..last_c).step_by(dc as usize).chain([last_c]) {
+                            let Some(a) = vertex(r, c) else {
+                                continue;
+                            };
+                            if c < last_c
+                                && let Some(b) = vertex(r, (c + dc).min(last_c))
+                            {
+                                push(&mut lines, a, b, color);
+                            }
+                            if r < last_r
+                                && let Some(b) = vertex((r + dr).min(last_r), c)
+                            {
+                                push(&mut lines, a, b, color);
+                            }
+                        }
+                    }
+                }
+                ColliderShape::ConvexHull { .. } | ColliderShape::TriMesh { .. } => {
                     let he = Vec3::new(
                         (rec.render_size[0] * 0.5).max(0.25),
                         (rec.render_size[1] * 0.5).max(0.25),

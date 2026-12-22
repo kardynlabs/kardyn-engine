@@ -17,13 +17,14 @@ struct Uniforms {
     light_view_proj_far: mat4x4<f32>,
     spot_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
+    environment: vec4<f32>,    // xy: diffuse and specular IBL scales, z: yaw in turns, w: probe fade
     light_dir: vec4<f32>,       // xyz: unit vector toward light, w: intensity
     light_color: vec4<f32>,     // rgb: color, w: shadows_enabled (1.0 / 0.0)
     mode_flags: vec4<f32>,      // x: 1.0 = 3D PBR, y: active point light count, z: spot_shadow_idx (<0 = none), w: ibl_intensity
     fog_color: vec4<f32>,       // rgb: linear fog color, w: fog_enabled (1.0 / 0.0)
     fog_params: vec4<f32>,      // x: fog_start, y: fog_end, z: hdr_mode (1.0 skips inline tonemap), w: csm_near_split
-    sky_top_col: vec4<f32>,     // rgb: linear zenith sky tint, w: env_ibl_enabled (1.0/0.0)
-    sky_horizon_col: vec4<f32>, // rgb: linear horizon sky tint, w: decal count
+    probe_center: vec4<f32>,    // xyz: world-space capture origin, w: environment active
+    probe_extent: vec4<f32>,    // xyz: world-space box half extents, w: decal count
     point_lights: array<PointLight, 64>,
     decals: array<Decal, 16>,
     cluster_scale: vec4<f32>,
@@ -186,9 +187,32 @@ fn sample_csm_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, l: vec3<f32>
 
 fn equirect_uv(dir: vec3<f32>) -> vec2<f32> {
     let d = normalize(dir);
-    let u = atan2(d.z, d.x) / (2.0 * PI) + 0.5;
+    let u = atan2(d.z, d.x) / (2.0 * PI) + 0.5 - uniforms.environment.z;
     let v = acos(clamp(d.y, -1.0, 1.0)) / PI;
     return vec2<f32>(u, v);
+}
+
+// Intersect the reflected ray with the nearest exit plane of a local box.
+// Sampling from the capture origin gives surfaces inside the box parallax.
+fn reflected_radiance(world: vec3<f32>, ray: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let level = roughness * 4.0;
+    let distant = textureSampleLevel(env_tex, env_sampler, equirect_uv(ray), level).rgb;
+    let extent = uniforms.probe_extent.xyz;
+    let local = world - uniforms.probe_center.xyz;
+    if (any(abs(local) >= extent)) {
+        return distant;
+    }
+    let travel = (extent - sign(ray) * local) / max(abs(ray), vec3<f32>(1e-8));
+    let wall = local + ray * min(travel.x, min(travel.y, travel.z));
+    let projected = textureSampleLevel(env_tex, env_sampler, equirect_uv(wall), level).rgb;
+    // Broad reflection lobes have little directional parallax.
+    var weight = 1.0 - roughness * roughness;
+    if (uniforms.environment.w > 0.0) {
+        let relative = abs(local) / extent;
+        let edge = 1.0 - max(relative.x, max(relative.y, relative.z));
+        weight *= smoothstep(0.0, uniforms.environment.w, edge);
+    }
+    return mix(distant, projected, weight);
 }
 
 fn distribution_ggx(ndoth: f32, roughness: f32) -> f32 {
@@ -319,7 +343,7 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
 
     var albedo = base_color.rgb;
     if (material_u.alpha_params.w == 0.0 && alpha_mode < 1.5) {
-        for (var i = 0u; i < u32(uniforms.sky_horizon_col.w); i++) {
+        for (var i = 0u; i < u32(uniforms.probe_extent.w); i++) {
             let mark = uniforms.decals[i];
             let delta = input.world_pos - mark.center_radius.xyz;
             let bounds = vec2<f32>(mark.center_radius.w, mark.normal_depth.w);
@@ -400,9 +424,9 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     var ambient: vec3<f32>;
     var env_spec: vec3<f32>;
     let hemi_up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    if (uniforms.sky_top_col.w > 0.5) {
+    if (uniforms.probe_center.w > 0.5) {
         let diff_env = textureSampleLevel(env_tex, env_sampler, equirect_uv(n), 4.0).rgb;
-        let spec_env = textureSampleLevel(env_tex, env_sampler, equirect_uv(refl), roughness * 4.0).rgb;
+        let spec_env = reflected_radiance(input.world_pos, refl, roughness);
         // Grounded hemisphere ambient attenuation so shadowed undersides & ground contacts read with natural depth.
         let hemi_grounding = mix(0.68, 1.06, hemi_up);
         let floor_amb = mix(vec3<f32>(0.05, 0.06, 0.07), vec3<f32>(0.10, 0.12, 0.16), hemi_up);
@@ -418,6 +442,9 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
         let env_tint = mix(default_ground * 1.1, default_zenith * 1.35, refl_t);
         env_spec = fresnel_schlick(ndotv, f0) * env_tint * (1.0 - roughness) * 0.65 * ao * ibl_scale;
     }
+
+    ambient *= uniforms.environment.x;
+    env_spec *= uniforms.environment.y;
 
     let fill_l = normalize(vec3<f32>(-0.65, 0.35, -0.55));
     let fill_ndotl = max(dot(n, fill_l), 0.0);

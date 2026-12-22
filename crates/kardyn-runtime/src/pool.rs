@@ -154,6 +154,7 @@ fn build_slot_record(tpl: &ResolvedTemplate, name_capacity: usize) -> EntityReco
         collider: tpl.collider.clone(),
         primitive: tpl.primitive,
         color: t.color,
+        terrain: None,
         render_size: tpl.render_size,
         mesh_path: tpl.mesh_path.clone(),
         texture_path: tpl.texture_path.clone(),

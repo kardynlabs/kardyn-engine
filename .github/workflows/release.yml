@@ -124,6 +124,11 @@ jobs:
           "$bin" test --headless "$course/scene.toml" --replay "$course/abilities.json"
           "$bin" test --headless "$course/scene.toml" --replay "$course/ability-drill.json" --ticks 390
           "$bin" test --headless "$course/duel.toml" --replay "$course/duel.json"
+          "$bin" test --headless examples/sanctuary-3d/caldera.toml
+          test -s scripts/stress-scenes.py
+          if [[ "$(uname -s)" == Linux ]]; then
+            python3 scripts/stress-scenes.py --bin "$bin" --ticks 3 --samples 1 --entities 1024 > "$tmp/stress.json"
+          fi
           test -s scripts/check-ios-simulator.py
           "$bin" export --android examples/platformer-2d/scene.toml --out "$tmp/android"
           test -s "$tmp/android/gradle/wrapper/gradle-wrapper.jar"
@@ -252,9 +257,7 @@ jobs:
           cp -R web "${STAGE_DIR}/${ARCHIVE_BASE}/web"
           cp LICENSE ROADMAP.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
           bash scripts/package-readme.sh "${VERSION}" wasm32 > "${STAGE_DIR}/${ARCHIVE_BASE}/README.md"
-          mkdir -p "${STAGE_DIR}/${ARCHIVE_BASE}/docs"
-          cp docs/{android,ios,architecture,abilities,animation,combat,npcs,inventory,components,scene-transitions,project-validation,entity-pools,animation-mixing,animation-motion,ik,impacts,game-systems,frame-timing,instance-passes,fingerprints-and-telemetry}.md "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
-          cp -R docs/benchmarks "${STAGE_DIR}/${ARCHIVE_BASE}/docs/"
+          bash scripts/package-guides.sh "${STAGE_DIR}/${ARCHIVE_BASE}"
           tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
           (cd dist && sha256sum "${ARCHIVE_BASE}.tar.gz" > "${ARCHIVE_BASE}.tar.gz.sha256")
           cat "dist/${ARCHIVE_BASE}.tar.gz.sha256"
