@@ -2,6 +2,8 @@
 //! focus-safe input buffering, timestep-synchronized hot reload, and fault isolation.
 
 mod frame_history;
+#[cfg(all(test, target_os = "linux"))]
+mod native_input_tests;
 
 use crate::gamepad::GamepadPoller;
 use crate::{QualitySettings, RenderCore, RenderError, request_best_adapter};
@@ -647,6 +649,14 @@ impl NativeTextInput {
         }
     }
 
+    fn shortcut_active(&self) -> bool {
+        self.modifiers.super_key() || (self.modifiers.control_key() && !self.modifiers.alt_key())
+    }
+
+    fn accepts_key_press(&self, text_focused: bool) -> bool {
+        !self.composing && !(text_focused && self.shortcut_active())
+    }
+
     fn key_text(
         &self,
         scheduler: &mut FixedStepScheduler,
@@ -655,8 +665,7 @@ impl NativeTextInput {
     ) {
         if state == ElementState::Pressed
             && !self.composing
-            && !self.modifiers.super_key()
-            && (!self.modifiers.control_key() || self.modifiers.alt_key())
+            && !self.shortcut_active()
             && let Some(text) = text
         {
             scheduler.add_text(text);
@@ -783,7 +792,7 @@ impl<H: WindowHost> WindowRunner<H> {
         }
     }
 
-    fn render_frame(&mut self) {
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_text_focus();
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -845,8 +854,16 @@ impl<H: WindowHost> WindowRunner<H> {
         let frame = match gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 gpu.surface.configure(&gpu.core.device, &gpu.config);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                // A lost surface cannot be reconfigured. The native window may already
+                // be gone even before winit delivers Destroyed; finalize the host on exit.
+                eprintln!("[window] surface lost; closing window");
+                self.gpu = None;
+                event_loop.exit();
                 return;
             }
             wgpu::CurrentSurfaceTexture::Timeout
@@ -1023,7 +1040,8 @@ fn render_window_frame<H: WindowHost>(
 
 impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gpu.is_none()
+        if !event_loop.exiting()
+            && self.gpu.is_none()
             && let Err(e) = self.init_gpu(event_loop)
         {
             self.error = Some(e.to_string());
@@ -1045,6 +1063,15 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if event_loop.exiting() {
+            return;
+        }
+        // Do not touch the native window (including IME state) after destruction.
+        if matches!(event, WindowEvent::Destroyed) {
+            self.gpu = None;
+            event_loop.exit();
+            return;
+        }
         self.sync_text_focus();
         match event {
             WindowEvent::Focused(true) => {
@@ -1062,9 +1089,6 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
             WindowEvent::CloseRequested => {
                 if !self.host.allow_close() {
                     return;
-                }
-                if let Err(err) = self.host.on_exit() {
-                    self.error = Some(err.to_string());
                 }
                 event_loop.exit();
             }
@@ -1159,7 +1183,9 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     self.native_text
                         .key_text(&mut self.scheduler, state, text.as_deref());
                 }
-                if self.native_text.composing && state == ElementState::Pressed {
+                if state == ElementState::Pressed
+                    && !self.native_text.accepts_key_press(self.text_focused)
+                {
                     return;
                 }
                 let PhysicalKey::Code(code) = physical_key else {
@@ -1168,12 +1194,13 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 if repeat {
                     return;
                 }
-                if state == ElementState::Pressed && code == KeyCode::Escape && !self.text_focused {
+                if state == ElementState::Pressed
+                    && code == KeyCode::Escape
+                    && !self.text_focused
+                    && !self.native_text.shortcut_active()
+                {
                     if !self.host.allow_close() {
                         return;
-                    }
-                    if let Err(err) = self.host.on_exit() {
-                        self.error = Some(err.to_string());
                     }
                     event_loop.exit();
                     return;
@@ -1181,6 +1208,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 if state == ElementState::Pressed
                     && !self.host.owns_shortcuts()
                     && !self.text_focused
+                    && !self.native_text.shortcut_active()
                     && (code == KeyCode::F8
                         || (code == KeyCode::KeyR
                             && (!self.pointer_lock || self.scheduler.is_paused_on_error())))
@@ -1199,6 +1227,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 if state == ElementState::Pressed
                     && !self.host.owns_shortcuts()
                     && !self.text_focused
+                    && !self.native_text.shortcut_active()
                 {
                     match code {
                         KeyCode::F1 => {
@@ -1272,14 +1301,26 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.render_frame();
+                self.render_frame(event_loop);
             }
             _ => {}
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = &self.gpu {
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.gpu = None;
+        // A failed startup must not replace an existing recording with an empty log.
+        if self.error.is_none()
+            && let Err(err) = self.host.on_exit()
+        {
+            self.error = Some(err.to_string());
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !event_loop.exiting()
+            && let Some(gpu) = &self.gpu
+        {
             gpu.window.request_redraw();
         }
     }
@@ -1439,6 +1480,37 @@ mod tests {
         assert_eq!(scheduler.pending_text, "€");
         scheduler.add_text(&"🙂".repeat(4096));
         assert!(scheduler.pending_text.len() <= kardyn_core::input::MAX_TEXT_INPUT_BYTES);
+    }
+
+    #[test]
+    fn text_input_ime_switching_and_shortcut_controls() {
+        let mut native = NativeTextInput::default();
+        let mut scheduler = FixedStepScheduler::new(1. / 60.);
+        native.ime(&mut scheduler, Ime::Enabled);
+        // X11 still delivers ordinary keyboard text while IME is enabled.
+        native.key_text(&mut scheduler, ElementState::Pressed, Some("a"));
+        native.ime(&mut scheduler, Ime::Preedit("か".into(), Some((3, 3))));
+        assert!(!native.accepts_key_press(true));
+        native.key_text(&mut scheduler, ElementState::Pressed, Some("uncommitted"));
+        native.ime(&mut scheduler, Ime::Disabled);
+        assert!(native.accepts_key_press(true));
+        native.key_text(&mut scheduler, ElementState::Pressed, Some("é"));
+        native.ime(&mut scheduler, Ime::Enabled);
+        native.ime(&mut scheduler, Ime::Preedit("".into(), None));
+        native.ime(&mut scheduler, Ime::Commit("漢".into()));
+        assert_eq!(scheduler.pending_text, "aé漢");
+        for modifiers in [ModifiersState::CONTROL, ModifiersState::SUPER] {
+            native.modifiers = modifiers;
+            assert!(native.shortcut_active());
+            assert!(!native.accepts_key_press(true));
+            native.key_text(&mut scheduler, ElementState::Pressed, Some("v"));
+        }
+        assert_eq!(scheduler.pending_text, "aé漢");
+        native.modifiers = ModifiersState::CONTROL | ModifiersState::ALT;
+        assert!(!native.shortcut_active());
+        assert!(native.accepts_key_press(true));
+        native.key_text(&mut scheduler, ElementState::Pressed, Some("€"));
+        assert_eq!(scheduler.pending_text, "aé漢€");
     }
 
     #[test]
