@@ -397,8 +397,10 @@ export type MenuTheme = "dark" | "light" | "contrast";
 export interface MenuChoiceOption { value: string; text: string }
 
 export type MenuWidget =
+  | { kind: "input"; id: string; text: string; value: string; maxLength?: number }
+  | { kind: "scroll"; height: number; child: MenuWidget }
   | { kind: "panel"; theme?: MenuTheme; disabled?: boolean; child: MenuWidget }
-  | { kind: "toggle"; id: string; text: string; value: boolean }
+  | { kind: "toggle"; id: string; text: string; value: boolean; onText?: string; offText?: string }
   | { kind: "choice"; id: string; text: string; value: string; options: MenuChoiceOption[] }
   | { kind: "flex"; row?: boolean; gap?: number; weights?: number[]; children: MenuWidget[] }
   | { kind: "grid"; columns: number; gap?: number; children: MenuWidget[] }
@@ -418,12 +420,14 @@ export type MenuAction =
   | { kind: "press"; id: string }
   | { kind: "change"; id: string; value: number }
   | { kind: "toggle"; id: string; value: boolean }
-  | { kind: "select"; id: string; value: string };
+  | { kind: "select"; id: string; value: string }
+  | { kind: "edit"; id: string; value: string }
+  | { kind: "submit"; id: string; value: string };
 
 export interface HudApi {
   /** Native only. Set once when opening. Pass null to close. */
   setMenu(spec: MenuSpec | null): boolean;
-  /** The action for this tick: press, slider percent, toggle boolean or selected choice value. */
+  /** The action for this tick, including edited or submitted text input values. */
   menuAction(): MenuAction | null;
   clear(): void;
   rect(x: number, y: number, w: number, h: number, color?: [number, number, number, number]): void;
@@ -803,6 +807,21 @@ export interface PoolApi {
   list(): string[];
 }
 
+/** Catalog replacements are atomic. Locale tags use ASCII hyphen-separated subtags. */
+export interface LocalizationConfig {
+  fallback: string;
+  locale: string;
+  catalogs: Record<string, Record<string, string>>;
+}
+export interface LocalizationApi {
+  configure(config: LocalizationConfig): boolean;
+  setLocale(locale: string): boolean;
+  /** Current normalized lowercase locale; defaults to en. */
+  locale(): string;
+  /** Exact locale, primary language, fallback, then literal key. Missing placeholders stay visible. */
+  t(key: string, params?: Record<string, string>): string;
+}
+
 export interface WorldApi {
   readonly tick: number;
   readonly dt: number;
@@ -820,6 +839,8 @@ export interface WorldApi {
   readonly pools: PoolApi;
   readonly inventory: InventoryApi;
   readonly abilities: AbilityApi;
+  /** Native catalogs with deterministic fallback and single-pass interpolation. */
+  readonly i18n: LocalizationApi;
   /** Small string preferences independent of save slots. Tests and replays use memory. */
   readonly settings: {
     get(key: string): string | null;

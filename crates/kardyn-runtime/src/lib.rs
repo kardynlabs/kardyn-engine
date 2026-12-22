@@ -172,6 +172,7 @@ struct SimCore {
     motion_meshes: HashMap<String, std::sync::Arc<kardyn_render::LoadedMesh>>,
     input: InputState,
     settings: Settings,
+    localization: kardyn_core::localization::Localization,
     pending_rumble: Option<(f32, f32)>,
     has_replay: bool,
     is_test: bool,
@@ -2351,6 +2352,18 @@ impl ScriptHost for SimCore {
             self.pending_rumble = Some((strength.min(1.), seconds.min(5.)));
         }
     }
+    fn configure_localization(&mut self, json: &str) -> bool {
+        self.localization.configure_json(json)
+    }
+    fn set_locale(&mut self, locale: &str) -> bool {
+        self.localization.set_locale(locale)
+    }
+    fn locale(&self) -> String {
+        self.localization.locale().into()
+    }
+    fn translate(&self, key: &str, params_json: &str) -> String {
+        self.localization.t_json(key, params_json)
+    }
     fn setting(&self, key: &str) -> Option<String> {
         self.settings.get(key)
     }
@@ -3012,6 +3025,7 @@ impl Simulation {
             recorded_audio_events: Vec::new(),
             persistent_state: BTreeMap::new(),
             pending_rumble: None,
+            localization: Default::default(),
             settings: Settings::load(if is_test || replay.is_some() {
                 None
             } else {
@@ -3462,6 +3476,7 @@ impl Simulation {
         axes: BTreeMap<String, f32>,
         mouse_pos: [f32; 2],
         scroll_delta: [f32; 2],
+        text: &str,
         mut prof: Option<&mut ProfileAccum>,
     ) -> Result<Vec<CollisionEvent>> {
         let (tick, dt) = {
@@ -3475,12 +3490,23 @@ impl Simulation {
             }
             let tick = core.clock.advance_tick();
             core.events.advance();
+            let editing = core.menu.as_ref().is_some_and(|menu| menu.accepts_text());
+            let text = if editing {
+                self.replay
+                    .as_ref()
+                    .map(|log| log.sample_text(tick))
+                    .unwrap_or(text)
+            } else {
+                ""
+            };
             if let Some(rec) = &mut self.recorder {
+                rec.record_text(tick, text);
                 rec.record_bindings(tick, &core.input);
                 rec.record_full_if_changed(tick, &keys_down, &axes, mouse_pos, scroll_delta);
             }
             core.input
                 .advance_full(keys_down, axes, mouse_pos, scroll_delta);
+            core.input.set_text_input(text);
             core.hud.clear();
             let SimCore {
                 menu,
@@ -3489,6 +3515,9 @@ impl Simulation {
                 ..
             } = &mut *core;
             *menu_action = menu.as_mut().and_then(|menu| menu.update(input));
+            if editing || menu.as_ref().is_some_and(|menu| menu.accepts_text()) {
+                input.suppress_gameplay_input();
+            }
             core.debug_lines.clear();
             (tick, core.clock.fixed_dt())
         };
@@ -3630,6 +3659,7 @@ impl Simulation {
             prev_inventories,
             prev_saves,
             settings,
+            localization,
         ) = {
             let core = self.core.borrow();
             (
@@ -3645,6 +3675,7 @@ impl Simulation {
                 core.inventories.clone(),
                 core.save_slots.clone(),
                 core.settings.clone(),
+                core.localization.clone(),
             )
         };
 
@@ -3670,6 +3701,7 @@ impl Simulation {
             prev_inventories,
             prev_saves,
             settings,
+            localization,
             self.core.borrow().storage.clone(),
             history.clone(),
             scripts,
@@ -3728,6 +3760,7 @@ impl Simulation {
         inventories: Inventories,
         save_slots: BTreeMap<String, SavedProgress>,
         settings: Settings,
+        localization: kardyn_core::localization::Localization,
         storage: SaveStorage,
         scene_history: Option<SceneHistory>,
         script_snapshot: Option<ScriptSnapshot>,
@@ -3943,6 +3976,7 @@ impl Simulation {
             recorded_audio_events: prev_recorded_audio,
             persistent_state,
             settings,
+            localization,
             pending_rumble: None,
             storage,
             incoming: Default::default(),
@@ -4024,7 +4058,7 @@ impl Simulation {
         axes: BTreeMap<String, f32>,
     ) -> Result<Vec<CollisionEvent>> {
         let cur_mouse = self.core.borrow().input.mouse_position();
-        self.step_tick_impl(keys_down, axes, cur_mouse, [0.0, 0.0], None)
+        self.step_tick_impl(keys_down, axes, cur_mouse, [0.0, 0.0], "", None)
     }
 
     pub fn step_once_with_full_input(
@@ -4034,7 +4068,27 @@ impl Simulation {
         mouse_pos: [f32; 2],
         scroll_delta: [f32; 2],
     ) -> Result<Vec<CollisionEvent>> {
-        self.step_tick_impl(keys_down, axes, mouse_pos, scroll_delta, None)
+        self.step_tick_impl(keys_down, axes, mouse_pos, scroll_delta, "", None)
+    }
+
+    /// Deliver committed text only while a menu text field owns focus.
+    pub fn step_once_with_text_input(
+        &mut self,
+        keys_down: BTreeSet<String>,
+        axes: BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+        text: &str,
+    ) -> Result<Vec<CollisionEvent>> {
+        self.step_tick_impl(keys_down, axes, mouse_pos, scroll_delta, text, None)
+    }
+
+    pub fn accepts_text(&self) -> bool {
+        self.core
+            .borrow()
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.accepts_text())
     }
 
     pub fn step_once(&mut self) -> Result<Vec<CollisionEvent>> {
@@ -4052,7 +4106,7 @@ impl Simulation {
                 )
             })
             .unwrap_or_else(|| (BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0.0, 0.0]));
-        self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, None)
+        self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, "", None)
     }
 
     pub fn step_ticks(&mut self, ticks: u64) -> Result<()> {
@@ -4091,7 +4145,7 @@ impl Simulation {
                     )
                 })
                 .unwrap_or_else(|| (BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0.0, 0.0]));
-            self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, Some(&mut accum))?;
+            self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, "", Some(&mut accum))?;
             after_tick(self)?;
         }
 
@@ -4544,14 +4598,30 @@ impl WindowHost for InteractiveHost {
         mouse_pos: [f32; 2],
         scroll_delta: [f32; 2],
     ) -> Result<()> {
+        self.step_tick_with_text_input(keys_down, axes, mouse_pos, scroll_delta, "")
+    }
+
+    fn accepts_text(&self) -> bool {
+        !self.sim.has_replay() && self.sim.accepts_text()
+    }
+
+    fn step_tick_with_text_input(
+        &mut self,
+        keys_down: &BTreeSet<String>,
+        axes: &BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+        text: &str,
+    ) -> Result<()> {
         if self.sim.has_replay() {
             self.sim.step_once()?;
         } else {
-            self.sim.step_once_with_full_input(
+            self.sim.step_once_with_text_input(
                 keys_down.clone(),
                 axes.clone(),
                 mouse_pos,
                 scroll_delta,
+                text,
             )?;
         }
         if self.sim.take_scene_transitioned() {
@@ -4784,6 +4854,8 @@ mod tests {
     use super::*;
 
     mod input_profiles_tests;
+    mod localization_tests;
+    mod text_input_tests;
 
     #[test]
     fn script_controls_settings_and_audio_survive_slot_load_but_isolate_replays() {

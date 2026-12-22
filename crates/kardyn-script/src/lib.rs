@@ -632,6 +632,18 @@ pub trait ScriptHost {
         (false, false)
     }
     fn rumble(&mut self, _strength: f32, _seconds: f32) {}
+    fn configure_localization(&mut self, _json: &str) -> bool {
+        false
+    }
+    fn set_locale(&mut self, _locale: &str) -> bool {
+        false
+    }
+    fn locale(&self) -> String {
+        "en".into()
+    }
+    fn translate(&self, key: &str, _params_json: &str) -> String {
+        key.into()
+    }
     fn setting(&self, _key: &str) -> Option<String> {
         None
     }
@@ -1429,6 +1441,28 @@ impl ScriptHost for SwitchableHost {
         if let Some(h) = &self.live {
             h.borrow_mut().rumble(strength, seconds);
         }
+    }
+    fn configure_localization(&mut self, json: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().configure_localization(json))
+    }
+    fn set_locale(&mut self, locale: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_locale(locale))
+    }
+    fn locale(&self) -> String {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().locale())
+            .unwrap_or_else(|| "en".into())
+    }
+    fn translate(&self, key: &str, params_json: &str) -> String {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().translate(key, params_json))
+            .unwrap_or_else(|| key.into())
     }
     fn setting(&self, key: &str) -> Option<String> {
         self.live.as_ref().and_then(|h| h.borrow().setting(key))
@@ -2255,6 +2289,43 @@ fn install_in_ctx<'js>(
         })
         .map_err(js_err)?;
         input_obj.set("rumble", f).map_err(js_err)?;
+    }
+    {
+        let i18n = Object::new(ctx.clone()).map_err(js_err)?;
+        let h = host.clone();
+        i18n.set(
+            "_configure",
+            Function::new(ctx.clone(), move |json: String| {
+                h.borrow_mut().configure_localization(&json)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+        let h = host.clone();
+        i18n.set(
+            "_setLocale",
+            Function::new(ctx.clone(), move |locale: String| {
+                h.borrow_mut().set_locale(&locale)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+        let h = host.clone();
+        i18n.set(
+            "locale",
+            Function::new(ctx.clone(), move || h.borrow().locale()).map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+        let h = host.clone();
+        i18n.set(
+            "_t",
+            Function::new(ctx.clone(), move |key: String, params: String| {
+                h.borrow().translate(&key, &params)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+        bridge.set("i18n", i18n).map_err(js_err)?;
     }
     {
         let settings = Object::new(ctx.clone()).map_err(js_err)?;
@@ -3443,6 +3514,38 @@ fn install_in_ctx<'js>(
                 return globalThis.__kardyn_bridge.input._defineProfileJson(name, json);
             } catch (_) { return false; }
         };
+
+        {
+            const native = globalThis.__kardyn_bridge.i18n;
+            const record = value => value !== null && typeof value === "object" && !Array.isArray(value)
+                && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+            // Reject unsupported values before JSON can silently omit or coerce them.
+            const encode = value => JSON.stringify(value, (_, v) => {
+                if (typeof v === "undefined" || typeof v === "function" || typeof v === "symbol")
+                    throw new TypeError("Expected localization data");
+                return v;
+            });
+            globalThis.__kardyn_world.i18n = {
+                configure(config) {
+                    try {
+                        if (!record(config) || !record(config.catalogs)) return false;
+                        for (const catalog of Object.values(config.catalogs)) {
+                            if (!record(catalog) || Object.values(catalog).some(v => typeof v !== "string")) return false;
+                        }
+                        return native._configure(encode(config));
+                    } catch (_) { return false; }
+                },
+                setLocale(locale) { return typeof locale === "string" && native._setLocale(locale); },
+                locale() { return native.locale(); },
+                t(key, params = {}) {
+                    if (typeof key !== "string") return "";
+                    try {
+                        if (!record(params) || Object.values(params).some(v => typeof v !== "string")) return key;
+                        return native._t(key, encode(params));
+                    } catch (_) { return key; }
+                }
+            };
+        }
 
         globalThis.__kardyn_world.hasReplay = false;
         globalThis.__kardyn_world.isTest = false;

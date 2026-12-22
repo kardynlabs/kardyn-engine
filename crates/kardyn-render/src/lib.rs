@@ -403,6 +403,8 @@ pub(crate) struct RenderCore {
     debug_hdr_pipeline: wgpu::RenderPipeline,
     hud_pipeline: wgpu::RenderPipeline,
     hud_final_pipeline: wgpu::RenderPipeline,
+    hud_atlas_bgl: wgpu::BindGroupLayout,
+    hud_atlas_sampler: wgpu::Sampler,
     hud_atlas_bg: wgpu::BindGroup,
     hud_atlas_tex: wgpu::Texture,
     font_stamp: Option<assets::AssetStamp>,
@@ -1483,23 +1485,6 @@ impl RenderCore {
         let debug_buf = DynamicBatchBuffer::new(&device, 4096, 64);
 
         let font_atlas = FontAtlas::embedded_default();
-        let hud_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("kardyn-hud-font-atlas"),
-            size: wgpu::Extent3d {
-                width: font_atlas.width,
-                height: font_atlas.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        upload_font(&queue, &hud_atlas_tex, &font_atlas);
-        let hud_atlas_view = hud_atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let hud_atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("kardyn-hud-atlas-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1529,20 +1514,13 @@ impl RenderCore {
                 },
             ],
         });
-        let hud_atlas_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kardyn-hud-atlas-bg"),
-            layout: &hud_atlas_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&hud_atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&hud_atlas_sampler),
-                },
-            ],
-        });
+        let (hud_atlas_tex, hud_atlas_bg) = create_hud_atlas_resources(
+            &device,
+            &queue,
+            &hud_atlas_bgl,
+            &hud_atlas_sampler,
+            &font_atlas,
+        );
 
         let hud_shader = shader_cache.create_shader_module(
             &device,
@@ -2015,6 +1993,8 @@ impl RenderCore {
             debug_hdr_pipeline,
             hud_pipeline,
             hud_final_pipeline,
+            hud_atlas_bgl,
+            hud_atlas_sampler,
             hud_atlas_bg,
             hud_atlas_tex,
             font_stamp: None,
@@ -2488,7 +2468,19 @@ impl RenderCore {
         let Some((atlas, stamp)) = changed_font(font, asset_root, self.font_stamp.as_ref())? else {
             return Ok(());
         };
-        upload_font(&self.queue, &self.hud_atlas_tex, &atlas);
+        if atlas.width != self.font_atlas.width || atlas.height != self.font_atlas.height {
+            let (tex, bg) = create_hud_atlas_resources(
+                &self.device,
+                &self.queue,
+                &self.hud_atlas_bgl,
+                &self.hud_atlas_sampler,
+                &atlas,
+            );
+            self.hud_atlas_tex = tex;
+            self.hud_atlas_bg = bg;
+        } else {
+            upload_font(&self.queue, &self.hud_atlas_tex, &atlas);
+        }
         self.font_atlas = atlas;
         self.font_stamp = stamp;
         Ok(())
@@ -4798,6 +4790,47 @@ fn changed_font(
         FontAtlas::embedded_default()
     };
     Ok(Some((atlas, stamp)))
+}
+
+fn create_hud_atlas_resources(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    font_atlas: &FontAtlas,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("kardyn-hud-font-atlas"),
+        size: wgpu::Extent3d {
+            width: font_atlas.width,
+            height: font_atlas.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    upload_font(queue, &tex, font_atlas);
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("kardyn-hud-atlas-bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (tex, bg)
 }
 
 fn upload_font(queue: &wgpu::Queue, hud_atlas_tex: &wgpu::Texture, font_atlas: &FontAtlas) {
@@ -7926,6 +7959,162 @@ mod tests {
             ),
             default_size
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unicode_hud_renders_real_glyphs_and_resizes_atlas_on_font_switch() {
+        let dir = std::env::temp_dir().join(format!(
+            "kardyn-unicode-font-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ascii_chars: Vec<char> = (32u8..=126u8).map(char::from).collect();
+        let ascii_font_path = dir.join("ascii_only.ttf");
+        std::fs::write(
+            &ascii_font_path,
+            font::tests::embedded_ttf_subset(&ascii_chars),
+        )
+        .unwrap();
+
+        let cam = CameraDesc::default();
+        let make_snap = |font: Option<&str>, text: &str| WorldSnapshot {
+            scene_name: "unicode-hud".into(),
+            font: font.map(str::to_owned),
+            mode: PhysicsMode::Mode2D,
+            tick: 1,
+            elapsed_secs: 0.016,
+            background: [0.0, 0.0, 0.0, 1.0],
+            camera: cam.clone(),
+            lighting: LightingDesc::default(),
+            post_process: Default::default(),
+            point_lights: vec![],
+            entities: vec![],
+            tile_visuals: vec![],
+            particles: vec![],
+            trails: vec![],
+            debug_lines: vec![],
+            hud: vec![
+                HudItem::Rect {
+                    x: 0.0,
+                    y: 0.8,
+                    w: 1.0,
+                    h: 0.2,
+                    color: [0.0, 0.0, 1.0, 1.0],
+                },
+                HudItem::Text {
+                    x: 0.05,
+                    y: 0.15,
+                    text: text.into(),
+                    scale: 2.0,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    align: kardyn_core::TextAlign::Left,
+                },
+            ],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            inventories: Default::default(),
+            impacts: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
+            logs: vec![],
+        };
+
+        let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+        assert_eq!(
+            (
+                renderer.core.hud_atlas_tex.width(),
+                renderer.core.hud_atlas_tex.height(),
+            ),
+            (1024, 1024)
+        );
+
+        let unicode_px = renderer
+            .render_to_rgba(&make_snap(None, "éñΩЖ€"), &cam, 200, 100, Some(&dir))
+            .unwrap();
+        let qmarks_px = renderer
+            .render_to_rgba(&make_snap(None, "?????"), &cam, 200, 100, Some(&dir))
+            .unwrap();
+        assert_ne!(
+            unicode_px, qmarks_px,
+            "supported Unicode glyphs should render distinct pixels from '?'"
+        );
+        // Bottom solid blue rect uses SOLID_UV and must sample full alpha on 1024x1024.
+        let bottom_pixel = &unicode_px[(90 * 200 + 100) * 4..(90 * 200 + 100) * 4 + 4];
+        assert!(
+            bottom_pixel[2] > 240 && bottom_pixel[0] < 10 && bottom_pixel[1] < 10,
+            "expected solid blue rect via SOLID_UV on 1024x1024, got {bottom_pixel:?}"
+        );
+
+        let missing_px = renderer
+            .render_to_rgba(&make_snap(None, "🦊世"), &cam, 200, 100, Some(&dir))
+            .unwrap();
+        let fallback_px = renderer
+            .render_to_rgba(&make_snap(None, "??"), &cam, 200, 100, Some(&dir))
+            .unwrap();
+        assert_eq!(
+            missing_px, fallback_px,
+            "unsupported scripts/emoji should match '?' fallback on GPU"
+        );
+
+        // Switch to the 512x512 ASCII-only font to exercise GPU atlas texture resize.
+        let ascii_accent_px = renderer
+            .render_to_rgba(
+                &make_snap(Some("ascii_only.ttf"), "Renée"),
+                &cam,
+                200,
+                100,
+                Some(&dir),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                renderer.core.hud_atlas_tex.width(),
+                renderer.core.hud_atlas_tex.height(),
+            ),
+            (512, 512)
+        );
+        let ascii_qmark_px = renderer
+            .render_to_rgba(
+                &make_snap(Some("ascii_only.ttf"), "Ren?e"),
+                &cam,
+                200,
+                100,
+                Some(&dir),
+            )
+            .unwrap();
+        assert_eq!(
+            ascii_accent_px, ascii_qmark_px,
+            "absent accent in ASCII-only custom font must fall back to '?'"
+        );
+        let bottom_pixel_512 = &ascii_accent_px[(90 * 200 + 100) * 4..(90 * 200 + 100) * 4 + 4];
+        assert!(
+            bottom_pixel_512[2] > 240 && bottom_pixel_512[0] < 10 && bottom_pixel_512[1] < 10,
+            "expected solid blue rect via SOLID_UV on 512x512, got {bottom_pixel_512:?}"
+        );
+
+        // Switch back to embedded 1024x1024 default and verify real 'é' returns.
+        let restored_accent_px = renderer
+            .render_to_rgba(&make_snap(None, "Renée"), &cam, 200, 100, Some(&dir))
+            .unwrap();
+        assert_eq!(
+            (
+                renderer.core.hud_atlas_tex.width(),
+                renderer.core.hud_atlas_tex.height(),
+            ),
+            (1024, 1024)
+        );
+        let restored_qmark_px = renderer
+            .render_to_rgba(&make_snap(None, "Ren?e"), &cam, 200, 100, Some(&dir))
+            .unwrap();
+        assert_ne!(restored_accent_px, restored_qmark_px);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

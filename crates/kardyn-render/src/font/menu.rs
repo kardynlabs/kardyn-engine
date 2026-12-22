@@ -123,6 +123,45 @@ pub(super) fn paint(
         },
         palette.accent,
     );
+    for region in &layout.scrolls {
+        if region.max <= 0. {
+            continue;
+        }
+        let palette = Palette::for_theme(region.theme);
+        let gutter = (8. * scale).min(region.bounds.w * 0.2);
+        let track = Bounds {
+            x: region.bounds.x + region.bounds.w - gutter * 0.65,
+            w: gutter * 0.4,
+            ..region.bounds
+        };
+        let h =
+            (track.h * track.h / (track.h + region.max * scale)).max((12. * scale).min(track.h));
+        let thumb = Bounds {
+            y: track.y + (track.h - h) * region.offset / region.max,
+            h,
+            ..track
+        };
+        clipped(
+            region.clip,
+            track,
+            palette.track,
+            SOLID_UV,
+            SOLID_UV,
+            &mut emit,
+        );
+        clipped(
+            region.clip,
+            thumb,
+            if region.enabled {
+                palette.accent
+            } else {
+                palette.muted
+            },
+            SOLID_UV,
+            SOLID_UV,
+            &mut emit,
+        );
+    }
     for cell in layout.cells {
         let r = cell.bounds;
         let palette = Palette::for_theme(cell.theme);
@@ -132,7 +171,7 @@ pub(super) fn paint(
                     *channel = (*channel + palette.panel[i]) * 0.5;
                 }
             }
-            clipped(r, b, color, uv0, uv1, &mut emit);
+            clipped(cell.clip, b, color, uv0, uv1, &mut emit);
         };
         let focused = cell.enabled
             && cell
@@ -209,6 +248,75 @@ pub(super) fn paint(
                     &mut emit,
                 );
             }
+            Widget::Input {
+                id, text, value, ..
+            } => {
+                rect(
+                    r,
+                    if focused {
+                        palette.accent
+                    } else {
+                        palette.tile
+                    },
+                );
+                if focused {
+                    rect(r.inset(2. * scale), palette.tile);
+                }
+                let inner = r.inset(8. * scale);
+                let caption = Bounds {
+                    w: inner.w * 0.35,
+                    ..inner
+                };
+                label(
+                    text,
+                    caption,
+                    17.,
+                    palette.paper,
+                    TextAlign::Left,
+                    &mut emit,
+                );
+                let field = Bounds {
+                    x: inner.x + inner.w * 0.4,
+                    w: inner.w * 0.6,
+                    ..inner
+                };
+                let value = menu.text_value(id, value);
+                let caret = menu.caret(id, value);
+                let size = (17. * scale).min(field.h * 0.84) / ATLAS_RASTER_PX;
+                let caret_width = atlas.measure_line_px(&value[..caret], size);
+                let caret_thickness = scale.min(field.w).max(0.);
+                let offset = if focused {
+                    (caret_width - field.w + caret_thickness + scale).max(0.)
+                } else {
+                    0.
+                };
+                let top = field.y + (field.h - atlas.line_height * size) * 0.5;
+                atlas.line(value, field.x - offset, top, size, |q, g| {
+                    clipped(
+                        field,
+                        q,
+                        palette.paper,
+                        [g.u0, g.v0],
+                        [g.u1, g.v1],
+                        &mut emit,
+                    );
+                });
+                if focused {
+                    clipped(
+                        field,
+                        Bounds {
+                            x: field.x + caret_width - offset,
+                            y: field.y + field.h * 0.1,
+                            w: caret_thickness,
+                            h: field.h * 0.8,
+                        },
+                        palette.accent,
+                        SOLID_UV,
+                        SOLID_UV,
+                        &mut emit,
+                    );
+                }
+            }
             Widget::Slider {
                 id, text, value, ..
             } => {
@@ -270,7 +378,13 @@ pub(super) fn paint(
                     &mut emit,
                 );
             }
-            Widget::Toggle { id, text, value } => {
+            Widget::Toggle {
+                id,
+                text,
+                value,
+                on_text,
+                off_text,
+            } => {
                 rect(
                     r,
                     if focused {
@@ -296,9 +410,9 @@ pub(super) fn paint(
                     &mut emit,
                 );
                 let state = if menu.checked(id, *value) {
-                    "[ ON ]"
+                    on_text.as_deref().unwrap_or("ON")
                 } else {
-                    "[ OFF ]"
+                    off_text.as_deref().unwrap_or("OFF")
                 };
                 let state_bounds = Bounds {
                     x: inner.x + caption.w,
@@ -306,7 +420,7 @@ pub(super) fn paint(
                     ..inner
                 };
                 label(
-                    state,
+                    &format!("[ {state} ]"),
                     state_bounds,
                     17.,
                     palette.accent,
@@ -362,7 +476,10 @@ pub(super) fn paint(
                     &mut emit,
                 );
             }
-            Widget::Panel { .. } | Widget::Flex { .. } | Widget::Grid { .. } => {
+            Widget::Panel { .. }
+            | Widget::Scroll { .. }
+            | Widget::Flex { .. }
+            | Widget::Grid { .. } => {
                 unreachable!("layout only emits leaves")
             }
         }
@@ -410,6 +527,12 @@ mod tests {
         let atlas = FontAtlas::embedded_default();
         for theme in [Theme::Dark, Theme::Light, Theme::Contrast] {
             for widget in [
+                Widget::Input {
+                    id: "i".into(),
+                    text: "Name".into(),
+                    value: "Long text é🦀 to clip".into(),
+                    max_length: 256,
+                },
                 Widget::Slider {
                     id: "s".into(),
                     text: "A long slider caption".into(),
@@ -426,6 +549,8 @@ mod tests {
                     id: "t".into(),
                     text: "A long toggle caption".into(),
                     value: true,
+                    on_text: Some("Sí".into()),
+                    off_text: Some("No".into()),
                 },
                 Widget::Choice {
                     id: "q".into(),
@@ -473,6 +598,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nested_scroll_clips_input_value_and_caret_to_visible_bounds() {
+        let menu = Menu::new(MenuSpec {
+            width: 200,
+            height: 100,
+            pause: false,
+            root: Widget::Scroll {
+                height: 400,
+                child: Box::new(Widget::Input {
+                    id: "name".into(),
+                    text: "Name".into(),
+                    value: "WWWé🦀WWWWWWWWWWWWWWWWWW".into(),
+                    max_length: 256,
+                }),
+            },
+        })
+        .unwrap();
+        let atlas = FontAtlas::embedded_default();
+        let clip = menu.layout(800, 600).cells[0].clip;
+        let mut count = 0;
+        paint(&menu, 800, 600, &atlas, |r, _, uv0, uv1| {
+            count += 1;
+            if count > 5 {
+                assert!(r.x >= clip.x && r.y >= clip.y);
+                assert!(r.x + r.w <= clip.x + clip.w + 0.001);
+                assert!(r.y + r.h <= clip.y + clip.h + 0.001);
+                assert!(uv0.into_iter().chain(uv1).all(f32::is_finite));
+            }
+        });
+        assert!(count > 3);
+    }
+
+    #[test]
+    fn overflow_indicator_stays_in_gutter_and_moves_with_scroll_position() {
+        use kardyn_core::InputState;
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut menu = Menu::new(MenuSpec {
+            width: 240,
+            height: 180,
+            pause: false,
+            root: Widget::Scroll {
+                height: 600,
+                child: Box::new(Widget::Label {
+                    text: "Content".into(),
+                    size: 18,
+                }),
+            },
+        })
+        .unwrap();
+        let atlas = FontAtlas::embedded_default();
+        let mut positions = Vec::new();
+        let mut input = InputState::new();
+        for delta in [0., -100.] {
+            input.advance_full(BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0., delta]);
+            menu.update(&input);
+            let layout = menu.layout(800, 600);
+            let region = &layout.scrolls[0];
+            let content_right = layout.cells[0].bounds.x + layout.cells[0].bounds.w;
+            let mut count = 0;
+            paint(&menu, 800, 600, &atlas, |r, _, _, _| {
+                count += 1;
+                if (4..=5).contains(&count) {
+                    assert!(r.x > content_right);
+                    assert!(r.x + r.w <= region.clip.x + region.clip.w + 0.001);
+                    assert!(
+                        r.y >= region.clip.y && r.y + r.h <= region.clip.y + region.clip.h + 0.001
+                    );
+                    if count == 5 {
+                        positions.push(r.y);
+                    }
+                }
+            });
+            assert!(count >= 5);
+        }
+        assert!(positions[1] > positions[0]);
     }
 
     #[test]

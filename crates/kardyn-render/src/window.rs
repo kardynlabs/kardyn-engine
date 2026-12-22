@@ -16,9 +16,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 /// Window configuration for interactive execution.
@@ -49,6 +49,11 @@ pub trait WindowHost {
         true
     }
 
+    /// True only while a focused editable field accepts committed text.
+    fn accepts_text(&self) -> bool {
+        false
+    }
+
     fn has_menu(&self) -> bool {
         false
     }
@@ -76,6 +81,16 @@ pub trait WindowHost {
         scroll_delta: [f32; 2],
     ) -> anyhow::Result<()> {
         self.step_tick_with_mouse(keys_down, mouse_pos, scroll_delta)
+    }
+    fn step_tick_with_text_input(
+        &mut self,
+        keys_down: &BTreeSet<String>,
+        axes: &BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+        _text: &str,
+    ) -> anyhow::Result<()> {
+        self.step_tick_with_input(keys_down, axes, mouse_pos, scroll_delta)
     }
     fn check_hot_reload(&mut self) -> anyhow::Result<bool>;
     fn snapshot(&self) -> WorldSnapshot;
@@ -329,6 +344,7 @@ pub struct FixedStepScheduler {
     mouse_pos: [f32; 2],
     motion: [f32; 2],
     scroll_accum: [f32; 2],
+    pending_text: String,
     paused_on_error: bool,
     user_paused: bool,
     pending_single_steps: u32,
@@ -344,6 +360,7 @@ impl FixedStepScheduler {
             mouse_pos: [0.5, 0.5],
             motion: [0.0; 2],
             scroll_accum: [0.0, 0.0],
+            pending_text: String::new(),
             paused_on_error: false,
             user_paused: false,
             pending_single_steps: 0,
@@ -411,7 +428,16 @@ impl FixedStepScheduler {
         std::mem::take(&mut self.scroll_accum)
     }
 
+    pub fn add_text(&mut self, text: &str) {
+        kardyn_core::input::append_text_input(&mut self.pending_text, text);
+    }
+
+    pub fn clear_text(&mut self) {
+        self.pending_text.clear();
+    }
+
     pub fn clear_inputs(&mut self) {
+        self.clear_text();
         self.motion = [0.0; 2];
         self.keys_down.clear();
         self.buffered_presses.clear();
@@ -428,6 +454,7 @@ impl FixedStepScheduler {
     }
 
     pub fn on_hot_reload(&mut self, fixed_dt: f32) {
+        self.clear_text();
         self.sync_fixed_dt(fixed_dt);
         if self.paused_on_error {
             self.paused_on_error = false;
@@ -464,6 +491,9 @@ impl FixedStepScheduler {
         input: &FrameInput<'_>,
         mut on_rumble: impl FnMut(f32, f32),
     ) -> FrameStepReport {
+        if !host.accepts_text() || input.free_cam_active {
+            self.clear_text();
+        }
         if self.paused_on_error {
             return FrameStepReport {
                 steps_executed: 0,
@@ -551,9 +581,19 @@ impl FixedStepScheduler {
             } else {
                 gamepad_axes
             };
-            if let Err(err) =
-                host.step_tick_with_input(&effective_keys, input_axes, self.mouse_pos, scroll)
-            {
+            let text = if host.accepts_text() && !input.free_cam_active {
+                std::mem::take(&mut self.pending_text)
+            } else {
+                self.clear_text();
+                String::new()
+            };
+            if let Err(err) = host.step_tick_with_text_input(
+                &effective_keys,
+                input_axes,
+                self.mouse_pos,
+                scroll,
+                &text,
+            ) {
                 eprintln!(
                     "[sim] paused on error (press R to reset or edit script to hot-reload): {err}"
                 );
@@ -587,6 +627,43 @@ struct GpuSurfaceState {
     core: RenderCore,
 }
 
+/// Native text protocol state. Preedit is transient and never enters the log.
+#[derive(Default)]
+struct NativeTextInput {
+    composing: bool,
+    modifiers: ModifiersState,
+}
+
+impl NativeTextInput {
+    fn ime(&mut self, scheduler: &mut FixedStepScheduler, ime: Ime) {
+        match ime {
+            Ime::Preedit(text, _) => self.composing = !text.is_empty(),
+            Ime::Commit(text) => {
+                scheduler.add_text(&text);
+                self.composing = false;
+            }
+            Ime::Disabled => self.composing = false,
+            Ime::Enabled => {}
+        }
+    }
+
+    fn key_text(
+        &self,
+        scheduler: &mut FixedStepScheduler,
+        state: ElementState,
+        text: Option<&str>,
+    ) {
+        if state == ElementState::Pressed
+            && !self.composing
+            && !self.modifiers.super_key()
+            && (!self.modifiers.control_key() || self.modifiers.alt_key())
+            && let Some(text) = text
+        {
+            scheduler.add_text(text);
+        }
+    }
+}
+
 struct WindowRunner<H: WindowHost> {
     cfg: WindowConfig,
     quality: QualitySettings,
@@ -595,6 +672,9 @@ struct WindowRunner<H: WindowHost> {
     prev_mouse_pos: [f32; 2],
     pointer_lock: bool,
     captured: bool,
+    window_focused: bool,
+    text_focused: bool,
+    native_text: NativeTextInput,
     gamepad: GamepadPoller,
     free_cam: Option<FreeFlyCamera>,
     show_colliders: bool,
@@ -691,7 +771,20 @@ impl<H: WindowHost> WindowRunner<H> {
         Ok(())
     }
 
+    fn sync_text_focus(&mut self) {
+        let focused = self.window_focused && self.host.accepts_text() && self.free_cam.is_none();
+        if focused != self.text_focused {
+            self.scheduler.clear_text();
+            self.native_text.composing = false;
+            self.text_focused = focused;
+            if let Some(gpu) = &self.gpu {
+                gpu.window.set_ime_allowed(focused);
+            }
+        }
+    }
+
     fn render_frame(&mut self) {
+        self.sync_text_focus();
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
@@ -952,7 +1045,20 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.sync_text_focus();
         match event {
+            WindowEvent::Focused(true) => {
+                self.window_focused = true;
+                self.sync_text_focus();
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.native_text.modifiers = modifiers.state();
+            }
+            WindowEvent::Ime(ime) => {
+                if self.text_focused {
+                    self.native_text.ime(&mut self.scheduler, ime);
+                }
+            }
             WindowEvent::CloseRequested => {
                 if !self.host.allow_close() {
                     return;
@@ -963,6 +1069,9 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 event_loop.exit();
             }
             WindowEvent::Focused(false) => {
+                self.window_focused = false;
+                self.native_text = NativeTextInput::default();
+                self.sync_text_focus();
                 if self.captured
                     && let Some(gpu) = &self.gpu
                 {
@@ -1034,14 +1143,32 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
-                        physical_key: PhysicalKey::Code(code),
+                        physical_key,
                         state,
-                        repeat: false,
+                        repeat,
+                        text,
                         ..
                     },
+                is_synthetic,
                 ..
             } => {
-                if state == ElementState::Pressed && code == KeyCode::Escape {
+                if !self.window_focused || is_synthetic {
+                    return;
+                }
+                if self.text_focused {
+                    self.native_text
+                        .key_text(&mut self.scheduler, state, text.as_deref());
+                }
+                if self.native_text.composing && state == ElementState::Pressed {
+                    return;
+                }
+                let PhysicalKey::Code(code) = physical_key else {
+                    return;
+                };
+                if repeat {
+                    return;
+                }
+                if state == ElementState::Pressed && code == KeyCode::Escape && !self.text_focused {
                     if !self.host.allow_close() {
                         return;
                     }
@@ -1053,6 +1180,7 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                 }
                 if state == ElementState::Pressed
                     && !self.host.owns_shortcuts()
+                    && !self.text_focused
                     && (code == KeyCode::F8
                         || (code == KeyCode::KeyR
                             && (!self.pointer_lock || self.scheduler.is_paused_on_error())))
@@ -1068,7 +1196,10 @@ impl<H: WindowHost> ApplicationHandler for WindowRunner<H> {
                     }
                     return;
                 }
-                if state == ElementState::Pressed && !self.host.owns_shortcuts() {
+                if state == ElementState::Pressed
+                    && !self.host.owns_shortcuts()
+                    && !self.text_focused
+                {
                     match code {
                         KeyCode::F1 => {
                             if self.free_cam.is_some() {
@@ -1174,6 +1305,9 @@ pub fn run_windowed_with_quality<H: WindowHost>(
         quality: quality.sanitized(),
         pointer_lock: host.snapshot().camera.pointer_lock,
         captured: false,
+        window_focused: true,
+        text_focused: false,
+        native_text: NativeTextInput::default(),
         host,
         scheduler: FixedStepScheduler::new(fixed_dt),
         prev_mouse_pos: [0.5, 0.5],
@@ -1221,6 +1355,7 @@ fn keycode_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::KeyO => "KeyO",
         KeyCode::KeyP => "KeyP",
         KeyCode::KeyQ => "KeyQ",
+        KeyCode::KeyR => "KeyR",
         KeyCode::KeyS => "KeyS",
         KeyCode::KeyT => "KeyT",
         KeyCode::KeyU => "KeyU",
@@ -1236,6 +1371,11 @@ fn keycode_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::Space => "Space",
         KeyCode::ShiftLeft | KeyCode::ShiftRight => "Shift",
         KeyCode::Enter => "Enter",
+        KeyCode::Backspace => "Backspace",
+        KeyCode::Delete => "Delete",
+        KeyCode::Home => "Home",
+        KeyCode::End => "End",
+        KeyCode::Escape => "Escape",
         KeyCode::Tab => "Tab",
         KeyCode::Digit1 => "Digit1",
         KeyCode::Digit2 => "Digit2",
@@ -1247,6 +1387,59 @@ fn keycode_name(code: KeyCode) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_input_native_protocol_and_scheduler_deliver_once_and_clear_focus_loss() {
+        let mut host = RecordingHost::new(1.0 / 60.0);
+        host.accepts_text = true;
+        let mut scheduler = FixedStepScheduler::new(host.fixed_dt());
+        let mut native = NativeTextInput::default();
+        let buttons = BTreeSet::new();
+        let axes = BTreeMap::new();
+        let frame = FrameInput {
+            gamepad_buttons: &buttons,
+            gamepad_axes: &axes,
+            viewport_size: [800, 600],
+            scale_factor: 1.,
+            free_cam_active: false,
+            pointer_captured: false,
+        };
+        native.key_text(&mut scheduler, ElementState::Pressed, Some("é"));
+        native.key_text(&mut scheduler, ElementState::Released, Some("é"));
+        native.ime(&mut scheduler, Ime::Enabled);
+        native.ime(&mut scheduler, Ime::Preedit("か".into(), Some((3, 3))));
+        native.key_text(&mut scheduler, ElementState::Pressed, Some("duplicate"));
+        native.ime(&mut scheduler, Ime::Preedit("".into(), None));
+        native.ime(&mut scheduler, Ime::Commit("漢🙂".into()));
+        scheduler.advance_frame(&mut host, 0., &frame, |_, _| {});
+        assert!(host.text.is_empty());
+        scheduler.advance_frame(&mut host, 1. / 30., &frame, |_, _| {});
+        assert_eq!(host.text, ["é漢🙂", ""]);
+        // Legitimate identical commits on the next tick must survive.
+        native.ime(&mut scheduler, Ime::Commit("é漢🙂".into()));
+        scheduler.advance_frame(&mut host, 1. / 60., &frame, |_, _| {});
+        assert_eq!(host.text.last().unwrap(), "é漢🙂");
+        scheduler.add_text("stale");
+        scheduler.clear_inputs();
+        scheduler.advance_frame(&mut host, 1. / 60., &frame, |_, _| {});
+        assert_eq!(host.text.last().unwrap(), "");
+        scheduler.add_text("unfocused");
+        host.accepts_text = false;
+        scheduler.advance_frame(&mut host, 0., &frame, |_, _| {});
+        host.accepts_text = true;
+        scheduler.advance_frame(&mut host, 1. / 60., &frame, |_, _| {});
+        assert_eq!(host.text.last().unwrap(), "");
+        native.modifiers = ModifiersState::CONTROL;
+        native.key_text(&mut scheduler, ElementState::Pressed, Some("c"));
+        native.modifiers = ModifiersState::SUPER;
+        native.key_text(&mut scheduler, ElementState::Pressed, Some("v"));
+        assert!(scheduler.pending_text.is_empty());
+        native.modifiers = ModifiersState::CONTROL | ModifiersState::ALT;
+        native.key_text(&mut scheduler, ElementState::Pressed, Some("€"));
+        assert_eq!(scheduler.pending_text, "€");
+        scheduler.add_text(&"🙂".repeat(4096));
+        assert!(scheduler.pending_text.len() <= kardyn_core::input::MAX_TEXT_INPUT_BYTES);
+    }
 
     #[test]
     fn free_fly_camera_moves_looks_and_builds_valid_camera_desc() {
@@ -1286,6 +1479,8 @@ mod tests {
         fail_on_step: Option<usize>,
         steps: Vec<RecordedStep>,
         rumble: Option<(f32, f32)>,
+        accepts_text: bool,
+        text: Vec<String>,
     }
 
     impl RecordingHost {
@@ -1296,11 +1491,29 @@ mod tests {
                 fail_on_step: None,
                 steps: Vec::new(),
                 rumble: None,
+                accepts_text: false,
+                text: Vec::new(),
             }
         }
     }
 
     impl WindowHost for RecordingHost {
+        fn accepts_text(&self) -> bool {
+            self.accepts_text
+        }
+
+        fn step_tick_with_text_input(
+            &mut self,
+            keys: &BTreeSet<String>,
+            axes: &BTreeMap<String, f32>,
+            mouse: [f32; 2],
+            scroll: [f32; 2],
+            text: &str,
+        ) -> anyhow::Result<()> {
+            self.text.push(text.to_owned());
+            self.step_tick_with_input(keys, axes, mouse, scroll)
+        }
+
         fn take_rumble(&mut self) -> Option<(f32, f32)> {
             self.rumble.take()
         }

@@ -20,6 +20,9 @@ fn label_size() -> u16 {
 fn gap() -> u16 {
     12
 }
+fn max_length() -> u16 {
+    256
+}
 fn step() -> u8 {
     5
 }
@@ -52,10 +55,25 @@ pub enum Widget {
         disabled: bool,
         child: Box<Widget>,
     },
+    Input {
+        id: String,
+        text: String,
+        value: String,
+        #[serde(default = "max_length", rename = "maxLength")]
+        max_length: u16,
+    },
+    Scroll {
+        height: u16,
+        child: Box<Widget>,
+    },
     Toggle {
         id: String,
         text: String,
         value: bool,
+        #[serde(default, rename = "onText", skip_serializing_if = "Option::is_none")]
+        on_text: Option<String>,
+        #[serde(default, rename = "offText", skip_serializing_if = "Option::is_none")]
+        off_text: Option<String>,
     },
     Choice {
         id: String,
@@ -102,7 +120,8 @@ impl Widget {
             Self::Button { id, .. }
             | Self::Slider { id, .. }
             | Self::Toggle { id, .. }
-            | Self::Choice { id, .. } => Some(id),
+            | Self::Choice { id, .. }
+            | Self::Input { id, .. } => Some(id),
             _ => None,
         }
     }
@@ -114,7 +133,38 @@ impl Widget {
         *remaining -= 1;
         let text = match self {
             Self::Panel { child, .. } => return child.validate(depth + 1, remaining, ids),
-            Self::Toggle { text, .. } => text,
+            Self::Scroll { height, child } => {
+                return *height > 0 && child.validate(depth + 1, remaining, ids);
+            }
+            Self::Input {
+                text,
+                value,
+                max_length,
+                ..
+            } => {
+                if !(1..=4096).contains(max_length)
+                    || value.chars().count() > usize::from(*max_length)
+                    || value.chars().any(char::is_control)
+                {
+                    return false;
+                }
+                text
+            }
+            Self::Toggle {
+                text,
+                on_text,
+                off_text,
+                ..
+            } => {
+                if [on_text, off_text]
+                    .into_iter()
+                    .flatten()
+                    .any(|label| label.len() > 16 || label.chars().any(char::is_control))
+                {
+                    return false;
+                }
+                text
+            }
             Self::Choice {
                 text,
                 value,
@@ -170,18 +220,72 @@ impl Widget {
     fn place<'a>(
         &'a self,
         bounds: Bounds,
-        scale: f32,
-        theme: Theme,
-        enabled: bool,
+        style: Placement,
         cells: &mut Vec<Cell<'a>>,
+        ancestors: &[usize],
+        scroll: &mut ScrollLayout,
     ) {
+        let Placement {
+            scale,
+            theme,
+            enabled,
+            clip,
+        } = style;
         match self {
             Self::Panel {
                 theme,
                 disabled,
                 child,
             } => {
-                child.place(bounds, scale, *theme, enabled && !disabled, cells);
+                child.place(
+                    bounds,
+                    Placement {
+                        theme: *theme,
+                        enabled: enabled && !disabled,
+                        ..style
+                    },
+                    cells,
+                    ancestors,
+                    scroll,
+                );
+            }
+            Self::Scroll { height, child } => {
+                let index = scroll.regions.len();
+                let content_height = (*height as f32 * scale).max(bounds.h);
+                let max = if scale > 0. {
+                    (content_height - bounds.h) / scale
+                } else {
+                    0.
+                };
+                let offset = (*scroll.offsets.get(&index).unwrap_or(&0) as f32).min(max);
+                let clip = clip.intersect(bounds);
+                scroll.regions.push(ScrollRegion {
+                    bounds,
+                    clip,
+                    max,
+                    offset,
+                    theme,
+                    enabled,
+                });
+                let mut ancestors = ancestors.to_vec();
+                ancestors.push(index);
+                child.place(
+                    Bounds {
+                        y: bounds.y - offset * scale,
+                        h: content_height,
+                        w: bounds.w
+                            - if max > 0. {
+                                (8. * scale).min(bounds.w * 0.2)
+                            } else {
+                                0.
+                            },
+                        ..bounds
+                    },
+                    Placement { clip, ..style },
+                    cells,
+                    &ancestors,
+                    scroll,
+                );
             }
             Self::Flex {
                 row,
@@ -219,7 +323,7 @@ impl Widget {
                             ..bounds
                         }
                     };
-                    child.place(rect, scale, theme, enabled, cells);
+                    child.place(rect, style, cells, ancestors, scroll);
                     offset += length + gap;
                 }
             }
@@ -242,16 +346,18 @@ impl Widget {
                             w,
                             h,
                         },
-                        scale,
-                        theme,
-                        enabled,
+                        style,
                         cells,
+                        ancestors,
+                        scroll,
                     );
                 }
             }
             _ => cells.push(Cell {
                 widget: self,
                 bounds,
+                clip: clip.intersect(bounds),
+                scrolls: ancestors.to_vec(),
                 theme,
                 enabled,
             }),
@@ -275,6 +381,17 @@ impl Bounds {
         (self.x..self.x + self.w).contains(&x) && (self.y..self.y + self.h).contains(&y)
     }
 
+    pub fn intersect(self, other: Self) -> Self {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        Self {
+            x,
+            y,
+            w: ((self.x + self.w).min(other.x + other.w) - x).max(0.),
+            h: ((self.y + self.h).min(other.y + other.h) - y).max(0.),
+        }
+    }
+
     pub fn inset(self, padding: f32) -> Self {
         let pad = padding.min(self.w.min(self.h) * 0.2);
         Self {
@@ -291,12 +408,36 @@ pub struct Cell<'a> {
     pub enabled: bool,
     pub widget: &'a Widget,
     pub bounds: Bounds,
+    pub clip: Bounds,
+    scrolls: Vec<usize>,
+}
+
+/// A scroll viewport and logical position used to paint its reserved gutter.
+pub struct ScrollRegion {
+    pub bounds: Bounds,
+    pub clip: Bounds,
+    pub max: f32,
+    pub offset: f32,
+    pub theme: Theme,
+    pub enabled: bool,
+}
+#[derive(Clone, Copy)]
+struct Placement {
+    scale: f32,
+    theme: Theme,
+    enabled: bool,
+    clip: Bounds,
+}
+struct ScrollLayout<'a> {
+    offsets: &'a BTreeMap<usize, u32>,
+    regions: Vec<ScrollRegion>,
 }
 
 pub struct Layout<'a> {
     pub panel: Bounds,
     pub scale: f32,
     pub cells: Vec<Cell<'a>>,
+    pub scrolls: Vec<ScrollRegion>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -306,6 +447,8 @@ pub enum Action {
     Change { id: String, value: u8 },
     Toggle { id: String, value: bool },
     Select { id: String, value: String },
+    Edit { id: String, value: String },
+    Submit { id: String, value: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +460,12 @@ pub struct Menu {
     dpi_milli: u16,
     #[serde(default)]
     insets: [u32; 4],
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    text_values: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    carets: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    scroll_offsets: BTreeMap<usize, u32>,
 }
 
 impl Menu {
@@ -335,6 +484,9 @@ impl Menu {
             values: BTreeMap::new(),
             dpi_milli: 1000,
             insets: [0; 4],
+            text_values: BTreeMap::new(),
+            carets: BTreeMap::new(),
+            scroll_offsets: BTreeMap::new(),
         };
         menu.focus = menu.layout(800, 600).cells.iter().find_map(|cell| {
             cell.enabled
@@ -342,6 +494,7 @@ impl Menu {
                 .flatten()
                 .map(str::to_owned)
         });
+        menu.reveal_focus(800, 600);
         Some(menu)
     }
 
@@ -365,6 +518,7 @@ impl Menu {
                 },
                 scale: 0.,
                 cells: Vec::new(),
+                scrolls: Vec::new(),
             };
         }
         let dpi = self.dpi_milli as f32 / 1000.;
@@ -380,17 +534,27 @@ impl Menu {
             h,
         };
         let mut cells = Vec::new();
+        let mut scroll = ScrollLayout {
+            offsets: &self.scroll_offsets,
+            regions: Vec::new(),
+        };
         self.spec.root.place(
             panel.inset(24. * scale),
-            scale,
-            self.theme(),
-            true,
+            Placement {
+                scale,
+                theme: self.theme(),
+                enabled: true,
+                clip: panel,
+            },
             &mut cells,
+            &[],
+            &mut scroll,
         );
         Layout {
             panel,
             scale,
             cells,
+            scrolls: scroll.regions,
         }
     }
 
@@ -398,6 +562,78 @@ impl Menu {
         match self.spec.root {
             Widget::Panel { theme, .. } => theme,
             _ => Theme::Dark,
+        }
+    }
+
+    /// True only while an enabled text field owns focus.
+    pub fn accepts_text(&self) -> bool {
+        fn accepts(widget: &Widget, focus: Option<&str>, enabled: bool) -> bool {
+            match widget {
+                Widget::Panel {
+                    disabled, child, ..
+                } => accepts(child, focus, enabled && !disabled),
+                Widget::Scroll { child, .. } => accepts(child, focus, enabled),
+                Widget::Flex { children, .. } | Widget::Grid { children, .. } => {
+                    children.iter().any(|child| accepts(child, focus, enabled))
+                }
+                Widget::Input { id, .. } => enabled && Some(id.as_str()) == focus,
+                _ => false,
+            }
+        }
+        accepts(&self.spec.root, self.focus.as_deref(), true)
+    }
+
+    pub fn text_value<'a>(&'a self, id: &str, initial: &'a str) -> &'a str {
+        self.text_values
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or(initial)
+    }
+
+    pub fn caret(&self, id: &str, value: &str) -> usize {
+        let mut index = self
+            .carets
+            .get(id)
+            .copied()
+            .unwrap_or(value.len())
+            .min(value.len());
+        while !value.is_char_boundary(index) {
+            index -= 1;
+        }
+        index
+    }
+
+    fn reveal_focus(&mut self, w: u32, h: u32) {
+        if self.focus.is_none() {
+            return;
+        }
+        let ancestors = self
+            .layout(w, h)
+            .cells
+            .iter()
+            .find(|c| c.widget.id() == self.focus.as_deref())
+            .map(|c| c.scrolls.clone())
+            .unwrap_or_default();
+        for index in ancestors.into_iter().rev() {
+            let layout = self.layout(w, h);
+            let Some(cell) = layout
+                .cells
+                .iter()
+                .find(|c| c.widget.id() == self.focus.as_deref())
+            else {
+                break;
+            };
+            let region = &layout.scrolls[index];
+            let delta = if cell.bounds.y < region.bounds.y {
+                cell.bounds.y - region.bounds.y
+            } else {
+                (cell.bounds.y + cell.bounds.h - region.bounds.y - region.bounds.h).max(0.)
+            };
+            let offset = (*self.scroll_offsets.get(&index).unwrap_or(&0) as f32
+                + delta / layout.scale)
+                .clamp(0., region.max)
+                .round() as u32;
+            self.scroll_offsets.insert(index, offset);
         }
     }
 
@@ -453,21 +689,28 @@ impl Menu {
                     _ => false,
                 }
         };
-        if self.drag.is_none()
-            && !input.was_mouse_pressed("left")
-            && ![
-                "Tab",
-                "ArrowDown",
-                "ArrowUp",
-                "ArrowLeft",
-                "ArrowRight",
-                "Enter",
-                "Space",
-            ]
-            .into_iter()
-            .any(key)
-        {
-            return None;
+        let [mx, my] = input.mouse_position();
+        let x = mx * w as f32;
+        let y = my * h as f32;
+        let wheel = input.scroll_delta()[1];
+        if wheel.is_finite() && wheel != 0. {
+            let layout = self.layout(w, h);
+            let target = layout
+                .scrolls
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, region)| {
+                    if !region.enabled || !region.clip.contains(x, y) {
+                        return None;
+                    }
+                    let old = *self.scroll_offsets.get(&index).unwrap_or(&0);
+                    let next = (old as f32 - wheel * 40.).clamp(0., region.max).round() as u32;
+                    (old != next).then_some((index, next))
+                });
+            if let Some((index, offset)) = target {
+                self.scroll_offsets.insert(index, offset);
+            }
         }
         let layout = self.layout(w, h);
         let controls: Vec<_> = layout
@@ -479,14 +722,23 @@ impl Menu {
         if controls.is_empty() {
             return None;
         }
-        let [mx, my] = input.mouse_position();
-        let x = mx * w as f32;
-        let y = my * h as f32;
         let active = controls
             .iter()
             .position(|(id, _)| Some(*id) == self.focus.as_deref())
             .unwrap_or(0);
-        if key("Tab") || key("ArrowDown") || key("ArrowUp") {
+        // A commit belongs to the field that had focus at the start of the tick.
+        // Focus may still move, but only one menu action can be delivered.
+        let committing = !input.text_input().is_empty()
+            && matches!(controls[active].1.widget, Widget::Input { .. });
+        let navigate = key("Tab") || key("ArrowDown") || key("ArrowUp");
+        let click = input.was_mouse_pressed("left");
+        let hit = || {
+            controls
+                .iter()
+                .copied()
+                .find(|(_, cell)| cell.clip.contains(x, y))
+        };
+        let next_focus = if navigate {
             let backwards = key("ArrowUp")
                 || (key("Tab")
                     && (input.is_key_down("Shift")
@@ -497,18 +749,20 @@ impl Menu {
             } else {
                 active + 1
             };
-            self.focus = Some(controls[next % controls.len()].0.to_owned());
+            Some(controls[next % controls.len()].0.to_owned())
+        } else if click && committing {
+            hit().map(|(id, _)| id.to_owned())
+        } else {
+            None
+        };
+        if navigate && !committing {
+            self.focus = next_focus;
+            self.reveal_focus(w, h);
             self.drag = None;
             return None;
         }
-        let click = input.was_mouse_pressed("left");
-        let (id, cell) = if click {
-            *controls
-                .iter()
-                .find(|(_, cell)| cell.bounds.contains(x, y))?
-        } else {
-            controls[active]
-        };
+        let click = click && !committing;
+        let (id, cell) = if click { hit()? } else { controls[active] };
         let id = id.to_owned();
         let bounds = cell.bounds.inset(16. * layout.scale);
         let slider = match cell.widget {
@@ -516,13 +770,67 @@ impl Menu {
             _ => None,
         };
         let widget = cell.widget.clone();
-        if click {
+        if let Some(next) = next_focus {
+            self.focus = Some(next);
+            self.drag = None;
+            if navigate {
+                self.reveal_focus(w, h);
+            }
+        } else if click {
             self.focus = Some(id.clone());
             self.drag = slider.map(|_| id.clone());
         }
         let activate = click || key("Enter") || key("Space");
         let adjust = key("ArrowLeft") || key("ArrowRight");
         match &widget {
+            Widget::Input {
+                value, max_length, ..
+            } => {
+                let mut value = self.text_value(&id, value).to_owned();
+                let old = value.clone();
+                let mut caret = self.caret(&id, &value);
+                if click || key("End") {
+                    caret = value.len();
+                }
+                if key("Home") {
+                    caret = 0;
+                }
+                if key("ArrowLeft") && caret > 0 {
+                    caret = value[..caret]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                }
+                if key("ArrowRight") && caret < value.len() {
+                    caret += value[caret..].chars().next().unwrap().len_utf8();
+                }
+                if key("Backspace") && caret > 0 {
+                    let previous = value[..caret].char_indices().next_back().unwrap().0;
+                    value.replace_range(previous..caret, "");
+                    caret = previous;
+                }
+                if key("Delete") && caret < value.len() {
+                    let end = caret + value[caret..].chars().next().unwrap().len_utf8();
+                    value.replace_range(caret..end, "");
+                }
+                let available = usize::from(*max_length).saturating_sub(value.chars().count());
+                let inserted: String = input
+                    .text_input()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(available)
+                    .collect();
+                value.insert_str(caret, &inserted);
+                caret += inserted.len();
+                self.carets.insert(id.clone(), caret);
+                if value != old {
+                    self.text_values.insert(id.clone(), value.clone());
+                    return Some(Action::Edit { id, value });
+                }
+                return key("Enter").then_some(Action::Submit { id, value });
+            }
+
             Widget::Toggle { value, .. } if activate || adjust => {
                 let old = self.checked(&id, *value);
                 let value = if key("ArrowLeft") {
@@ -599,6 +907,272 @@ mod tests {
             ]}
         ]}))
         .unwrap()
+    }
+
+    fn field(value: &str, max: u16) -> Menu {
+        make(json!({"kind":"input","id":"name","text":"Name","value":value,"maxLength":max}))
+            .unwrap()
+    }
+
+    #[test]
+    fn unicode_input_edits_at_boundaries_and_bounds_committed_text() {
+        let mut menu = field("aé🦀", 4);
+        let mut input = InputState::new();
+        assert!(menu.accepts_text());
+        key(&mut menu, &mut input, &["ArrowLeft"]);
+        assert_eq!(menu.caret("name", "aé🦀"), 3);
+        assert_eq!(
+            key(&mut menu, &mut input, &["Backspace"]),
+            Some(Action::Edit {
+                id: "name".into(),
+                value: "a🦀".into()
+            })
+        );
+        input.advance(BTreeSet::new(), BTreeMap::new());
+        input.set_text_input("界\nßz");
+        assert_eq!(
+            menu.update(&input),
+            Some(Action::Edit {
+                id: "name".into(),
+                value: "a界ß🦀".into()
+            })
+        );
+        assert_eq!(
+            key(&mut menu, &mut input, &["Delete"]),
+            Some(Action::Edit {
+                id: "name".into(),
+                value: "a界ß".into()
+            })
+        );
+        key(&mut menu, &mut input, &["Home"]);
+        assert_eq!(menu.caret("name", menu.text_value("name", "")), 0);
+        key(&mut menu, &mut input, &["End"]);
+        assert_eq!(
+            key(&mut menu, &mut input, &["Enter"]),
+            Some(Action::Submit {
+                id: "name".into(),
+                value: "a界ß".into()
+            })
+        );
+        assert_eq!(key(&mut menu, &mut input, &["Enter"]), None);
+        let restored: Menu = serde_json::from_value(serde_json::to_value(&menu).unwrap()).unwrap();
+        assert_eq!(menu, restored);
+    }
+
+    #[test]
+    fn text_space_is_committed_text_and_disabled_fields_never_accept_it() {
+        let mut menu = field("", 2);
+        let mut input = InputState::new();
+        assert_eq!(key(&mut menu, &mut input, &["Space"]), None);
+        input.set_text_input(" ");
+        assert_eq!(
+            menu.update(&input),
+            Some(Action::Edit {
+                id: "name".into(),
+                value: " ".into()
+            })
+        );
+        let mut disabled = make(json!({"kind":"panel","disabled":true,"child":{
+            "kind":"input","id":"name","text":"Name","value":""}}))
+        .unwrap();
+        disabled.focus = Some("name".into());
+        assert!(!disabled.accepts_text());
+        assert_eq!(disabled.update(&input), None);
+        assert_eq!(disabled.text_value("name", ""), "");
+    }
+
+    #[test]
+    fn same_tick_text_stays_with_the_field_that_owned_focus() {
+        for key in ["Tab", "GamepadDPadDown", "MouseLeft"] {
+            let mut menu = make(json!({"kind":"flex","children":[
+                {"kind":"input","id":"first","text":"First","value":"Ren"},
+                {"kind":"input","id":"second","text":"Second","value":""}
+            ]}))
+            .unwrap();
+            let mut input = InputState::new();
+            let target = menu.layout(800, 600).cells[1].bounds;
+            input.advance_full(
+                BTreeSet::from([key.into()]),
+                BTreeMap::new(),
+                [(target.x + 10.) / 800., (target.y + 10.) / 600.],
+                [0.; 2],
+            );
+            input.set_text_input("ée");
+            assert_eq!(
+                menu.update(&input),
+                Some(Action::Edit {
+                    id: "first".into(),
+                    value: "Renée".into(),
+                }),
+                "{key}"
+            );
+            assert_eq!(menu.focus.as_deref(), Some("second"));
+            assert_eq!(menu.text_value("second", ""), "");
+        }
+    }
+
+    #[test]
+    fn invalid_input_and_scroll_specs_are_rejected() {
+        for root in [
+            json!({"kind":"input","id":"n","text":"N","value":"a","maxLength":0}),
+            json!({"kind":"input","id":"n","text":"N","value":"","maxLength":4097}),
+            json!({"kind":"input","id":"n","text":"N","value":"ab","maxLength":1}),
+            json!({"kind":"input","id":"n","text":"N","value":"a\nb"}),
+            json!({"kind":"scroll","height":0,"child":{"kind":"label","text":"x"}}),
+        ] {
+            assert!(make(root).is_none());
+        }
+        assert!(field("é", 1).accepts_text());
+    }
+
+    fn scrolling() -> Menu {
+        make(
+            json!({"kind":"scroll","height":800,"child":{"kind":"flex","gap":0,"children":[
+                {"kind":"button","id":"a","text":"A"},
+                {"kind":"input","id":"b","text":"B","value":""},
+                {"kind":"button","id":"c","text":"C"},
+                {"kind":"button","id":"d","text":"D"}
+            ]}}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn scroll_focus_reveals_keyboard_and_controller_targets_and_wraps() {
+        let mut menu = scrolling();
+        let mut input = InputState::new();
+        assert_eq!(menu.layout(800, 600).cells[3].clip.h, 0.);
+        for (keys, id) in [
+            (["Tab"], "b"),
+            (["GamepadDPadDown"], "c"),
+            (["Tab"], "d"),
+            (["GamepadDPadDown"], "a"),
+        ] {
+            key(&mut menu, &mut input, &keys);
+            assert_eq!(menu.focus.as_deref(), Some(id));
+            let layout = menu.layout(800, 600);
+            let cell = layout
+                .cells
+                .iter()
+                .find(|c| c.widget.id() == Some(id))
+                .unwrap();
+            assert!((cell.clip.h - cell.bounds.h).abs() < 1.);
+        }
+        assert_eq!(menu.scroll_offsets[&0], 0);
+    }
+
+    #[test]
+    fn wheel_clips_hits_and_roundtrips_scroll_state() {
+        let mut menu = scrolling();
+        let mut input = InputState::new();
+        let layout = menu.layout(800, 600);
+        let b = layout.cells[1].bounds;
+        // The second control extends below the viewport; its hidden half is not clickable.
+        input.advance_full(
+            BTreeSet::from(["MouseLeft".into()]),
+            BTreeMap::new(),
+            [(b.x + 10.) / 800., (b.y + b.h - 10.) / 600.],
+            [0.; 2],
+        );
+        assert_eq!(menu.update(&input), None);
+        assert_eq!(menu.focus.as_deref(), Some("a"));
+        input.advance_full(BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0., -100.]);
+        menu.update(&input);
+        let layout = menu.layout(800, 600);
+        assert!(layout.cells[0].clip.h == 0.);
+        assert!((layout.cells[3].clip.h - layout.cells[3].bounds.h).abs() < 1.);
+        let restored: Menu = serde_json::from_value(serde_json::to_value(&menu).unwrap()).unwrap();
+        assert_eq!(restored, menu);
+    }
+
+    #[test]
+    fn nested_scroll_focus_and_wheel_obey_ancestor_clip() {
+        let mut menu = make(
+            json!({"kind":"scroll","height":600,"child":{"kind":"flex","gap":0,"children":[
+                {"kind":"button","id":"first","text":"First"},
+                {"kind":"scroll","height":800,"child":{"kind":"flex","gap":0,"children":[
+                    {"kind":"button","id":"nested","text":"Nested"},
+                    {"kind":"button","id":"last","text":"Last"}
+                ]}}
+            ]}}),
+        )
+        .unwrap();
+        let mut input = InputState::new();
+        key(&mut menu, &mut input, &["Tab"]);
+        key(&mut menu, &mut input, &["GamepadDPadDown"]);
+        let layout = menu.layout(800, 600);
+        let cell = &layout.cells[2];
+        assert!(cell.clip.h > 0.);
+        let outer = layout.scrolls[0].clip;
+        assert!(cell.clip.y >= outer.y && cell.clip.y + cell.clip.h <= outer.y + outer.h + 0.01);
+        assert!(menu.scroll_offsets[&0] > 0 && menu.scroll_offsets[&1] > 0);
+        input.advance_full(BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0., 1.]);
+        let old_outer = menu.scroll_offsets[&0];
+        menu.update(&input);
+        assert_eq!(menu.scroll_offsets[&0], old_outer);
+    }
+
+    #[test]
+    fn scroll_gutter_is_reserved_and_noninteractive() {
+        let mut menu = scrolling();
+        let mut input = InputState::new();
+        let layout = menu.layout(800, 600);
+        let scroll = &layout.scrolls[0];
+        let right = layout.cells[0].bounds.x + layout.cells[0].bounds.w;
+        assert!(right < scroll.bounds.x + scroll.bounds.w);
+        let x = (right + scroll.bounds.x + scroll.bounds.w) * 0.5;
+        let y = scroll.bounds.y + 10.;
+        input.advance_full(
+            BTreeSet::from(["MouseLeft".into()]),
+            BTreeMap::new(),
+            [x / 800., y / 600.],
+            [0.; 2],
+        );
+        assert_eq!(menu.update(&input), None);
+        let short = make(json!({"kind":"scroll","height":1,"child":{
+            "kind":"button","id":"a","text":"A"}}))
+        .unwrap();
+        let layout = short.layout(800, 600);
+        assert_eq!(layout.cells[0].bounds.w, layout.scrolls[0].bounds.w);
+    }
+
+    #[test]
+    fn localized_toggle_captions_validate_and_preserve_legacy_serialization() {
+        let base = json!({"kind":"toggle","id":"t","text":"Sound","value":true});
+        let mut localized = base.clone();
+        localized["onText"] = json!("Sí");
+        localized["offText"] = json!("No");
+        let mut menu = make(localized.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&menu.spec.root).unwrap(), localized);
+        assert_eq!(
+            serde_json::to_value(&make(base.clone()).unwrap().spec.root).unwrap(),
+            base
+        );
+        let mut input = InputState::new();
+        assert_eq!(
+            key(&mut menu, &mut input, &["Space"]),
+            Some(Action::Toggle {
+                id: "t".into(),
+                value: false
+            })
+        );
+        for invalid in ["12345678901234567", "ééééééééé", "yes\n", "\t"] {
+            let mut spec = base.clone();
+            spec["onText"] = json!(invalid);
+            assert!(make(spec).is_none());
+        }
+    }
+
+    #[test]
+    fn old_menu_snapshots_default_new_state() {
+        let old = example();
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(json.get("text_values").is_none());
+        assert!(json.get("carets").is_none());
+        assert!(json.get("scroll_offsets").is_none());
+        let restored: Menu = serde_json::from_value(json).unwrap();
+        assert_eq!(restored, old);
+        assert!(!restored.accepts_text());
     }
 
     #[test]
