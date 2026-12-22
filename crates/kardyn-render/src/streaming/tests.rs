@@ -1818,3 +1818,686 @@ fn check_hot_reload_deduplicates_cached_assets_with_active_reload_errors() {
     assert_eq!(done.textures_committed, 1);
     assert!(streamer.status_with_cache(&cache).errors.is_empty());
 }
+
+#[test]
+fn stale_backdated_bc7_reload_rechecks_and_keeps_cached_fallback_within_interval() {
+    let dir = TempDirGuard::new("bc7_recheck_interval");
+    let panel_path = dir.path().join("panel.ktx2");
+    std::fs::write(&panel_path, bc7_ktx2_fixture(8, true)).unwrap();
+    set_mtime_secs(&panel_path, 1_700_000_010);
+
+    let cam = CameraDesc {
+        position: [0.0, 0.0, 4.2],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 50.0,
+        ..Default::default()
+    };
+    let mut box_ent = make_entity(
+        EntityId::new(1, 1),
+        "panel",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Box,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.6, 1.6, 1.6],
+    );
+    box_ent.texture_path = Some("panel.ktx2".into());
+    let snap = make_snapshot("bc7-recheck", cam.clone(), vec![box_ent]);
+
+    let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    renderer
+        .enable_streaming(
+            StreamConfig::default()
+                .with_max_workers(1)
+                .with_hot_reload_interval(Duration::from_secs(60)),
+        )
+        .unwrap();
+
+    // Cold-load and promote v1 so cached_meta.last_checked is fresh within the 60s window.
+    assert_eq!(renderer.prefetch_texture(&panel_path), StreamSubmit::Queued);
+    let init = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!init.timed_out);
+    assert_eq!(init.textures_committed, 1);
+
+    let frame_v1 = renderer
+        .render_to_rgba(&snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let canon = normalize_path(&panel_path);
+    let (v1_stamp, _) = renderer
+        .core
+        .assets
+        .get_cached_material(&canon)
+        .expect("v1 sRGB BC7 cached");
+
+    // Write v2 and mutate to v3 during attempt 0 and v4 during attempt 1 so staged_bc7 is backdated.
+    std::fs::write(&panel_path, single_mip_bc7_ktx2_fixture(4, 4, true)).unwrap();
+    set_mtime_secs(&panel_path, 1_700_000_020);
+
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_c = Arc::clone(&hook_calls);
+    let panel_c = panel_path.clone();
+    renderer.set_test_post_decode_hook(Some(Arc::new(move |_path, kind, attempt| {
+        assert_eq!(kind, StreamAssetKind::Texture);
+        match hook_calls_c.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert_eq!(attempt, 0);
+                std::fs::write(&panel_c, single_mip_bc7_ktx2_fixture(8, 8, true)).unwrap();
+                set_mtime_secs(&panel_c, 1_700_000_030);
+            }
+            1 => {
+                assert_eq!(attempt, 1);
+                std::fs::write(&panel_c, single_mip_bc7_ktx2_fixture(16, 16, true)).unwrap();
+                set_mtime_secs(&panel_c, 1_700_000_040);
+            }
+            _ => {}
+        }
+    })));
+
+    let reload = renderer.check_asset_hot_reload();
+    assert_eq!(reload.queued, 1);
+    let mid_wait = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!mid_wait.timed_out);
+    assert_eq!(mid_wait.textures_committed, 1);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+
+    let v4_stamp = mtime_fingerprint(&[canon.as_path()]);
+    assert_ne!(v4_stamp, v1_stamp);
+
+    // Gate the follow-up decode so render_to_rgba deterministically observes queued v4 work
+    // and keeps the valid v1 fallback instead of uploading stale staged v3.
+    let gate = WorkerGate::new();
+    let gate_c = Arc::clone(&gate);
+    renderer.set_test_decode_hook(Some(Arc::new(move |_path, _kind| {
+        gate_c.wait_in_worker();
+    })));
+
+    let frame_during_recheck = renderer
+        .render_to_rgba(&snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(
+        frame_during_recheck, frame_v1,
+        "stale staged BC7 must not be promoted while follow-up reload is needed"
+    );
+    gate.wait_until_entered(1, Duration::from_secs(5));
+    assert_eq!(
+        renderer.core.assets.get_cached_material(&canon).unwrap().0,
+        v1_stamp
+    );
+    let st_recheck = renderer.streaming_status().unwrap();
+    assert_eq!(st_recheck.in_flight, 1);
+    assert_eq!(st_recheck.total_reloads, 0);
+    assert_eq!(
+        renderer.prefetch_texture(&panel_path),
+        StreamSubmit::AlreadyInFlight
+    );
+
+    gate.release();
+    let final_wait = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!final_wait.timed_out);
+    assert_eq!(final_wait.textures_committed, 1);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 3);
+
+    let _ = renderer
+        .render_to_rgba(&snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(
+        renderer.core.assets.get_cached_material(&canon).unwrap().0,
+        v4_stamp
+    );
+    assert_eq!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &panel_path),
+        AssetStreamState::Ready { stamp: v4_stamp }
+    );
+    let st_done = renderer.streaming_status().unwrap();
+    assert_eq!(st_done.total_completed, 2);
+    assert_eq!(st_done.total_reloads, 1);
+    assert_eq!(st_done.total_failed, 0);
+    assert!(st_done.errors.is_empty());
+    assert_eq!(
+        renderer.prefetch_texture(&panel_path),
+        StreamSubmit::AlreadyReady
+    );
+}
+
+#[test]
+fn stale_backdated_failed_reload_rechecks_within_interval_with_cached_fallback() {
+    let dir = TempDirGuard::new("failed_recheck_interval");
+    let (gltf_path, bin_path) =
+        write_triangle_gltf(dir.path(), "panel", -1.4, [0.2, 0.85, 0.3, 1.0]);
+    set_mtime_secs(&gltf_path, 1_700_000_010);
+    set_mtime_secs(&bin_path, 1_700_000_010);
+
+    let mut cache = AssetCache::new();
+    let mut streamer = AssetStreamer::new(
+        StreamConfig::default()
+            .with_max_workers(1)
+            .with_hot_reload_interval(Duration::from_secs(60)),
+    )
+    .unwrap();
+
+    // Cold-load valid v1 so cached_meta.last_checked is fresh within the 60s window.
+    assert_eq!(streamer.prefetch_mesh(&gltf_path), StreamSubmit::Queued);
+    let init = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert!(!init.timed_out);
+    assert_eq!(init.meshes_committed, 1);
+    let canon = normalize_path(&gltf_path);
+    let (_, _, mesh_v1) = cache.get_cached_mesh(&canon).expect("v1 mesh cached");
+    assert!((mesh_first_vertex_x(&mesh_v1) - (-2.6)).abs() < 1e-4);
+
+    // Corrupt external .bin for v2, mutate to corrupt v3 on attempt 0, then valid v4 on attempt 1.
+    std::fs::write(&bin_path, b"short").unwrap();
+    set_mtime_secs(&bin_path, 1_700_000_020);
+
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_c = Arc::clone(&hook_calls);
+    let bin_c = bin_path.clone();
+    streamer.set_test_post_decode_hook(Some(Arc::new(move |_path, kind, attempt| {
+        assert_eq!(kind, StreamAssetKind::Mesh);
+        match hook_calls_c.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert_eq!(attempt, 0);
+                std::fs::write(&bin_c, b"corrupt-v3").unwrap();
+                set_mtime_secs(&bin_c, 1_700_000_030);
+            }
+            1 => {
+                assert_eq!(attempt, 1);
+                write_triangle_bin_with_mtime(&bin_c, 2.0, 1_700_000_040);
+            }
+            _ => {}
+        }
+    })));
+
+    let reload = streamer.check_hot_reload(&cache);
+    assert_eq!(reload.queued, 1);
+    let failed_pass = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert!(!failed_pass.timed_out);
+    assert_eq!(failed_pass.failed, 1);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        streamer.asset_state(StreamAssetKind::Mesh, &gltf_path),
+        AssetStreamState::Failed {
+            has_fallback: true,
+            attempts: 1,
+            ..
+        }
+    ));
+    let (_, _, fallback_mesh) = cache.get_cached_mesh(&canon).expect("fallback preserved");
+    assert!((mesh_first_vertex_x(&fallback_mesh) - (-2.6)).abs() < 1e-4);
+
+    // Non-bypassing prefetch within the 60s interval must not short-circuit on cached_meta.
+    assert_eq!(
+        streamer.prefetch_mesh(&gltf_path),
+        StreamSubmit::Queued,
+        "backdated reload failure must trigger immediate recheck despite fresh cached_meta"
+    );
+    let recovered = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert!(!recovered.timed_out);
+    assert_eq!(recovered.meshes_committed, 1);
+    assert_eq!(recovered.failed, 0);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 3);
+
+    let (_, _, mesh_v4) = cache.get_cached_mesh(&canon).expect("v4 mesh cached");
+    assert!(
+        (mesh_first_vertex_x(&mesh_v4) - 0.8).abs() < 1e-4,
+        "expected recovered v4 vertex x=0.8, got {}",
+        mesh_first_vertex_x(&mesh_v4)
+    );
+    assert!(streamer.status_with_cache(&cache).errors.is_empty());
+    assert!(matches!(
+        streamer.asset_state(StreamAssetKind::Mesh, &gltf_path),
+        AssetStreamState::Ready { .. }
+    ));
+    assert_eq!(
+        streamer.prefetch_mesh(&gltf_path),
+        StreamSubmit::AlreadyReady
+    );
+}
+
+#[test]
+fn gltf_reload_failed_new_dependency_suppresses_retry_storm_until_repaired() {
+    let dir = TempDirGuard::new("gltf_dep_storm");
+    let gltf_path = dir.path().join("evolve.gltf");
+    write_inline_triangle_gltf(&gltf_path, -2.0, 1_700_000_010);
+
+    let cam = CameraDesc {
+        position: [0.0, 0.0, 5.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 50.0,
+        ..Default::default()
+    };
+    let mut mesh_ent = make_entity(
+        EntityId::new(1, 1),
+        "evolve",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Mesh,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+    );
+    mesh_ent.mesh_path = Some("evolve.gltf".into());
+    let snap = make_snapshot("gltf-dep-storm", cam.clone(), vec![mesh_ent]);
+
+    let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    renderer
+        .enable_streaming(StreamConfig::default().with_max_workers(1))
+        .unwrap();
+
+    // 1. Cold-load inline glTF (cached_meta.deps == []).
+    assert_eq!(renderer.prefetch_mesh(&gltf_path), StreamSubmit::Queued);
+    let init = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!init.timed_out);
+    assert_eq!(init.meshes_committed, 1);
+    let frame_v1 = renderer
+        .render_to_rgba(&snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let canon = normalize_path(&gltf_path);
+    let (_, deps0, mesh0) = renderer
+        .core
+        .assets
+        .get_cached_mesh(&canon)
+        .expect("inline mesh cached");
+    assert!(deps0.is_empty());
+    assert!((mesh_first_vertex_x(&mesh0) - (-3.2)).abs() < 1e-4);
+
+    // 2. Rewrite evolve.gltf to reference a missing external evolve_new.bin.
+    let (tmp_v2, new_bin) =
+        write_triangle_gltf(dir.path(), "evolve_new", 1.6, [0.2, 0.8, 0.3, 1.0]);
+    std::fs::rename(&tmp_v2, &gltf_path).unwrap();
+    std::fs::remove_file(&new_bin).unwrap();
+    set_mtime_secs(&gltf_path, 1_700_000_020);
+    let gltf_v2_bytes = std::fs::read(&gltf_path).unwrap();
+
+    let decode_calls = Arc::new(AtomicUsize::new(0));
+    let decode_calls_c = Arc::clone(&decode_calls);
+    renderer.set_test_decode_hook(Some(Arc::new(move |_path, _kind| {
+        decode_calls_c.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    let reload = renderer.check_asset_hot_reload();
+    assert_eq!(reload.queued, 1);
+    let fail_wait = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!fail_wait.timed_out);
+    assert_eq!(fail_wait.failed, 1);
+    assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+
+    let st_fail = renderer.streaming_status().unwrap();
+    assert_eq!(st_fail.total_failed, 1);
+    assert_eq!(st_fail.errors.len(), 1);
+    assert_eq!(st_fail.errors[0].attempts, 1);
+    assert!(st_fail.errors[0].has_fallback);
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let mut bridge = WindowStreamBridge::new();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    assert_eq!(bridge.collect_new_error_lines(&st_fail).len(), 1);
+
+    // 3. Repeated renders and hot-reload checks with unchanged disk must not retry or spam logs.
+    for _ in 0..3 {
+        let fallback_px = renderer
+            .render_to_rgba(&snap, &cam, 96, 96, Some(dir.path()))
+            .unwrap();
+        assert_eq!(fallback_px, frame_v1);
+        let wait = renderer.wait_for_streaming(Duration::from_secs(5));
+        assert_eq!(wait.failed, 0);
+        assert_eq!(wait.meshes_committed, 0);
+    }
+    let repeat_check = renderer.check_asset_hot_reload();
+    assert_eq!(
+        repeat_check,
+        PrefetchReport {
+            queued: 0,
+            deduplicated: 0,
+            already_ready: 0,
+            already_failed: 1,
+            deferred: 0,
+        }
+    );
+    assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+    let st_repeat = renderer.streaming_status().unwrap();
+    assert_eq!(st_repeat.total_failed, 1);
+    assert_eq!(st_repeat.errors[0].attempts, 1);
+    assert_eq!(st_repeat.in_flight, 0);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    assert!(bridge.collect_new_error_lines(&st_repeat).is_empty());
+
+    // 4. Repair evolve_new.bin WITHOUT touching evolve.gltf: next check detects and reloads it.
+    write_triangle_bin_with_mtime(&new_bin, 1.6, 1_700_000_030);
+    let repair_check = renderer.check_asset_hot_reload();
+    assert_eq!(repair_check.queued, 1);
+    let repair_wait = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!repair_wait.timed_out);
+    assert_eq!(repair_wait.meshes_committed, 1);
+    assert_eq!(repair_wait.failed, 0);
+    assert_eq!(decode_calls.load(Ordering::SeqCst), 2);
+
+    let (_, deps_v2, mesh_v2) = renderer
+        .core
+        .assets
+        .get_cached_mesh(&canon)
+        .expect("repaired mesh cached");
+    assert_eq!(deps_v2, &[normalize_path(&new_bin)]);
+    assert!((mesh_first_vertex_x(&mesh_v2) - 0.4).abs() < 1e-4);
+    let st_repaired = renderer.streaming_status().unwrap();
+    assert!(st_repaired.errors.is_empty());
+    assert_eq!(st_repaired.total_reloads, 1);
+
+    // 5. Switch from [evolve_new.bin] to missing [evolve_v3.bin]: suppresses storm, and reverting
+    // evolve.gltf back to v2 clears the stale error without re-decoding.
+    let (tmp_v3, v3_bin) = write_triangle_gltf(dir.path(), "evolve_v3", 2.4, [0.9, 0.2, 0.2, 1.0]);
+    std::fs::rename(&tmp_v3, &gltf_path).unwrap();
+    std::fs::remove_file(&v3_bin).unwrap();
+    set_mtime_secs(&gltf_path, 1_700_000_040);
+
+    assert_eq!(renderer.check_asset_hot_reload().queued, 1);
+    assert_eq!(
+        renderer.wait_for_streaming(Duration::from_secs(5)).failed,
+        1
+    );
+    assert_eq!(decode_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        renderer.check_asset_hot_reload(),
+        PrefetchReport {
+            queued: 0,
+            deduplicated: 0,
+            already_ready: 0,
+            already_failed: 1,
+            deferred: 0,
+        }
+    );
+    assert_eq!(decode_calls.load(Ordering::SeqCst), 3);
+
+    std::fs::write(&gltf_path, &gltf_v2_bytes).unwrap();
+    set_mtime_secs(&gltf_path, 1_700_000_020);
+    assert_eq!(
+        renderer.check_asset_hot_reload(),
+        PrefetchReport {
+            queued: 0,
+            deduplicated: 0,
+            already_ready: 1,
+            already_failed: 0,
+            deferred: 0,
+        }
+    );
+    assert_eq!(decode_calls.load(Ordering::SeqCst), 3);
+    assert!(renderer.streaming_status().unwrap().errors.is_empty());
+}
+
+#[test]
+fn cold_ktx2_rejected_in_skybox_recovers_in_material_slot_and_preserves_shared_path_work() {
+    let dir = TempDirGuard::new("skybox_ktx2_recovery");
+    let cold_sky_path = dir.path().join("cold_sky.ktx2");
+    std::fs::write(&cold_sky_path, bc7_ktx2_fixture(8, true)).unwrap();
+    set_mtime_secs(&cold_sky_path, 1_700_000_010);
+
+    let cam = CameraDesc {
+        position: [0.0, 0.0, 4.2],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 50.0,
+        ..Default::default()
+    };
+    let make_box_snap = |name: &str, skybox: Option<&str>, albedo: Option<&str>| {
+        let mut ent = make_entity(
+            EntityId::new(1, 1),
+            "box",
+            [0.0, 0.0, 0.0],
+            RenderPrimitive::Box,
+            [1.0, 1.0, 1.0, 1.0],
+            [1.6, 1.6, 1.6],
+        );
+        ent.texture_path = albedo.map(str::to_string);
+        let mut snap = make_snapshot(name, cam.clone(), vec![ent]);
+        snap.lighting.skybox = skybox.map(str::to_string);
+        snap
+    };
+
+    let skybox_only_snap = make_box_snap("sky-only", Some("cold_sky.ktx2"), None);
+    let albedo_snap = make_box_snap("albedo-only", None, Some("cold_sky.ktx2"));
+
+    let mut sync_renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    let expected_albedo = sync_renderer
+        .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+
+    let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    renderer
+        .enable_streaming(StreamConfig::default().with_max_workers(1))
+        .unwrap();
+
+    let cold_canon = normalize_path(&cold_sky_path);
+    let cold_canon_c = cold_canon.clone();
+    let cold_decodes = Arc::new(AtomicUsize::new(0));
+    let cold_decodes_c = Arc::clone(&cold_decodes);
+    renderer.set_test_decode_hook(Some(Arc::new(move |path, _kind| {
+        if path == cold_canon_c.as_path() {
+            cold_decodes_c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+
+    // 1. Cold KTX2 rejected in lighting.skybox does not decode and reports the skybox error.
+    let _ = renderer
+        .render_to_rgba(&skybox_only_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let st_sky = renderer.streaming_status().unwrap();
+    assert_eq!(st_sky.total_failed, 1);
+    assert_eq!(st_sky.errors.len(), 1);
+    assert!(
+        st_sky.errors[0]
+            .message
+            .contains("skybox requires a PNG texture, not KTX2")
+    );
+    assert_eq!(st_sky.errors[0].attempts, 1);
+    assert_eq!(cold_decodes.load(Ordering::SeqCst), 0);
+
+    // Repeating skybox-only frame or hot-reload check does not spam failures or decode.
+    let _ = renderer
+        .render_to_rgba(&skybox_only_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(
+        renderer.check_asset_hot_reload(),
+        PrefetchReport {
+            queued: 0,
+            deduplicated: 0,
+            already_ready: 0,
+            already_failed: 1,
+            deferred: 0,
+        }
+    );
+    assert_eq!(renderer.streaming_status().unwrap().total_failed, 1);
+    assert_eq!(cold_decodes.load(Ordering::SeqCst), 0);
+
+    // 2. Move cold_sky.ktx2 off skybox to a compatible sRGB material slot with NO disk edit:
+    // queues decode, uploads on the next render, matches sync output, and clears the error.
+    let _ = renderer
+        .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let recover_wait = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!recover_wait.timed_out);
+    assert_eq!(recover_wait.textures_committed, 1);
+    assert_eq!(recover_wait.failed, 0);
+    assert_eq!(cold_decodes.load(Ordering::SeqCst), 1);
+
+    let recovered_px = renderer
+        .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(recovered_px, expected_albedo);
+    let st_recovered = renderer.streaming_status().unwrap();
+    assert!(st_recovered.errors.is_empty());
+    assert_eq!(st_recovered.cached_textures, 1);
+    assert_eq!(st_recovered.total_completed, 1);
+    assert_eq!(st_recovered.total_failed, 1);
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &cold_sky_path),
+        AssetStreamState::Ready { .. }
+    ));
+    assert_eq!(renderer.check_asset_hot_reload().already_ready, 1);
+    let _ = renderer
+        .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(cold_decodes.load(Ordering::SeqCst), 1);
+
+    // 3. Same path used in BOTH skybox and material: queued and staged work are preserved,
+    // material promotes without per-frame re-decodes, active skybox error stays until cleared.
+    let shared_path = dir.path().join("shared.ktx2");
+    std::fs::write(&shared_path, bc7_ktx2_fixture(8, true)).unwrap();
+    set_mtime_secs(&shared_path, 1_700_000_020);
+    let shared_canon = normalize_path(&shared_path);
+
+    let both_snap = make_box_snap("shared-both", Some("shared.ktx2"), Some("shared.ktx2"));
+    let shared_mat_only = make_box_snap("shared-mat", None, Some("shared.ktx2"));
+
+    let gate = WorkerGate::new();
+    let gate_c = Arc::clone(&gate);
+    let shared_canon_c = shared_canon.clone();
+    let shared_decodes = Arc::new(AtomicUsize::new(0));
+    let shared_decodes_c = Arc::clone(&shared_decodes);
+    renderer.set_test_decode_hook(Some(Arc::new(move |path, _kind| {
+        if path == shared_canon_c.as_path() {
+            shared_decodes_c.fetch_add(1, Ordering::SeqCst);
+            gate_c.wait_in_worker();
+        }
+    })));
+
+    // Frame 1: skybox records error and material queues cold decode in the same frame.
+    let _ = renderer
+        .render_to_rgba(&both_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    gate.wait_until_entered(1, Duration::from_secs(5));
+
+    // Frame 2 while decode is still in flight: skybox does not drop or duplicate queued work.
+    let _ = renderer
+        .render_to_rgba(&both_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let st_in_flight = renderer.streaming_status().unwrap();
+    assert_eq!(st_in_flight.in_flight, 1);
+    assert_eq!(st_in_flight.total_failed, 2);
+    assert_eq!(st_in_flight.errors.len(), 1);
+    assert_eq!(st_in_flight.errors[0].path, shared_canon);
+    assert_eq!(st_in_flight.errors[0].attempts, 1);
+    assert_eq!(shared_decodes.load(Ordering::SeqCst), 1);
+
+    // Commit staged BC7, then render with both active: staged work is uploaded and promoted
+    // while the active skybox error remains visible.
+    gate.release();
+    let shared_wait = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!shared_wait.timed_out);
+    assert_eq!(shared_wait.textures_committed, 1);
+    assert_eq!(shared_wait.failed, 0);
+
+    let _ = renderer
+        .render_to_rgba(&both_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert!(
+        renderer
+            .core
+            .assets
+            .get_cached_material(&shared_canon)
+            .is_some()
+    );
+    let st_both = renderer.streaming_status().unwrap();
+    assert_eq!(st_both.cached_textures, 2);
+    assert_eq!(st_both.total_completed, 2);
+    assert_eq!(st_both.total_failed, 2);
+    assert_eq!(st_both.errors.len(), 1);
+    assert_eq!(st_both.errors[0].path, shared_canon);
+    assert_eq!(st_both.errors[0].attempts, 1);
+
+    // Repeated frames with both active must not re-decode or increment failure counts.
+    for _ in 0..2 {
+        let _ = renderer
+            .render_to_rgba(&both_snap, &cam, 96, 96, Some(dir.path()))
+            .unwrap();
+    }
+    assert_eq!(shared_decodes.load(Ordering::SeqCst), 1);
+    let st_both_repeat = renderer.streaming_status().unwrap();
+    assert_eq!(st_both_repeat.total_failed, 2);
+    assert_eq!(st_both_repeat.errors[0].attempts, 1);
+    assert_eq!(st_both_repeat.in_flight, 0);
+
+    // Clearing skybox while keeping the compatible material clears the error without re-decoding.
+    let _ = renderer
+        .render_to_rgba(&shared_mat_only, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(shared_decodes.load(Ordering::SeqCst), 1);
+    let st_cleared = renderer.streaming_status().unwrap();
+    assert!(st_cleared.errors.is_empty());
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &shared_path),
+        AssetStreamState::Ready { .. }
+    ));
+
+    // 4. Corrupt KTX2 referenced by both skybox and material fails decode once without looping.
+    let corrupt_path = dir.path().join("corrupt_shared.ktx2");
+    std::fs::write(&corrupt_path, b"not valid ktx2").unwrap();
+    set_mtime_secs(&corrupt_path, 1_700_000_030);
+    let corrupt_canon = normalize_path(&corrupt_path);
+    let corrupt_canon_c = corrupt_canon.clone();
+    let corrupt_decodes = Arc::new(AtomicUsize::new(0));
+    let corrupt_decodes_c = Arc::clone(&corrupt_decodes);
+    renderer.set_test_decode_hook(Some(Arc::new(move |path, _kind| {
+        if path == corrupt_canon_c.as_path() {
+            corrupt_decodes_c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+
+    let corrupt_both = make_box_snap(
+        "corrupt-both",
+        Some("corrupt_shared.ktx2"),
+        Some("corrupt_shared.ktx2"),
+    );
+    let _ = renderer
+        .render_to_rgba(&corrupt_both, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let corrupt_wait = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!corrupt_wait.timed_out);
+    assert_eq!(corrupt_wait.failed, 1);
+    assert_eq!(corrupt_decodes.load(Ordering::SeqCst), 1);
+
+    for _ in 0..2 {
+        let _ = renderer
+            .render_to_rgba(&corrupt_both, &cam, 96, 96, Some(dir.path()))
+            .unwrap();
+        let repeat_wait = renderer.wait_for_streaming(Duration::from_secs(5));
+        assert_eq!(repeat_wait.failed, 0);
+    }
+    assert_eq!(corrupt_decodes.load(Ordering::SeqCst), 1);
+    let st_corrupt = renderer.streaming_status().unwrap();
+    assert_eq!(st_corrupt.total_failed, 4);
+    assert_eq!(st_corrupt.errors.len(), 1);
+    assert_eq!(st_corrupt.errors[0].path, corrupt_canon);
+    assert_eq!(st_corrupt.errors[0].attempts, 2);
+
+    // 5. Cold skybox rejection also recovers immediately within a non-zero hot_reload_interval.
+    let interval_path = dir.path().join("interval_sky.ktx2");
+    std::fs::write(&interval_path, bc7_ktx2_fixture(8, true)).unwrap();
+    set_mtime_secs(&interval_path, 1_700_000_040);
+    let interval_sky_snap = make_box_snap("interval-sky", Some("interval_sky.ktx2"), None);
+    let interval_mat_snap = make_box_snap("interval-mat", None, Some("interval_sky.ktx2"));
+
+    renderer
+        .enable_streaming(
+            StreamConfig::default()
+                .with_max_workers(1)
+                .with_hot_reload_interval(Duration::from_secs(60)),
+        )
+        .unwrap();
+    let _ = renderer
+        .render_to_rgba(&interval_sky_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(renderer.streaming_status().unwrap().errors.len(), 1);
+
+    let _ = renderer
+        .render_to_rgba(&interval_mat_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let interval_wait = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!interval_wait.timed_out);
+    assert_eq!(interval_wait.textures_committed, 1);
+    let _ = renderer
+        .render_to_rgba(&interval_mat_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert!(renderer.streaming_status().unwrap().errors.is_empty());
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &interval_path),
+        AssetStreamState::Ready { .. }
+    ));
+}

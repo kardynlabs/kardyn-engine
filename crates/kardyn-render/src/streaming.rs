@@ -316,6 +316,13 @@ struct CachedMeta {
     last_checked: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorOrigin {
+    Decode,
+    MaterialSlot(bool),
+    SkyboxKtx2,
+}
+
 #[derive(Debug, Clone)]
 struct ErrorMeta {
     stamp: u64,
@@ -323,8 +330,14 @@ struct ErrorMeta {
     message: String,
     attempts: u64,
     has_fallback: bool,
-    failed_slot: Option<bool>,
+    origin: ErrorOrigin,
     last_checked: Instant,
+}
+
+impl ErrorMeta {
+    fn blocks_submit(&self, allow_skybox_ktx2_recovery: bool) -> bool {
+        !(allow_skybox_ktx2_recovery && self.origin == ErrorOrigin::SkyboxKtx2)
+    }
 }
 
 #[cfg(test)]
@@ -491,150 +504,204 @@ impl StreamerInner {
         key: AssetKey,
         bypass_interval: bool,
         seeded_cache: Option<(u64, Vec<PathBuf>)>,
+        allow_skybox_ktx2_recovery: bool,
     ) -> StreamSubmit {
         let now = Instant::now();
-        let deps_to_check = {
+        let mut seeded_cache = seeded_cache;
+
+        for attempt in 0..2 {
+            let (err_deps, meta_deps, active_deps, extra_meta_deps) = {
+                let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+                if coord.closed {
+                    return StreamSubmit::Deferred;
+                }
+                if let Some((stamp, deps)) = seeded_cache.take() {
+                    let last_checked = now
+                        .checked_sub(coord.config.hot_reload_interval)
+                        .unwrap_or(now);
+                    coord
+                        .cached_meta
+                        .entry(key.clone())
+                        .or_insert_with(|| CachedMeta {
+                            stamp,
+                            deps,
+                            last_checked,
+                        });
+                }
+                let has_error = coord.errors.contains_key(&key);
+                let has_blocking_error = coord
+                    .errors
+                    .get(&key)
+                    .is_some_and(|err| err.blocks_submit(allow_skybox_ktx2_recovery));
+                let has_staged_bc7 = key.kind == StreamAssetKind::Texture
+                    && coord.staged_bc7.contains_key(&key.canonical);
+                if !bypass_interval && !coord.config.hot_reload_interval.is_zero() {
+                    if has_blocking_error
+                        && let Some(err) = coord.errors.get(&key)
+                        && !coord.latest_job.contains_key(&key)
+                        && now.duration_since(err.last_checked) < coord.config.hot_reload_interval
+                    {
+                        return StreamSubmit::AlreadyFailed;
+                    }
+                    if !has_blocking_error
+                        && has_staged_bc7
+                        && let Some(staged) = coord.staged_bc7.get(&key.canonical)
+                        && !coord.latest_job.contains_key(&key)
+                        && coord
+                            .errors
+                            .get(&key)
+                            .is_none_or(|err| err.stamp == staged.stamp)
+                        && now.duration_since(staged.last_checked)
+                            < coord.config.hot_reload_interval
+                    {
+                        return StreamSubmit::AlreadyReady;
+                    }
+                    if !has_error
+                        && !has_staged_bc7
+                        && let Some(meta) = coord.cached_meta.get(&key)
+                        && now.duration_since(meta.last_checked) < coord.config.hot_reload_interval
+                    {
+                        if coord.latest_job.contains_key(&key) {
+                            coord.total_deduplicated += 1;
+                            return StreamSubmit::AlreadyInFlight;
+                        }
+                        return StreamSubmit::AlreadyReady;
+                    }
+                }
+                let err_deps = coord
+                    .errors
+                    .get(&key)
+                    .filter(|err| err.blocks_submit(allow_skybox_ktx2_recovery))
+                    .map(|e| e.deps.clone());
+                let meta_deps = coord.cached_meta.get(&key).map(|m| m.deps.clone());
+                let active_deps = err_deps
+                    .as_ref()
+                    .or(meta_deps.as_ref())
+                    .cloned()
+                    .unwrap_or_default();
+                let extra_meta_deps = meta_deps
+                    .as_ref()
+                    .filter(|deps| deps.as_slice() != active_deps.as_slice())
+                    .cloned();
+                (err_deps, meta_deps, active_deps, extra_meta_deps)
+            };
+
+            // Perform filesystem timestamp inspection outside the mutex lock.
+            let disk_stamp = compute_asset_stamp(&key.canonical, &active_deps);
+            let meta_disk_stamp = extra_meta_deps
+                .as_deref()
+                .map(|deps| compute_asset_stamp(&key.canonical, deps))
+                .unwrap_or(disk_stamp);
+            let checked_at = Instant::now();
+
             let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
             if coord.closed {
                 return StreamSubmit::Deferred;
             }
-            if let Some((stamp, deps)) = seeded_cache {
-                let last_checked = now
-                    .checked_sub(coord.config.hot_reload_interval)
-                    .unwrap_or(now);
-                coord
-                    .cached_meta
-                    .entry(key.clone())
-                    .or_insert_with(|| CachedMeta {
-                        stamp,
-                        deps,
-                        last_checked,
-                    });
-            }
-            if !bypass_interval && !coord.config.hot_reload_interval.is_zero() {
-                if let Some(err) = coord.errors.get(&key)
-                    && !coord.latest_job.contains_key(&key)
-                    && now.duration_since(err.last_checked) < coord.config.hot_reload_interval
+
+            if attempt == 0 {
+                let current_err_deps = coord
+                    .errors
+                    .get(&key)
+                    .filter(|err| err.blocks_submit(allow_skybox_ktx2_recovery))
+                    .map(|e| e.deps.as_slice());
+                let current_meta_deps = coord.cached_meta.get(&key).map(|m| m.deps.as_slice());
+                if current_err_deps != err_deps.as_deref()
+                    || current_meta_deps != meta_deps.as_deref()
                 {
-                    return StreamSubmit::AlreadyFailed;
+                    continue;
+                }
+            }
+
+            if let Some(rec) = coord.latest_job.get(&key)
+                && coord.is_job_valid(&key, rec.epoch, rec.generation)
+            {
+                if rec.expected_stamp == disk_stamp {
+                    coord.total_deduplicated += 1;
+                    return StreamSubmit::AlreadyInFlight;
+                }
+                // Disk changed while an earlier version was still queued/decoding: supersede it.
+                coord.discard_pending_for_key(&key);
+            }
+
+            if let Some(err) = coord.errors.get_mut(&key)
+                && err.blocks_submit(allow_skybox_ktx2_recovery)
+                && err.deps == active_deps
+                && err.stamp == disk_stamp
+            {
+                err.last_checked = checked_at;
+                return StreamSubmit::AlreadyFailed;
+            }
+
+            let meta_deps_checked = extra_meta_deps.as_deref().unwrap_or(active_deps.as_slice());
+            if let Some(meta) = coord.cached_meta.get_mut(&key)
+                && meta.deps.as_slice() == meta_deps_checked
+                && meta.stamp == meta_disk_stamp
+            {
+                meta.last_checked = checked_at;
+                if coord
+                    .errors
+                    .get(&key)
+                    .is_some_and(|e| e.deps != active_deps || e.stamp != disk_stamp)
+                {
+                    coord.errors.remove(&key);
                 }
                 if key.kind == StreamAssetKind::Texture
-                    && let Some(staged) = coord.staged_bc7.get(&key.canonical)
-                    && !coord.latest_job.contains_key(&key)
-                    && now.duration_since(staged.last_checked) < coord.config.hot_reload_interval
+                    && coord
+                        .staged_bc7
+                        .get(&key.canonical)
+                        .is_some_and(|s| s.stamp != meta_disk_stamp)
                 {
-                    return StreamSubmit::AlreadyReady;
+                    coord.staged_bc7.remove(&key.canonical);
+                    coord
+                        .failed_gpu_uploads
+                        .retain(|(p, _), _| p != &key.canonical);
                 }
-                if let Some(meta) = coord.cached_meta.get(&key)
-                    && now.duration_since(meta.last_checked) < coord.config.hot_reload_interval
-                {
-                    if coord.latest_job.contains_key(&key) {
-                        coord.total_deduplicated += 1;
-                        return StreamSubmit::AlreadyInFlight;
-                    }
-                    return StreamSubmit::AlreadyReady;
-                }
+                return StreamSubmit::AlreadyReady;
             }
-            coord
-                .cached_meta
-                .get(&key)
-                .map(|m| m.deps.clone())
-                .or_else(|| coord.errors.get(&key).map(|e| e.deps.clone()))
-                .unwrap_or_default()
-        };
 
-        // Perform filesystem timestamp inspection outside the mutex lock.
-        let disk_stamp = compute_asset_stamp(&key.canonical, &deps_to_check);
-        let checked_at = Instant::now();
-
-        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-        if coord.closed {
-            return StreamSubmit::Deferred;
-        }
-
-        if let Some(rec) = coord.latest_job.get(&key)
-            && coord.is_job_valid(&key, rec.epoch, rec.generation)
-        {
-            if rec.expected_stamp == disk_stamp {
-                coord.total_deduplicated += 1;
-                return StreamSubmit::AlreadyInFlight;
-            }
-            // Disk changed while an earlier version was still queued/decoding: supersede it.
-            coord.discard_pending_for_key(&key);
-        }
-
-        if let Some(err) = coord.errors.get_mut(&key)
-            && err.stamp == disk_stamp
-        {
-            err.last_checked = checked_at;
-            return StreamSubmit::AlreadyFailed;
-        }
-
-        if let Some(meta) = coord.cached_meta.get_mut(&key)
-            && meta.stamp == disk_stamp
-        {
-            meta.last_checked = checked_at;
-            if coord
-                .errors
-                .get(&key)
-                .is_some_and(|e| e.stamp != disk_stamp)
-            {
-                coord.errors.remove(&key);
-            }
             if key.kind == StreamAssetKind::Texture
-                && coord
-                    .staged_bc7
-                    .get(&key.canonical)
-                    .is_some_and(|s| s.stamp != disk_stamp)
+                && let Some(staged) = coord.staged_bc7.get_mut(&key.canonical)
+                && staged.stamp == disk_stamp
             {
-                coord.staged_bc7.remove(&key.canonical);
-                coord
-                    .failed_gpu_uploads
-                    .retain(|(p, _), _| p != &key.canonical);
+                staged.last_checked = checked_at;
+                return StreamSubmit::AlreadyReady;
             }
-            return StreamSubmit::AlreadyReady;
-        }
 
-        if key.kind == StreamAssetKind::Texture
-            && let Some(staged) = coord.staged_bc7.get_mut(&key.canonical)
-            && staged.stamp == disk_stamp
-        {
-            staged.last_checked = checked_at;
-            return StreamSubmit::AlreadyReady;
-        }
+            if coord.total_in_flight() >= coord.config.max_in_flight {
+                coord.total_deferred += 1;
+                return StreamSubmit::Deferred;
+            }
 
-        if coord.total_in_flight() >= coord.config.max_in_flight {
-            coord.total_deferred += 1;
-            return StreamSubmit::Deferred;
-        }
-
-        let generation = coord.alloc_gen();
-        let epoch = coord.epoch;
-        let is_reload = coord.cached_meta.contains_key(&key);
-        coord.latest_job.insert(
-            key.clone(),
-            InFlightRecord {
+            let generation = coord.alloc_gen();
+            let epoch = coord.epoch;
+            let is_reload = coord.cached_meta.contains_key(&key);
+            coord.latest_job.insert(
+                key.clone(),
+                InFlightRecord {
+                    generation,
+                    epoch,
+                    expected_stamp: disk_stamp,
+                    is_reload,
+                },
+            );
+            coord.queue.push_back(StreamJob {
+                key,
                 generation,
                 epoch,
-                expected_stamp: disk_stamp,
                 is_reload,
-            },
-        );
-        coord.queue.push_back(StreamJob {
-            key,
-            generation,
-            epoch,
-            is_reload,
-            known_deps: deps_to_check,
-        });
-        coord.total_queued += 1;
-        self.work_cv.notify_one();
-        StreamSubmit::Queued
+                known_deps: active_deps,
+            });
+            coord.total_queued += 1;
+            self.work_cv.notify_one();
+            return StreamSubmit::Queued;
+        }
+        unreachable!("submit loop returns by attempt 1")
     }
 
     fn prefetch_path(&self, kind: StreamAssetKind, path: &Path) -> StreamSubmit {
         let canonical = normalize_path(path);
-        self.submit_normalized(AssetKey { kind, canonical }, false, None)
+        self.submit_normalized(AssetKey { kind, canonical }, false, None, false)
     }
 
     fn prefetch_snapshot(
@@ -953,17 +1020,24 @@ impl AssetStreamer {
 
             match done.result {
                 Ok(DecodedPayload::Bc7(img)) if coord.gpu_validated_bc7 => {
-                    let prior_attempts = coord
-                        .errors
-                        .remove(&done.key)
-                        .map(|e| e.attempts)
-                        .or_else(|| {
-                            coord
-                                .staged_bc7
-                                .get(&done.key.canonical)
-                                .map(|s| s.prior_attempts)
-                        })
-                        .unwrap_or(0);
+                    let keep_skybox_error = coord.errors.get(&done.key).is_some_and(|e| {
+                        e.origin == ErrorOrigin::SkyboxKtx2 && e.stamp == done.stamp
+                    });
+                    let prior_attempts = if keep_skybox_error {
+                        0
+                    } else {
+                        coord
+                            .errors
+                            .remove(&done.key)
+                            .map(|e| e.attempts)
+                            .or_else(|| {
+                                coord
+                                    .staged_bc7
+                                    .get(&done.key.canonical)
+                                    .map(|s| s.prior_attempts)
+                            })
+                            .unwrap_or(0)
+                    };
                     coord
                         .failed_gpu_uploads
                         .retain(|(p, _), _| p != &done.key.canonical);
@@ -1061,7 +1135,7 @@ impl AssetStreamer {
                             message,
                             attempts,
                             has_fallback,
-                            failed_slot: None,
+                            origin: ErrorOrigin::Decode,
                             last_checked: checked_at,
                         },
                     );
@@ -1225,7 +1299,7 @@ impl AssetStreamer {
 
         let mut report = PrefetchReport::default();
         for key in keys {
-            report.record(self.inner.submit_normalized(key, true, None));
+            report.record(self.inner.submit_normalized(key, true, None, false));
         }
 
         report
@@ -1269,11 +1343,11 @@ impl AssetStreamer {
             kind: StreamAssetKind::Texture,
             canonical: canonical.clone(),
         };
-        let submit = self.inner.submit_normalized(key.clone(), false, seeded);
-
         let is_ktx2 = canonical
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"));
+        let submit = self.inner.submit_normalized(key, false, seeded, is_ktx2);
+
         if is_ktx2 {
             let coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
             let disk_matches_staged = matches!(
@@ -1348,7 +1422,7 @@ impl AssetStreamer {
             kind: StreamAssetKind::Texture,
             canonical: canonical.clone(),
         };
-        let _ = self.inner.submit_normalized(key, false, seeded);
+        let _ = self.inner.submit_normalized(key, false, seeded, false);
         cached.map(|(stamp, img)| ((canonical, stamp), img))
     }
 
@@ -1370,7 +1444,7 @@ impl AssetStreamer {
             kind: StreamAssetKind::Mesh,
             canonical: canonical.clone(),
         };
-        let _ = self.inner.submit_normalized(key, false, seeded);
+        let _ = self.inner.submit_normalized(key, false, seeded, false);
         cached.map(|(stamp, _, mesh)| ((canonical, stamp), mesh))
     }
 
@@ -1444,9 +1518,12 @@ impl AssetStreamer {
             kind: StreamAssetKind::Texture,
             canonical: canonical.clone(),
         };
+        let origin = match failed_slot {
+            Some(is_srgb) => ErrorOrigin::MaterialSlot(is_srgb),
+            None => ErrorOrigin::SkyboxKtx2,
+        };
         let mut coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
 
-        let mut prior_attempts = 0u64;
         if let Some(staged) = coord.staged_bc7.get_mut(&canonical)
             && staged.stamp == stamp
         {
@@ -1455,22 +1532,29 @@ impl AssetStreamer {
                 Some(false) => staged.failed_linear = true,
                 None => {}
             }
-            prior_attempts = staged.prior_attempts;
-            staged.prior_attempts = 0;
         }
         if let Some(is_srgb) = failed_slot {
-            coord.failed_gpu_uploads.insert((canonical, is_srgb), stamp);
+            coord
+                .failed_gpu_uploads
+                .insert((canonical.clone(), is_srgb), stamp);
         }
 
         let same_already_recorded = coord.errors.get(&key).is_some_and(|e| {
             e.stamp == stamp
-                && e.message == message
-                && e.has_fallback == has_fallback
-                && e.failed_slot == failed_slot
+                && ((origin == ErrorOrigin::SkyboxKtx2 && e.origin == ErrorOrigin::Decode)
+                    || (e.message == message
+                        && e.has_fallback == has_fallback
+                        && e.origin == origin))
         });
         if same_already_recorded {
             return;
         }
+        let prior_attempts = coord
+            .staged_bc7
+            .get_mut(&canonical)
+            .filter(|staged| staged.stamp == stamp)
+            .map(|staged| std::mem::take(&mut staged.prior_attempts))
+            .unwrap_or(0);
         let attempts = coord
             .errors
             .get(&key)
@@ -1484,7 +1568,7 @@ impl AssetStreamer {
                 message,
                 attempts,
                 has_fallback,
-                failed_slot,
+                origin,
                 last_checked: Instant::now(),
             },
         );
