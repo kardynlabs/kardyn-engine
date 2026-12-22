@@ -1371,37 +1371,55 @@ pub fn decode_wav_bytes(bytes: &[u8], label: &str) -> Result<DecodedAudio, Audio
     }
     let data = data_slice.ok_or_else(|| err("missing data chunk"))?;
 
-    let mut mono = Vec::new();
-    match bits_per_sample {
-        16 => {
-            let frame_bytes = (channels as usize) * 2;
-            if data.len() % frame_bytes != 0 {
+    const INV_I16_MAX: f32 = i16::MAX as f32;
+    let mono = match (channels, bits_per_sample) {
+        (1, 16) => {
+            let (frames, rem) = data.as_chunks::<2>();
+            if !rem.is_empty() {
                 return Err(err("data chunk length is not aligned to 16-bit PCM frames"));
             }
-            for frame in data.chunks_exact(frame_bytes) {
-                let mut sum = 0.0f32;
-                for ch in 0..channels as usize {
-                    let s = i16::from_le_bytes([frame[ch * 2], frame[ch * 2 + 1]]);
-                    sum += s as f32 / i16::MAX as f32;
-                }
-                mono.push(sum / channels as f32);
+            let mut mono = Vec::with_capacity(frames.len());
+            for frame in frames {
+                let s = i16::from_le_bytes(*frame);
+                mono.push(s as f32 / INV_I16_MAX);
             }
+            mono
         }
-        8 => {
-            let frame_bytes = channels as usize;
-            if data.len() % frame_bytes != 0 {
+        (2, 16) => {
+            let (frames, rem) = data.as_chunks::<4>();
+            if !rem.is_empty() {
+                return Err(err("data chunk length is not aligned to 16-bit PCM frames"));
+            }
+            let mut mono = Vec::with_capacity(frames.len());
+            for frame in frames {
+                let s0 = i16::from_le_bytes([frame[0], frame[1]]) as f32 / INV_I16_MAX;
+                let s1 = i16::from_le_bytes([frame[2], frame[3]]) as f32 / INV_I16_MAX;
+                mono.push((s0 + s1) / 2.0);
+            }
+            mono
+        }
+        (1, 8) => {
+            let mut mono = Vec::with_capacity(data.len());
+            for &b in data {
+                mono.push((b as f32 - 128.0) / 128.0);
+            }
+            mono
+        }
+        (2, 8) => {
+            let (frames, rem) = data.as_chunks::<2>();
+            if !rem.is_empty() {
                 return Err(err("data chunk length is not aligned to 8-bit PCM frames"));
             }
-            for frame in data.chunks_exact(frame_bytes) {
-                let mut sum = 0.0f32;
-                for &b in frame {
-                    sum += (b as f32 - 128.0) / 128.0;
-                }
-                mono.push(sum / channels as f32);
+            let mut mono = Vec::with_capacity(frames.len());
+            for frame in frames {
+                let s0 = (frame[0] as f32 - 128.0) / 128.0;
+                let s1 = (frame[1] as f32 - 128.0) / 128.0;
+                mono.push((s0 + s1) / 2.0);
             }
+            mono
         }
         _ => return Err(err("only 8-bit and 16-bit PCM WAV files are supported")),
-    }
+    };
 
     Ok(DecodedAudio {
         sample_rate,
@@ -2106,6 +2124,32 @@ impl MixerVoice {
     }
 }
 
+/// Pre-decoded / header-inspected audio clip table ready to swap into [`SoftwareMixer`]
+/// without holding a real-time audio mutex across disk I/O, decoding, or thread startup.
+#[derive(Debug)]
+pub struct PreparedAudioClips {
+    clips: HashMap<String, MixerClipData>,
+    stream_metas: Arc<[stream::StreamClipMeta]>,
+    stream_config: Option<StreamAudioConfig>,
+    prepared_worker: Option<stream::PreparedStreamWorker>,
+}
+
+/// Deferred cleanup returned by [`SoftwareMixer::swap_prepared_clips`] so callers can drop
+/// old PCM buffers, join retired streaming workers, and await file-handle closes off-lock.
+#[derive(Debug)]
+pub struct ClipSwapCleanup {
+    _old_clips: HashMap<String, MixerClipData>,
+    stream_cleanup: stream::StreamReplaceCleanup,
+}
+
+impl ClipSwapCleanup {
+    /// Complete all deferred cleanup (worker shutdown/join, cancel ack wait, buffer drops).
+    pub fn finish(&mut self) {
+        self.stream_cleanup.finish();
+        self._old_clips.clear();
+    }
+}
+
 /// Shared pure-Rust polyphonic bus mixer with per-bus filtering, smooth parameter ramps,
 /// bounded aux effect sends, and dynamic music transitions.
 ///
@@ -2356,22 +2400,29 @@ impl SoftwareMixer {
         victim.stream_state.map(|sv| sv.slot_index)
     }
 
-    /// Decode and load all declared scene audio clips.
+    pub fn stream_config(&self) -> Option<StreamAudioConfig> {
+        self.stream_engine.as_ref().map(|engine| engine.config())
+    }
+
+    pub fn has_active_stream_pool(&self) -> bool {
+        self.stream_engine
+            .as_ref()
+            .is_some_and(|engine| engine.has_active_pool())
+    }
+
+    /// Decode eager clips and inspect/prime streaming WAV clips without holding a mixer lock.
     ///
-    /// When constructed with [`SoftwareMixer::new_streaming`], clips with `stream = true`
-    /// inspect only their WAV header and small priming prefix instead of decoding the full file.
-    /// Replaces previously loaded clips and clears active voices.
-    pub fn load_clips(
-        &mut self,
+    /// When `preallocate_worker` is true and `clips` contains at least one `stream = true` entry,
+    /// the bounded streaming ring pool and background worker thread are also allocated off-lock.
+    pub fn prepare_clips(
         clips: &[AudioClipDesc],
         asset_root: Option<&Path>,
-    ) -> Result<(), AudioError> {
-        let streaming_enabled = self.stream_engine.is_some();
-        let prime_frames = self
-            .stream_engine
-            .as_ref()
-            .map(|engine| engine.config().prime_frames)
-            .unwrap_or(0);
+        stream_config: Option<StreamAudioConfig>,
+        preallocate_worker: bool,
+    ) -> Result<PreparedAudioClips, AudioError> {
+        let streaming_enabled = stream_config.is_some();
+        let sanitized_cfg = stream_config.map(StreamAudioConfig::sanitized);
+        let prime_frames = sanitized_cfg.map(|cfg| cfg.prime_frames).unwrap_or(0);
         let mut loaded = HashMap::with_capacity(clips.len());
         let mut stream_metas = Vec::new();
         for clip in clips {
@@ -2400,8 +2451,10 @@ impl SoftwareMixer {
                 } else {
                     let mut decoded = decode_audio_file(&full)?;
                     let gain = clip.gain.clamp(0.0, 4.0);
-                    for s in &mut decoded.samples {
-                        *s *= gain;
+                    if gain != 1.0 {
+                        for s in &mut decoded.samples {
+                            *s *= gain;
+                        }
                     }
                     MixerClipData::Pcm {
                         samples: Arc::new(decoded.samples),
@@ -2415,8 +2468,10 @@ impl SoftwareMixer {
                 };
                 let mut decoded = decode_audio_file(&full)?;
                 let gain = clip.gain.clamp(0.0, 4.0);
-                for s in &mut decoded.samples {
-                    *s *= gain;
+                if gain != 1.0 {
+                    for s in &mut decoded.samples {
+                        *s *= gain;
+                    }
                 }
                 MixerClipData::Pcm {
                     samples: Arc::new(decoded.samples),
@@ -2431,11 +2486,92 @@ impl SoftwareMixer {
             };
             loaded.insert(clip.name.clone(), data);
         }
-        if let Some(engine) = self.stream_engine.as_mut() {
-            engine.replace_clips(stream_metas)?;
+
+        let arc_metas: Arc<[stream::StreamClipMeta]> = Arc::from(stream_metas);
+        let prepared_worker = if let Some(cfg) = sanitized_cfg
+            && !arc_metas.is_empty()
+            && preallocate_worker
+        {
+            Some(stream::StreamEngine::prepare_worker(cfg, &arc_metas)?)
+        } else {
+            None
+        };
+
+        Ok(PreparedAudioClips {
+            clips: loaded,
+            stream_metas: arc_metas,
+            stream_config: sanitized_cfg,
+            prepared_worker,
+        })
+    }
+
+    /// Install a [`PreparedAudioClips`] table into the mixer without performing disk I/O,
+    /// decoding, worker joins, cancel-ack waits, or large buffer drops under a mixer lock.
+    ///
+    /// Rejects incompatible stream configurations before mutating any mixer state.
+    /// Call [`ClipSwapCleanup::finish`] (or drop the returned token) after releasing any
+    /// real-time audio mutex.
+    pub fn swap_prepared_clips(
+        &mut self,
+        mut prepared: PreparedAudioClips,
+        reset_effects: bool,
+    ) -> Result<ClipSwapCleanup, AudioError> {
+        if !prepared.stream_metas.is_empty() || prepared.prepared_worker.is_some() {
+            let err_path = || {
+                prepared
+                    .stream_metas
+                    .first()
+                    .map(|m| m.path.display().to_string())
+                    .unwrap_or_else(|| "kardyn-audio-stream".to_string())
+            };
+            let Some(target_cfg) = self.stream_config() else {
+                return Err(AudioError::UnsupportedStream {
+                    path: err_path(),
+                    message: "cannot install streamed clips into a non-streaming mixer".to_string(),
+                });
+            };
+            if prepared.stream_config != Some(target_cfg) {
+                return Err(AudioError::UnsupportedStream {
+                    path: err_path(),
+                    message: "prepared stream config does not match target mixer stream config"
+                        .to_string(),
+                });
+            }
         }
-        self.clips = loaded;
+        let stream_cleanup = if let Some(engine) = self.stream_engine.as_mut() {
+            engine.begin_replace_clips(prepared.stream_metas, prepared.prepared_worker.take())?
+        } else {
+            stream::StreamReplaceCleanup::none()
+        };
+        if reset_effects {
+            self.reset_effects();
+        }
+        let old_clips = std::mem::replace(&mut self.clips, prepared.clips);
         self.voices.clear();
+        Ok(ClipSwapCleanup {
+            _old_clips: old_clips,
+            stream_cleanup,
+        })
+    }
+
+    /// Decode and load all declared scene audio clips.
+    ///
+    /// When constructed with [`SoftwareMixer::new_streaming`], clips with `stream = true`
+    /// inspect only their WAV header and small priming prefix instead of decoding the full file.
+    /// Replaces previously loaded clips and clears active voices.
+    pub fn load_clips(
+        &mut self,
+        clips: &[AudioClipDesc],
+        asset_root: Option<&Path>,
+    ) -> Result<(), AudioError> {
+        let stream_config = self.stream_config();
+        let preallocate_worker = self
+            .stream_engine
+            .as_ref()
+            .is_some_and(|engine| !engine.has_active_pool());
+        let prepared = Self::prepare_clips(clips, asset_root, stream_config, preallocate_worker)?;
+        let mut cleanup = self.swap_prepared_clips(prepared, false)?;
+        cleanup.finish();
         Ok(())
     }
 
@@ -2715,6 +2851,7 @@ impl SoftwareMixer {
                     total_frames: *total_frames,
                     buffering: false,
                     last_output_sample: 0.0,
+                    resume_from_sample: 0.0,
                     resume_ramp_pos: 0,
                     resume_ramp_len: 0,
                 })
@@ -2894,7 +3031,17 @@ impl SoftwareMixer {
                         let flush_stride = (slot.capacity() / 4).max(1) as u64;
                         let mut need_wake = false;
                         let mut new_read_pos: Option<u64> = None;
-                        let mut last_committed_rp: Option<u64> = None;
+                        let mut worker_ready = slot.is_worker_ready(sv.generation);
+                        let mut cached_w = if worker_ready {
+                            slot.write_pos_acquire()
+                        } else {
+                            0
+                        };
+                        let mut last_committed_rp = if worker_ready {
+                            Some(slot.read_pos_relaxed())
+                        } else {
+                            None
+                        };
 
                         for f in 0..frames {
                             if v.is_music && v.fade.is_delayed() {
@@ -2907,25 +3054,51 @@ impl SoftwareMixer {
                             let idx1 = idx0 + 1;
                             let frac = (rel_pos - idx0 as f64) as f32;
 
-                            match stream::sample_stream_pair(
-                                prime,
-                                sv.prime_len,
-                                sv.total_frames,
-                                v.looping,
-                                slot,
-                                sv.generation,
-                                idx0,
-                                idx1,
-                                &mut sv.buffering,
-                                resume_watermark,
-                                &mut new_read_pos,
-                            ) {
+                            let sample_res = if idx1 < sv.prime_len {
+                                stream::StreamSample::Ready(
+                                    prime[idx0 as usize],
+                                    prime[idx1 as usize],
+                                )
+                            } else if idx0 >= sv.prime_len
+                                && worker_ready
+                                && !sv.buffering
+                                && (idx0 - sv.prime_len + 1) < cached_w
+                            {
+                                let off0 = idx0 - sv.prime_len;
+                                let off1 = off0 + 1;
+                                new_read_pos = Some(off0);
+                                stream::StreamSample::Ready(slot.peek(off0), slot.peek(off1))
+                            } else {
+                                let res = stream::sample_stream_pair(
+                                    prime,
+                                    sv.prime_len,
+                                    sv.total_frames,
+                                    v.looping,
+                                    slot,
+                                    sv.generation,
+                                    idx0,
+                                    idx1,
+                                    &mut sv.buffering,
+                                    resume_watermark,
+                                    &mut new_read_pos,
+                                );
+                                if !worker_ready && slot.is_worker_ready(sv.generation) {
+                                    worker_ready = true;
+                                    cached_w = slot.write_pos_acquire();
+                                    last_committed_rp = Some(slot.read_pos_relaxed());
+                                } else if worker_ready {
+                                    cached_w = slot.write_pos_acquire();
+                                }
+                                res
+                            };
+
+                            match sample_res {
                                 stream::StreamSample::Ready(s0, s1) => {
                                     let mut sample = s0 + (s1 - s0) * frac;
                                     if sv.resume_ramp_pos < sv.resume_ramp_len {
                                         let t = (sv.resume_ramp_pos as f32 + 1.0)
                                             / sv.resume_ramp_len as f32;
-                                        sample *= t;
+                                        sample = sv.resume_from_sample * (1.0 - t) + sample * t;
                                         sv.resume_ramp_pos += 1;
                                     }
                                     sv.last_output_sample = sample;
@@ -2968,6 +3141,7 @@ impl SoftwareMixer {
                                         sv.last_output_sample = 0.0;
                                         0.0
                                     };
+                                    sv.resume_from_sample = sv.last_output_sample;
                                     if v.is_music {
                                         let fg = if v.fade.is_stopping() {
                                             v.fade.next_gain()
@@ -4631,6 +4805,261 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.iter().any(|&s| s.abs() > 2_000));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn short_underrun_recovers_without_hard_drop_and_scene_reset_cancels_delayed_and_underrunning_streams()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "kardyn_stream_short_underrun_reset_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rate = 16_000u32;
+        // Constant +0.5 DC-like waveform makes any discontinuity on short underrun resume obvious.
+        let raw_dc: Vec<i16> = vec![16_384; 8_192];
+        write_wav_mono_i16(dir.join("dc.wav"), rate, &raw_dc).unwrap();
+
+        let clip = AudioClipDesc {
+            name: "dc".into(),
+            path: Some("dc.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 1.0,
+            stream: true,
+        };
+        let cfg = StreamAudioConfig {
+            max_active_streams: 4,
+            ring_capacity_samples: 1_024,
+            chunk_frames: 256,
+            prime_frames: 0,
+            resume_watermark_samples: 64,
+        };
+        let mut mixer = SoftwareMixer::new_streaming(rate, 1.0, false, cfg);
+        mixer
+            .load_clips(std::slice::from_ref(&clip), Some(&dir))
+            .unwrap();
+
+        let mut ev = AudioEvent::one_shot(0, "dc".into(), 1.0, 1.0);
+        ev.is_music = true;
+        ev.looping = true;
+        ev.pan = -1.0;
+        mixer.trigger(&ev);
+        assert!(mixer.wait_for_stream_prefill(Duration::from_secs(2)));
+
+        // Pause worker and drain until we enter a very short underrun (~6 frames) where
+        // last_output_sample is still significantly non-zero (~0.26).
+        mixer
+            .stream_engine
+            .as_ref()
+            .unwrap()
+            .set_worker_paused_for_test(true);
+
+        let mut prev_l = 0.0f32;
+        let mut underrun_tail_l = 0.0f32;
+        let mut single = [0.0f32; 2];
+        let mut underrun_seen = 0usize;
+        for _ in 0..2_048 {
+            mixer.render_stereo_f32(&mut single);
+            if mixer.stream_stats().underrun_events > 0 {
+                underrun_seen += 1;
+                underrun_tail_l = single[0];
+                if underrun_seen >= 6 {
+                    break;
+                }
+            } else {
+                prev_l = single[0];
+            }
+        }
+        assert_eq!(underrun_seen, 6);
+        assert!(
+            prev_l > 0.45 && underrun_tail_l > 0.15,
+            "expected non-zero decayed sample after short underrun: prev={prev_l} tail={underrun_tail_l}"
+        );
+
+        // Resume worker and verify first resumed sample blends smoothly from underrun_tail_l
+        // rather than dropping abruptly toward zero.
+        mixer
+            .stream_engine
+            .as_ref()
+            .unwrap()
+            .set_worker_paused_for_test(false);
+        assert!(mixer.wait_for_stream_prefill(Duration::from_secs(2)));
+
+        let mut resumed = vec![0.0f32; 128 * 2];
+        mixer.render_stereo_f32(&mut resumed);
+        let first_step = (resumed[0] - underrun_tail_l).abs();
+        assert!(
+            first_step < 0.05,
+            "expected smooth resume from short underrun tail={underrun_tail_l} to first={}",
+            resumed[0]
+        );
+        // After the 64-frame micro-ramp, output settles back to the exact steady +0.5 signal.
+        assert!((resumed[80 * 2] - prev_l).abs() < 1e-5);
+
+        // SceneReset during active underrun + delayed FadeOutIn transition cancels all stream slots.
+        mixer
+            .stream_engine
+            .as_ref()
+            .unwrap()
+            .set_worker_paused_for_test(true);
+        mixer.trigger(&AudioEvent::music_transition(
+            1,
+            MusicTransitionSpec {
+                clip: "dc".into(),
+                volume: 1.0,
+                looping: true,
+                pitch: 1.0,
+                fade_secs: 0.2,
+                mode: MusicTransitionMode::FadeOutIn,
+                curve: MusicFadeCurve::Linear,
+                continuity: MusicContinuity::Restart,
+            },
+        ));
+        assert_eq!(mixer.stream_stats().active_streams, 2);
+        let mut drain = vec![0.0f32; 2_048 * 2];
+        mixer.render_stereo_f32(&mut drain);
+
+        mixer.trigger(&AudioEvent::scene_reset(2));
+        assert_eq!(mixer.active_voice_count(), 0);
+        assert_eq!(mixer.stream_stats().active_streams, 0);
+
+        mixer
+            .stream_engine
+            .as_ref()
+            .unwrap()
+            .set_worker_paused_for_test(false);
+        mixer.trigger(&ev);
+        assert!(mixer.wait_for_stream_prefill(Duration::from_secs(2)));
+        let mut fresh = vec![0.0f32; 64 * 2];
+        mixer.render_stereo_f32(&mut fresh);
+        assert!((fresh[10 * 2] - prev_l).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn swap_prepared_clips_rejects_incompatible_stream_config_without_mutating_mixer() {
+        let dir = std::env::temp_dir().join(format!(
+            "kardyn_swap_incompatible_stream_cfg_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rate = 16_000u32;
+        let raw: Vec<i16> = (0..4_096)
+            .map(|i| ((i as f32 * 0.1).sin() * 14_000.0) as i16)
+            .collect();
+        write_wav_mono_i16(dir.join("track.wav"), rate, &raw).unwrap();
+
+        let stream_clip = AudioClipDesc {
+            name: "stream_track".into(),
+            path: Some("track.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.8,
+            stream: true,
+        };
+        let initial_clip = AudioClipDesc {
+            name: "initial".into(),
+            path: None,
+            frequency_hz: 330.0,
+            duration_secs: 1.0,
+            gain: 0.7,
+            stream: false,
+        };
+
+        // 1. Fresh 6-slot streaming mixer must reject 1-slot prepared worker + clips before mutating.
+        let one_slot_cfg = StreamAudioConfig {
+            max_active_streams: 1,
+            ..StreamAudioConfig::default()
+        };
+        let six_slot_cfg = StreamAudioConfig {
+            max_active_streams: 6,
+            ..StreamAudioConfig::default()
+        };
+        let mut six_slot_mixer = SoftwareMixer::new_streaming(rate, 1.0, false, six_slot_cfg);
+        six_slot_mixer
+            .load_clips(std::slice::from_ref(&initial_clip), Some(&dir))
+            .unwrap();
+        assert!(six_slot_mixer.set_bus_volume(AudioBus::Music, 0.45));
+        let mut play_initial = AudioEvent::one_shot(0, "initial".into(), 1.0, 1.0);
+        play_initial.is_music = true;
+        play_initial.looping = true;
+        six_slot_mixer.trigger(&play_initial);
+        assert_eq!(six_slot_mixer.active_voice_count(), 1);
+
+        let prepared_one_slot = SoftwareMixer::prepare_clips(
+            std::slice::from_ref(&stream_clip),
+            Some(&dir),
+            Some(one_slot_cfg),
+            true,
+        )
+        .unwrap();
+        let err = six_slot_mixer
+            .swap_prepared_clips(prepared_one_slot, true)
+            .unwrap_err();
+        assert!(matches!(err, AudioError::UnsupportedStream { .. }));
+
+        // Previous clips, active voice, bus volume, and absence of pool remain intact.
+        assert_eq!(six_slot_mixer.loaded_clip_count(), 1);
+        assert_eq!(six_slot_mixer.active_voice_count(), 1);
+        assert_eq!(six_slot_mixer.bus_volume(AudioBus::Music), 0.45);
+        assert!(!six_slot_mixer.has_active_stream_pool());
+        let mut out = [0.0f32; 128 * 2];
+        six_slot_mixer.render_stereo_f32(&mut out);
+        assert!(out.iter().any(|&s| s.abs() > 0.05));
+
+        // Swapping with a matching 6-slot prepared set succeeds and handles 2 concurrent streams.
+        let prepared_six_slot = SoftwareMixer::prepare_clips(
+            std::slice::from_ref(&stream_clip),
+            Some(&dir),
+            Some(six_slot_cfg),
+            true,
+        )
+        .unwrap();
+        let mut cleanup = six_slot_mixer
+            .swap_prepared_clips(prepared_six_slot, false)
+            .unwrap();
+        cleanup.finish();
+        let mut s1 = AudioEvent::one_shot_on_bus(1, "stream_track".into(), 0.7, 1.0, AudioBus::Sfx);
+        s1.looping = true;
+        six_slot_mixer.trigger(&s1);
+        six_slot_mixer.trigger(&s1);
+        assert_eq!(six_slot_mixer.stream_stats().active_streams, 2);
+
+        // 2. Non-streaming mixer must reject streamed prepared clips before mutating anything.
+        let mut non_streaming = SoftwareMixer::new(rate, 1.0, false);
+        non_streaming
+            .load_clips(std::slice::from_ref(&initial_clip), Some(&dir))
+            .unwrap();
+        non_streaming.trigger(&play_initial);
+        assert_eq!(non_streaming.active_voice_count(), 1);
+
+        let prepared_streamed = SoftwareMixer::prepare_clips(
+            std::slice::from_ref(&stream_clip),
+            Some(&dir),
+            Some(one_slot_cfg),
+            true,
+        )
+        .unwrap();
+        let err = non_streaming
+            .swap_prepared_clips(prepared_streamed, true)
+            .unwrap_err();
+        assert!(matches!(err, AudioError::UnsupportedStream { .. }));
+        assert_eq!(non_streaming.loaded_clip_count(), 1);
+        assert_eq!(non_streaming.active_voice_count(), 1);
+        let mut out_non_stream = [0.0f32; 128 * 2];
+        non_streaming.render_stereo_f32(&mut out_non_stream);
+        assert!(out_non_stream.iter().any(|&s| s.abs() > 0.05));
+
+        drop(six_slot_mixer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

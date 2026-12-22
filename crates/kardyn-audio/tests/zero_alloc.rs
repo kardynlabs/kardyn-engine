@@ -1,5 +1,9 @@
 //! Verifies that audio render callbacks and real-time triggers perform zero heap allocations
 //! for both in-memory clips and opted-in disk-streamed WAV clips.
+//!
+//! Uses thread-local allocation tracking so parallel `libtest` runner threads never interfere
+//! with counts. Process-wide worker + callback steady-state zero-allocation tracking lives in
+//! the dedicated single-test binary `tests/streaming_memory.rs`.
 
 use kardyn_audio::{LiveAudioMixer, StreamAudioConfig};
 use kardyn_core::audio::{
@@ -9,15 +13,9 @@ use kardyn_core::audio::{
 use kardyn_core::{AudioBus, AudioClipDesc, AudioEvent, write_wav_mono_i16};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 struct CountingAlloc;
-
-static TEST_SERIAL: Mutex<()> = Mutex::new(());
-static GLOBAL_TRACKING: AtomicBool = AtomicBool::new(false);
-static GLOBAL_ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static THREAD_TRACKING: Cell<bool> = const { Cell::new(false) };
@@ -26,9 +24,6 @@ thread_local! {
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if GLOBAL_TRACKING.load(Ordering::Relaxed) {
-            GLOBAL_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
         if THREAD_TRACKING.get() {
             THREAD_ALLOC_COUNT.set(THREAD_ALLOC_COUNT.get() + 1);
         }
@@ -40,9 +35,6 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if GLOBAL_TRACKING.load(Ordering::Relaxed) {
-            GLOBAL_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
         if THREAD_TRACKING.get() {
             THREAD_ALLOC_COUNT.set(THREAD_ALLOC_COUNT.get() + 1);
         }
@@ -52,14 +44,6 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
-
-fn measure_allocs(f: impl FnOnce()) -> usize {
-    GLOBAL_ALLOC_COUNT.store(0, Ordering::SeqCst);
-    GLOBAL_TRACKING.store(true, Ordering::SeqCst);
-    f();
-    GLOBAL_TRACKING.store(false, Ordering::SeqCst);
-    GLOBAL_ALLOC_COUNT.load(Ordering::SeqCst)
-}
 
 fn measure_current_thread_allocs(f: impl FnOnce()) -> usize {
     THREAD_ALLOC_COUNT.set(0);
@@ -71,7 +55,6 @@ fn measure_current_thread_allocs(f: impl FnOnce()) -> usize {
 
 #[test]
 fn render_callbacks_and_triggers_perform_zero_heap_allocations() {
-    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let clips = vec![
         AudioClipDesc {
             name: "sfx_hit".into(),
@@ -170,7 +153,7 @@ fn render_callbacks_and_triggers_perform_zero_heap_allocations() {
     let mut mono_f32 = [0.0f32; 512];
     let mut mono_i16 = [0i16; 512];
 
-    let allocs = measure_allocs(|| {
+    let allocs = measure_current_thread_allocs(|| {
         mixer.trigger(&filter_ev);
         mixer.trigger(&aux_delay_ev);
         mixer.trigger(&send_ev);
@@ -200,7 +183,6 @@ fn render_callbacks_and_triggers_perform_zero_heap_allocations() {
 
 #[test]
 fn streamed_wav_render_callbacks_and_triggers_perform_zero_heap_allocations() {
-    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("kardyn_zero_alloc_stream_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -316,17 +298,16 @@ fn streamed_wav_render_callbacks_and_triggers_perform_zero_heap_allocations() {
     assert!(stereo_f32.iter().any(|&s| s.abs() > 0.05));
     assert!(stereo_i16.iter().any(|&s| s.abs() > 500));
 
-    // 2. Once a streaming voice's file is open, verify steady-state playback + looping across
-    //    multiple ring wraps performs zero heap allocations even process-wide (including worker).
+    // 2. Verify steady-state playback + looping across multiple ring wraps performs zero heap
+    //    allocations on the audio callback thread while the worker actively decodes from disk.
     assert!(mixer.wait_for_stream_prefill(Duration::from_secs(2)));
     let decoded_before = mixer.stream_stats().total_samples_decoded;
-    let mut steady_allocs = 0usize;
-    for _ in 0..32 {
-        assert!(mixer.wait_for_stream_prefill(Duration::from_secs(2)));
-        steady_allocs += measure_allocs(|| {
+    let steady_allocs = measure_current_thread_allocs(|| {
+        for _ in 0..32 {
+            assert!(mixer.wait_for_stream_prefill(Duration::from_secs(2)));
             mixer.render_stereo_f32(&mut stereo_f32);
-        });
-    }
+        }
+    });
     let decoded_after = mixer.stream_stats().total_samples_decoded;
     assert!(
         decoded_after > decoded_before + 10_000,
@@ -334,7 +315,7 @@ fn streamed_wav_render_callbacks_and_triggers_perform_zero_heap_allocations() {
     );
     assert_eq!(
         steady_allocs, 0,
-        "expected zero heap allocations during steady-state streaming render, saw {steady_allocs}"
+        "expected zero callback-thread heap allocations during steady-state streaming render, saw {steady_allocs}"
     );
 
     drop(mixer);

@@ -1,5 +1,9 @@
 //! Verifies that opting in to native disk streaming for a long WAV file does NOT eagerly decode
-//! the payload on load and keeps heap memory strictly bounded across multi-wrap playback.
+//! the payload on load, keeps heap memory strictly bounded across multi-wrap playback, and
+//! performs zero process-wide heap allocations (audio thread + decoder worker) in steady state.
+//!
+//! Keep this integration target single-test so `libtest` never runs a sibling test thread while
+//! process-wide global allocator counters are active.
 
 use kardyn_audio::LiveAudioMixer;
 use kardyn_core::{AudioClipDesc, AudioEvent};
@@ -15,10 +19,12 @@ struct MemoryTrackingAlloc;
 static TRACKING: AtomicBool = AtomicBool::new(false);
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for MemoryTrackingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if TRACKING.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             let cur = LIVE_BYTES.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             PEAK_BYTES.fetch_max(cur, Ordering::Relaxed);
         }
@@ -36,6 +42,7 @@ unsafe impl GlobalAlloc for MemoryTrackingAlloc {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if TRACKING.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             if new_size >= layout.size() {
                 let delta = new_size - layout.size();
                 let cur = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
@@ -120,6 +127,7 @@ fn long_wav_streaming_does_not_eager_decode_and_stays_within_memory_bound() {
 
     LIVE_BYTES.store(0, Ordering::SeqCst);
     PEAK_BYTES.store(0, Ordering::SeqCst);
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
     TRACKING.store(true, Ordering::SeqCst);
 
     mixer.load_clips(&[clip], Some(&dir)).unwrap();
@@ -141,8 +149,14 @@ fn long_wav_streaming_does_not_eager_decode_and_stays_within_memory_bound() {
         peak_after_load
     );
 
-    // Stream 200,000 frames (>6 full ring-buffer wraps beyond the 2048-frame prime prefix).
+    // Trigger playback and wait for the initial file open + ring prefill before entering
+    // steady-state zero-allocation verification across both callback and worker threads.
     mixer.trigger(&play_ev);
+    assert!(mixer.wait_for_stream_prefill(Duration::from_secs(3)));
+
+    // Stream 204,800 frames (>6 full ring-buffer wraps beyond the 2048-frame prime prefix)
+    // and assert zero process-wide heap allocations across render + background disk decoding.
+    let allocs_before_steady = ALLOC_COUNT.load(Ordering::SeqCst);
     let mut heard_signal = false;
     for _ in 0..400 {
         assert!(mixer.wait_for_stream_prefill(Duration::from_secs(3)));
@@ -151,12 +165,17 @@ fn long_wav_streaming_does_not_eager_decode_and_stays_within_memory_bound() {
             heard_signal = true;
         }
     }
+    let steady_allocs = ALLOC_COUNT.load(Ordering::SeqCst) - allocs_before_steady;
 
     TRACKING.store(false, Ordering::SeqCst);
     let peak_total = PEAK_BYTES.load(Ordering::SeqCst);
     let stats_after_play = mixer.stream_stats();
 
     assert!(heard_signal, "expected non-zero streamed audio signal");
+    assert_eq!(
+        steady_allocs, 0,
+        "expected zero process-wide heap allocations during steady-state streaming (callback + worker), saw {steady_allocs}"
+    );
     assert_eq!(stats_after_play.underrun_events, 0);
     assert_eq!(stats_after_play.io_errors, 0);
     assert!(

@@ -303,31 +303,41 @@ pub(crate) fn decode_pcm_frames_to_mono(
     gain: f32,
     out: &mut [f32],
 ) -> usize {
-    let ch_count = channels as usize;
-    match bits_per_sample {
-        16 => {
-            let frame_bytes = ch_count * 2;
+    const INV_I16_MAX: f32 = i16::MAX as f32;
+    match (channels, bits_per_sample) {
+        (1, 16) => {
             let mut count = 0usize;
-            for (frame, dst) in raw.chunks_exact(frame_bytes).zip(out.iter_mut()) {
-                let mut sum = 0.0f32;
-                for ch in 0..ch_count {
-                    let s = i16::from_le_bytes([frame[ch * 2], frame[ch * 2 + 1]]);
-                    sum += s as f32 / i16::MAX as f32;
-                }
-                *dst = (sum / ch_count as f32) * gain;
+            for (frame, dst) in raw.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
+                let s = i16::from_le_bytes(*frame);
+                *dst = (s as f32 / INV_I16_MAX) * gain;
                 count += 1;
             }
             count
         }
-        8 => {
-            let frame_bytes = ch_count;
+        (2, 16) => {
             let mut count = 0usize;
-            for (frame, dst) in raw.chunks_exact(frame_bytes).zip(out.iter_mut()) {
-                let mut sum = 0.0f32;
-                for &b in frame {
-                    sum += (b as f32 - 128.0) / 128.0;
-                }
-                *dst = (sum / ch_count as f32) * gain;
+            for (frame, dst) in raw.as_chunks::<4>().0.iter().zip(out.iter_mut()) {
+                let s0 = i16::from_le_bytes([frame[0], frame[1]]) as f32 / INV_I16_MAX;
+                let s1 = i16::from_le_bytes([frame[2], frame[3]]) as f32 / INV_I16_MAX;
+                *dst = ((s0 + s1) / 2.0) * gain;
+                count += 1;
+            }
+            count
+        }
+        (1, 8) => {
+            let mut count = 0usize;
+            for (&b, dst) in raw.iter().zip(out.iter_mut()) {
+                *dst = ((b as f32 - 128.0) / 128.0) * gain;
+                count += 1;
+            }
+            count
+        }
+        (2, 8) => {
+            let mut count = 0usize;
+            for (frame, dst) in raw.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
+                let s0 = (frame[0] as f32 - 128.0) / 128.0;
+                let s1 = (frame[1] as f32 - 128.0) / 128.0;
+                *dst = ((s0 + s1) / 2.0) * gain;
                 count += 1;
             }
             count
@@ -406,6 +416,7 @@ pub(crate) struct StreamVoiceState {
     pub total_frames: u64,
     pub buffering: bool,
     pub last_output_sample: f32,
+    pub resume_from_sample: f32,
     pub resume_ramp_pos: u16,
     pub resume_ramp_len: u16,
 }
@@ -427,6 +438,10 @@ struct SlotCommand {
     looping: bool,
 }
 
+#[repr(align(64))]
+#[derive(Debug)]
+struct CachePadded<T>(T);
+
 /// One pre-allocated lock-free SPSC stream slot shared between the mixer and the single worker.
 #[derive(Debug)]
 pub(crate) struct StreamSlot {
@@ -440,15 +455,15 @@ pub(crate) struct StreamSlot {
 
     cancelled_gen: AtomicU64,
 
-    worker_gen: AtomicU64,
-    eof: AtomicBool,
-    io_error: AtomicBool,
-
     buf: Box<[AtomicU32]>,
     mask: usize,
     capacity: usize,
-    read_pos: AtomicU64,
-    write_pos: AtomicU64,
+
+    read_pos: CachePadded<AtomicU64>,
+    write_pos: CachePadded<AtomicU64>,
+    worker_gen: AtomicU64,
+    eof: AtomicBool,
+    io_error: AtomicBool,
 }
 
 impl StreamSlot {
@@ -468,21 +483,23 @@ impl StreamSlot {
             cmd_start_frame: AtomicU64::new(0),
             cmd_looping: AtomicBool::new(false),
             cancelled_gen: AtomicU64::new(0),
-            worker_gen: AtomicU64::new(0),
-            eof: AtomicBool::new(false),
-            io_error: AtomicBool::new(false),
             buf: buf.into_boxed_slice(),
             mask: capacity - 1,
             capacity,
-            read_pos: AtomicU64::new(0),
-            write_pos: AtomicU64::new(0),
+            read_pos: CachePadded(AtomicU64::new(0)),
+            write_pos: CachePadded(AtomicU64::new(0)),
+            worker_gen: AtomicU64::new(0),
+            eof: AtomicBool::new(false),
+            io_error: AtomicBool::new(false),
         }
     }
 
     #[inline]
     fn write_command(&self, cmd: SlotCommand) {
         let seq = self.cmd_seq.load(Ordering::Relaxed);
-        self.cmd_seq.store(seq.wrapping_add(1), Ordering::Release);
+        self.cmd_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        // Prevent payload stores from reordering ahead of the odd sequence marker on weakly ordered CPUs.
+        std::sync::atomic::fence(Ordering::Release);
         self.cmd_gen.store(cmd.generation, Ordering::Relaxed);
         self.cmd_active.store(cmd.active, Ordering::Relaxed);
         self.cmd_epoch.store(cmd.epoch, Ordering::Relaxed);
@@ -511,12 +528,27 @@ impl StreamSlot {
                 looping: self.cmd_looping.load(Ordering::Relaxed),
             };
             std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = self.cmd_seq.load(Ordering::Acquire);
+            let s2 = self.cmd_seq.load(Ordering::Relaxed);
             if s1 == s2 {
                 return cmd;
             }
             std::hint::spin_loop();
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_worker_ready(&self, generation: u64) -> bool {
+        self.worker_gen.load(Ordering::Acquire) == generation
+    }
+
+    #[inline]
+    pub(crate) fn write_pos_acquire(&self) -> u64 {
+        self.write_pos.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn read_pos_relaxed(&self) -> u64 {
+        self.read_pos.0.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -527,13 +559,13 @@ impl StreamSlot {
 
     #[inline]
     pub(crate) fn commit_read_pos(&self, read_pos: u64) {
-        self.read_pos.store(read_pos, Ordering::Release);
+        self.read_pos.0.store(read_pos, Ordering::Release);
     }
 
     #[inline]
     pub(crate) fn available_for_consumer(&self) -> usize {
-        let w = self.write_pos.load(Ordering::Acquire);
-        let r = self.read_pos.load(Ordering::Relaxed);
+        let w = self.write_pos.0.load(Ordering::Acquire);
+        let r = self.read_pos.0.load(Ordering::Relaxed);
         w.saturating_sub(r) as usize
     }
 
@@ -550,6 +582,7 @@ impl StreamSlot {
             self.buf[idx].store(sample.to_bits(), Ordering::Relaxed);
         }
         self.write_pos
+            .0
             .store(start_w + samples.len() as u64, Ordering::Release);
     }
 }
@@ -585,7 +618,7 @@ pub(crate) fn sample_stream_pair(
             *buffering = true;
             return StreamSample::Underrun { entered };
         }
-        let w = slot.write_pos.load(Ordering::Acquire);
+        let w = slot.write_pos.0.load(Ordering::Acquire);
         let eof = slot.eof.load(Ordering::Acquire);
         let err = slot.io_error.load(Ordering::Acquire);
         if w > 0 {
@@ -618,7 +651,7 @@ pub(crate) fn sample_stream_pair(
         return StreamSample::Underrun { entered };
     }
 
-    let w = slot.write_pos.load(Ordering::Acquire);
+    let w = slot.write_pos.0.load(Ordering::Acquire);
     let eof = slot.eof.load(Ordering::Acquire);
     let err = slot.io_error.load(Ordering::Acquire);
 
@@ -675,6 +708,145 @@ struct StreamShared {
     io_errors: AtomicU64,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pause_worker: AtomicBool,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pause_before_slot_scan: AtomicBool,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    reached_slot_scan: AtomicBool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn wake_shared(shared: &StreamShared, thread: &std::thread::Thread) {
+    shared.wake_pending.store(true, Ordering::SeqCst);
+    if shared.worker_parked.swap(false, Ordering::SeqCst) {
+        thread.unpark();
+    }
+}
+
+/// Pre-allocated worker pool built off the audio mutex so initial scene streaming startup
+/// never allocates ring buffers or spawns OS threads while holding a callback lock.
+#[derive(Debug)]
+pub(crate) struct PreparedStreamWorker {
+    #[cfg(not(target_arch = "wasm32"))]
+    config: StreamAudioConfig,
+    #[cfg(not(target_arch = "wasm32"))]
+    shared: Arc<StreamShared>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: Option<JoinHandle<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    epoch: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PreparedStreamWorker {
+    fn drop(&mut self) {
+        if let Some(handle) = self.worker.take() {
+            #[cfg(test)]
+            {
+                self.shared.pause_worker.store(false, Ordering::Release);
+                self.shared
+                    .pause_before_slot_scan
+                    .store(false, Ordering::Release);
+            }
+            self.shared.shutdown.store(true, Ordering::Release);
+            self.shared.wake_pending.store(true, Ordering::SeqCst);
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Debug)]
+enum StreamReplaceCleanupInner {
+    #[cfg(not(target_arch = "wasm32"))]
+    Shutdown {
+        shared: Arc<StreamShared>,
+        worker: Option<JoinHandle<()>>,
+        _old_local_clips: Arc<[StreamClipMeta]>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    WaitCancelAck {
+        shared: Arc<StreamShared>,
+        worker_thread: std::thread::Thread,
+        cancel_gen: u64,
+        slot_count: usize,
+        _old_local_clips: Arc<[StreamClipMeta]>,
+        _old_table_clips: Option<Arc<[StreamClipMeta]>>,
+        unused_worker: Option<PreparedStreamWorker>,
+    },
+}
+
+/// Deferred off-lock cleanup produced by [`StreamEngine::begin_replace_clips`].
+#[derive(Debug)]
+pub(crate) struct StreamReplaceCleanup(Option<StreamReplaceCleanupInner>);
+
+impl StreamReplaceCleanup {
+    pub(crate) fn none() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn finish(&mut self) {
+        let Some(inner) = self.0.take() else {
+            return;
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = inner;
+        #[cfg(not(target_arch = "wasm32"))]
+        match inner {
+            StreamReplaceCleanupInner::Shutdown {
+                shared,
+                mut worker,
+                _old_local_clips,
+            } => {
+                #[cfg(test)]
+                {
+                    shared.pause_worker.store(false, Ordering::Release);
+                    shared
+                        .pause_before_slot_scan
+                        .store(false, Ordering::Release);
+                }
+                shared.shutdown.store(true, Ordering::Release);
+                shared.wake_pending.store(true, Ordering::SeqCst);
+                if let Some(handle) = worker.take() {
+                    handle.thread().unpark();
+                    let _ = handle.join();
+                }
+                drop(_old_local_clips);
+            }
+            StreamReplaceCleanupInner::WaitCancelAck {
+                shared,
+                worker_thread,
+                cancel_gen,
+                slot_count,
+                _old_local_clips,
+                _old_table_clips,
+                unused_worker,
+            } => {
+                let deadline = Instant::now() + CANCEL_ACK_TIMEOUT;
+                loop {
+                    let all_acked = shared
+                        .slots
+                        .iter()
+                        .take(slot_count)
+                        .all(|slot| slot.worker_gen.load(Ordering::Acquire) >= cancel_gen);
+                    if all_acked || Instant::now() >= deadline {
+                        break;
+                    }
+                    wake_shared(&shared, &worker_thread);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                drop(unused_worker);
+                drop(_old_table_clips);
+                drop(_old_local_clips);
+            }
+        }
+    }
+}
+
+impl Drop for StreamReplaceCleanup {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 /// Bounded streaming slot pool and dedicated background decoder thread.
@@ -756,19 +928,131 @@ impl StreamEngine {
         }
     }
 
-    /// Replace the loaded streaming clip table.
+    /// Spawn a fresh streaming slot pool and background worker off the mixer lock.
+    pub(crate) fn prepare_worker(
+        config: StreamAudioConfig,
+        clips: &Arc<[StreamClipMeta]>,
+    ) -> Result<PreparedStreamWorker, AudioError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let first_path = clips
+                .first()
+                .map(|c| c.path.display().to_string())
+                .unwrap_or_default();
+            let _ = config;
+            Err(AudioError::UnsupportedStream {
+                path: first_path,
+                message: "disk audio streaming is only supported on native targets".to_string(),
+            })
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let config = config.sanitized();
+            let epoch = 1u64;
+            let mut slots = Vec::with_capacity(config.max_active_streams);
+            for _ in 0..config.max_active_streams {
+                slots.push(StreamSlot::new(config.ring_capacity_samples));
+            }
+            let shared = Arc::new(StreamShared {
+                config,
+                slots: slots.into_boxed_slice(),
+                clip_table_epoch: AtomicU64::new(epoch),
+                clip_table: Mutex::new((epoch, clips.clone())),
+                shutdown: AtomicBool::new(false),
+                wake_pending: AtomicBool::new(false),
+                worker_parked: AtomicBool::new(false),
+                total_samples_decoded: AtomicU64::new(0),
+                total_bytes_read: AtomicU64::new(0),
+                underrun_events: AtomicU64::new(0),
+                underrun_frames: AtomicU64::new(0),
+                io_errors: AtomicU64::new(0),
+                #[cfg(test)]
+                pause_worker: AtomicBool::new(false),
+                #[cfg(test)]
+                pause_before_slot_scan: AtomicBool::new(false),
+                #[cfg(test)]
+                reached_slot_scan: AtomicBool::new(false),
+            });
+            let worker_shared = shared.clone();
+            let handle = std::thread::Builder::new()
+                .name("kardyn-audio-stream".to_string())
+                .spawn(move || stream_worker_main(worker_shared))
+                .map_err(|source| AudioError::Io {
+                    path: "kardyn-audio-stream".to_string(),
+                    source,
+                })?;
+            Ok(PreparedStreamWorker {
+                config,
+                shared,
+                worker: Some(handle),
+                epoch,
+            })
+        }
+    }
+
+    /// Replace the loaded streaming clip table without sleeping, joining threads, or
+    /// dropping old clip buffers while holding an outer mixer lock.
     ///
-    /// If `clips` is empty, shuts down any active worker and releases the ring pool so
-    /// non-streaming scenes incur zero thread and memory overhead.
-    pub(crate) fn replace_clips(&mut self, clips: Vec<StreamClipMeta>) -> Result<(), AudioError> {
+    /// Call [`StreamReplaceCleanup::finish`] (or drop the returned token) after releasing any
+    /// real-time audio lock so old file handles close and retired workers join cleanly.
+    pub(crate) fn begin_replace_clips(
+        &mut self,
+        clips: Arc<[StreamClipMeta]>,
+        prepared_worker: Option<PreparedStreamWorker>,
+    ) -> Result<StreamReplaceCleanup, AudioError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(worker) = &prepared_worker
+            && worker.config != self.config
+        {
+            return Err(AudioError::UnsupportedStream {
+                path: clips
+                    .first()
+                    .map(|c| c.path.display().to_string())
+                    .unwrap_or_else(|| "kardyn-audio-stream".to_string()),
+                message: "prepared stream worker config does not match target mixer config"
+                    .to_string(),
+            });
+        }
+
         if clips.is_empty() {
-            self.shutdown_worker();
-            self.local_clips = Arc::from(Vec::<StreamClipMeta>::new());
-            return Ok(());
+            let old_local_clips = std::mem::replace(
+                &mut self.local_clips,
+                Arc::from(Vec::<StreamClipMeta>::new()),
+            );
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let old_shared = self.shared.take();
+                let old_worker = self.worker.take();
+                if let Some(shared) = old_shared {
+                    #[cfg(test)]
+                    {
+                        shared.pause_worker.store(false, Ordering::Release);
+                        shared
+                            .pause_before_slot_scan
+                            .store(false, Ordering::Release);
+                    }
+                    shared.shutdown.store(true, Ordering::Release);
+                    shared.wake_pending.store(true, Ordering::SeqCst);
+                    if let Some(handle) = &old_worker {
+                        handle.thread().unpark();
+                    }
+                    return Ok(StreamReplaceCleanup(Some(
+                        StreamReplaceCleanupInner::Shutdown {
+                            shared,
+                            worker: old_worker,
+                            _old_local_clips: old_local_clips,
+                        },
+                    )));
+                }
+            }
+            let _ = (old_local_clips, prepared_worker);
+            return Ok(StreamReplaceCleanup::none());
         }
 
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = prepared_worker;
             let first_path = clips[0].path.display().to_string();
             return Err(AudioError::UnsupportedStream {
                 path: first_path,
@@ -778,56 +1062,29 @@ impl StreamEngine {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.epoch = self.epoch.wrapping_add(1).max(1);
-            let arc_clips: Arc<[StreamClipMeta]> = Arc::from(clips);
-
             if self.shared.is_none() {
-                let mut slots = Vec::with_capacity(self.config.max_active_streams);
-                for _ in 0..self.config.max_active_streams {
-                    slots.push(StreamSlot::new(self.config.ring_capacity_samples));
-                }
-                let shared = Arc::new(StreamShared {
-                    config: self.config,
-                    slots: slots.into_boxed_slice(),
-                    clip_table_epoch: AtomicU64::new(self.epoch),
-                    clip_table: Mutex::new((self.epoch, arc_clips.clone())),
-                    shutdown: AtomicBool::new(false),
-                    wake_pending: AtomicBool::new(false),
-                    worker_parked: AtomicBool::new(false),
-                    total_samples_decoded: AtomicU64::new(0),
-                    total_bytes_read: AtomicU64::new(0),
-                    underrun_events: AtomicU64::new(0),
-                    underrun_frames: AtomicU64::new(0),
-                    io_errors: AtomicU64::new(0),
-                    #[cfg(test)]
-                    pause_worker: AtomicBool::new(false),
-                });
-                let worker_shared = shared.clone();
-                let handle = std::thread::Builder::new()
-                    .name("kardyn-audio-stream".to_string())
-                    .spawn(move || stream_worker_main(worker_shared))
-                    .map_err(|source| AudioError::Io {
-                        path: "kardyn-audio-stream".to_string(),
-                        source,
-                    })?;
-                self.shared = Some(shared);
-                self.worker = Some(handle);
-                self.local_clips = arc_clips;
-                return Ok(());
+                let mut prepared = match prepared_worker {
+                    Some(worker) => worker,
+                    None => Self::prepare_worker(self.config, &clips)?,
+                };
+                self.epoch = prepared.epoch;
+                self.next_gen = 1;
+                self.shared = Some(prepared.shared.clone());
+                self.worker = prepared.worker.take();
+                self.local_clips = clips;
+                return Ok(StreamReplaceCleanup::none());
             }
 
-            // Existing worker: cancel all slots first so old file handles close cleanly.
-            let mut cancel_gens = [0u64; MAX_CONFIGURED_ACTIVE_STREAMS];
+            self.epoch = self.epoch.wrapping_add(1).max(1);
+            let cancel_gen = self.alloc_gen();
             let slot_count = self.config.max_active_streams;
-            for item in cancel_gens.iter_mut().take(slot_count) {
-                *item = self.alloc_gen();
-            }
+            let old_local_clips = std::mem::replace(&mut self.local_clips, clips.clone());
+            let mut old_table_clips = None;
             if let Some(shared) = &self.shared {
-                for (idx, slot) in shared.slots.iter().enumerate() {
-                    let generation = cancel_gens[idx];
-                    slot.cancelled_gen.store(generation, Ordering::Release);
+                for slot in shared.slots.iter() {
+                    slot.cancelled_gen.fetch_max(cancel_gen, Ordering::Release);
                     slot.write_command(SlotCommand {
-                        generation,
+                        generation: cancel_gen,
                         active: false,
                         epoch: self.epoch,
                         clip_idx: 0,
@@ -836,33 +1093,39 @@ impl StreamEngine {
                     });
                 }
                 if let Ok(mut guard) = shared.clip_table.lock() {
-                    *guard = (self.epoch, arc_clips.clone());
+                    old_table_clips = Some(std::mem::replace(&mut *guard, (self.epoch, clips)).1);
                 }
                 shared.clip_table_epoch.store(self.epoch, Ordering::Release);
             }
-            self.local_clips = arc_clips;
             self.wake_worker();
 
-            // Wait briefly for the worker to close previous scene file handles.
-            if let Some(shared) = &self.shared {
-                let deadline = Instant::now() + CANCEL_ACK_TIMEOUT;
-                loop {
-                    let all_acked = shared
-                        .slots
-                        .iter()
-                        .take(slot_count)
-                        .enumerate()
-                        .all(|(i, slot)| slot.worker_gen.load(Ordering::Acquire) >= cancel_gens[i]);
-                    if all_acked || Instant::now() >= deadline {
-                        break;
-                    }
-                    self.wake_worker();
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+            if let (Some(shared), Some(handle)) = (&self.shared, &self.worker) {
+                return Ok(StreamReplaceCleanup(Some(
+                    StreamReplaceCleanupInner::WaitCancelAck {
+                        shared: shared.clone(),
+                        worker_thread: handle.thread().clone(),
+                        cancel_gen,
+                        slot_count,
+                        _old_local_clips: old_local_clips,
+                        _old_table_clips: old_table_clips,
+                        unused_worker: prepared_worker,
+                    },
+                )));
             }
 
-            Ok(())
+            Ok(StreamReplaceCleanup::none())
         }
+    }
+
+    /// Replace the loaded streaming clip table synchronously.
+    ///
+    /// If `clips` is empty, shuts down any active worker and releases the ring pool so
+    /// non-streaming scenes incur zero thread and memory overhead.
+    #[cfg(test)]
+    pub(crate) fn replace_clips(&mut self, clips: Vec<StreamClipMeta>) -> Result<(), AudioError> {
+        let mut cleanup = self.begin_replace_clips(Arc::from(clips), None)?;
+        cleanup.finish();
+        Ok(())
     }
 
     fn alloc_gen(&mut self) -> u64 {
@@ -902,7 +1165,7 @@ impl StreamEngine {
         let epoch = self.epoch;
         if let Some(shared) = &self.shared {
             let slot = &shared.slots[slot_index];
-            slot.cancelled_gen.store(generation, Ordering::Release);
+            slot.cancelled_gen.fetch_max(generation, Ordering::Release);
             slot.write_command(SlotCommand {
                 generation,
                 active: false,
@@ -926,7 +1189,7 @@ impl StreamEngine {
             let generation = self.alloc_gen();
             if let Some(shared) = &self.shared {
                 let slot = &shared.slots[slot_index];
-                slot.cancelled_gen.store(generation, Ordering::Release);
+                slot.cancelled_gen.fetch_max(generation, Ordering::Release);
                 slot.write_command(SlotCommand {
                     generation,
                     active: false,
@@ -946,7 +1209,7 @@ impl StreamEngine {
         if let Some(shared) = &self.shared {
             shared.slots[slot_index]
                 .cancelled_gen
-                .store(generation, Ordering::Release);
+                .fetch_max(generation, Ordering::Release);
             self.wake_worker();
         }
     }
@@ -954,13 +1217,8 @@ impl StreamEngine {
     #[inline]
     pub(crate) fn wake_worker(&self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(shared) = &self.shared {
-            shared.wake_pending.store(true, Ordering::SeqCst);
-            if shared.worker_parked.swap(false, Ordering::SeqCst)
-                && let Some(handle) = &self.worker
-            {
-                handle.thread().unpark();
-            }
+        if let (Some(shared), Some(handle)) = (&self.shared, &self.worker) {
+            wake_shared(shared, handle.thread());
         }
     }
 
@@ -999,8 +1257,8 @@ impl StreamEngine {
                     if slot.eof.load(Ordering::Acquire) || slot.io_error.load(Ordering::Acquire) {
                         return true;
                     }
-                    let w = slot.write_pos.load(Ordering::Acquire);
-                    let r = slot.read_pos.load(Ordering::Acquire);
+                    let w = slot.write_pos.0.load(Ordering::Acquire);
+                    let r = slot.read_pos.0.load(Ordering::Acquire);
                     w.saturating_sub(r) as usize >= target_fill
                 });
                 if all_ready {
@@ -1074,7 +1332,12 @@ impl StreamEngine {
         {
             if let Some(shared) = &self.shared {
                 #[cfg(test)]
-                shared.pause_worker.store(false, Ordering::Release);
+                {
+                    shared.pause_worker.store(false, Ordering::Release);
+                    shared
+                        .pause_before_slot_scan
+                        .store(false, Ordering::Release);
+                }
                 shared.shutdown.store(true, Ordering::Release);
                 shared.wake_pending.store(true, Ordering::SeqCst);
             }
@@ -1129,6 +1392,14 @@ impl Default for WorkerSlotState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeStepResult {
+    Idle,
+    Decoded,
+    Preempted,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_chunk_into_slot(
     shared: &StreamShared,
     slot: &StreamSlot,
@@ -1136,13 +1407,13 @@ fn decode_chunk_into_slot(
     max_frames: usize,
     raw_scratch: &mut [u8],
     f32_scratch: &mut [f32],
-) -> bool {
+) -> DecodeStepResult {
     if !local.active || local.eof || max_frames == 0 {
-        return false;
+        return DecodeStepResult::Idle;
     }
     let Some(file) = local.file.as_mut() else {
         local.active = false;
-        return false;
+        return DecodeStepResult::Idle;
     };
 
     let frame_bytes = local.header.frame_bytes() as usize;
@@ -1152,7 +1423,7 @@ fn decode_chunk_into_slot(
         local.active = false;
         local.file = None;
         slot.eof.store(true, Ordering::Release);
-        return false;
+        return DecodeStepResult::Decoded;
     }
 
     let mut produced = 0usize;
@@ -1164,7 +1435,9 @@ fn decode_chunk_into_slot(
         if slot.cmd_gen.load(Ordering::Acquire) != local.generation
             || slot.cancelled_gen.load(Ordering::Acquire) >= local.generation
         {
-            return false;
+            local.active = false;
+            local.file = None;
+            return DecodeStepResult::Preempted;
         }
         let remaining_in_file = total_frames.saturating_sub(local.frame_cursor);
         if remaining_in_file == 0 {
@@ -1186,7 +1459,7 @@ fn decode_chunk_into_slot(
 
         let max_by_raw = raw_scratch.len() / frame_bytes;
         let take = (max_frames - produced)
-            .min(remaining_in_file as usize)
+            .min(remaining_in_file.min(usize::MAX as u64) as usize)
             .min(max_by_raw);
         let byte_len = take * frame_bytes;
         if file.read_exact(&mut raw_scratch[..byte_len]).is_err() {
@@ -1221,15 +1494,18 @@ fn decode_chunk_into_slot(
         }
     }
 
-    // Re-check generation before touching the ring buffer so superseded commands are discarded.
+    // Re-check generation before touching the ring buffer so superseded commands are discarded
+    // and their file handles close immediately.
     if slot.cmd_gen.load(Ordering::Acquire) != local.generation
         || slot.cancelled_gen.load(Ordering::Acquire) >= local.generation
     {
-        return false;
+        local.active = false;
+        local.file = None;
+        return DecodeStepResult::Preempted;
     }
 
     if produced > 0 {
-        let w = slot.write_pos.load(Ordering::Relaxed);
+        let w = slot.write_pos.0.load(Ordering::Relaxed);
         slot.write_samples(w, &f32_scratch[..produced]);
         shared
             .total_samples_decoded
@@ -1244,7 +1520,7 @@ fn decode_chunk_into_slot(
         local.file = None;
         shared.io_errors.fetch_add(1, Ordering::Relaxed);
         slot.io_error.store(true, Ordering::Release);
-        return true;
+        return DecodeStepResult::Decoded;
     }
 
     if hit_eof {
@@ -1254,7 +1530,28 @@ fn decode_chunk_into_slot(
         slot.eof.store(true, Ordering::Release);
     }
 
-    produced > 0 || hit_eof
+    if produced > 0 || hit_eof {
+        DecodeStepResult::Decoded
+    } else {
+        DecodeStepResult::Idle
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn refresh_worker_clip_table(
+    shared: &StreamShared,
+    local_epoch: &mut u64,
+    local_clips: &mut Arc<[StreamClipMeta]>,
+) {
+    let next = shared
+        .clip_table
+        .lock()
+        .ok()
+        .map(|guard| (guard.0, guard.1.clone()));
+    if let Some((epoch, clips)) = next {
+        *local_epoch = epoch;
+        *local_clips = clips;
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1283,11 +1580,21 @@ fn stream_worker_main(shared: Arc<StreamShared>) {
         }
 
         let current_epoch = shared.clip_table_epoch.load(Ordering::Acquire);
-        if current_epoch != local_epoch
-            && let Ok(guard) = shared.clip_table.lock()
-        {
-            local_epoch = guard.0;
-            local_clips = guard.1.clone();
+        if current_epoch != local_epoch {
+            refresh_worker_clip_table(&shared, &mut local_epoch, &mut local_clips);
+        }
+
+        #[cfg(test)]
+        if shared.pause_before_slot_scan.load(Ordering::Acquire) {
+            shared.reached_slot_scan.store(true, Ordering::Release);
+            while shared.pause_before_slot_scan.load(Ordering::Acquire)
+                && !shared.shutdown.load(Ordering::Acquire)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
         }
 
         let mut did_work = false;
@@ -1308,8 +1615,8 @@ fn stream_worker_main(shared: Arc<StreamShared>) {
                 local.generation = cmd.generation;
 
                 // Consumer does not access ring pointers while worker_gen != cmd.generation.
-                slot.read_pos.store(0, Ordering::Relaxed);
-                slot.write_pos.store(0, Ordering::Relaxed);
+                slot.read_pos.0.store(0, Ordering::Relaxed);
+                slot.write_pos.0.store(0, Ordering::Relaxed);
                 slot.eof.store(false, Ordering::Relaxed);
                 slot.io_error.store(false, Ordering::Relaxed);
 
@@ -1318,8 +1625,15 @@ fn stream_worker_main(shared: Arc<StreamShared>) {
                     continue;
                 }
 
+                // Refresh clip table on demand if replace_clips advanced the epoch mid-scan.
+                if cmd.epoch > local_epoch {
+                    refresh_worker_clip_table(&shared, &mut local_epoch, &mut local_clips);
+                }
+
                 if cmd.epoch != local_epoch {
-                    slot.io_error.store(true, Ordering::Relaxed);
+                    // Superseded command from an older scene epoch: finish cleanly without an I/O error.
+                    local.eof = true;
+                    slot.eof.store(true, Ordering::Relaxed);
                     slot.worker_gen.store(cmd.generation, Ordering::Release);
                     continue;
                 }
@@ -1372,6 +1686,10 @@ fn stream_worker_main(shared: Arc<StreamShared>) {
                             &mut raw_scratch,
                             &mut f32_scratch,
                         );
+                        if slot.cancelled_gen.load(Ordering::Acquire) >= cmd.generation {
+                            local.active = false;
+                            local.file = None;
+                        }
                         slot.worker_gen.store(cmd.generation, Ordering::Release);
                     }
                     Err(_) => {
@@ -1393,12 +1711,12 @@ fn stream_worker_main(shared: Arc<StreamShared>) {
                 continue;
             }
 
-            let r = slot.read_pos.load(Ordering::Acquire);
-            let w = slot.write_pos.load(Ordering::Relaxed);
+            let r = slot.read_pos.0.load(Ordering::Acquire);
+            let w = slot.write_pos.0.load(Ordering::Relaxed);
             let free = slot.capacity.saturating_sub(w.saturating_sub(r) as usize);
             if free >= chunk_frames {
                 let to_decode = free.min(chunk_frames);
-                if decode_chunk_into_slot(
+                match decode_chunk_into_slot(
                     &shared,
                     slot,
                     local,
@@ -1406,12 +1724,16 @@ fn stream_worker_main(shared: Arc<StreamShared>) {
                     &mut raw_scratch,
                     &mut f32_scratch,
                 ) {
-                    did_work = true;
+                    DecodeStepResult::Decoded | DecodeStepResult::Preempted => {
+                        did_work = true;
+                    }
+                    DecodeStepResult::Idle => {}
                 }
             }
         }
 
         if !did_work {
+            let any_active = states.iter().any(|s| s.active && !s.eof);
             shared.worker_parked.store(true, Ordering::SeqCst);
             if shared.wake_pending.swap(false, Ordering::SeqCst)
                 || shared.shutdown.load(Ordering::Acquire)
@@ -1419,7 +1741,11 @@ fn stream_worker_main(shared: Arc<StreamShared>) {
                 shared.worker_parked.store(false, Ordering::Relaxed);
                 continue;
             }
-            std::thread::park_timeout(WORKER_PARK_TIMEOUT);
+            if any_active {
+                std::thread::park_timeout(WORKER_PARK_TIMEOUT);
+            } else {
+                std::thread::park();
+            }
             shared.worker_parked.store(false, Ordering::Relaxed);
         }
     }
@@ -1686,6 +2012,244 @@ mod tests {
         assert!(matches!(sample, StreamSample::Finished));
         assert_eq!(engine.stats(1).io_errors, 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn epoch_refresh_mid_slot_scan_avoids_false_io_error() {
+        let dir = make_temp_dir("epoch_mid_scan");
+        let path_a = dir.join("scene_a.wav");
+        let path_b = dir.join("scene_b.wav");
+        let raw_a: Vec<i16> = (0..4_096).map(|i| ((i % 64) as i16) * 200).collect();
+        let raw_b: Vec<i16> = (0..4_096)
+            .map(|i| (((i as f32 * 0.11).sin()) * 16_000.0) as i16)
+            .collect();
+        write_wav_mono_i16(&path_a, 16_000, &raw_a).unwrap();
+        write_wav_mono_i16(&path_b, 16_000, &raw_b).unwrap();
+        let eager_b = decode_wav_file(&path_b).unwrap();
+
+        let cfg = StreamAudioConfig {
+            max_active_streams: 2,
+            ring_capacity_samples: 2_048,
+            chunk_frames: 512,
+            prime_frames: 0,
+            resume_watermark_samples: 256,
+        };
+        let meta_a = load_wav_stream_clip(&path_a, 1.0, cfg.prime_frames).unwrap();
+        let meta_b = load_wav_stream_clip(&path_b, 1.0, cfg.prime_frames).unwrap();
+
+        let mut engine = StreamEngine::new(cfg);
+        engine.replace_clips(vec![meta_a]).unwrap();
+
+        // Pause the worker right after it has checked clip_table_epoch (local_epoch == 1)
+        // and right before it enters the slot scan loop.
+        let shared = engine.shared.as_ref().unwrap().clone();
+        shared.reached_slot_scan.store(false, Ordering::Release);
+        shared.pause_before_slot_scan.store(true, Ordering::Release);
+        engine.wake_worker();
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !shared.reached_slot_scan.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < wait_deadline,
+                "worker did not reach mid-scan barrier in time"
+            );
+            engine.wake_worker();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Advance clip_table to epoch 2 and schedule slot 0 on scene_b while worker still holds
+        // local_epoch == 1 inside the scan loop.
+        let mut cleanup = engine
+            .begin_replace_clips(Arc::from(vec![meta_b]), None)
+            .unwrap();
+        let gen_b = engine.start_slot(0, 0, 0, true);
+
+        // Release the worker into the slot scan and wait for prefill.
+        shared
+            .pause_before_slot_scan
+            .store(false, Ordering::Release);
+        engine.wake_worker();
+        cleanup.finish();
+
+        assert!(engine.wait_for_prefill(&[(0, gen_b)], Duration::from_secs(2)));
+        assert_eq!(engine.stats(1).io_errors, 0);
+
+        let slot = engine.slot(0);
+        let mut buffering = false;
+        let mut new_rp = None;
+        for idx in 0..512u64 {
+            let sample = sample_stream_pair(
+                &[],
+                0,
+                4_096,
+                true,
+                slot,
+                gen_b,
+                idx,
+                idx + 1,
+                &mut buffering,
+                engine.resume_watermark(),
+                &mut new_rp,
+            );
+            let StreamSample::Ready(s0, s1) = sample else {
+                panic!("expected Ready sample from scene_b at idx {idx}, got {sample:?}");
+            };
+            assert_eq!(s0, eager_b.samples[idx as usize]);
+            assert_eq!(s1, eager_b.samples[idx as usize + 1]);
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn idle_worker_parks_cleanly_and_wakes_on_start_or_shutdown() {
+        let dir = make_temp_dir("idle_park");
+        let wav_path = dir.join("idle.wav");
+        let raw: Vec<i16> = (0..4_096)
+            .map(|i| ((i as f32 * 0.08).sin() * 12_000.0) as i16)
+            .collect();
+        write_wav_mono_i16(&wav_path, 16_000, &raw).unwrap();
+
+        let cfg = StreamAudioConfig {
+            max_active_streams: 2,
+            ring_capacity_samples: 2_048,
+            chunk_frames: 512,
+            prime_frames: 0,
+            resume_watermark_samples: 256,
+        };
+        let meta = load_wav_stream_clip(&wav_path, 1.0, cfg.prime_frames).unwrap();
+        let mut engine = StreamEngine::new(cfg);
+        engine.replace_clips(vec![meta]).unwrap();
+
+        // Let the worker settle into its parked idle state with no active streams.
+        let shared = engine.shared.as_ref().unwrap().clone();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shared.worker_parked.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "idle worker did not park promptly"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(shared.worker_parked.load(Ordering::Acquire));
+
+        // Starting a stream wakes the parked worker immediately and fills the ring.
+        let generation = engine.start_slot(0, 0, 0, true);
+        assert!(engine.wait_for_prefill(&[(0, generation)], Duration::from_secs(2)));
+        assert!(engine.stats(1).total_samples_decoded >= 1_536);
+
+        // Cancelling returns the worker to parked idle and shutdown joins cleanly.
+        engine.cancel_all_slots();
+        let idle_deadline = Instant::now() + Duration::from_secs(2);
+        while !shared.worker_parked.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < idle_deadline,
+                "cancelled worker did not return to idle park"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        engine.replace_clips(Vec::new()).unwrap();
+        assert!(!engine.stats(0).worker_running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rapid_command_churn_slot_stealing_and_scene_reset_stay_clean() {
+        use crate::audio::{AudioBus, AudioClipDesc, AudioEvent, SoftwareMixer};
+
+        let dir = make_temp_dir("churn");
+        let path_a = dir.join("churn_a.wav");
+        let path_b = dir.join("churn_b.wav");
+        let raw_a: Vec<i16> = (0..6_000)
+            .map(|i| ((i as f32 * 0.09).sin() * 14_000.0) as i16)
+            .collect();
+        let raw_b: Vec<i16> = (0..6_000)
+            .map(|i| ((i as f32 * 0.13).cos() * 14_000.0) as i16)
+            .collect();
+        write_wav_mono_i16(&path_a, 16_000, &raw_a).unwrap();
+        write_wav_mono_i16(&path_b, 16_000, &raw_b).unwrap();
+
+        let clip_a = AudioClipDesc {
+            name: "a".into(),
+            path: Some("churn_a.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.8,
+            stream: true,
+        };
+        let clip_b = AudioClipDesc {
+            name: "b".into(),
+            path: Some("churn_b.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.8,
+            stream: true,
+        };
+
+        let cfg = StreamAudioConfig {
+            max_active_streams: 2,
+            ring_capacity_samples: 2_048,
+            chunk_frames: 512,
+            prime_frames: 256,
+            resume_watermark_samples: 256,
+        };
+        let mut mixer = SoftwareMixer::new_streaming(16_000, 1.0, false, cfg);
+        mixer
+            .load_clips(&[clip_a.clone(), clip_b.clone()], Some(&dir))
+            .unwrap();
+
+        let mut block = [0.0f32; 256 * 2];
+        for round in 0..24 {
+            for k in 0..5 {
+                let name = if (round + k) % 2 == 0 { "a" } else { "b" };
+                let mut ev = AudioEvent::one_shot_on_bus(
+                    round as u64,
+                    name.into(),
+                    0.7,
+                    1.0,
+                    AudioBus::Ambience,
+                );
+                ev.looping = k % 2 == 0;
+                mixer.trigger(&ev);
+            }
+            assert!(mixer.stream_stats().active_streams <= 2);
+            mixer.render_stereo_f32(&mut block);
+            assert!(block.iter().all(|s| s.is_finite()));
+
+            if round % 4 == 0 {
+                mixer.trigger(&AudioEvent::scene_reset(round as u64));
+                assert_eq!(mixer.active_voice_count(), 0);
+                assert_eq!(mixer.stream_stats().active_streams, 0);
+            }
+            if round % 6 == 3 {
+                mixer
+                    .load_clips(&[clip_b.clone(), clip_a.clone()], Some(&dir))
+                    .unwrap();
+                assert_eq!(mixer.stream_stats().active_streams, 0);
+            }
+        }
+
+        // Reload to clip_b only and verify churn_a.wav can be deleted immediately with zero errors.
+        mixer.load_clips(&[clip_b], Some(&dir)).unwrap();
+        std::fs::remove_file(&path_a).unwrap();
+        assert_eq!(mixer.stream_stats().io_errors, 0);
+
+        let mut play_b = AudioEvent::one_shot(0, "b".into(), 0.9, 1.0);
+        play_b.is_music = true;
+        play_b.looping = true;
+        mixer.trigger(&play_b);
+        assert!(mixer.wait_for_stream_prefill(Duration::from_secs(2)));
+        mixer.render_stereo_f32(&mut block);
+        assert!(block.iter().any(|&s| s.abs() > 0.1));
+        assert_eq!(mixer.stream_stats().io_errors, 0);
+
+        drop(mixer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
