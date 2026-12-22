@@ -629,6 +629,11 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(create[:5], ["gh", "api", "--method", "POST", f"repos/{r.REPO}/releases"])
         self.assertIn("draft=true", create)
         self.assertIn("generate_release_notes=true", create)
+        notes, = [arg for arg in create if arg.startswith("body=")]
+        self.assertIn("v0.12.0", notes)
+        self.assertIn("schema version 1", notes)
+        self.assertIn("`onInit`", notes)
+        self.assertIn("first fixed update", notes)
         self.assertTrue(all("/releases/44/assets?name=" in c[4]
                             for c in self.commands if "--input" in c))
         self.assertNotIn("--clobber", " ".join(" ".join(c) for c in self.commands))
