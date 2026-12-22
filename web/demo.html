@@ -76,6 +76,9 @@
       background: #080e19;
       box-shadow: 0 30px 90px #0008;
     }
+    iframe[data-demo="sparkshift"] {
+      height: min(90vh, 820px);
+    }
     footer {
       color: #8ba4bd;
       font-size: 13px;
@@ -89,12 +92,13 @@
     </nav>
     <h1>Small engine. Real play.</h1>
     <p>
-      Play 2D and 3D games exported directly from Kardyn right in your browser:
-      Flappy Kardyn in 2D and 3D, plus East Dock 07, a 3D first-person shooting
-      range with pointer-lock aim, recoil, reload, and breakable targets.
+      Play games exported from Kardyn in your browser. Dodge drones in
+      Sparkshift, fly through Flappy Kardyn in 2D or 3D, or practice your
+      aim at the East Dock 07 shooting range.
     </p>
     <div class="switch" role="group" aria-label="Choose a demo">
       <button data-demo="fps-3d" aria-pressed="true">East Dock 07 (3D FPS)</button
+      ><button data-demo="sparkshift" aria-pressed="false">Sparkshift</button
       ><button data-demo="flappy-3d" aria-pressed="false">Flappy 3D</button
       ><button data-demo="flappy-2d" aria-pressed="false">Flappy 2D</button
       ><a id="open-direct" class="direct" href="./fps-3d/" target="_blank" rel="noopener">Open standalone</a>
@@ -114,6 +118,8 @@
     const hints = {
       "fps-3d":
         "Click the viewport to capture mouse aim. WASD move, LMB fire, RMB aim, R reload, Space jump, C crouch, F8 restart.",
+      sparkshift:
+        "Swipe or use WASD or the arrow keys to steer. Collect 62 crystals. Gold cells let you chase the drones. P pauses, R restarts.",
       "flappy-3d":
         "Flappy Kardyn 3D. Space, click, or touch to flap. R to restart.",
       "flappy-2d":
@@ -124,11 +130,15 @@
     const direct = document.getElementById("open-direct");
     const hint = document.getElementById("demo-hint");
     function selectDemo(id) {
-      if (!(id in hints)) id = "fps-3d";
+      if (!Object.hasOwn(hints, id)) id = "fps-3d";
       for (const b of buttons)
         b.setAttribute("aria-pressed", String(b.dataset.demo === id));
-      frame.src = "./" + id + "/";
-      direct.href = "./" + id + "/";
+      const url = id === "sparkshift"
+        ? "https://kardynlabs.github.io/website/demo/sparkshift/"
+        : "./" + id + "/";
+      frame.dataset.demo = id;
+      frame.src = url;
+      direct.href = url;
       hint.textContent = hints[id];
     }
     for (const button of buttons)
@@ -136,6 +146,6 @@
     const param =
       new URLSearchParams(location.search).get("demo") ||
       location.hash.replace(/^#/, "");
-    if (param && param in hints) selectDemo(param);
+    if (param && Object.hasOwn(hints, param)) selectDemo(param);
   </script>
 </html>
