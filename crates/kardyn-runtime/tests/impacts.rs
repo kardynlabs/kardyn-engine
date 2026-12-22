@@ -143,3 +143,103 @@ fn below_threshold_and_sensor_contacts_do_not_trigger() {
         assert!(sim.impact("actor").is_none());
     }
 }
+
+#[test]
+fn simultaneous_corner_hits_choose_fastest_then_name_and_restart_recovery() {
+    for mode in ["2d", "3d"] {
+        for reverse in [false, true] {
+            for y_speed in [6_f32, 12., 18.] {
+                let walls = [
+                    r#"
+[[entities]]
+name="z_wall"
+transform={position=[0.14,0,0]}
+body={body_type="static"}
+collider={shape="box",half_extents=[0.05,2,2]}
+"#,
+                    r#"
+[[entities]]
+name="a_wall"
+transform={position=[0,0.14,0]}
+body={body_type="static"}
+collider={shape="box",half_extents=[2,0.05,2]}
+"#,
+                ];
+                let scene = format!(
+                    r#"
+[scene]
+name="corner"
+mode="{mode}"
+gravity=[0,0,0]
+[[scripts]]
+path="impact.ts"
+[[entities]]
+name="actor"
+body={{body_type="dynamic",linear_velocity=[12,{y_speed},0],fixed_rotation=true}}
+collider={{shape="box",half_extents=[0.1,0.1,0.1]}}
+{}{}
+"#,
+                    walls[usize::from(reverse)],
+                    walls[usize::from(!reverse)]
+                );
+                let mut separating = simulation(
+                    &scene.replace(
+                        &format!("linear_velocity=[12,{y_speed},0]"),
+                        "linear_velocity=[-0.1,-0.1,0]",
+                    ),
+                    r#"export function onInit(w) {
+                        if (!w.impacts.watch("actor",{minSpeed:0.01,recoveryTicks:4})) throw Error("watch");
+                    }"#,
+                );
+                separating.step_once().unwrap();
+                assert!(
+                    !separating.snapshot().collisions.is_empty(),
+                    "separating contact in {mode}"
+                );
+                assert!(separating.impact("actor").is_none());
+                let mut sim = simulation(
+                    &scene,
+                    r#"
+export function onInit(w) {
+    if (!w.impacts.watch("actor",{minSpeed:1,recoveryTicks:4})) throw Error("watch");
+}
+"#,
+                );
+                sim.step_once().unwrap();
+                let contacts = sim.snapshot().collisions;
+                for wall in ["a_wall", "z_wall"] {
+                    assert!(
+                        contacts
+                            .iter()
+                            .any(|c| c.name_a == wall || c.name_b == wall),
+                        "missing {wall} contact in {mode}: {contacts:?}"
+                    );
+                }
+                let hit = sim.impact("actor").unwrap();
+                assert_eq!(
+                    hit.other,
+                    if y_speed < 12. { "z_wall" } else { "a_wall" },
+                    "{mode} reversed={reverse} speed={y_speed}"
+                );
+                assert!((hit.speed - y_speed.max(12.)).abs() < 1e-4);
+                assert_eq!(hit.remaining_ticks, 4);
+                // Moving away ages the reaction before the next distinct impact.
+                sim.set_velocity("actor", [-1., -1., 0.]).unwrap();
+                sim.step_once().unwrap();
+                assert_eq!(sim.impact("actor").unwrap().tick, hit.tick);
+                assert_eq!(sim.impact("actor").unwrap().remaining_ticks, 3);
+                // A later hit restarts recovery even when it is slower than the old hit.
+                sim.set_position("actor", [0., 0., 0.]).unwrap();
+                sim.set_velocity("actor", [12., 12., 0.]).unwrap();
+                sim.step_once().unwrap();
+                let restarted = sim.impact("actor").unwrap();
+                assert_eq!(restarted.tick, 3);
+                assert_eq!(restarted.remaining_ticks, 4);
+                assert!((restarted.speed - 12.).abs() < 1e-4);
+                sim.set_velocity("actor", [-1., -1., 0.]).unwrap();
+                sim.step_ticks(4).unwrap();
+                assert!(sim.impact("actor").is_none());
+            }
+        }
+    }
+}

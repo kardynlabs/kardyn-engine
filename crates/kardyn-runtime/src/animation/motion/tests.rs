@@ -218,3 +218,94 @@ fn event_only_tracks_do_not_move_the_actor_and_bound_extreme_playback() {
     assert_eq!(sim.root_motion("hero"), None);
     assert_eq!(sim.snapshot().entities[0].position, [0.; 3]);
 }
+
+#[test]
+fn missing_or_reordered_marker_pairs_fall_back_during_interrupted_fades() {
+    for markers in [
+        r#"[{"name":"L","time":0.0625},{"name":"X","time":0.25}]"#,
+        r#"[{"name":"L","time":0.0625},{"name":"X","time":0.125},{"name":"R","time":0.375}]"#,
+    ] {
+        let (_dir, mut sim) = actor(
+            r#"
+[entities.animation.machine]
+initial="walk"
+parameters={fast=false}
+blend_duration=0.5
+transitions=[{to="run",when={fast=true},sync_phase=true},{to="walk",sync_phase=true}]
+[entities.animation.machine.states]
+walk={clip="stride"}
+run={clip="sprint"}
+"#,
+            "",
+        );
+        let spec = serde_json::from_value(serde_json::json!({"clips":{
+            "stride":{"markers":[{"name":"L","time":0},{"name":"R","time":0.5}]},
+            "sprint":{"markers":serde_json::from_str::<serde_json::Value>(markers).unwrap(),
+                "events":[{"name":"skipped","time":0.0625},{"name":"land","time":0.25}]}
+        }}))
+        .unwrap();
+        assert!(sim.set_animation_motion("hero", Some(spec)));
+        sim.step_ticks(2).unwrap();
+        assert!(sim.core.borrow_mut().set_animation_parameter(
+            "hero",
+            "fast",
+            Parameter::Flag(true)
+        ));
+        sim.step_once().unwrap();
+        let before = sim.snapshot().entities[0].animation.clone().unwrap();
+        assert_eq!(before.time, 0.25); // normalized 0.25 * 0.5, then one fixed step
+        assert_eq!(
+            sim.animation_events("hero")
+                .iter()
+                .map(|e| e.cue.name.as_str())
+                .collect::<Vec<_>>(),
+            ["land"]
+        );
+        assert!(sim.core.borrow_mut().set_animation_parameter(
+            "hero",
+            "fast",
+            Parameter::Flag(false)
+        ));
+        sim.step_once().unwrap();
+        let after = sim.snapshot().entities[0].animation.clone().unwrap();
+        let outgoing = after.previous_state.as_ref().unwrap();
+        assert_eq!(outgoing.clip, before.clip);
+        assert_eq!(outgoing.time, before.time);
+        assert_eq!(outgoing.blend_elapsed, before.blend_elapsed);
+        assert!(outgoing.previous_state.is_some());
+        assert!(sim.animation_events("hero").is_empty());
+    }
+}
+
+#[test]
+fn exact_loop_end_emits_once_and_playback_reset_restarts_event_crossings() {
+    let (_dir, mut sim) = actor(r#"animation={clip="stride",time=0.875}"#, "");
+    let spec = serde_json::from_value(serde_json::json!({"clips":{"stride":{"events":[
+        {"name":"early","time":0.125},{"name":"end","time":1}
+    ]}}}))
+    .unwrap();
+    assert!(sim.set_animation_motion("hero", Some(spec)));
+    for expected in ["end", "early"] {
+        sim.step_once().unwrap();
+        let events = sim.animation_events("hero");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].cue.name, expected);
+    }
+    assert!(sim.core.borrow_mut().set_animation_control(
+        "hero",
+        AnimationControlSpec {
+            reset_time: true,
+            ..Default::default()
+        }
+    ));
+    sim.step_once().unwrap();
+    assert_eq!(
+        sim.snapshot().entities[0].animation.as_ref().unwrap().time,
+        0.125
+    );
+    assert_eq!(sim.animation_events("hero")[0].cue.name, "early");
+    sim.step_ticks(7).unwrap();
+    assert_eq!(sim.animation_events("hero")[0].cue.name, "end");
+    sim.step_once().unwrap();
+    assert_eq!(sim.animation_events("hero")[0].cue.name, "early");
+}
