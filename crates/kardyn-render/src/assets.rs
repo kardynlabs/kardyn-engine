@@ -1,6 +1,10 @@
 //! Runtime texture (PNG) and 3D mesh (glTF/GLB) asset loader with skeletal animation,
 //! PBR texture maps, strict accessor validation, and canonical path + mtime caching.
 
+mod ik;
+mod mixing;
+mod root_motion;
+
 use crate::RenderError;
 use crate::mesh::{SkinnedVertex, Vertex, fallback_tangent};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
@@ -170,12 +174,17 @@ impl LoadedMesh {
 
     /// Returns true when this asset can use the retained static GPU mesh cache (no active animation).
     pub fn is_static(&self, anim: Option<&AnimationState>) -> bool {
-        anim.is_none() || self.animations.is_empty() || self.instances.is_empty()
+        self.instances.is_empty()
+            || anim.is_none_or(|a| self.animations.is_empty() && a.ik.is_empty())
     }
 
     fn compute_pose_world_matrices(&self, anim: Option<&AnimationState>) -> Vec<Mat4> {
         let locals = self.compute_pose_local_matrices(anim);
-        compute_world_matrices(&self.nodes, &self.root_nodes, &locals)
+        let mut worlds = compute_world_matrices(&self.nodes, &self.root_nodes, &locals);
+        if let Some(anim) = anim {
+            self.apply_ik(&mut worlds, &anim.ik);
+        }
+        worlds
     }
 
     fn compute_pose_local_matrices(&self, anim: Option<&AnimationState>) -> Vec<Mat4> {
@@ -199,42 +208,9 @@ impl LoadedMesh {
             return local_mats;
         };
 
-        let sample_clip = |c: &GltfAnimation, time: f32, looping: bool| {
-            let st = if c.duration <= 1e-6 || !time.is_finite() {
-                0.0
-            } else if looping {
-                time.rem_euclid(c.duration)
-            } else {
-                time.clamp(0.0, c.duration)
-            };
-            let mut translations: Vec<Vec3> =
-                self.nodes.iter().map(|n| n.rest_translation).collect();
-            let mut rotations: Vec<Quat> = self.nodes.iter().map(|n| n.rest_rotation).collect();
-            let mut scales: Vec<Vec3> = self.nodes.iter().map(|n| n.rest_scale).collect();
-            let mut modified = vec![false; self.nodes.len()];
-            for ch in &c.channels {
-                if ch.node_idx >= self.nodes.len() {
-                    continue;
-                }
-                modified[ch.node_idx] = true;
-                match &ch.output {
-                    AnimChannelOutput::Translation(vals) => {
-                        translations[ch.node_idx] =
-                            sample_vec3(&ch.times, vals, ch.interpolation, st);
-                    }
-                    AnimChannelOutput::Scale(vals) => {
-                        scales[ch.node_idx] = sample_vec3(&ch.times, vals, ch.interpolation, st);
-                    }
-                    AnimChannelOutput::Rotation(vals) => {
-                        rotations[ch.node_idx] = sample_quat(&ch.times, vals, ch.interpolation, st);
-                    }
-                }
-            }
-            (translations, rotations, scales, modified)
-        };
-
-        let (mut translations, mut rotations, mut scales, mut modified) =
-            sample_clip(clip, state.time, state.looping);
+        let (mut translations, mut rotations, mut scales, mut modified) = self
+            .mixed_pose(state, clip)
+            .unwrap_or_else(|| self.sample_clip(clip, state.time, state.looping));
 
         // Smooth crossfade blending from previous_clip -> clip when blend_duration > 0.
         if state.previous_state.is_none()
@@ -249,7 +225,7 @@ impl LoadedMesh {
             let raw_alpha = (state.blend_elapsed / state.blend_duration).clamp(0.0, 1.0);
             let alpha = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
             let (pt, pr, ps, pmod) =
-                sample_clip(prev_clip, state.previous_time, state.previous_looping);
+                self.sample_clip(prev_clip, state.previous_time, state.previous_looping);
             for i in 0..self.nodes.len() {
                 if pmod[i] || modified[i] {
                     translations[i] = pt[i].lerp(translations[i], alpha);
@@ -289,6 +265,7 @@ impl LoadedMesh {
                 );
             }
         }
+        self.strip_root_motion(state, &mut local_mats);
         local_mats
     }
 
@@ -1998,7 +1975,7 @@ mod tests {
         gltf_path
     }
 
-    fn write_skinned_test_gltf(dir: &Path, name: &str) -> PathBuf {
+    pub(super) fn write_skinned_test_gltf(dir: &Path, name: &str) -> PathBuf {
         // 2-bone skinned triangle: base at (0,0,0), pivot at (0,1,0), tip at (0,2,0).
         // Joint 0 = root at (0,0,0), Joint 1 = child at (0,1,0) rotating 90 deg around Z at t=1.0.
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 2.0, 0.0]];

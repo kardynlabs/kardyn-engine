@@ -683,7 +683,14 @@ export class Player {
       setHealth: () => false,
       damage: () => null,
       animationState: () => null,
+      setAnimationMotion: () => false,
+      animationEvents: () => [],
+      rootMotion: () => null,
+      setIK: () => false,
       setAnimationParameter: () => false,
+      setAnimationMix: () => false,
+      setAnimationBlendValue: () => false,
+      setAnimationLayerWeight: () => false,
       orbitCamera: () => null,
       moveCharacter: (n, dx, dy, dz = 0, options = {}) =>
         p.moveCharacter(n, [dx, dy, dz], options),
@@ -754,6 +761,7 @@ export class Player {
       },
       preloadScene: () => false,
       setPersistent: () => false,
+      impacts: { watch: () => false, stop: () => false, get: () => null },
       components: {
         set: () => false, get: () => null, has: () => false, remove: () => false,
         keys: () => [], query: () => [],

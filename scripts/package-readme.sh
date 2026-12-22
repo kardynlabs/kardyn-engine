@@ -44,5 +44,7 @@ Start with [architecture](docs/architecture.md) and [game systems](docs/game-sys
 
 For multi-scene games, see [components and events](docs/components.md), [entity pools](docs/entity-pools.md), [scene transitions](docs/scene-transitions.md) and [project validation](docs/project-validation.md).
 
+Try [physics diagnostics](docs/impacts.md) with [animation mixing](docs/animation-mixing.md), [motion and cues](docs/animation-motion.md) and [inverse kinematics](docs/ik.md).
+
 See [release verification and telemetry](docs/fingerprints-and-telemetry.md) and the [license](LICENSE).
 GUIDE

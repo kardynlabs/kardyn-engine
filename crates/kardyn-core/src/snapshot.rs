@@ -73,9 +73,15 @@ pub struct TileVisualQuad {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnimationState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<Box<crate::animation_motion::MotionState>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ik: Vec<crate::ik::Constraint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<Box<crate::animation::MachineState>>,
     #[serde(default)]
     pub clip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix: Option<Box<crate::mixing::AnimationMix>>,
     pub playing: bool,
     pub looping: bool,
     pub speed: f32,
@@ -98,12 +104,15 @@ pub struct AnimationState {
 impl Default for AnimationState {
     fn default() -> Self {
         Self {
+            ik: Vec::new(),
             machine: None,
             clip: None,
+            mix: None,
             playing: true,
             looping: true,
             speed: 1.0,
             time: 0.0,
+            motion: None,
             previous_clip: None,
             previous_state: None,
             previous_time: 0.0,
@@ -124,11 +133,15 @@ impl AnimationState {
                 |(a, b)| a.bit_eq(b),
             )
             && self.machine == other.machine
+            && self.ik.len() == other.ik.len()
+            && self.ik.iter().zip(&other.ik).all(|(a, b)| a.bit_eq(b))
             && self.clip == other.clip
+            && self.mix == other.mix
             && self.playing == other.playing
             && self.looping == other.looping
             && self.speed.to_bits() == other.speed.to_bits()
             && self.time.to_bits() == other.time.to_bits()
+            && self.motion == other.motion
             && self.previous_clip == other.previous_clip
             && self.previous_time.to_bits() == other.previous_time.to_bits()
             && self.previous_looping == other.previous_looping
@@ -498,6 +511,8 @@ pub struct WorldSnapshot {
     pub components: BTreeMap<String, crate::components::ComponentMap>,
     #[serde(default, skip_serializing_if = "crate::components::Events::is_empty")]
     pub events: crate::components::Events,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub impacts: BTreeMap<String, crate::impacts::ImpactWatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub persistent_entities: Vec<String>,
     pub logs: Vec<String>,
@@ -881,6 +896,13 @@ impl WorldSnapshot {
                 ),
             });
         }
+        if self.impacts != other.impacts {
+            return Some(SnapshotDiff {
+                tick: self.tick,
+                field: "impacts".into(),
+                detail: "impact configuration or response differs".into(),
+            });
+        }
         if self.components != other.components {
             let owner = self
                 .components
@@ -983,6 +1005,7 @@ mod tests {
             audio_events: Vec::new(),
             state: BTreeMap::new(),
             inventories: BTreeMap::new(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),

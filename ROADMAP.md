@@ -1,6 +1,6 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The v0.13.0 focus is reusable entity lifecycle, deterministic events, scene transitions, project validation and save migration. Defer mobile stability work and further editor changes.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The v0.14.0 focus is animation mixing, root motion, inverse kinematics, contact reactions and physics diagnostics. Defer mobile stability work and further editor changes.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.

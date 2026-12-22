@@ -55,6 +55,22 @@ export interface EntityState {
   angularVelocity: Vec3;
 }
 
+/** Native contact response measured before the physics solver runs. */
+export interface Impact {
+  tick: number;
+  other: string;
+  speed: number;
+  point: [number, number, number];
+  normal: [number, number, number];
+  remainingTicks: number;
+}
+
+export interface ImpactApi {
+  watch(entity: string, spec: { minSpeed: number; recoveryTicks: number; parameter?: string }): boolean;
+  get(entity: string): Impact | null;
+  stop(entity: string): boolean;
+}
+
 export interface CollisionEvent {
   tick: number;
   entityA: string;
@@ -441,6 +457,56 @@ export interface CombatState {
   hits: { target: string; damage: number; remaining: number }[];
 }
 
+/** Native glTF pose mixing driven by the base clip clock. */
+export interface AnimationMix {
+  tree?: {
+    value: number;
+    /** Two to sixteen points in strictly increasing threshold order. */
+    points: { at: number; clip: string }[];
+  };
+  /** Later layers override earlier layers on the same animated channels. */
+  layers?: {
+    clip: string;
+    bones: string[];
+    descendants?: boolean;
+    weight: number;
+    speed?: number;
+    /** Seconds relative to the scaled base playback time. */
+    offset?: number;
+    looping?: boolean;
+  }[];
+}
+
+/** Three consecutive glTF nodes. Pole and target are mesh-local points. */
+export type IKChain = {
+  root: string;
+  mid: string;
+  tip: string;
+  pole: [number, number, number];
+  /** Rotation influence from 0 to 1, default 1. */
+  weight?: number;
+} & (
+  | { target: [number, number, number]; ground?: never }
+  | {
+      target?: never;
+      /** Probe from above the animated tip to below it, in world units. */
+      ground: { above: number; below: number; offset?: number; align?: boolean; layers?: number };
+    }
+);
+
+export interface AnimationCue {
+  name: string;
+  /** Clip time in seconds. */
+  time: number;
+}
+
+export interface AnimationMotionSpec {
+  /** Extract horizontal movement from a glTF scene root. Include local Y with vertical. */
+  root?: { node: string; vertical?: boolean };
+  /** Named base clips. Events use (0, duration] and markers use [0, duration). */
+  clips?: Record<string, { events?: AnimationCue[]; markers?: AnimationCue[] }>;
+}
+
 export interface AnimationControlSpec {
   clip?: string;
   playing?: boolean;
@@ -627,6 +693,7 @@ export interface WorldApi {
   readonly input: InputApi;
   readonly ui: HudApi;
   readonly state: StateApi;
+  readonly impacts: ImpactApi;
   readonly components: ComponentApi;
   readonly events: EventApi;
   readonly pools: PoolApi;
@@ -707,10 +774,23 @@ export interface WorldApi {
   loadSlotStatus(slot: string): "loaded" | "missing" | "invalid" | "unavailable";
   /** Name of the active machine state at the last completed tick, or null for manual playback. */
   animationState(name: string): string | null;
+  /** Replace native motion tracks, or pass null to disable. */
+  setAnimationMotion(name: string, spec: AnimationMotionSpec | null): boolean;
+  /** Detached events from the last animation step, in chronological order. */
+  animationEvents(name: string): (AnimationCue & { clip: string })[];
+  /** World-space movement applied during the last animation step, or null if disabled. */
+  rootMotion(name: string): [number, number, number] | null;
   /** Update a declared input. Transitions run after onFixedUpdate. */
   setAnimationParameter(name: string, key: string, value: boolean | number): boolean;
   /** Supplying a clip takes over playback from the machine. */
   setAnimation(name: string, spec: AnimationControlSpec): boolean;
+  /** Native 3D. Replace up to eight disjoint two-bone chains atomically. Pass [] to clear. */
+  setIK(name: string, chains: IKChain[]): boolean;
+  /** Replace a native mix, or pass null to show the underlying clip. */
+  setAnimationMix(name: string, mix: AnimationMix | null): boolean;
+  setAnimationBlendValue(name: string, value: number): boolean;
+  /** Layer index starts at zero. Weight ranges from zero to one. */
+  setAnimationLayerWeight(name: string, index: number, weight: number): boolean;
   /** Native scenes support 64 named lights. Existing lights can still be updated at capacity. */
   setLight(name: string, spec: PointLightSpec): boolean;
   /** Replace the emitter configuration, or remove it with null. */

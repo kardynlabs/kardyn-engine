@@ -123,6 +123,9 @@ enum Command {
     },
     /// Step a scene and capture an offscreen PNG frame via wgpu.
     Capture {
+        /// Include collider and joint geometry, one-tick velocities and contact normals.
+        #[arg(long)]
+        physics_debug: bool,
         scene: PathBuf,
         #[arg(long)]
         ticks: Option<u64>,
@@ -172,6 +175,9 @@ enum Command {
     },
     /// Step a scene and print structured JSON state.
     Inspect {
+        /// Include collider and joint geometry, one-tick velocities and contact normals.
+        #[arg(long)]
+        physics_debug: bool,
         scene: PathBuf,
         #[arg(long)]
         ticks: Option<u64>,
@@ -441,6 +447,7 @@ fn execute(command: Command) -> Result<()> {
             }
         }
         Command::Capture {
+            physics_debug,
             scene,
             ticks,
             replay,
@@ -454,7 +461,10 @@ fn execute(command: Command) -> Result<()> {
             let mut sim = load_sim(&scene, false, replay_log)?;
             let n = ticks.unwrap_or_else(|| sim.default_ticks());
             sim.step_ticks(n)?;
-            let snap = sim.snapshot();
+            let mut snap = sim.snapshot();
+            if physics_debug {
+                snap.debug_lines.extend(sim.collider_debug_lines());
+            }
             let cam = sim.camera();
             let asset_root = sim.base_dir().to_path_buf();
 
@@ -501,6 +511,7 @@ fn execute(command: Command) -> Result<()> {
             })?;
         }
         Command::Inspect {
+            physics_debug,
             scene,
             ticks,
             replay,
@@ -509,7 +520,10 @@ fn execute(command: Command) -> Result<()> {
             let mut sim = load_sim(&scene, false, replay_log)?;
             let n = ticks.unwrap_or(0);
             sim.step_ticks(n)?;
-            let snap = sim.snapshot();
+            let mut snap = sim.snapshot();
+            if physics_debug {
+                snap.debug_lines.extend(sim.collider_debug_lines());
+            }
             println!("{}", serde_json::to_string_pretty(&snap)?);
         }
         Command::Bench(options) => bench::run(options)?,

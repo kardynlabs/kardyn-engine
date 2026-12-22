@@ -625,6 +625,26 @@ fn event(game: &mut Game, id: u64, phase: i32, x: f32, y: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct GpuTestGuard {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn lock_gpu_test() -> GpuTestGuard {
+        // Serialize Vulkan instance enumeration and device initialization
+        // across unit tests. With multiple Linux Mesa ICDs installed,
+        // vkEnumeratePhysicalDevices removes zero-device ICDs without holding
+        // the Vulkan loader's global instance list lock, racing with
+        // loader_get_icd_and_device in vkGetDeviceProcAddr and
+        // vkSetDebugUtilsObjectNameEXT.
+        static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        GpuTestGuard {
+            _guard: GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        }
+    }
+
     #[test]
     fn suspend_discards_time_without_resetting_game() {
         let mut game = Game::load(Path::new("../../examples/bounce-2d/scene.toml")).unwrap();
@@ -737,6 +757,7 @@ mod tests {
 
     #[test]
     fn portable_pass_draws_platformer_at_downlevel_limits() {
+        let _gpu_lock = lock_gpu_test();
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::PRIMARY;
         if cfg!(target_os = "linux") {
@@ -836,6 +857,7 @@ mod tests {
     }
 
     fn headless_graphics(
+        _gpu_lock: &GpuTestGuard,
         mode: PhysicsMode,
         backend: wgpu::Backends,
         size: [u32; 2],
@@ -1068,9 +1090,13 @@ mod tests {
     fn retained_3d_graphics_survives_suspend_rotation_and_resume() {
         use kardyn_core::touch::Phase;
 
-        let Some(graphics) =
-            headless_graphics(PhysicsMode::Mode3D, wgpu::Backends::PRIMARY, [256, 384])
-        else {
+        let gpu_lock = lock_gpu_test();
+        let Some(graphics) = headless_graphics(
+            &gpu_lock,
+            PhysicsMode::Mode3D,
+            wgpu::Backends::PRIMARY,
+            [256, 384],
+        ) else {
             return;
         };
         let mut game = Game::load(Path::new("../../examples/animated-3d/scene.toml")).unwrap();
@@ -1175,6 +1201,7 @@ mod tests {
 
     #[test]
     fn lost_device_and_incompatible_limits_force_cold_fallback() {
+        let gpu_lock = lock_gpu_test();
         let view = Viewport {
             width: 320,
             height: 240,
@@ -1182,9 +1209,12 @@ mod tests {
             insets: [0.; 4],
         };
 
-        if let Some(flat_graphics) =
-            headless_graphics(PhysicsMode::Mode2D, wgpu::Backends::PRIMARY, [320, 240])
-        {
+        if let Some(flat_graphics) = headless_graphics(
+            &gpu_lock,
+            PhysicsMode::Mode2D,
+            wgpu::Backends::PRIMARY,
+            [320, 240],
+        ) {
             assert!(flat_graphics.is_compatible(
                 wgpu::Backends::PRIMARY,
                 PhysicsMode::Mode2D,
@@ -1207,9 +1237,12 @@ mod tests {
             ));
         }
 
-        let Some(spatial_graphics) =
-            headless_graphics(PhysicsMode::Mode3D, wgpu::Backends::PRIMARY, [320, 240])
-        else {
+        let Some(spatial_graphics) = headless_graphics(
+            &gpu_lock,
+            PhysicsMode::Mode3D,
+            wgpu::Backends::PRIMARY,
+            [320, 240],
+        ) else {
             return;
         };
         let mut game = Game::load(Path::new("../../examples/relay-3d/scene.toml")).unwrap();
@@ -1245,9 +1278,13 @@ mod tests {
 
     #[test]
     fn uncaptured_gpu_error_marks_graphics_lost_without_panicking() {
-        let Some(graphics) =
-            headless_graphics(PhysicsMode::Mode2D, wgpu::Backends::PRIMARY, [256, 256])
-        else {
+        let gpu_lock = lock_gpu_test();
+        let Some(graphics) = headless_graphics(
+            &gpu_lock,
+            PhysicsMode::Mode2D,
+            wgpu::Backends::PRIMARY,
+            [256, 256],
+        ) else {
             return;
         };
         let view = Viewport {
@@ -1281,9 +1318,13 @@ mod tests {
     fn pause_menu_and_audio_survive_suspend_with_retained_graphics() {
         use kardyn_core::touch::Phase;
 
-        let Some(graphics) =
-            headless_graphics(PhysicsMode::Mode2D, wgpu::Backends::PRIMARY, [512, 256])
-        else {
+        let gpu_lock = lock_gpu_test();
+        let Some(graphics) = headless_graphics(
+            &gpu_lock,
+            PhysicsMode::Mode2D,
+            wgpu::Backends::PRIMARY,
+            [512, 256],
+        ) else {
             return;
         };
         let mut game = Game::load(Path::new("../../examples/platformer-2d/scene.toml")).unwrap();
@@ -1336,6 +1377,7 @@ mod tests {
 
     #[test]
     fn script_error_propagates_for_host_recovery_and_drops_retained_graphics_cleanly() {
+        let gpu_lock = lock_gpu_test();
         let dir = std::env::temp_dir().join(format!(
             "kardyn-mobile-fault-{}-{}",
             std::process::id(),
@@ -1360,7 +1402,12 @@ mod tests {
         .unwrap();
 
         let mut game = Game::load(&scene).unwrap();
-        game.graphics = headless_graphics(PhysicsMode::Mode2D, wgpu::Backends::PRIMARY, [256, 256]);
+        game.graphics = headless_graphics(
+            &gpu_lock,
+            PhysicsMode::Mode2D,
+            wgpu::Backends::PRIMARY,
+            [256, 256],
+        );
         game.advance(0).unwrap();
         let err = game.advance(100_000_000).unwrap_err();
         assert!(

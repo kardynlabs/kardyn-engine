@@ -6,6 +6,16 @@ use serde_json::Value;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum Request {
+    WatchImpacts {
+        entity: String,
+        spec: kardyn_core::impacts::ImpactSpec,
+    },
+    StopImpacts {
+        entity: String,
+    },
+    Impact {
+        entity: String,
+    },
     Set {
         entity: String,
         key: String,
@@ -41,6 +51,7 @@ pub enum Request {
 #[derive(Default, Serialize)]
 #[serde(untagged)]
 pub enum Reply {
+    Impact(Option<kardyn_core::impacts::Impact>),
     Success(bool),
     Data(Option<Value>),
     Names(Vec<String>),

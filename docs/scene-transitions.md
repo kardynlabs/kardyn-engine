@@ -44,8 +44,16 @@ export function onFixedUpdate(w: WorldApi) {
 - Native `preloadScene` accepts one declared relative path. Repeating the same request succeeds. A different pending path, undeclared path, missing file or failure to start the worker returns false.
 - The worker resolves prefabs, parses and validates the scene and evaluates the script import graph in isolation. It never runs gameplay hooks. Keep module initialization free of side effects. Scripts run in a new VM on activation.
 - `loadScene` queues the change for the end of the current tick. The last accepted request wins. A matching preload waits for any remaining work at this boundary. Physics, assets and live script initialization still take time here. A request for a different scene uses the ordinary synchronous loader.
-- If preparation or initialization fails, the step reports the error and keeps the previous simulation active. The failed preload is consumed. Fix the source and request the level again. A successful transition keeps the tick counter and input replay.
+- If preparation, initialization or storage commit fails, the step reports the error and retains the previous simulation. The desktop player pauses on a step error until you resume it. The failed preload is consumed. Fix the source and request the level again. A successful transition keeps the tick counter and input replay.
 - Rust hosts can call `Simulation::preload_scene`, `preload_finished` and `load_scene`. The readiness hint is for presentation. Script code chooses the transition tick independently of scheduling. Test the activated scene with a replay on the target platform.
+
+## Initialization and storage
+
+Starting in v0.14.0, native scripts can read each other's staged saves and preferences during `onInit`. If any hook throws, the runtime discards those writes and keeps the original files. It commits the latest value for each file after all hooks succeed.
+
+Check the activation result even when the script reported a successful write. An I/O error during the final commit can leave some files updated while the source simulation stays active. See [initialization writes](inventory.md#initialization-writes) for details.
+
+On v0.13.0 and earlier, defer autosaves and preference writes until the first fixed update after arrival. A failed `onInit` can otherwise leave destination progress on disk.
 
 ## What travels
 

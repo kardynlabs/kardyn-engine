@@ -5743,6 +5743,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -5798,6 +5799,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -5894,6 +5896,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -5955,6 +5958,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -6024,6 +6028,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -6099,7 +6104,7 @@ mod tests {
   "nodes": [
     {{ "mesh": 0, "skin": 0 }},
     {{ "translation": [0, 0, 0], "children": [2] }},
-    {{ "translation": [0, 0.8, 0] }}
+    {{ "name": "elbow", "translation": [0, 0.8, 0] }}
   ],
   "skins": [{{ "joints": [1, 2], "inverseBindMatrices": 4 }}],
   "animations": [{{
@@ -6161,6 +6166,25 @@ mod tests {
         arm_t2.animation.as_mut().unwrap().looping = false;
         arm_t2.animation.as_mut().unwrap().time = 1.0;
 
+        // A half-weight override at the end of this linear clip should render
+        // the same elbow angle as playing the unmodified clip at its midpoint.
+        let mut layered = arm_t0.clone();
+        layered.animation.as_mut().unwrap().mix =
+            Some(Box::new(kardyn_core::mixing::AnimationMix {
+                tree: None,
+                layers: vec![kardyn_core::mixing::AnimationLayer {
+                    clip: "swing".into(),
+                    bones: vec!["elbow".into()],
+                    weight: 0.5,
+                    speed: 0.,
+                    offset: 1.,
+                    looping: false,
+                    descendants: false,
+                }],
+            }));
+        let px_layer = renderer
+            .render_to_rgba(&make_snap(layered), &cam, 128, 96, Some(&dir))
+            .unwrap();
         let px_t0 = renderer
             .render_to_rgba(&make_snap(arm_t0), &cam, 128, 96, Some(&dir))
             .unwrap();
@@ -6178,6 +6202,7 @@ mod tests {
                 .filter(|(p, q)| p[0].abs_diff(q[0]) > 20 || p[1].abs_diff(q[1]) > 20)
                 .count()
         };
+        assert!(diff_count(&px_layer, &px_t1) < 20);
         let moved_mid = diff_count(&px_t0, &px_t1);
         let moved_end = diff_count(&px_t0, &px_t2);
         assert!(
@@ -6251,6 +6276,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -6318,6 +6344,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -6450,6 +6477,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -6590,6 +6618,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -6758,6 +6787,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -6966,6 +6996,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -7057,6 +7088,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
@@ -7178,6 +7210,7 @@ mod tests {
             audio_events: vec![],
             state: Default::default(),
             inventories: Default::default(),
+            impacts: Default::default(),
             components: Default::default(),
             events: Default::default(),
             persistent_entities: Vec::new(),
