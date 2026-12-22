@@ -1,7 +1,10 @@
 name: Release recovery
 
-# Temporary: remove this schedule after v0.15.0 has been verified.
+# Temporary: remove automatic recovery after v0.15.0 has been verified.
 on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
   schedule:
     - cron: "7,22,37,52 * * * *"
 
@@ -15,7 +18,37 @@ concurrency:
 
 jobs:
   plan:
-    if: github.repository == 'kardynlabs/kardyn-engine' && github.event_name == 'schedule' && github.run_attempt == 1 && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'kardynlabs/kardyn-engine' && github.repository_id == '1499887805' &&
+      github.run_attempt == 1 && github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'kardynlabs/kardyn-engine/.github/workflows/release-recovery.yml@refs/heads/main' &&
+      github.actor == 'youhanasheriff' && github.triggering_actor == 'youhanasheriff' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_run' && github.event.action == 'completed' &&
+        github.event.repository.id == 1499887805 && github.event.repository.default_branch == 'main' &&
+        github.event.sender.login == 'youhanasheriff' &&
+        github.event.workflow_run.repository.full_name == github.repository &&
+        github.event.workflow_run.repository.id == 1499887805 &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_repository.id == 1499887805 &&
+        github.event.workflow_run.actor.login == 'youhanasheriff' &&
+        github.event.workflow_run.triggering_actor.login == 'youhanasheriff' &&
+        github.event.workflow_run.run_attempt == 1 &&
+        github.event.workflow_run.status == 'completed' &&
+        toJSON(github.event.workflow_run.pull_requests) == '[]' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_sha != '' &&
+        github.event.workflow_run.head_sha == github.event.workflow_run.head_commit.id &&
+        ((github.event.workflow_run.workflow_id == 458136495 &&
+          github.event.workflow_run.name == 'CI' &&
+          github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.conclusion == 'success') ||
+         (github.event.workflow_run.workflow_id == 458136500 &&
+          github.event.workflow_run.name == 'Release' &&
+          github.event.workflow_run.path == '.github/workflows/release.yml' &&
+          contains(fromJSON('["v0.13.0","v0.14.0","v0.15.0"]'), github.event.workflow_run.head_branch) &&
+          contains(fromJSON('["failure","cancelled"]'), github.event.workflow_run.conclusion)))))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -25,6 +58,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: kardynlabs/kardyn-engine
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -52,6 +87,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: kardynlabs/kardyn-engine
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -75,6 +112,7 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Build and sign only missing Mac packages
         env:
+          GH_TOKEN: ${{ github.token }}
           SIGNING_KEY: ${{ secrets.KARDYN_RELEASE_SIGNING_KEY }}
           CARGO_TERM_COLOR: always
         run: bash scripts/build-release-recovery.sh "$GITHUB_WORKSPACE/reservation/plan.json" "$GITHUB_WORKSPACE/release-source" "$GITHUB_WORKSPACE/recovered"
@@ -99,6 +137,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: kardynlabs/kardyn-engine
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:

@@ -23,6 +23,9 @@ REPO_ID = 1499887805
 WORKFLOW_ID = 458136500
 WORKFLOW = ".github/workflows/release.yml"
 RECOVERY = ".github/workflows/release-recovery.yml"
+RECOVERY_ID = 463497807
+CI_ID = 458136495
+CI = ".github/workflows/ci.yml"
 TAGS = ("v0.13.0", "v0.14.0", "v0.15.0")
 BASE_SHA = "474db44e35bdb81352bed63a74330ccaeb6168d0"
 PRIOR_SHA = "277379bdccfcbfcac0548a62c82783cb3451e7c7"
@@ -159,19 +162,85 @@ def ancestor(api, older, newer):
             and comparison["merge_base_commit"]["sha"] == older, "Commit is outside trusted history")
 
 
+def trusted_run(run, workflow_id, path, name, event, branch=None, sha=None):
+    return (run.get("workflow_id") == workflow_id and run.get("path") == path
+            and run.get("name") == name and run.get("event") == event
+            and (branch is None or run.get("head_branch") == branch)
+            and (sha is None or run.get("head_sha") == sha)
+            and re.fullmatch(r"[0-9a-f]{40}", run.get("head_sha", "")) is not None
+            and all(run.get(field, {}).get("id") == REPO_ID
+                    and run.get(field, {}).get("full_name") == REPO
+                    for field in ("repository", "head_repository"))
+            and all(run.get(field, {}).get("login") == "youhanasheriff"
+                    for field in ("actor", "triggering_actor"))
+            and run.get("run_attempt") == 1 and not run.get("pull_requests"))
+
+
+def context(api):
+    require(os.environ.get("GITHUB_REPOSITORY") == REPO
+            and os.environ.get("GITHUB_EVENT_NAME") in ("schedule", "workflow_run")
+            and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+            and os.environ.get("GITHUB_REF") == "refs/heads/main"
+            and os.environ.get("GITHUB_WORKFLOW_REF") == f"{REPO}/{RECOVERY}@refs/heads/main",
+            "Only an original scheduled run or trusted workflow completion on main may recover")
+    current = int(os.environ["GITHUB_RUN_ID"])
+    event = os.environ["GITHUB_EVENT_NAME"]
+    sha = os.environ.get("GITHUB_SHA")
+    require(sha is not None and re.fullmatch(r"[0-9a-f]{40}", sha), "Invalid trusted checkout SHA")
+    run = api.get(f"actions/runs/{current}")
+    require(trusted_run(run, RECOVERY_ID, RECOVERY, "Release recovery", event, "main", sha),
+            "Untrusted recovery invocation")
+    # The payload is data only. Never download upstream artifacts or execute its source.
+    if event == "schedule":
+        return None
+    payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    require(payload.get("action") == "completed"
+            and payload.get("repository", {}).get("id") == REPO_ID
+            and payload.get("repository", {}).get("full_name") == REPO
+            and payload.get("repository", {}).get("default_branch") == "main"
+            and payload.get("sender", {}).get("login") == "youhanasheriff",
+            "Untrusted completion event")
+    upstream = payload["workflow_run"]
+    require(type(upstream.get("id")) is int and upstream["id"] > 0, "Invalid upstream run ID")
+    live = api.get(f"actions/runs/{upstream['id']}")
+    fields = ("id", "workflow_id", "path", "name", "event", "head_branch", "head_sha",
+              "run_attempt", "status", "conclusion", "repository", "head_repository",
+              "actor", "triggering_actor", "pull_requests")
+    # Compare identity fields within repository/actor objects, not mutable metadata.
+    for field in fields:
+        if field in ("repository", "head_repository"):
+            keys = ("id", "full_name")
+        elif field in ("actor", "triggering_actor"):
+            keys = ("login",)
+        else:
+            require(upstream.get(field) == live.get(field), "Completion event differs from API run")
+            continue
+        require(all(upstream.get(field, {}).get(k) == live.get(field, {}).get(k) for k in keys),
+                "Completion event differs from API identity")
+    require(live.get("status") == "completed", "Upstream run has not completed")
+    if live.get("workflow_id") == CI_ID:
+        require(trusted_run(live, CI_ID, CI, "CI", "push", "main")
+                and live.get("conclusion") == "success", "Untrusted CI completion")
+        ancestor(api, live["head_sha"], sha)
+    else:
+        require(trusted_run(live, WORKFLOW_ID, WORKFLOW, "Release", "push")
+                and live.get("head_branch") in TAGS
+                and live.get("conclusion") in ("failure", "cancelled"), "Untrusted Release completion")
+        require(resolve_tag(api, live["head_branch"]) == live["head_sha"], "Completion tag moved")
+        ancestor(api, live["head_sha"], sha)
+    return live
+
+
 def source_run(api, tag, sha):
     runs = api.items(f"actions/workflows/{WORKFLOW_ID}/runs?event=push&branch={tag}", "workflow_runs")
+    if not runs:
+        return None
     require(len(runs) == 1, "Expected exactly one original tag push run")
     run = api.get(f"actions/runs/{runs[0]['id']}")
-    require(run["workflow_id"] == WORKFLOW_ID and run["path"] == WORKFLOW
-            and run["name"] == "Release" and run["event"] == "push"
-            and run["head_branch"] == tag and run["head_sha"] == sha
-            and run["repository"]["id"] == REPO_ID and run["repository"]["full_name"] == REPO
-            and run["head_repository"]["id"] == REPO_ID and run["head_repository"]["full_name"] == REPO
-            and run["actor"]["login"] == "youhanasheriff"
-            and run["triggering_actor"]["login"] == "youhanasheriff"
-            and run["run_attempt"] == 1 and run["status"] == "completed"
-            and run["conclusion"] in ("failure", "cancelled"), "Untrusted or ineligible source run")
+    if not trusted_run(run, WORKFLOW_ID, WORKFLOW, "Release", "push", tag, sha):
+        return None
+    if run.get("status") != "completed" or run.get("conclusion") not in ("failure", "cancelled"):
+        return None
     if tag == TAGS[0]:
         require(run["id"] == HISTORICAL_RUN, "Unexpected historical source run")
     return run
@@ -231,12 +300,19 @@ def eligible_artifacts(api, run, now):
 def attempts(api, source, current):
     # Reservation artifacts are uploaded before the Mac job can enter its queue.
     # Job names also retain the bound if a reservation artifact is later removed.
-    runs = api.items("actions/workflows/release-recovery.yml/runs?event=schedule&created="
+    runs = api.items(f"actions/workflows/{RECOVERY_ID}/runs?created="
                      + urllib.parse.quote(">=" + source["created_at"], safe=""), "workflow_runs")
     seen = set()
     receipt = f"recovery-source-{source['id']}"
     for run in runs:
-        require(run["path"] == RECOVERY and run["event"] == "schedule", "Unexpected recovery history")
+        # Reruns can change actor/attempt metadata on an old reservation. Count
+        # receipts from either event even then; ignored invocations have none.
+        if (run.get("workflow_id") != RECOVERY_ID or run.get("path") != RECOVERY
+                or run.get("event") not in ("schedule", "workflow_run")
+                or run.get("head_branch") != "main"
+                or run.get("repository", {}).get("id") != REPO_ID
+                or run.get("head_repository", {}).get("id") != REPO_ID):
+            continue
         if run["id"] == current:
             continue
         artifacts = api.items(f"actions/runs/{run['id']}/artifacts", "artifacts")
@@ -249,7 +325,7 @@ def attempts(api, source, current):
     return len(seen) + 1
 
 
-def select(api, current, now=None, draft_id=None):
+def select(api, current, now=None, draft_id=None, trigger=None):
     now = now or datetime.now(timezone.utc)
     releases = release_list(api)
     own_draft = api.get(f"releases/{draft_id}") if draft_id is not None else None
@@ -268,6 +344,9 @@ def select(api, current, now=None, draft_id=None):
         if draft_id is not None:
             require(release is not None and release["id"] == draft_id,
                     "Recovery draft identity changed")
+        if trigger is not None and trigger["workflow_id"] == WORKFLOW_ID:
+            if trigger["head_branch"] != tag:
+                return None
         sha = resolve_tag(api, tag)
         if sha is None:
             return None  # Never skip ahead, or create a missing tag.
@@ -290,14 +369,19 @@ def select(api, current, now=None, draft_id=None):
         require(hashlib.sha256(api.blob("keys/kardyn-release.pub", sha)).hexdigest() == KEY_SHA256,
                 "Tagged release public key changed")
         run = source_run(api, tag, sha)
+        if run is None:
+            return None
+        if trigger is not None and trigger["workflow_id"] == WORKFLOW_ID:
+            require(run["id"] == trigger["id"] and sha == trigger["head_sha"],
+                    "Selected source differs from completion")
         missing, artifacts = eligible_artifacts(api, run, now)
         return {"tag": tag, "sha": sha, "prior_sha": prior_sha, "source_run": run["id"],
                 "missing": missing, "artifacts": artifacts, "attempt": attempts(api, run, current)}
     return None
 
 
-def recheck(api, plan, current, draft_id=None):
-    require(select(api, current, draft_id=draft_id) == plan, "Recovery eligibility changed")
+def recheck(api, plan, current, draft_id=None, trigger=None):
+    require(select(api, current, draft_id=draft_id, trigger=trigger) == plan, "Recovery eligibility changed")
     receipts = api.items(f"actions/runs/{current}/artifacts", "artifacts")
     require(sum(a["name"] == f"recovery-source-{plan['source_run']}" and not a["expired"]
                 for a in receipts) == 1, "Missing attempt reservation")
@@ -372,9 +456,9 @@ def asset_manifest(release, plan, assets):
     return sorted(manifest)
 
 
-def publish(api, plan, source, assets, current):
+def publish(api, plan, source, assets, current, trigger=None):
     verify_assets(plan, source, assets)
-    recheck(api, plan, current)
+    recheck(api, plan, current, trigger=trigger)
     require(matching_release(release_list(api), plan["tag"]) is None,
             "A release already exists for recovery tag")
     # Capture the create response: no later lookup by tag may select our draft.
@@ -413,7 +497,7 @@ def publish(api, plan, source, assets, current):
                         and "sha256:" + hashlib.file_digest(content, "sha256").hexdigest() == digest,
                         "Downloaded draft asset bytes changed")
         verify_assets(plan, source, downloaded)
-    recheck(api, plan, current, draft_id=draft_id)
+    recheck(api, plan, current, draft_id=draft_id, trigger=trigger)
     final = api.get(f"releases/{draft_id}")
     draft_identity(final, plan["tag"], plan["sha"], draft_id)
     require(asset_manifest(final, plan, assets) == manifest, "Verified draft assets changed")
@@ -433,13 +517,11 @@ def main():
     parser.add_argument("--source", type=Path)
     parser.add_argument("--assets", type=Path)
     args = parser.parse_args()
-    require(os.environ.get("GITHUB_REPOSITORY") == REPO and os.environ.get("GITHUB_EVENT_NAME") == "schedule"
-            and os.environ.get("GITHUB_RUN_ATTEMPT") == "1" and os.environ.get("GITHUB_REF") == "refs/heads/main",
-            "Only an original scheduled run on trusted main may recover a release")
-    current = int(os.environ["GITHUB_RUN_ID"])
     api = Api()
+    trigger = context(api)
+    current = int(os.environ["GITHUB_RUN_ID"])
     if args.command == "plan":
-        plan = select(api, current)
+        plan = select(api, current, trigger=trigger)
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write("needed=" + ("true" if plan else "false") + "\n")
             if plan:
@@ -451,12 +533,12 @@ def main():
     if args.command == "validate-source":
         validate_source(plan, args.source.resolve())
     elif args.command == "recheck":
-        recheck(api, plan, current)
+        recheck(api, plan, current, trigger=trigger)
     elif args.command == "download":
-        recheck(api, plan, current)
+        recheck(api, plan, current, trigger=trigger)
         download(api, plan, args.assets.resolve())
     else:
-        publish(api, plan, args.source.resolve(), args.assets.resolve(), current)
+        publish(api, plan, args.source.resolve(), args.assets.resolve(), current, trigger=trigger)
 
 
 if __name__ == "__main__":
