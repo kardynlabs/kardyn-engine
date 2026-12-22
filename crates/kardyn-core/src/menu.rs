@@ -645,13 +645,23 @@ struct WheelVisitor<'a> {
     target: Option<(usize, u32)>,
 }
 
+fn scroll_movement_base(stored: u32, max: f32) -> f32 {
+    // A rounded fractional maximum is valid stored state. Only stale offsets
+    // beyond that range need to start from the clamped visible position.
+    if stored > max.round() as u32 {
+        max
+    } else {
+        stored as f32
+    }
+}
+
 impl<'a> LayoutVisitor<'a> for WheelVisitor<'_> {
     fn on_scroll_enter(&mut self, index: usize, region: ScrollRegion) {
         if !region.enabled || !region.clip.contains(self.x, self.y) {
             return;
         }
         let old = *self.offsets.get(&index).unwrap_or(&0);
-        let next = (old as f32 - self.wheel * 40.)
+        let next = (scroll_movement_base(old, region.max) - self.wheel * 40.)
             .clamp(0., region.max)
             .round() as u32;
         if old != next {
@@ -858,7 +868,9 @@ fn apply_scroll_reveal(
         (cell_bounds.y + cell_bounds.h - region.bounds.y - region.bounds.h).max(0.)
     };
     let old = *scroll_offsets.get(&region.index).unwrap_or(&0);
-    let offset = (old as f32 + delta / scale).clamp(0., region.max).round() as u32;
+    let offset = (scroll_movement_base(old, region.max) + delta / scale)
+        .clamp(0., region.max)
+        .round() as u32;
     scroll_offsets.insert(region.index, offset);
     offset != old
 }
@@ -1261,7 +1273,8 @@ impl Menu {
 
         // A commit belongs to the field that had focus at the start of the tick.
         // Focus may still move, but only one menu action can be delivered.
-        let committing = has_text && matches!(active.widget, Widget::Input { .. });
+        let has_text = has_text && active_matched && matches!(active.widget, Widget::Input { .. });
+        let committing = has_text;
         let next_ctrl = if navigate {
             Some(if backwards {
                 if active_matched {
@@ -1576,6 +1589,47 @@ mod tests {
     }
 
     #[test]
+    fn committed_text_requires_valid_focus_before_fallback_navigation() {
+        for focus in [None, Some("missing"), Some("disabled")] {
+            for key in [None, Some("Tab"), Some("MouseLeft")] {
+                let mut menu = make(json!({"kind":"flex","children":[
+                    {"kind":"input","id":"first","text":"First","value":""},
+                    {"kind":"panel","disabled":true,"child":{
+                        "kind":"input","id":"disabled","text":"Disabled","value":""}},
+                    {"kind":"input","id":"second","text":"Second","value":""}
+                ]}))
+                .unwrap();
+                menu.focus = focus.map(str::to_owned);
+                assert!(!menu.accepts_text());
+                let target = menu.layout(800, 600).cells[2].bounds;
+                let mut input = InputState::new();
+                input.advance_full(
+                    key.into_iter().map(str::to_owned).collect(),
+                    BTreeMap::new(),
+                    [(target.x + 10.) / 800., (target.y + 10.) / 600.],
+                    [0.; 2],
+                );
+                input.set_text_input("x");
+                assert_eq!(menu.update(&input), None, "focus={focus:?}, key={key:?}");
+                assert!(menu.text_values.is_empty());
+                assert_eq!(menu.focus.as_deref(), key.map(|_| "second").or(focus));
+                if key.is_some() {
+                    assert!(menu.accepts_text());
+                    input.advance(BTreeSet::new(), BTreeMap::new());
+                    input.set_text_input("y");
+                    assert_eq!(
+                        menu.update(&input),
+                        Some(Action::Edit {
+                            id: "second".into(),
+                            value: "y".into(),
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_input_and_scroll_specs_are_rejected() {
         for root in [
             json!({"kind":"input","id":"n","text":"N","value":"a","maxLength":0}),
@@ -1647,6 +1701,87 @@ mod tests {
         assert!((layout.cells[3].clip.h - layout.cells[3].bounds.h).abs() < 1.);
         let restored: Menu = serde_json::from_value(serde_json::to_value(&menu).unwrap()).unwrap();
         assert_eq!(restored, menu);
+    }
+
+    #[test]
+    fn wheel_moves_from_visible_offset_after_scroll_viewport_grows() {
+        let mut menu = scrolling();
+        let mut input = InputState::new();
+        input.advance_full(BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0., -100.]);
+        menu.update(&input);
+        let old = menu.scroll_offsets[&0];
+        // Grow the menu's logical viewport while retaining its scroll state.
+        menu.spec.height = 480;
+        let visible = menu.layout(800, 600).scrolls[0].offset;
+        assert!(old as f32 > visible + 40.);
+        input.advance_full(BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0., 1.]);
+        menu.update(&input);
+        assert_eq!(menu.scroll_offsets[&0], (visible - 40.).round() as u32);
+        assert!(menu.layout(800, 600).scrolls[0].offset < visible);
+    }
+
+    #[test]
+    fn keyboard_reveals_focus_after_scroll_viewport_grows() {
+        let mut menu = scrolling();
+        let mut input = InputState::new();
+        for keys in [["Tab"], ["GamepadDPadDown"], ["Tab"], ["ArrowUp"]] {
+            key(&mut menu, &mut input, &keys);
+        }
+        assert_eq!(menu.focus.as_deref(), Some("c"));
+        menu.spec.height = 480;
+        assert!(menu.scroll_offsets[&0] as f32 > menu.layout(800, 600).scrolls[0].max);
+        key(&mut menu, &mut input, &["Tab", "Shift"]);
+        assert_eq!(menu.focus.as_deref(), Some("b"));
+        let layout = menu.layout(800, 600);
+        let cell = &layout.cells[1];
+        assert!((cell.clip.h - cell.bounds.h).abs() < 1.);
+        assert_eq!(menu.scroll_offsets[&0], 200);
+    }
+
+    #[test]
+    fn fractional_scroll_max_preserves_valid_rounding_and_clamps_stale_state() {
+        let bounds = Bounds {
+            x: 0.,
+            y: 0.,
+            w: 100.,
+            h: 100.,
+        };
+        for (stored, expected) in [(10, 10), (11, 11), (30, 10)] {
+            let mut offsets = BTreeMap::from([(0, stored)]);
+            let mut wheel = WheelVisitor {
+                x: 50.,
+                y: 50.,
+                wheel: 0.0125,
+                offsets: &offsets,
+                target: None,
+            };
+            wheel.on_scroll_enter(
+                0,
+                ScrollRegion {
+                    bounds,
+                    clip: bounds,
+                    max: 10.6,
+                    offset: (stored as f32).min(10.6),
+                    theme: Theme::default(),
+                    enabled: true,
+                },
+            );
+            assert_eq!(
+                wheel.target.map(|(_, offset)| offset).unwrap_or(stored),
+                expected
+            );
+            apply_scroll_reveal(
+                &mut offsets,
+                1.,
+                Bounds { y: -0.5, ..bounds },
+                ScrollAncestor {
+                    index: 0,
+                    bounds,
+                    max: 10.6,
+                },
+            );
+            assert_eq!(offsets[&0], expected);
+        }
     }
 
     #[test]
