@@ -12,6 +12,7 @@ pub mod ik;
 pub mod impacts;
 pub mod input;
 pub mod inventory;
+pub mod localization;
 pub mod menu;
 pub mod mixing;
 pub mod npc;

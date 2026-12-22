@@ -17,7 +17,7 @@
   "citadel-3d": {
     "ticks_per_run": 240,
     "replay_sha256": null,
-    "final_snapshot_sha256": "b2d8397dd1d8159940435db7d3fdbbe511fb06ec6097d9e22d3f0407f82410b1"
+    "final_snapshot_sha256": "c39109fc8f6f50b2ff094b0b94d8d9b48b05d83009939d6b42ccf7015685620f"
   },
   "flappy-bird-3d": {
     "ticks_per_run": 900,
@@ -63,6 +63,11 @@
     "ticks_per_run": 240,
     "replay_sha256": null,
     "final_snapshot_sha256": "f65c95800f6c565d56113e9d8b8b9181bd7d26380a65ce66f74b072583fd0dde"
+  },
+  "soundcheck-2d": {
+    "ticks_per_run": 120,
+    "replay_sha256": "8ec00aff1f7e4dd13fa353bd79181149311cda61acc6744bf96e1fcebb4bcb99",
+    "final_snapshot_sha256": "a22e0b436310b422213ff9d5366ef1a94ba5290e87f8b00ac7108bdc49e7eb4a"
   },
   "stack-3d": {
     "ticks_per_run": 180,

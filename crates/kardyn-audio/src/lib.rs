@@ -6,22 +6,28 @@
 //! CoreAudio on macOS, or WASAPI on Windows, degrading cleanly to a silent no-op sink on
 //! headless/CI hosts without an audio output device.
 
-use kardyn_core::audio::MusicFade;
-use kardyn_core::{
-    AudioBus, AudioBusVolumes, AudioClipDesc, AudioError, AudioEvent, decode_audio_file,
-    stereo_pan_gains,
+pub use kardyn_core::audio::{
+    StreamAudioConfig, StreamAudioStats, WavStreamHeader, inspect_wav_header,
 };
-use std::collections::HashMap;
+
+use kardyn_core::audio::{
+    AuxEffectSpec, BusFilterSpec, ClipSwapCleanup, LIVE_MASTER_HEADROOM, PreparedAudioClips,
+    SoftwareMixer,
+};
+use kardyn_core::{AudioBus, AudioClipDesc, AudioError, AudioEvent};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 use thiserror::Error;
 
 pub const DEFAULT_LIVE_SAMPLE_RATE: u32 = 44_100;
-pub const DEFAULT_MAX_VOICES: usize = 64;
+pub const DEFAULT_MAX_VOICES: usize = kardyn_core::audio::DEFAULT_MAX_VOICES;
 #[cfg(target_os = "linux")]
 const BLOCK_FRAMES: usize = 512;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+const CALLBACK_CHUNK_FRAMES: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum LiveAudioError {
@@ -39,290 +45,180 @@ pub enum AudioBackendKind {
     Null,
 }
 
-#[derive(Debug, Clone)]
-struct Voice {
-    samples: Arc<Vec<f32>>,
-    pos: f64,
-    step: f64,
-    gain_l: f32,
-    gain_r: f32,
-    looping: bool,
-    is_music: bool,
-    fade: MusicFade,
-}
-
-/// Pure-Rust real-time polyphonic software mixer with linear resampling and soft limiting.
+/// Pure-Rust real-time polyphonic software mixer with per-bus filtering, aux effect sends,
+/// dynamic music transitions, linear resampling, and soft limiting.
+///
+/// Delegates DSP and voice mixing directly to [`SoftwareMixer`] for deterministic parity
+/// with offline rendering and zero heap allocation on audio render callbacks.
 #[derive(Debug)]
 pub struct LiveAudioMixer {
-    sample_rate: u32,
-    max_voices: usize,
-    clips: HashMap<String, Arc<Vec<f32>>>,
-    voices: Vec<Voice>,
-    master_gain: f32,
-    bus_volumes: AudioBusVolumes,
+    inner: SoftwareMixer,
 }
 
 impl LiveAudioMixer {
     pub fn new(sample_rate: u32) -> Self {
+        Self::with_stream_config(sample_rate, StreamAudioConfig::default())
+    }
+
+    /// Create a live mixer with custom bounded disk-streaming settings.
+    pub fn with_stream_config(sample_rate: u32, stream_config: StreamAudioConfig) -> Self {
         Self {
-            sample_rate: sample_rate.max(8_000),
-            max_voices: DEFAULT_MAX_VOICES,
-            clips: HashMap::new(),
-            voices: Vec::new(),
-            master_gain: 0.85,
-            bus_volumes: AudioBusVolumes::default(),
+            inner: SoftwareMixer::new_streaming(
+                sample_rate,
+                LIVE_MASTER_HEADROOM,
+                true,
+                stream_config,
+            ),
         }
     }
 
     pub fn set_bus_volume(&mut self, bus: AudioBus, volume: f32) -> bool {
-        self.bus_volumes.set(bus, volume)
+        self.inner.set_bus_volume(bus, volume)
+    }
+
+    pub fn set_bus_volume_ramp(&mut self, bus: AudioBus, volume: f32, fade_secs: f32) -> bool {
+        self.inner.set_bus_volume_ramp(bus, volume, fade_secs)
     }
 
     pub fn bus_volume(&self, bus: AudioBus) -> f32 {
-        self.bus_volumes.get(bus)
+        self.inner.bus_volume(bus)
+    }
+
+    pub fn set_bus_filter(&mut self, bus: AudioBus, spec: BusFilterSpec) -> bool {
+        self.inner.set_bus_filter(bus, spec)
+    }
+
+    pub fn set_bus_send(&mut self, bus: AudioBus, level: f32, fade_secs: f32) -> bool {
+        self.inner.set_bus_send(bus, level, fade_secs)
+    }
+
+    pub fn bus_send(&self, bus: AudioBus) -> f32 {
+        self.inner.bus_send(bus)
+    }
+
+    pub fn set_aux_effect(&mut self, spec: AuxEffectSpec) -> bool {
+        self.inner.set_aux_effect(spec)
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.inner.sample_rate()
     }
 
     pub fn active_voice_count(&self) -> usize {
-        self.voices.len()
+        self.inner.active_voice_count()
     }
 
     pub fn loaded_clip_count(&self) -> usize {
-        self.clips.len()
+        self.inner.loaded_clip_count()
+    }
+
+    pub fn stream_stats(&self) -> StreamAudioStats {
+        self.inner.stream_stats()
+    }
+
+    pub fn stream_config(&self) -> Option<StreamAudioConfig> {
+        self.inner.stream_config()
+    }
+
+    pub fn has_active_stream_pool(&self) -> bool {
+        self.inner.has_active_stream_pool()
+    }
+
+    /// Prepare scene clips off-lock (file I/O, decoding, header inspection, and initial worker
+    /// pool allocation) for installation via [`LiveAudioMixer::swap_prepared_clips`].
+    pub fn prepare_clips(
+        clips: &[AudioClipDesc],
+        asset_root: Option<&Path>,
+        stream_config: Option<StreamAudioConfig>,
+        preallocate_worker: bool,
+    ) -> Result<PreparedAudioClips, LiveAudioError> {
+        Ok(SoftwareMixer::prepare_clips(
+            clips,
+            asset_root,
+            stream_config,
+            preallocate_worker,
+        )?)
+    }
+
+    /// Install a prepared clip table quickly under a mixer lock, returning deferred cleanup
+    /// work to finish after releasing the lock.
+    pub fn swap_prepared_clips(
+        &mut self,
+        prepared: PreparedAudioClips,
+        reset_effects: bool,
+    ) -> Result<ClipSwapCleanup, LiveAudioError> {
+        Ok(self.inner.swap_prepared_clips(prepared, reset_effects)?)
+    }
+
+    /// Wait off the audio callback thread until active disk-streamed voices have filled their
+    /// bounded ring buffers or reached EOF/error.
+    pub fn wait_for_stream_prefill(&self, timeout: Duration) -> bool {
+        self.inner.wait_for_stream_prefill(timeout)
     }
 
     pub fn clear_voices(&mut self) {
-        self.voices.clear();
+        self.inner.clear_voices();
     }
 
-    /// Decode and pre-load all declared scene audio clips at `self.sample_rate`.
+    pub fn reset_effects(&mut self) {
+        self.inner.reset_effects();
+    }
+
+    pub fn reset_all(&mut self) {
+        self.inner.reset_all();
+    }
+
+    /// Insert a raw mono PCM buffer at the mixer's native sample rate directly into the clip table.
+    pub fn insert_pcm_clip(&mut self, name: impl Into<String>, samples: Arc<Vec<f32>>) {
+        let rate = self.inner.sample_rate();
+        self.inner.insert_pcm_clip(name, samples, rate);
+    }
+
+    /// Decode and pre-load all declared scene audio clips.
     /// Replaces any previously loaded clip table and clears active voices.
     pub fn load_clips(
         &mut self,
         clips: &[AudioClipDesc],
         asset_root: Option<&Path>,
     ) -> Result<(), LiveAudioError> {
-        let mut loaded = HashMap::with_capacity(clips.len());
-        for clip in clips {
-            let pcm = if let Some(rel) = &clip.path {
-                let full = match asset_root {
-                    Some(root) => root.join(rel),
-                    None => Path::new(rel).to_path_buf(),
-                };
-                let decoded = decode_audio_file(&full)?;
-                let mut resampled =
-                    resample_linear(&decoded.samples, decoded.sample_rate, self.sample_rate);
-                let gain = clip.gain.clamp(0.0, 4.0);
-                for s in &mut resampled {
-                    *s *= gain;
-                }
-                resampled
-            } else {
-                synthesize_tone_f32(
-                    self.sample_rate,
-                    clip.frequency_hz,
-                    clip.duration_secs,
-                    clip.gain.clamp(0.0, 4.0),
-                )
-            };
-            loaded.insert(clip.name.clone(), Arc::new(pcm));
-        }
-        self.clips = loaded;
-        self.voices.clear();
+        self.inner.load_clips(clips, asset_root)?;
         Ok(())
     }
 
-    /// Trigger a declared audio clip (one-shot spatial/centered SFX or looping music channel).
-    /// Unknown clip names and non-positive volumes are ignored; `is_music` with an empty clip stops music.
+    /// Trigger a declared audio clip, bus ramp, per-bus filter, aux send, or music transition.
     pub fn trigger(&mut self, event: &AudioEvent) {
-        if let Some((bus, volume)) = event.bus_change {
-            self.bus_volumes.set(bus, volume);
-            return;
-        }
-        if event.is_music {
-            if event.clip.is_empty() {
-                self.voices.retain_mut(|v| {
-                    if !v.is_music {
-                        return true;
-                    }
-                    v.fade.stop(event.fade_secs, self.sample_rate);
-                    !v.fade.finished()
-                });
-                return;
-            }
-            self.voices.retain(|v| !v.is_music);
-        }
-        let Some(samples) = self.clips.get(&event.clip) else {
-            return;
-        };
-        if samples.is_empty() || !event.volume.is_finite() || event.volume <= 0.0 {
-            return;
-        }
-        let gain = event.volume.clamp(0.0, 2.0);
-        let (pl, pr) = stereo_pan_gains(event.pan);
-        let pitch = if event.pitch.is_finite() && event.pitch > 0.0 {
-            event.pitch.clamp(0.125, 8.0) as f64
-        } else {
-            1.0
-        };
-        if self.voices.len() >= self.max_voices {
-            if let Some(pos) = self.voices.iter().position(|v| !v.is_music) {
-                self.voices.remove(pos);
-            } else {
-                self.voices.remove(0);
-            }
-        }
-        self.voices.push(Voice {
-            samples: samples.clone(),
-            pos: 0.0,
-            step: pitch,
-            gain_l: gain * pl,
-            gain_r: gain * pr,
-            looping: event.looping,
-            is_music: event.is_music,
-            fade: MusicFade::new(event.fade_secs, self.sample_rate),
-        });
+        self.inner.trigger(event);
     }
 
     /// Mix active voices into an interleaved stereo `f32` buffer (`[L0, R0, L1, R1, ...]`) in `[-1.0, 1.0]`.
+    /// Performs zero heap allocations.
     pub fn render_stereo_f32(&mut self, out: &mut [f32]) {
-        out.fill(0.0);
-        if self.voices.is_empty() || out.len() < 2 {
-            return;
-        }
-        let frames = out.len() / 2;
-
-        let mut i = 0;
-        while i < self.voices.len() {
-            let v = &mut self.voices[i];
-            let bus_gain = self.bus_volumes.effective_gain(v.is_music);
-            let len = v.samples.len();
-            let mut finished = false;
-
-            for f in 0..frames {
-                if v.looping {
-                    v.pos %= len as f64;
-                }
-                let idx = v.pos as usize;
-                if idx >= len {
-                    finished = true;
-                    break;
-                }
-                let frac = (v.pos - idx as f64) as f32;
-                let s0 = v.samples[idx];
-                let s1 = if idx + 1 < len {
-                    v.samples[idx + 1]
-                } else if v.looping {
-                    v.samples[0]
-                } else {
-                    0.0
-                };
-                let mut sample = (s0 + (s1 - s0) * frac) * bus_gain;
-                if v.is_music {
-                    sample *= v.fade.next_gain();
-                }
-                out[f * 2] += sample * v.gain_l;
-                out[f * 2 + 1] += sample * v.gain_r;
-                v.pos += v.step;
-                if v.fade.finished() {
-                    break;
-                }
-            }
-
-            if v.fade.finished() || (!v.looping && (finished || (v.pos as usize) >= len)) {
-                self.voices.swap_remove(i);
-            } else {
-                i += 1;
-            }
-        }
-
-        for sample in out.iter_mut() {
-            let scaled = *sample * self.master_gain;
-            *sample = if scaled.abs() > 0.95 {
-                scaled.tanh()
-            } else {
-                scaled
-            };
-        }
+        self.inner.render_stereo_f32(out);
     }
 
     /// Mix active voices directly into an interleaved stereo 16-bit signed PCM buffer (`[L0, R0, ...]`).
+    /// Performs zero heap allocations.
     pub fn render_stereo_i16(&mut self, out: &mut [i16]) {
-        let mut f32_buf = vec![0.0f32; out.len()];
-        self.render_stereo_f32(&mut f32_buf);
-        for (dst, src) in out.iter_mut().zip(f32_buf) {
-            *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-        }
+        self.inner.render_stereo_i16(out);
     }
 
     /// Mix active voices into a mono `f32` output buffer in `[-1.0, 1.0]`.
+    /// Performs zero heap allocations.
     pub fn render_mono_f32(&mut self, out: &mut [f32]) {
-        let mut stereo = vec![0.0f32; out.len() * 2];
-        self.render_stereo_f32(&mut stereo);
-        for (i, dst) in out.iter_mut().enumerate() {
-            let sum = (stereo[i * 2] + stereo[i * 2 + 1]) * 0.707_106_77;
-            *dst = if sum.abs() > 0.95 { sum.tanh() } else { sum };
-        }
+        self.inner.render_mono_f32(out);
     }
 
     /// Mix active voices directly into a mono 16-bit signed PCM buffer.
+    /// Performs zero heap allocations.
     pub fn render_mono_i16(&mut self, out: &mut [i16]) {
-        let mut f32_buf = vec![0.0f32; out.len()];
-        self.render_mono_f32(&mut f32_buf);
-        for (dst, src) in out.iter_mut().zip(f32_buf) {
-            *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-        }
+        self.inner.render_mono_i16(out);
     }
-}
-
-fn resample_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if samples.is_empty() || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
-        return samples.to_vec();
-    }
-    let ratio = src_rate as f64 / dst_rate as f64;
-    let out_len = ((samples.len() as f64) / ratio).ceil().max(1.0) as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src_pos = i as f64 * ratio;
-        let idx = src_pos as usize;
-        if idx >= samples.len() {
-            break;
-        }
-        let frac = (src_pos - idx as f64) as f32;
-        let s0 = samples[idx];
-        let s1 = if idx + 1 < samples.len() {
-            samples[idx + 1]
-        } else {
-            s0
-        };
-        out.push(s0 + (s1 - s0) * frac);
-    }
-    out
-}
-
-fn synthesize_tone_f32(sample_rate: u32, freq_hz: f32, duration_secs: f32, gain: f32) -> Vec<f32> {
-    let total = ((duration_secs.max(0.01) * sample_rate as f32).round() as usize).max(1);
-    let mut out = Vec::with_capacity(total);
-    let attack = (total / 12).max(1);
-    for i in 0..total {
-        let t = i as f32 / sample_rate as f32;
-        let env = if i < attack {
-            i as f32 / attack as f32
-        } else {
-            1.0 - (i - attack) as f32 / (total - attack).max(1) as f32
-        };
-        let wave = (std::f32::consts::TAU * freq_hz * t).sin();
-        out.push(wave * env * gain);
-    }
-    out
 }
 
 /// Real-time background OS audio playback sink for interactive sessions.
 pub struct LiveAudioSink {
     mixer: Arc<Mutex<LiveAudioMixer>>,
+    reload_lock: Mutex<()>,
     backend: AudioBackendKind,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -342,11 +238,13 @@ impl LiveAudioSink {
             eprintln!("[audio] warning loading clips: {err}");
         }
         let mixer = Arc::new(Mutex::new(mixer));
+        let reload_lock = Mutex::new(());
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         if muted {
             return Self {
                 mixer,
+                reload_lock,
                 backend: AudioBackendKind::Null,
                 stop_flag,
                 worker: None,
@@ -356,6 +254,7 @@ impl LiveAudioSink {
         let (backend, worker) = spawn_platform_backend(mixer.clone(), stop_flag.clone());
         Self {
             mixer,
+            reload_lock,
             backend,
             stop_flag,
             worker,
@@ -377,12 +276,67 @@ impl LiveAudioSink {
         }
     }
 
-    pub fn reload_clips(&self, clips: &[AudioClipDesc], asset_root: Option<&Path>) {
-        if let Ok(mut mixer) = self.mixer.lock()
-            && let Err(err) = mixer.load_clips(clips, asset_root)
-        {
-            eprintln!("[audio] warning reloading clips: {err}");
+    fn reload_clips_inner(
+        &self,
+        clips: &[AudioClipDesc],
+        asset_root: Option<&Path>,
+        reset_effects: bool,
+        before_prepare: impl FnOnce(),
+    ) {
+        let _reload_guard = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (stream_config, needs_worker) = match self.mixer.lock() {
+            Ok(mut mixer) => {
+                if reset_effects {
+                    // Stop outgoing voices, cancel active stream slots, and reset bus/aux state
+                    // before off-lock preparation so the old scene is silent throughout loads and
+                    // on failed loads.
+                    mixer.reset_all();
+                }
+                (mixer.stream_config(), !mixer.has_active_stream_pool())
+            }
+            Err(_) => return,
+        };
+
+        before_prepare();
+
+        // Perform all file I/O, PCM/OGG decoding, WAV header inspection, and initial worker
+        // startup outside the mixer lock so active audio callbacks are not stalled.
+        let prepared =
+            LiveAudioMixer::prepare_clips(clips, asset_root, stream_config, needs_worker);
+
+        let mut cleanup = None;
+        if let Ok(mut mixer) = self.mixer.lock() {
+            match prepared {
+                Ok(prepared) => match mixer.swap_prepared_clips(prepared, reset_effects) {
+                    Ok(c) => cleanup = Some(c),
+                    Err(err) => {
+                        if reset_effects {
+                            mixer.reset_all();
+                        }
+                        eprintln!("[audio] warning reloading clips: {err}");
+                    }
+                },
+                Err(err) => {
+                    if reset_effects {
+                        mixer.reset_all();
+                    }
+                    eprintln!("[audio] warning reloading clips: {err}");
+                }
+            }
         }
+
+        // Drop old clip buffers, join retired workers, and await file handle closes off-lock.
+        if let Some(mut c) = cleanup {
+            c.finish();
+        }
+    }
+
+    pub fn reload_clips(&self, clips: &[AudioClipDesc], asset_root: Option<&Path>) {
+        self.reload_clips_inner(clips, asset_root, false, || {});
+    }
+
+    pub fn reset_and_reload_clips(&self, clips: &[AudioClipDesc], asset_root: Option<&Path>) {
+        self.reload_clips_inner(clips, asset_root, true, || {});
     }
 
     pub fn clear_voices(&self) {
@@ -396,6 +350,13 @@ impl LiveAudioSink {
             .lock()
             .map(|m| m.active_voice_count())
             .unwrap_or(0)
+    }
+
+    pub fn stream_stats(&self) -> StreamAudioStats {
+        self.mixer
+            .lock()
+            .map(|m| m.stream_stats())
+            .unwrap_or_default()
     }
 }
 
@@ -424,11 +385,27 @@ fn preferred_platform_sample_rate() -> u32 {
     DEFAULT_LIVE_SAMPLE_RATE
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn try_lock_mixer_realtime(
+    mixer: &Mutex<LiveAudioMixer>,
+) -> Option<std::sync::MutexGuard<'_, LiveAudioMixer>> {
+    const MAX_TRY_LOCK_SPINS: usize = 256;
+    for _ in 0..MAX_TRY_LOCK_SPINS {
+        match mixer.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+        }
+    }
+    None
+}
+
 /// Mix stereo `f32` frames from `mixer` into an arbitrary interleaved channel buffer (`1`, `2`, or Nch).
+/// Uses fixed stack chunks and a bounded non-blocking lock attempt so real-time audio callbacks
+/// perform zero heap allocations and never block indefinitely on mutex contention.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn write_interleaved_from_mixer<T: Copy>(
     mixer: &Arc<Mutex<LiveAudioMixer>>,
-    stereo_scratch: &mut Vec<f32>,
     out: &mut [T],
     channels: usize,
     zero: T,
@@ -437,30 +414,38 @@ fn write_interleaved_from_mixer<T: Copy>(
     if channels == 0 || out.is_empty() {
         return;
     }
-    let frames = out.len() / channels;
-    let needed = frames * 2;
-    if stereo_scratch.len() != needed {
-        stereo_scratch.resize(needed, 0.0);
-    }
-    if let Ok(mut m) = mixer.lock() {
-        m.render_stereo_f32(stereo_scratch);
-    } else {
-        stereo_scratch.fill(0.0);
-    }
-    if channels == 1 {
-        for (f, dst) in out.iter_mut().take(frames).enumerate() {
-            let sum = (stereo_scratch[f * 2] + stereo_scratch[f * 2 + 1]) * 0.707_106_77;
-            let mono = if sum.abs() > 0.95 { sum.tanh() } else { sum };
-            *dst = convert(mono.clamp(-1.0, 1.0));
-        }
-    } else {
-        for (f, frame) in out.chunks_exact_mut(channels).enumerate() {
-            frame[0] = convert(stereo_scratch[f * 2].clamp(-1.0, 1.0));
-            frame[1] = convert(stereo_scratch[f * 2 + 1].clamp(-1.0, 1.0));
-            for extra in &mut frame[2..] {
-                *extra = zero;
+    let Some(mut guard) = try_lock_mixer_realtime(mixer) else {
+        out.fill(zero);
+        return;
+    };
+    let total_frames = out.len() / channels;
+    let mut chunk_buf = [0.0f32; CALLBACK_CHUNK_FRAMES * 2];
+    let mut frame_offset = 0usize;
+    while frame_offset < total_frames {
+        let frames = (total_frames - frame_offset).min(CALLBACK_CHUNK_FRAMES);
+        let slice = &mut chunk_buf[..frames * 2];
+        guard.render_stereo_f32(slice);
+        let dst_start = frame_offset * channels;
+        let dst_end = dst_start + frames * channels;
+        if channels == 1 {
+            for (f, dst) in out[dst_start..dst_end].iter_mut().enumerate() {
+                let sum = (slice[f * 2] + slice[f * 2 + 1]) * 0.707_106_77;
+                let mono = if sum.abs() > 0.95 { sum.tanh() } else { sum };
+                *dst = convert(mono.clamp(-1.0, 1.0));
+            }
+        } else {
+            for (f, frame) in out[dst_start..dst_end]
+                .chunks_exact_mut(channels)
+                .enumerate()
+            {
+                frame[0] = convert(slice[f * 2].clamp(-1.0, 1.0));
+                frame[1] = convert(slice[f * 2 + 1].clamp(-1.0, 1.0));
+                for extra in &mut frame[2..] {
+                    *extra = zero;
+                }
             }
         }
+        frame_offset += frames;
     }
 }
 
@@ -478,7 +463,7 @@ fn spawn_platform_backend(
             if let Some(pa) = linux_pulse::PulseOutput::try_open(DEFAULT_LIVE_SAMPLE_RATE) {
                 let _ = tx.send(AudioBackendKind::PulseSimple);
                 let mut pcm = [0i16; BLOCK_FRAMES * 2];
-                while !stop_flag.load(Ordering::Relaxed) {
+                while !stop_flag.load(Ordering::Acquire) {
                     if let Ok(mut m) = mixer.lock() {
                         m.render_stereo_i16(&mut pcm);
                     } else {
@@ -494,7 +479,7 @@ fn spawn_platform_backend(
             if let Some(alsa) = linux_alsa::AlsaOutput::try_open(DEFAULT_LIVE_SAMPLE_RATE) {
                 let _ = tx.send(AudioBackendKind::Alsa);
                 let mut pcm = [0i16; BLOCK_FRAMES * 2];
-                while !stop_flag.load(Ordering::Relaxed) {
+                while !stop_flag.load(Ordering::Acquire) {
                     if let Ok(mut m) = mixer.lock() {
                         m.render_stereo_i16(&mut pcm);
                     } else {
@@ -540,7 +525,6 @@ fn spawn_platform_backend(
         T: SizedSample + FromSample<f32>,
     {
         let channels = config.channels as usize;
-        let mut scratch = Vec::<f32>::new();
         let err_fn = |err: cpal::Error| {
             eprintln!("[audio] stream error: {err}");
         };
@@ -549,7 +533,6 @@ fn spawn_platform_backend(
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 write_interleaved_from_mixer(
                     &mixer,
-                    &mut scratch,
                     data,
                     channels,
                     T::EQUILIBRIUM,
@@ -865,7 +848,7 @@ mod tests {
     #[test]
     fn music_envelope_counts_output_frames_across_loops_blocks_and_stops() {
         let mut mixer = LiveAudioMixer::new(8000);
-        mixer.clips.insert("test".into(), Arc::new(vec![0.5; 3]));
+        mixer.insert_pcm_clip("test", Arc::new(vec![0.5; 3]));
         let mut music = AudioEvent::one_shot(0, "test".into(), 1., 2.);
         music.pan = -1.;
         music.is_music = true;
@@ -931,6 +914,7 @@ mod tests {
                 frequency_hz: 440.0,
                 duration_secs: 0.1,
                 gain: 0.6,
+                stream: false,
             },
             AudioClipDesc {
                 name: "chime".into(),
@@ -938,6 +922,7 @@ mod tests {
                 frequency_hz: 440.0,
                 duration_secs: 0.1,
                 gain: 0.8,
+                stream: false,
             },
         ];
 
@@ -1043,6 +1028,7 @@ mod tests {
             frequency_hz: 440.0,
             duration_secs: 0.1,
             gain: 0.7,
+            stream: false,
         }];
         let mut mixer = LiveAudioMixer::new(48_000);
         mixer.load_clips(&clips, None).unwrap();
@@ -1051,11 +1037,10 @@ mod tests {
         mixer.trigger(&right_only);
 
         let mixer = Arc::new(Mutex::new(mixer));
-        let mut scratch = Vec::new();
 
         // 4-channel surround: ch0 (L) silent, ch1 (R) active, ch2/ch3 zero-filled.
         let mut quad = [99.0f32; 4 * 512];
-        write_interleaved_from_mixer(&mixer, &mut scratch, &mut quad, 4, 0.0, |s| s);
+        write_interleaved_from_mixer(&mixer, &mut quad, 4, 0.0, |s| s);
         let (quad_frames, _) = quad.as_chunks::<4>();
         let ch0_peak = quad_frames
             .iter()
@@ -1073,7 +1058,7 @@ mod tests {
 
         // Mono downmix preserves right-panned energy.
         let mut mono = [0.0f32; 512];
-        write_interleaved_from_mixer(&mixer, &mut scratch, &mut mono, 1, 0.0, |s| s);
+        write_interleaved_from_mixer(&mixer, &mut mono, 1, 0.0, |s| s);
         assert!(mono.iter().any(|&s| s.abs() > 0.05));
 
         // Bus volume control attenuates active voices immediately.
@@ -1090,5 +1075,463 @@ mod tests {
         live.render_stereo_f32(&mut silent);
         assert!(loud.iter().any(|&s| s.abs() > 0.1));
         assert!(silent.iter().all(|&s| s.abs() < 1e-6));
+    }
+
+    #[test]
+    fn live_and_offline_mixer_parity_with_filters_sends_and_transitions() {
+        use kardyn_core::audio::{
+            AuxEffectSpec, BusFilterSpec, DEFAULT_FILTER_Q, LIVE_MASTER_HEADROOM, MusicContinuity,
+            MusicFadeCurve, MusicTransitionMode, MusicTransitionSpec,
+        };
+        use kardyn_core::mix_events_stereo_pcm;
+
+        let dir = std::env::temp_dir().join("kardyn_live_offline_parity_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wav_path = dir.join("pulse.wav");
+        let wav_pcm: Vec<i16> = (0..1600)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                ((std::f32::consts::TAU * 600.0 * t).sin() * 14_000.0) as i16
+            })
+            .collect();
+        write_wav_mono_i16(&wav_path, 16_000, &wav_pcm).unwrap();
+
+        let clips = vec![
+            AudioClipDesc {
+                name: "pulse".into(),
+                path: Some("pulse.wav".into()),
+                frequency_hz: 440.0,
+                duration_secs: 0.1,
+                gain: 0.5,
+                stream: false,
+            },
+            AudioClipDesc {
+                name: "calm".into(),
+                path: None,
+                frequency_hz: 220.0,
+                duration_secs: 1.0,
+                gain: 0.35,
+                stream: false,
+            },
+            AudioClipDesc {
+                name: "combat".into(),
+                path: None,
+                frequency_hz: 330.0,
+                duration_secs: 1.0,
+                gain: 0.35,
+                stream: false,
+            },
+            AudioClipDesc {
+                name: "ui_click".into(),
+                path: None,
+                frequency_hz: 1_400.0,
+                duration_secs: 0.05,
+                gain: 0.35,
+                stream: false,
+            },
+        ];
+
+        let fixed_dt = 1.0 / 50.0; // 20 ms per tick -> 320 frames at 16 kHz
+        let total_ticks = 30u64; // 0.6s -> 9600 frames
+        let rate = 16_000u32;
+
+        let mut panned_sfx = AudioEvent::one_shot(2, "pulse".into(), 0.9, 1.0);
+        panned_sfx.pan = -0.6;
+        let events = vec![
+            AudioEvent::aux_effect(
+                0,
+                AuxEffectSpec::Delay {
+                    delay_secs: 0.08,
+                    feedback: 0.4,
+                    damping_hz: 5_000.0,
+                    cross_feed: 0.5,
+                    return_gain: 0.7,
+                    fade_secs: 0.02,
+                },
+            ),
+            AudioEvent::bus_send(0, AudioBus::Sfx, 0.65, 0.02),
+            AudioEvent::bus_filter(
+                0,
+                AudioBus::Music,
+                BusFilterSpec::LowPass {
+                    cutoff_hz: 900.0,
+                    q: DEFAULT_FILTER_Q,
+                    mix: 1.0,
+                    fade_secs: 0.05,
+                },
+            ),
+            AudioEvent::music_transition(
+                0,
+                MusicTransitionSpec {
+                    clip: "calm".into(),
+                    volume: 0.8,
+                    looping: true,
+                    pitch: 1.0,
+                    fade_secs: 0.04,
+                    mode: MusicTransitionMode::Crossfade,
+                    curve: MusicFadeCurve::EqualPower,
+                    continuity: MusicContinuity::Restart,
+                },
+            ),
+            panned_sfx,
+            AudioEvent::bus_volume_ramp(8, AudioBus::Music, 0.55, 0.08),
+            AudioEvent::music_transition(
+                10,
+                MusicTransitionSpec {
+                    clip: "combat".into(),
+                    volume: 0.8,
+                    looping: true,
+                    pitch: 1.0,
+                    fade_secs: 0.12,
+                    mode: MusicTransitionMode::Crossfade,
+                    curve: MusicFadeCurve::EqualPower,
+                    continuity: MusicContinuity::SyncTime,
+                },
+            ),
+            AudioEvent::one_shot_on_bus(16, "ui_click".into(), 0.7, 1.0, AudioBus::Ui),
+        ];
+
+        let offline =
+            mix_events_stereo_pcm(rate, fixed_dt, total_ticks, &clips, &events, Some(&dir))
+                .unwrap();
+
+        let mut live = LiveAudioMixer::new(rate);
+        live.load_clips(&clips, Some(&dir)).unwrap();
+        let total_frames = offline.len() / 2;
+        let mut live_pcm = vec![0i16; offline.len()];
+        let mut scheduled: Vec<(usize, &AudioEvent)> = events
+            .iter()
+            .map(|e| {
+                (
+                    ((e.tick as f64 * fixed_dt as f64) * rate as f64) as usize,
+                    e,
+                )
+            })
+            .collect();
+        scheduled.sort_by_key(|(f, _)| *f);
+
+        let mut cursor = 0usize;
+        let mut idx = 0usize;
+        while cursor < total_frames {
+            while idx < scheduled.len() && scheduled[idx].0 <= cursor {
+                live.trigger(scheduled[idx].1);
+                idx += 1;
+            }
+            let next = scheduled
+                .get(idx)
+                .map(|(f, _)| *f)
+                .unwrap_or(total_frames)
+                .min(total_frames);
+            live.render_stereo_i16(&mut live_pcm[cursor * 2..next * 2]);
+            cursor = next;
+        }
+
+        let peak_offline = offline.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        let peak_live = live_pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak_offline > 5_000 && peak_live > 4_000);
+
+        // Live applies LIVE_MASTER_HEADROOM (0.85) without clipping below 0.95; every sample matches.
+        let mut max_err = 0.0f32;
+        for (&off_s, &live_s) in offline.iter().zip(&live_pcm) {
+            let expected = off_s as f32 * LIVE_MASTER_HEADROOM;
+            let err = (live_s as f32 - expected).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(
+            max_err <= 2.0,
+            "live/offline PCM parity drift exceeded 2 i16 units: max_err={max_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interleaved_callback_does_not_block_when_mixer_lock_is_held() {
+        let mixer = Arc::new(Mutex::new(LiveAudioMixer::new(44_100)));
+        // Holding the non-reentrant mutex on this thread proves deterministically that the
+        // callback fallback never blocks on `mixer.lock()` and outputs clean silence.
+        let _held_guard = mixer.lock().unwrap();
+
+        let mut out = [99.0f32; 256 * 2];
+        write_interleaved_from_mixer(&mixer, &mut out, 2, 0.0, |s| s);
+        assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn live_audio_sink_reload_prepares_clips_off_mixer_lock_and_closes_old_handles() {
+        use std::sync::mpsc;
+
+        let dir =
+            std::env::temp_dir().join(format!("kardyn_sink_offlock_reload_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path_a = dir.join("scene_a.wav");
+        let path_b = dir.join("scene_b.wav");
+        let raw_a: Vec<i16> = (0..8_192)
+            .map(|i| ((i as f32 * 0.10).sin() * 14_000.0) as i16)
+            .collect();
+        let raw_b: Vec<i16> = (0..8_192)
+            .map(|i| ((i as f32 * 0.19).cos() * 14_000.0) as i16)
+            .collect();
+        write_wav_mono_i16(&path_a, 44_100, &raw_a).unwrap();
+        write_wav_mono_i16(&path_b, 44_100, &raw_b).unwrap();
+
+        let stream_a = vec![AudioClipDesc {
+            name: "a".into(),
+            path: Some("scene_a.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.7,
+            stream: true,
+        }];
+        let eager_b = vec![AudioClipDesc {
+            name: "b".into(),
+            path: Some("scene_b.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.7,
+            stream: false,
+        }];
+        let stream_b = vec![AudioClipDesc {
+            name: "b".into(),
+            path: Some("scene_b.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.7,
+            stream: true,
+        }];
+
+        let sink = Arc::new(LiveAudioSink::start(&stream_a, Some(&dir), true));
+        let mut play_a = AudioEvent::one_shot(0, "a".into(), 0.8, 1.0);
+        play_a.is_music = true;
+        play_a.looping = true;
+        sink.push_events(&[play_a]);
+
+        // Pause non-reset reload inside off-lock preparation and prove the mixer mutex is free
+        // and continues rendering audio deterministically without timing assertions.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sink_bg = sink.clone();
+        let eager_b_bg = eager_b.clone();
+        let dir_bg = dir.clone();
+        let handle = std::thread::spawn(move || {
+            sink_bg.reload_clips_inner(&eager_b_bg, Some(&dir_bg), false, move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        {
+            let mut guard = sink
+                .mixer
+                .try_lock()
+                .expect("expected mixer mutex to be unlocked during off-lock clip preparation");
+            let mut buf = [0.0f32; 128 * 2];
+            guard.render_stereo_f32(&mut buf);
+            assert!(buf.iter().any(|&s| s.abs() > 0.05));
+        }
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        // Reloading away from stream_a must have closed scene_a.wav before returning.
+        std::fs::remove_file(&path_a).unwrap();
+
+        // Switching back to a streaming clip set initializes the worker cleanly off-lock.
+        sink.reset_and_reload_clips(&stream_b, Some(&dir));
+        assert!(sink.stream_stats().worker_running);
+        let mut play_b = AudioEvent::one_shot(1, "b".into(), 0.8, 1.0);
+        play_b.is_music = true;
+        play_b.looping = true;
+        sink.push_events(&[play_b]);
+        let mut out_b = [0.0f32; 128 * 2];
+        write_interleaved_from_mixer(&sink.mixer, &mut out_b, 2, 0.0, |s| s);
+        assert!(out_b.iter().any(|&s| s.abs() > 0.05));
+
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reset_and_reload_silences_outgoing_scene_before_offlock_prepare_and_on_failure() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kardyn_sink_reset_silence_prepare_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wav_a = dir.join("scene_a.wav");
+        let wav_b = dir.join("scene_b.wav");
+        let raw_a: Vec<i16> = (0..8_192)
+            .map(|i| ((i as f32 * 0.12).sin() * 16_000.0) as i16)
+            .collect();
+        let raw_b: Vec<i16> = (0..8_192)
+            .map(|i| ((i as f32 * 0.21).cos() * 16_000.0) as i16)
+            .collect();
+        write_wav_mono_i16(&wav_a, 44_100, &raw_a).unwrap();
+        write_wav_mono_i16(&wav_b, 44_100, &raw_b).unwrap();
+
+        let clips_a = vec![AudioClipDesc {
+            name: "a".into(),
+            path: Some("scene_a.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.8,
+            stream: true,
+        }];
+        let clips_b = vec![AudioClipDesc {
+            name: "b".into(),
+            path: Some("scene_b.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.8,
+            stream: true,
+        }];
+        let missing_clips = vec![AudioClipDesc {
+            name: "missing".into(),
+            path: Some("does_not_exist.wav".into()),
+            frequency_hz: 440.0,
+            duration_secs: 0.1,
+            gain: 0.8,
+            stream: true,
+        }];
+
+        let start_scene_a = |sink: &LiveAudioSink| {
+            let mut play = AudioEvent::one_shot(0, "a".into(), 1.0, 1.0);
+            play.is_music = true;
+            play.looping = true;
+            sink.push_events(&[
+                AudioEvent::bus_volume(0, AudioBus::Music, 0.5),
+                AudioEvent::aux_effect(
+                    0,
+                    AuxEffectSpec::Delay {
+                        delay_secs: 0.05,
+                        feedback: 0.4,
+                        damping_hz: 5_000.0,
+                        cross_feed: 0.5,
+                        return_gain: 0.8,
+                        fade_secs: 0.0,
+                    },
+                ),
+                AudioEvent::bus_send(0, AudioBus::Music, 0.7, 0.0),
+                play,
+            ]);
+            let mut active = [0.0f32; 256 * 2];
+            write_interleaved_from_mixer(&sink.mixer, &mut active, 2, 0.0, |s| s);
+            assert!(active.iter().any(|&s| s.abs() > 0.05));
+            assert_eq!(sink.active_voice_count(), 1);
+            assert_eq!(sink.stream_stats().active_streams, 1);
+        };
+
+        // 1. reset_and_reload_clips silences outgoing voices & effects BEFORE off-lock prepare.
+        let sink = Arc::new(LiveAudioSink::start(&clips_a, Some(&dir), true));
+        start_scene_a(&sink);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sink_bg = sink.clone();
+        let clips_b_bg = clips_b.clone();
+        let dir_bg = dir.clone();
+        let handle = std::thread::spawn(move || {
+            sink_bg.reload_clips_inner(&clips_b_bg, Some(&dir_bg), true, move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut during_reset = [99.0f32; 256 * 2];
+        write_interleaved_from_mixer(&sink.mixer, &mut during_reset, 2, 0.0, |s| s);
+        assert!(
+            during_reset.iter().all(|&s| s == 0.0),
+            "expected outgoing scene to be strictly silent during reset_and_reload preparation"
+        );
+        assert_eq!(sink.active_voice_count(), 0);
+        assert_eq!(sink.stream_stats().active_streams, 0);
+        assert_eq!(sink.mixer.lock().unwrap().bus_volume(AudioBus::Music), 1.0);
+        assert_eq!(sink.mixer.lock().unwrap().bus_send(AudioBus::Music), 0.0);
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        // 2. Failed reset_and_reload_clips also keeps outgoing scene silent during prepare and after error.
+        sink.reload_clips(&clips_a, Some(&dir));
+        start_scene_a(&sink);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sink_bg = sink.clone();
+        let missing_bg = missing_clips.clone();
+        let dir_bg = dir.clone();
+        let handle = std::thread::spawn(move || {
+            sink_bg.reload_clips_inner(&missing_bg, Some(&dir_bg), true, move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut during_failed_reset = [99.0f32; 256 * 2];
+        write_interleaved_from_mixer(&sink.mixer, &mut during_failed_reset, 2, 0.0, |s| s);
+        assert!(during_failed_reset.iter().all(|&s| s == 0.0));
+        assert_eq!(sink.active_voice_count(), 0);
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        let mut after_failed_reset = [99.0f32; 256 * 2];
+        write_interleaved_from_mixer(&sink.mixer, &mut after_failed_reset, 2, 0.0, |s| s);
+        assert!(after_failed_reset.iter().all(|&s| s == 0.0));
+        assert_eq!(sink.active_voice_count(), 0);
+
+        // 3. Non-reset hot reload keeps outgoing scene playing during prepare and if reload fails.
+        sink.reload_clips(&clips_a, Some(&dir));
+        start_scene_a(&sink);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sink_bg = sink.clone();
+        let missing_bg = missing_clips;
+        let dir_bg = dir.clone();
+        let handle = std::thread::spawn(move || {
+            sink_bg.reload_clips_inner(&missing_bg, Some(&dir_bg), false, move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut during_hot_reload = [0.0f32; 256 * 2];
+        write_interleaved_from_mixer(&sink.mixer, &mut during_hot_reload, 2, 0.0, |s| s);
+        assert!(
+            during_hot_reload.iter().any(|&s| s.abs() > 0.05),
+            "expected non-reset hot reload to keep outgoing scene playing during prepare"
+        );
+        assert_eq!(sink.active_voice_count(), 1);
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        let mut after_failed_hot = [0.0f32; 256 * 2];
+        write_interleaved_from_mixer(&sink.mixer, &mut after_failed_hot, 2, 0.0, |s| s);
+        assert!(
+            after_failed_hot.iter().any(|&s| s.abs() > 0.05),
+            "expected failed non-reset hot reload to keep previous scene playing"
+        );
+        assert_eq!(sink.active_voice_count(), 1);
+
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

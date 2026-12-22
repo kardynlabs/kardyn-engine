@@ -315,15 +315,9 @@ pub fn export_video(opts: VideoExportOptions) -> Result<()> {
 
     let mut audio_events_muxed = 0usize;
     if record_audio {
-        let window_events: Vec<AudioEvent> = sim
-            .recorded_audio_events()
-            .into_iter()
-            .filter(|ev| ev.tick >= opts.start_tick && ev.tick <= end_tick)
-            .map(|mut ev| {
-                ev.tick -= opts.start_tick;
-                ev
-            })
-            .collect();
+        let recorded = sim.recorded_audio_events();
+        let window_events: Vec<AudioEvent> =
+            kardyn_core::audio::slice_audio_events_for_window(&recorded, opts.start_tick, end_tick);
 
         if window_events.is_empty() {
             std::fs::rename(&raw_video_target, &opts.out).with_context(|| {

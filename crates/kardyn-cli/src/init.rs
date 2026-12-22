@@ -4,6 +4,12 @@ use anyhow::{Context, Result, bail};
 use kardyn_core::PhysicsMode;
 use std::path::Path;
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum ProjectTemplate {
+    #[value(name = "top-down-2d")]
+    TopDown2D,
+}
+
 const SDK_DTS: &str = include_str!("../../../sdk/kardyn.d.ts");
 const SKILL_GAME_DEV: &str = include_str!("../../../skills/kardyn-game-dev/SKILL.md");
 const SKILL_MCP_TESTING: &str = include_str!("../../../skills/kardyn-mcp-testing/SKILL.md");
@@ -101,9 +107,13 @@ pub fn install_agent_skills(dir: &Path, project_name: Option<&str>, force: bool)
 pub fn scaffold_project(
     dir: &Path,
     mode: PhysicsMode,
+    template: Option<ProjectTemplate>,
     name: Option<&str>,
     force: bool,
 ) -> Result<()> {
+    if template.is_some() && mode != PhysicsMode::Mode2D {
+        bail!("--template top-down-2d requires --mode 2d (or omit --mode)");
+    }
     let project_name = name
         .map(ToOwned::to_owned)
         .or_else(|| {
@@ -157,10 +167,17 @@ pub fn scaffold_project(
 "#,
     )?;
 
-    let (scene_toml, script_ts) = match mode {
-        PhysicsMode::Mode2D => (
-            format!(
-                r#"[scene]
+    let (scene_toml, script_ts) = if let Some(ProjectTemplate::TopDown2D) = template {
+        (
+            include_str!("../templates/top-down-2d/scene.toml")
+                .replace("__PROJECT_NAME__", &serde_json::to_string(&project_name)?),
+            include_str!("../templates/top-down-2d/script.ts"),
+        )
+    } else {
+        match mode {
+            PhysicsMode::Mode2D => (
+                format!(
+                    r#"[scene]
 name = "{project_name}"
 mode = "2d"
 fixed_dt = 0.016666668
@@ -210,8 +227,8 @@ radius = 0.5
 primitive = "circle"
 color = [0.95, 0.42, 0.28, 1.0]
 "#
-            ),
-            r#"import type { CollisionEvent, WorldApi } from "./sdk/kardyn";
+                ),
+                r#"import type { CollisionEvent, WorldApi } from "./sdk/kardyn";
 
 let hits: number = 0;
 
@@ -243,10 +260,10 @@ export function onCollision(world: WorldApi, event: CollisionEvent): void {
   }
 }
 "#,
-        ),
-        PhysicsMode::Mode3D => (
-            format!(
-                r#"[scene]
+            ),
+            PhysicsMode::Mode3D => (
+                format!(
+                    r#"[scene]
 name = "{project_name}"
 mode = "3d"
 fixed_dt = 0.016666668
@@ -305,8 +322,8 @@ color = [0.90, 0.55, 0.24, 1.0]
 metallic = 0.1
 roughness = 0.45
 "#
-            ),
-            r#"import type { CollisionEvent, WorldApi } from "./sdk/kardyn";
+                ),
+                r#"import type { CollisionEvent, WorldApi } from "./sdk/kardyn";
 
 let contacts: number = 0;
 
@@ -330,7 +347,8 @@ export function onCollision(world: WorldApi, event: CollisionEvent): void {
   }
 }
 "#,
-        ),
+            ),
+        }
     };
 
     std::fs::write(dir.join("scene.toml"), scene_toml)?;

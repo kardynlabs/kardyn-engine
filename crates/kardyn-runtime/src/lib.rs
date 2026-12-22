@@ -172,6 +172,7 @@ struct SimCore {
     motion_meshes: HashMap<String, std::sync::Arc<kardyn_render::LoadedMesh>>,
     input: InputState,
     settings: Settings,
+    localization: kardyn_core::localization::Localization,
     pending_rumble: Option<(f32, f32)>,
     has_replay: bool,
     is_test: bool,
@@ -180,6 +181,7 @@ struct SimCore {
     audio_events: Vec<AudioEvent>,
     pending_live_audio: Vec<AudioEvent>,
     audio_buses: AudioBusVolumes,
+    audio_mixer: kardyn_core::audio::AudioMixerState,
     record_full_audio: bool,
     recorded_audio_events: Vec<AudioEvent>,
     persistent_state: BTreeMap<String, String>,
@@ -357,9 +359,10 @@ impl SimCore {
         if self.record_full_audio {
             self.recorded_audio_events.push(ev.clone());
         }
-        if self.pending_live_audio.len() < MAX_AUDIO_EVENT_HISTORY {
-            self.pending_live_audio.push(ev.clone());
+        if self.pending_live_audio.len() >= MAX_AUDIO_EVENT_HISTORY {
+            self.pending_live_audio.remove(0);
         }
+        self.pending_live_audio.push(ev.clone());
         if self.audio_events.len() >= MAX_AUDIO_EVENT_HISTORY {
             self.audio_events.remove(0);
         }
@@ -1841,7 +1844,27 @@ impl ScriptHost for SimCore {
     }
 
     fn play_sound(&mut self, clip: String, volume: f32, pitch: f32) {
-        self.push_audio_event(AudioEvent::one_shot(self.clock.tick(), clip, volume, pitch));
+        self.play_sound_on_bus(clip, volume, pitch, None);
+    }
+
+    fn play_sound_on_bus(&mut self, clip: String, volume: f32, pitch: f32, bus: Option<&str>) {
+        if !volume.is_finite() || !pitch.is_finite() {
+            return;
+        }
+        let target_bus = match bus {
+            None => AudioBus::Sfx,
+            Some(name) => match AudioBus::parse_sub_bus(name) {
+                Some(b) => b,
+                None => return,
+            },
+        };
+        self.push_audio_event(AudioEvent::one_shot_on_bus(
+            self.clock.tick(),
+            clip,
+            volume,
+            pitch,
+            target_bus,
+        ));
     }
 
     fn play_sound_at(
@@ -1853,9 +1876,29 @@ impl ScriptHost for SimCore {
         max_distance: f32,
         radius: f32,
     ) {
+        self.play_sound_at_on_bus(clip, position, volume, pitch, max_distance, radius, None);
+    }
+
+    fn play_sound_at_on_bus(
+        &mut self,
+        clip: String,
+        position: [f32; 3],
+        volume: f32,
+        pitch: f32,
+        max_distance: f32,
+        radius: f32,
+        bus: Option<&str>,
+    ) {
         if !position.iter().all(|v| v.is_finite()) || !volume.is_finite() || !pitch.is_finite() {
             return;
         }
+        let target_bus = match bus {
+            None => AudioBus::Sfx,
+            Some(name) => match AudioBus::parse_sub_bus(name) {
+                Some(b) => b,
+                None => return,
+            },
+        };
         let (pan, atten) = kardyn_core::audio::spatial_with_radius(
             position,
             self.camera.position,
@@ -1883,6 +1926,8 @@ impl ScriptHost for SimCore {
             is_music: false,
             fade_secs: 0.0,
             bus_change: None,
+            bus: (target_bus != AudioBus::Sfx).then_some(target_bus),
+            mixer_command: None,
         });
     }
 
@@ -1905,6 +1950,8 @@ impl ScriptHost for SimCore {
                 0.
             },
             bus_change: None,
+            bus: None,
+            mixer_command: None,
         });
     }
 
@@ -1924,20 +1971,41 @@ impl ScriptHost for SimCore {
                 0.
             },
             bus_change: None,
+            bus: None,
+            mixer_command: None,
         });
     }
 
+    fn transition_music(&mut self, spec: kardyn_core::audio::MusicTransitionSpec) -> bool {
+        if !spec.validate() {
+            return false;
+        }
+        if !self.scene.audio.iter().any(|c| c.name == spec.clip) {
+            return false;
+        }
+        self.push_audio_event(AudioEvent::music_transition(self.clock.tick(), spec));
+        true
+    }
+
     fn set_audio_bus_volume(&mut self, bus: &str, volume: f32) -> bool {
+        self.set_audio_bus_volume_ramp(bus, volume, 0.0)
+    }
+
+    fn set_audio_bus_volume_ramp(&mut self, bus: &str, volume: f32, fade_secs: f32) -> bool {
         let Some(bus) = AudioBus::parse(bus) else {
             return false;
         };
+        if !kardyn_core::audio::is_valid_audio_ramp_secs(fade_secs) {
+            return false;
+        }
         if !self.audio_buses.set(bus, volume) {
             return false;
         }
-        self.push_audio_event(AudioEvent::bus_volume(
+        self.push_audio_event(AudioEvent::bus_volume_ramp(
             self.clock.tick(),
             bus,
             self.audio_buses.get(bus),
+            fade_secs,
         ));
         true
     }
@@ -1946,6 +2014,57 @@ impl ScriptHost for SimCore {
         AudioBus::parse(bus)
             .map(|b| self.audio_buses.get(b))
             .unwrap_or(1.0)
+    }
+
+    fn set_audio_bus_filter(&mut self, bus: &str, spec: kardyn_core::audio::BusFilterSpec) -> bool {
+        let Some(bus) = AudioBus::parse(bus) else {
+            return false;
+        };
+        if !self.audio_mixer.set_filter(bus, spec) {
+            return false;
+        }
+        self.push_audio_event(AudioEvent::bus_filter(self.clock.tick(), bus, spec));
+        true
+    }
+
+    fn get_audio_bus_filter(&self, bus: &str) -> kardyn_core::audio::BusFilterSpec {
+        AudioBus::parse(bus)
+            .map(|b| self.audio_mixer.get_filter(b))
+            .unwrap_or_default()
+    }
+
+    fn set_audio_bus_send(&mut self, bus: &str, level: f32, fade_secs: f32) -> bool {
+        let Some(bus) = AudioBus::parse_sub_bus(bus) else {
+            return false;
+        };
+        if !self.audio_mixer.set_send(bus, level, fade_secs) {
+            return false;
+        }
+        self.push_audio_event(AudioEvent::bus_send(
+            self.clock.tick(),
+            bus,
+            level,
+            fade_secs,
+        ));
+        true
+    }
+
+    fn get_audio_bus_send(&self, bus: &str) -> f32 {
+        AudioBus::parse_sub_bus(bus)
+            .map(|b| self.audio_mixer.get_send(b))
+            .unwrap_or(0.0)
+    }
+
+    fn set_audio_aux_effect(&mut self, spec: kardyn_core::audio::AuxEffectSpec) -> bool {
+        if !self.audio_mixer.set_aux_effect(spec) {
+            return false;
+        }
+        self.push_audio_event(AudioEvent::aux_effect(self.clock.tick(), spec));
+        true
+    }
+
+    fn get_audio_aux_effect(&self) -> kardyn_core::audio::AuxEffectSpec {
+        self.audio_mixer.get_aux_effect()
     }
 
     fn preload_scene(&mut self, path: String) -> bool {
@@ -2194,6 +2313,31 @@ impl ScriptHost for SimCore {
     fn bind_action(&mut self, name: String, keys: Vec<String>) -> bool {
         self.input.bind_action(name, keys)
     }
+    fn define_input_profile(
+        &mut self,
+        name: String,
+        bindings: kardyn_core::input::ActionBindings,
+    ) -> bool {
+        self.input.define_profile(name, bindings)
+    }
+    fn switch_input_profile(&mut self, name: &str) -> bool {
+        self.input.switch_profile(name)
+    }
+    fn rebind_input_profile(&mut self, profile: &str, action: String, keys: Vec<String>) -> bool {
+        self.input.rebind_profile(profile, action, keys)
+    }
+    fn active_input_profile(&self) -> String {
+        self.input.active_profile().into()
+    }
+    fn input_profile_names(&self) -> Vec<String> {
+        self.input.profile_names()
+    }
+    fn export_input_profiles(&self) -> String {
+        self.input.export_profiles()
+    }
+    fn import_input_profiles(&mut self, json: &str) -> bool {
+        self.input.import_profiles(json)
+    }
     fn action_state(&self, name: &str) -> (bool, bool) {
         self.input.action_state(name)
     }
@@ -2207,6 +2351,18 @@ impl ScriptHost for SimCore {
         {
             self.pending_rumble = Some((strength.min(1.), seconds.min(5.)));
         }
+    }
+    fn configure_localization(&mut self, json: &str) -> bool {
+        self.localization.configure_json(json)
+    }
+    fn set_locale(&mut self, locale: &str) -> bool {
+        self.localization.set_locale(locale)
+    }
+    fn locale(&self) -> String {
+        self.localization.locale().into()
+    }
+    fn translate(&self, key: &str, params_json: &str) -> String {
+        self.localization.t_json(key, params_json)
     }
     fn setting(&self, key: &str) -> Option<String> {
         self.settings.get(key)
@@ -2864,10 +3020,12 @@ impl Simulation {
             audio_events: Vec::new(),
             pending_live_audio: Vec::new(),
             audio_buses: AudioBusVolumes::default(),
+            audio_mixer: Default::default(),
             record_full_audio,
             recorded_audio_events: Vec::new(),
             persistent_state: BTreeMap::new(),
             pending_rumble: None,
+            localization: Default::default(),
             settings: Settings::load(if is_test || replay.is_some() {
                 None
             } else {
@@ -3125,6 +3283,63 @@ impl Simulation {
         }
     }
 
+    /// Configure a bus volume with optional smooth ramp duration.
+    pub fn set_audio_bus_volume(&mut self, bus: AudioBus, volume: f32, fade_secs: f32) -> bool {
+        let name = match bus {
+            AudioBus::Master => "master",
+            AudioBus::Sfx => "sfx",
+            AudioBus::Music => "music",
+            AudioBus::Ambience => "ambience",
+            AudioBus::Voice => "voice",
+            AudioBus::Ui => "ui",
+        };
+        self.core
+            .borrow_mut()
+            .set_audio_bus_volume_ramp(name, volume, fade_secs)
+    }
+
+    /// Configure a per-bus filter from Rust host code.
+    pub fn set_audio_bus_filter(
+        &mut self,
+        bus: AudioBus,
+        spec: kardyn_core::audio::BusFilterSpec,
+    ) -> bool {
+        let name = match bus {
+            AudioBus::Master => "master",
+            AudioBus::Sfx => "sfx",
+            AudioBus::Music => "music",
+            AudioBus::Ambience => "ambience",
+            AudioBus::Voice => "voice",
+            AudioBus::Ui => "ui",
+        };
+        self.core.borrow_mut().set_audio_bus_filter(name, spec)
+    }
+
+    /// Configure a sub-bus aux effect send level from Rust host code.
+    pub fn set_audio_bus_send(&mut self, bus: AudioBus, level: f32, fade_secs: f32) -> bool {
+        let name = match bus {
+            AudioBus::Master => "master",
+            AudioBus::Sfx => "sfx",
+            AudioBus::Music => "music",
+            AudioBus::Ambience => "ambience",
+            AudioBus::Voice => "voice",
+            AudioBus::Ui => "ui",
+        };
+        self.core
+            .borrow_mut()
+            .set_audio_bus_send(name, level, fade_secs)
+    }
+
+    /// Configure the shared stereo aux effect processor from Rust host code.
+    pub fn set_audio_aux_effect(&mut self, spec: kardyn_core::audio::AuxEffectSpec) -> bool {
+        self.core.borrow_mut().set_audio_aux_effect(spec)
+    }
+
+    /// Trigger a dynamic music transition from Rust host code.
+    pub fn transition_music(&mut self, spec: kardyn_core::audio::MusicTransitionSpec) -> bool {
+        self.core.borrow_mut().transition_music(spec)
+    }
+
     pub fn camera(&self) -> CameraDesc {
         self.core.borrow().camera.clone()
     }
@@ -3212,10 +3427,28 @@ impl Simulation {
                 SimulationConfig {
                     is_test: self.core.borrow().is_test,
                     replay: self.replay.clone(),
+                    record_full_audio: self.core.borrow().record_full_audio,
                     ..Default::default()
                 },
                 self.core.borrow().storage.clone(),
             )?;
+            // A fresh scene starts a new recording timeline. Publish its reset before
+            // any initialization events, only after replacement has succeeded.
+            {
+                let mut core = fresh.core.borrow_mut();
+                let reset = AudioEvent::scene_reset(0);
+                if core.pending_live_audio.len() >= MAX_AUDIO_EVENT_HISTORY {
+                    core.pending_live_audio.remove(0);
+                }
+                if core.audio_events.len() >= MAX_AUDIO_EVENT_HISTORY {
+                    core.audio_events.remove(0);
+                }
+                core.pending_live_audio.insert(0, reset.clone());
+                core.audio_events.insert(0, reset.clone());
+                if core.record_full_audio {
+                    core.recorded_audio_events.insert(0, reset);
+                }
+            }
             // Keep recording active on a clean monotonic timeline after scene reload.
             if self.recorder.is_some() {
                 fresh.enable_recording();
@@ -3243,6 +3476,7 @@ impl Simulation {
         axes: BTreeMap<String, f32>,
         mouse_pos: [f32; 2],
         scroll_delta: [f32; 2],
+        text: &str,
         mut prof: Option<&mut ProfileAccum>,
     ) -> Result<Vec<CollisionEvent>> {
         let (tick, dt) = {
@@ -3256,13 +3490,23 @@ impl Simulation {
             }
             let tick = core.clock.advance_tick();
             core.events.advance();
+            let editing = core.menu.as_ref().is_some_and(|menu| menu.accepts_text());
+            let text = if editing {
+                self.replay
+                    .as_ref()
+                    .map(|log| log.sample_text(tick))
+                    .unwrap_or(text)
+            } else {
+                ""
+            };
             if let Some(rec) = &mut self.recorder {
+                rec.record_text(tick, text);
                 rec.record_bindings(tick, &core.input);
                 rec.record_full_if_changed(tick, &keys_down, &axes, mouse_pos, scroll_delta);
             }
             core.input
                 .advance_full(keys_down, axes, mouse_pos, scroll_delta);
-            core.pending_live_audio.clear();
+            core.input.set_text_input(text);
             core.hud.clear();
             let SimCore {
                 menu,
@@ -3271,6 +3515,10 @@ impl Simulation {
                 ..
             } = &mut *core;
             *menu_action = menu.as_mut().and_then(|menu| menu.update(input));
+            if editing || menu.as_ref().is_some_and(|menu| menu.accepts_text()) {
+                input.suppress_gameplay_input();
+            }
+            input.prepare_gameplay_input();
             core.debug_lines.clear();
             (tick, core.clock.fixed_dt())
         };
@@ -3412,6 +3660,7 @@ impl Simulation {
             prev_inventories,
             prev_saves,
             settings,
+            localization,
         ) = {
             let core = self.core.borrow();
             (
@@ -3427,6 +3676,7 @@ impl Simulation {
                 core.inventories.clone(),
                 core.save_slots.clone(),
                 core.settings.clone(),
+                core.localization.clone(),
             )
         };
 
@@ -3452,6 +3702,7 @@ impl Simulation {
             prev_inventories,
             prev_saves,
             settings,
+            localization,
             self.core.borrow().storage.clone(),
             history.clone(),
             scripts,
@@ -3479,6 +3730,16 @@ impl Simulation {
         }
         next_sim.recorded_audio_clips = merged_clips;
         next_sim.refresh_watched_mtimes();
+        // Retain outgoing events from this tick before the destination reset/init.
+        // Do not consume them until every fallible part of replacement has passed.
+        {
+            let mut pending = std::mem::take(&mut self.core.borrow_mut().pending_live_audio);
+            let mut next = next_sim.core.borrow_mut();
+            pending.append(&mut next.pending_live_audio);
+            let excess = pending.len().saturating_sub(MAX_AUDIO_EVENT_HISTORY);
+            pending.drain(..excess);
+            next.pending_live_audio = pending;
+        }
         *self = next_sim;
         Ok(())
     }
@@ -3500,6 +3761,7 @@ impl Simulation {
         inventories: Inventories,
         save_slots: BTreeMap<String, SavedProgress>,
         settings: Settings,
+        localization: kardyn_core::localization::Localization,
         storage: SaveStorage,
         scene_history: Option<SceneHistory>,
         script_snapshot: Option<ScriptSnapshot>,
@@ -3710,10 +3972,12 @@ impl Simulation {
             audio_events: prev_audio_events,
             pending_live_audio: Vec::new(),
             audio_buses: AudioBusVolumes::default(),
+            audio_mixer: Default::default(),
             record_full_audio,
             recorded_audio_events: prev_recorded_audio,
             persistent_state,
             settings,
+            localization,
             pending_rumble: None,
             storage,
             incoming: Default::default(),
@@ -3740,6 +4004,12 @@ impl Simulation {
             c.update_camera_follow();
         }
 
+        // No mixer state exists before the first audio event. A silent scene
+        // change should leave the snapshot and replay history silent as well.
+        if !core.borrow().audio_events.is_empty() {
+            core.borrow_mut()
+                .push_audio_event(AudioEvent::scene_reset(start_tick));
+        }
         let mut scripts = ScriptRuntime::new(core.clone())?;
         if let Some(snapshot) = script_snapshot {
             scripts.load_snapshot(snapshot)?;
@@ -3789,7 +4059,7 @@ impl Simulation {
         axes: BTreeMap<String, f32>,
     ) -> Result<Vec<CollisionEvent>> {
         let cur_mouse = self.core.borrow().input.mouse_position();
-        self.step_tick_impl(keys_down, axes, cur_mouse, [0.0, 0.0], None)
+        self.step_tick_impl(keys_down, axes, cur_mouse, [0.0, 0.0], "", None)
     }
 
     pub fn step_once_with_full_input(
@@ -3799,7 +4069,27 @@ impl Simulation {
         mouse_pos: [f32; 2],
         scroll_delta: [f32; 2],
     ) -> Result<Vec<CollisionEvent>> {
-        self.step_tick_impl(keys_down, axes, mouse_pos, scroll_delta, None)
+        self.step_tick_impl(keys_down, axes, mouse_pos, scroll_delta, "", None)
+    }
+
+    /// Deliver committed text only while a menu text field owns focus.
+    pub fn step_once_with_text_input(
+        &mut self,
+        keys_down: BTreeSet<String>,
+        axes: BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+        text: &str,
+    ) -> Result<Vec<CollisionEvent>> {
+        self.step_tick_impl(keys_down, axes, mouse_pos, scroll_delta, text, None)
+    }
+
+    pub fn accepts_text(&self) -> bool {
+        self.core
+            .borrow()
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.accepts_text())
     }
 
     pub fn step_once(&mut self) -> Result<Vec<CollisionEvent>> {
@@ -3817,7 +4107,7 @@ impl Simulation {
                 )
             })
             .unwrap_or_else(|| (BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0.0, 0.0]));
-        self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, None)
+        self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, "", None)
     }
 
     pub fn step_ticks(&mut self, ticks: u64) -> Result<()> {
@@ -3856,7 +4146,7 @@ impl Simulation {
                     )
                 })
                 .unwrap_or_else(|| (BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0.0, 0.0]));
-            self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, Some(&mut accum))?;
+            self.step_tick_impl(keys, axes, mouse_pos, scroll_delta, "", Some(&mut accum))?;
             after_tick(self)?;
         }
 
@@ -4309,14 +4599,30 @@ impl WindowHost for InteractiveHost {
         mouse_pos: [f32; 2],
         scroll_delta: [f32; 2],
     ) -> Result<()> {
+        self.step_tick_with_text_input(keys_down, axes, mouse_pos, scroll_delta, "")
+    }
+
+    fn accepts_text(&self) -> bool {
+        !self.sim.has_replay() && self.sim.accepts_text()
+    }
+
+    fn step_tick_with_text_input(
+        &mut self,
+        keys_down: &BTreeSet<String>,
+        axes: &BTreeMap<String, f32>,
+        mouse_pos: [f32; 2],
+        scroll_delta: [f32; 2],
+        text: &str,
+    ) -> Result<()> {
         if self.sim.has_replay() {
             self.sim.step_once()?;
         } else {
-            self.sim.step_once_with_full_input(
+            self.sim.step_once_with_text_input(
                 keys_down.clone(),
                 axes.clone(),
                 mouse_pos,
                 scroll_delta,
+                text,
             )?;
         }
         if self.sim.take_scene_transitioned() {
@@ -4369,7 +4675,7 @@ impl WindowHost for InteractiveHost {
             fresh.enable_recording();
         }
         self.audio
-            .reload_clips(&fresh.audio_clips(), Some(fresh.base_dir()));
+            .reset_and_reload_clips(&fresh.audio_clips(), Some(fresh.base_dir()));
         let init_events = fresh.drain_live_audio();
         self.audio.push_events(&init_events);
         self.sim = fresh;
@@ -4547,6 +4853,10 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod input_profiles_tests;
+    mod localization_tests;
+    mod text_input_tests;
 
     #[test]
     fn script_controls_settings_and_audio_survive_slot_load_but_isolate_replays() {

@@ -1,0 +1,30 @@
+{
+  "scene": "listener-profile",
+  "seed": 161,
+  "fixed_dt": 0.016666668,
+  "text": {"1":"Re","2":"n","3":"ée"},
+  "frames": [
+    {"tick":5,"keys_down":["Tab"]},
+    {"tick":6,"keys_down":[]},
+    {"tick":7,"keys_down":["ArrowRight"]},
+    {"tick":8,"keys_down":[]},
+    {"tick":9,"keys_down":["GamepadDPadDown"]},
+    {"tick":10,"keys_down":[]},
+    {"tick":11,"keys_down":["GamepadSouth"]},
+    {"tick":12,"keys_down":[]},
+    {"tick":13,"keys_down":["GamepadDPadDown"]},
+    {"tick":14,"keys_down":[]},
+    {"tick":15,"keys_down":["GamepadSouth"]},
+    {"tick":16,"keys_down":[]},
+    {"tick":17,"keys_down":["Tab"]},
+    {"tick":18,"keys_down":[]},
+    {"tick":19,"keys_down":["Tab"]},
+    {"tick":20,"keys_down":[]},
+    {"tick":21,"keys_down":["Space"]},
+    {"tick":22,"keys_down":[]},
+    {"tick":23,"keys_down":["Tab"]},
+    {"tick":24,"keys_down":[]},
+    {"tick":25,"keys_down":["Enter"]},
+    {"tick":26,"keys_down":[]}
+  ]
+}

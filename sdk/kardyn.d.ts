@@ -271,13 +271,34 @@ export interface PostProcessSpec {
 
 export type MouseButton = "left" | "right" | "middle" | "MouseLeft" | "MouseRight" | "MouseMiddle";
 
+/** Action names mapped to OR-combined native key, mouse, or gamepad button names. */
+export type InputBindings = Record<string, string[]>;
+export interface InputProfiles {
+  version: 1;
+  active: string;
+  profiles: Record<string, InputBindings>;
+}
+
 export interface InputApi {
-  /** Replace the digital bindings for an action. An empty list clears it. */
+  /** Define or replace a complete profile atomically. Up to 16 profiles and 256 actions each. */
+  defineProfile(name: string, bindings: InputBindings): boolean;
+  /** Apply a profile immediately. Changed actions have no synthetic edges this tick. */
+  switchProfile(name: string): boolean;
+  /** Rebind an existing profile. [] removes the action. */
+  rebindProfile(profile: string, action: string, keys: string[]): boolean;
+  activeProfile(): string;
+  /** Sorted profile names. New states start with "default". */
+  profiles(): string[];
+  /** Versioned JSON suitable for explicit persistence via settings or application storage. */
+  exportProfiles(): string;
+  /** Atomically replace all profiles from version 1 JSON. Invalid input leaves state intact. */
+  importProfiles(json: string): boolean;
+  /** Replace digital bindings in the active profile and resync changed edges this tick. [] clears it. */
   bindAction(name: string, keys: string[]): boolean;
   isActionDown(name: string): boolean;
   wasActionPressed(name: string): boolean;
   wasActionReleased(name: string): boolean;
-  /** Linux controller pulse. Strength 0..1, seconds 0..5, capped at the maximum.
+  /** Controller pulse on Linux and Windows XInput. Strength 0..1, seconds 0..5, capped at the maximum.
    * Zero cancels. Negative or non-finite values are ignored. Unsupported hosts do nothing. */
   rumble(strength: number, durationSeconds: number): void;
   isKeyDown(key: string): boolean;
@@ -294,9 +315,93 @@ export interface InputApi {
 }
 
 export type TextAlign = "left" | "center" | "right";
-export type AudioBus = "master" | "sfx" | "music";
+export type AudioBus = "master" | "sfx" | "music" | "ambience" | "voice" | "ui";
+export type AudioSubBus = Exclude<AudioBus, "master">;
+
+export type AudioBusFilterSpec =
+  | {
+      mode: "off";
+      /** Optional ramp duration in seconds ([0, 60], default 0). */
+      fadeSeconds?: number;
+    }
+  | {
+      mode: "lowPass" | "highPass" | "bandPass";
+      /** Cutoff or center frequency in Hz ([20, 20000]). */
+      cutoffHz: number;
+      /** Filter resonance Q ([0.5, 10], default 0.7071). */
+      q?: number;
+      /** Wet/dry blend ([0, 1], default 1). */
+      mix?: number;
+      /** Optional parameter ramp duration in seconds ([0, 60], default 0). */
+      fadeSeconds?: number;
+    };
+
+export type AudioAuxEffectSpec =
+  | {
+      mode: "off";
+      /** Optional return fade-out duration in seconds ([0, 60], default 0). */
+      fadeSeconds?: number;
+    }
+  | {
+      mode: "delay";
+      /** Delay time in seconds ([0.01, 1.0], default 0.25). */
+      delaySeconds?: number;
+      /** Feedback gain ([0, 0.85], default 0.35). */
+      feedback?: number;
+      /** Feedback low-pass damping cutoff in Hz ([200, 20000], default 6000). */
+      dampingHz?: number;
+      /** Stereo ping-pong cross-feedback ([0, 1], default 0.25). */
+      crossFeed?: number;
+      /** Return gain into master ([0, 1], default 1). */
+      returnGain?: number;
+      /** Optional return gain ramp duration in seconds ([0, 60], default 0). */
+      fadeSeconds?: number;
+    }
+  | {
+      mode: "room";
+      /** Room size scale factor ([0.25, 2.0], default 1.0). */
+      roomSize?: number;
+      /** Decay feedback ([0, 0.85], default 0.55). */
+      feedback?: number;
+      /** High-frequency damping cutoff in Hz ([200, 20000], default 4500). */
+      dampingHz?: number;
+      /** Return gain into master ([0, 1], default 1). */
+      returnGain?: number;
+      /** Optional return gain ramp duration in seconds ([0, 60], default 0). */
+      fadeSeconds?: number;
+    };
+
+export type MusicTransitionMode = "crossfade" | "fadeOutIn" | "replace";
+export type MusicFadeCurve = "linear" | "equalPower";
+export type MusicContinuity = "restart" | "syncTime";
+
+export interface MusicTransitionSpec {
+  clip: string;
+  /** Target linear volume ((0, 2], default 0.6). */
+  volume?: number;
+  /** Loop playback until stopped or replaced (default true). */
+  looping?: boolean;
+  /** Playback rate multiplier ([0.125, 8], default 1). */
+  pitch?: number;
+  /** Transition duration in seconds ([0, 60], default 0.5). */
+  fadeSeconds?: number;
+  /** Transition overlap behavior (default "crossfade"). */
+  mode?: MusicTransitionMode;
+  /** Fade envelope shape (default "equalPower"). */
+  curve?: MusicFadeCurve;
+  /** Playback position policy for the incoming track (default "restart"). */
+  continuity?: MusicContinuity;
+}
+
+export type MenuTheme = "dark" | "light" | "contrast";
+export interface MenuChoiceOption { value: string; text: string }
 
 export type MenuWidget =
+  | { kind: "input"; id: string; text: string; value: string; maxLength?: number }
+  | { kind: "scroll"; height: number; child: MenuWidget }
+  | { kind: "panel"; theme?: MenuTheme; disabled?: boolean; child: MenuWidget }
+  | { kind: "toggle"; id: string; text: string; value: boolean; onText?: string; offText?: string }
+  | { kind: "choice"; id: string; text: string; value: string; options: MenuChoiceOption[] }
   | { kind: "flex"; row?: boolean; gap?: number; weights?: number[]; children: MenuWidget[] }
   | { kind: "grid"; columns: number; gap?: number; children: MenuWidget[] }
   | { kind: "label"; text: string; size?: number }
@@ -313,12 +418,16 @@ export interface MenuSpec {
 
 export type MenuAction =
   | { kind: "press"; id: string }
-  | { kind: "change"; id: string; value: number };
+  | { kind: "change"; id: string; value: number }
+  | { kind: "toggle"; id: string; value: boolean }
+  | { kind: "select"; id: string; value: string }
+  | { kind: "edit"; id: string; value: string }
+  | { kind: "submit"; id: string; value: string };
 
 export interface HudApi {
   /** Native only. Set once when opening. Pass null to close. */
   setMenu(spec: MenuSpec | null): boolean;
-  /** The action for this tick, with slider values in whole percent. */
+  /** The action for this tick, including edited or submitted text input values. */
   menuAction(): MenuAction | null;
   clear(): void;
   rect(x: number, y: number, w: number, h: number, color?: [number, number, number, number]): void;
@@ -698,6 +807,21 @@ export interface PoolApi {
   list(): string[];
 }
 
+/** Catalog replacements are atomic. Locale tags use ASCII hyphen-separated subtags. */
+export interface LocalizationConfig {
+  fallback: string;
+  locale: string;
+  catalogs: Record<string, Record<string, string>>;
+}
+export interface LocalizationApi {
+  configure(config: LocalizationConfig): boolean;
+  setLocale(locale: string): boolean;
+  /** Current normalized lowercase locale; defaults to en. */
+  locale(): string;
+  /** Exact locale, primary language, fallback, then literal key. Missing placeholders stay visible. */
+  t(key: string, params?: Record<string, string>): string;
+}
+
 export interface WorldApi {
   readonly tick: number;
   readonly dt: number;
@@ -715,6 +839,8 @@ export interface WorldApi {
   readonly pools: PoolApi;
   readonly inventory: InventoryApi;
   readonly abilities: AbilityApi;
+  /** Native catalogs with deterministic fallback and single-pass interpolation. */
+  readonly i18n: LocalizationApi;
   /** Small string preferences independent of save slots. Tests and replays use memory. */
   readonly settings: {
     get(key: string): string | null;
@@ -760,7 +886,7 @@ export interface WorldApi {
   setPostProcess(spec: PostProcessSpec): void;
   cameraRay(normX: number, normY: number, aspect?: number): Ray;
 
-  playSound(clip: string, volume?: number, pitch?: number): void;
+  playSound(clip: string, volume?: number, pitch?: number, bus?: AudioSubBus): void;
   playSoundAt(
     clip: string,
     position: [number, number, number],
@@ -769,13 +895,26 @@ export interface WorldApi {
     maxDistance?: number,
     /** Full-volume radius. Values outside [0, maxDistance) use 0. */
     radius?: number,
+    bus?: AudioSubBus,
   ): void;
   /** Replaces music immediately. Omitted, non-positive and non-finite fades are instant. */
   playMusic(clip: string, volume?: number, looping?: boolean, pitch?: number, fadeInSeconds?: number): void;
   /** Fade from the current gain. Omitted, non-positive and non-finite fades are instant. */
   stopMusic(fadeOutSeconds?: number): void;
-  setAudioBusVolume(bus: AudioBus, volume: number): boolean;
+  /** Native. Transition music with crossfade or fade-out-in, curve, and optional time continuity. */
+  transitionMusic(spec: MusicTransitionSpec): boolean;
+  /** Set linear bus volume in [0, 2]. Optional fadeSeconds in [0, 60] ramps from the current gain. */
+  setAudioBusVolume(bus: AudioBus, volume: number, fadeSeconds?: number): boolean;
   getAudioBusVolume(bus: AudioBus): number;
+  /** Native. Configure a per-bus filter, or pass null to bypass. Invalid input preserves the current filter. */
+  setAudioBusFilter(bus: AudioBus, spec: AudioBusFilterSpec | null): boolean;
+  getAudioBusFilter(bus: AudioBus): AudioBusFilterSpec;
+  /** Native. Set a sub-bus send level in [0, 1] to the shared aux effect bus. Rejects "master". */
+  setAudioBusSend(bus: AudioSubBus, level: number, fadeSeconds?: number): boolean;
+  getAudioBusSend(bus: AudioSubBus): number;
+  /** Native. Configure the shared stereo aux effect ("delay" or "room"), or pass null to disable. */
+  setAudioAuxEffect(spec: AudioAuxEffectSpec | null): boolean;
+  getAudioAuxEffect(): AudioAuxEffectSpec;
   /** Native. Prepare one declared scene and its scripts on a worker. Activate with loadScene. */
   preloadScene(relativePath: string): boolean;
   /** Native. Carry a scene-defined root and its components across same-mode scene changes. */

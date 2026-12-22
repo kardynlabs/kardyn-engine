@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import re
 from pathlib import Path
+import posixpath
 import subprocess
 import tarfile
 import tempfile
@@ -82,6 +83,25 @@ def verify_archive(directory, tag, target, public_key, require_signed):
                 read("scripts/stress-scenes.py")
                 for file in ("CALDERA.md", "caldera.toml", "caldera.ts", "assets/twilight_skybox.png"):
                     read(f"examples/sanctuary-3d/{file}")
+        if version >= (0, 16, 0):
+            # Check relative links in the staged guides, including nested benchmark docs.
+            members = {name.rstrip("/") for name in names}
+            for name in names:
+                if not (name.startswith(base + "/docs/") and name.endswith(".md")):
+                    continue
+                markdown = read(name[len(base) + 1:]).decode()
+                for link in re.findall(r"\]\(([^)\s]+)\)", markdown):
+                    path = link.partition("#")[0]
+                    if path and not re.match(r"[a-zA-Z][\w+.-]*:", path):
+                        dest = posixpath.normpath(posixpath.join(posixpath.dirname(name), path))
+                        require(dest in members, f"Broken link in {name}: {link}")
+            for doc in ("v0.16.0", "menu-controls", "input-profiles", "top-down-2d", "audio-mixing",
+                        "audio-streaming", "text-input", "localization"):
+                read(f"docs/{doc}.md")
+            if target != "wasm32":
+                for file in ("README.md", "scene.toml", "script.ts", "replay.json",
+                             "profile.toml", "profile.ts", "profile.json"):
+                    read(f"examples/soundcheck-2d/{file}")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")

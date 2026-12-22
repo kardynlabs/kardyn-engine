@@ -1,0 +1,22 @@
+[scene]
+name = "soundcheck-2d"
+mode = "2d"
+seed = 160
+gravity = [0, 0, 0]
+background = [0.007, 0.016, 0.032, 1]
+default_ticks = 120
+
+[[scripts]]
+path = "script.ts"
+
+[[audio]]
+name = "chime"
+frequency_hz = 660
+duration_secs = 0.12
+gain = 0.3
+
+[[audio]]
+name = "bass"
+frequency_hz = 165
+duration_secs = 0.45
+gain = 0.25

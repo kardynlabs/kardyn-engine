@@ -266,3 +266,110 @@ fn valid_project_id_and_index_imports_are_reported_without_creating_files() {
     assert!(output.ends_with("  entry.ts\n  scene.toml\n"));
     assert_eq!(fs::read_dir(root).unwrap().count(), 4);
 }
+
+#[test]
+fn streamed_wav_survives_packaging_and_matches_eager_offline_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let wav = include_bytes!("../../../examples/foundry-3d/assets/chime.wav");
+    fs::write(root.join("chime.wav"), wav).unwrap();
+    fs::write(
+        root.join("start.ts"),
+        "export function onInit(w) { w.playMusic('chime', 0.8, true); }",
+    )
+    .unwrap();
+    let scene = r#"
+[scene]
+name="stream"
+mode="2d"
+[[scripts]]
+path="start.ts"
+[[audio]]
+name="chime"
+path="chime.wav"
+"#;
+    let entry = root.join("scene.toml");
+    let export = |cwd: &Path| {
+        success(
+            cwd,
+            &[
+                "run",
+                "scene.toml",
+                "--ticks",
+                "60",
+                "--audio-out",
+                "mix.wav",
+            ],
+        );
+        fs::read(cwd.join("mix.wav")).unwrap()
+    };
+    fs::write(&entry, scene).unwrap();
+    let eager = export(root);
+    assert!(eager[44..].iter().any(|&b| b != 0));
+    fs::write(&entry, format!("{scene}stream=true\n")).unwrap();
+    success(root, &["validate", "."]);
+    success(
+        root,
+        &["package", "scene.toml", "--out", "bundle", "--verify"],
+    );
+    let bundle = root.join("bundle");
+    assert_eq!(fs::read(bundle.join("chime.wav")).unwrap(), wav);
+    fs::remove_file(root.join("chime.wav")).unwrap();
+    assert_eq!(export(&bundle), eager);
+
+    // An invalid container size must be caught before live playback.
+    let mut corrupt = wav.to_vec();
+    corrupt[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    fs::write(root.join("chime.wav"), corrupt).unwrap();
+    invalid(root, &["chime.wav"]);
+}
+
+#[test]
+fn streamed_wav_rejects_renamed_vorbis_before_bundling() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("scene.toml"),
+        "[scene]\nname='music'\nmode='2d'\n[[audio]]\nname='cue'\npath='cue.wav'\nstream=true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("cue.wav"),
+        include_bytes!("../../../examples/flappy-bird-3d/assets/music.ogg"),
+    )
+    .unwrap();
+    invalid(root, &["cue.wav", "PCM"]);
+    let result = invoke(root, &["package", "scene.toml", "--out", "bundle"]);
+    assert!(!result.status.success());
+    assert!(!root.join("bundle/kardyn-bundle.json").exists());
+}
+
+#[test]
+fn shared_streamed_and_eager_clips_keep_one_audio_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("cue.wav"),
+        include_bytes!("../../../examples/foundry-3d/assets/chime.wav"),
+    )
+    .unwrap();
+    for first_stream in [true, false] {
+        fs::write(
+            root.join("scene.toml"),
+            format!(
+                "[scene]\nname='music'\nmode='2d'\n\
+                 [[audio]]\nname='a'\npath='cue.wav'\nstream={first_stream}\n\
+                 [[audio]]\nname='b'\npath='cue.wav'\nstream={}\n",
+                !first_stream
+            ),
+        )
+        .unwrap();
+        let report: Value =
+            serde_json::from_str(&success(root, &["validate", ".", "--json"])).unwrap();
+        assert_eq!(report["files"]["cue.wav"]["kinds"], json!(["audio"]));
+        assert_eq!(
+            report["files"]["scene.toml"]["dependencies"],
+            json!(["cue.wav"])
+        );
+    }
+}

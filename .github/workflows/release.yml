@@ -100,7 +100,13 @@ jobs:
           fi
           export KARDYN_TELEMETRY=0
           cd "$(dirname "$bin")"
-          "$bin" --version
+          test "$("$bin" --version)" = "kardyn ${GITHUB_REF_NAME#v}"
+          "$bin" init "$tmp/relay-garden" --template top-down-2d
+          cmp sdk/kardyn.d.ts "$tmp/relay-garden/sdk/kardyn.d.ts"
+          "$bin" test --headless "$tmp/relay-garden/scene.toml"
+          soundcheck=examples/soundcheck-2d
+          "$bin" test --headless "$soundcheck/scene.toml" --replay "$soundcheck/replay.json"
+          "$bin" test --headless "$soundcheck/profile.toml" --replay "$soundcheck/profile.json"
           test -s docs/android.md
           test -s docs/ios.md
           test -s docs/game-systems.md
@@ -257,7 +263,7 @@ jobs:
           cp -R web "${STAGE_DIR}/${ARCHIVE_BASE}/web"
           cp LICENSE ROADMAP.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
           bash scripts/package-readme.sh "${VERSION}" wasm32 > "${STAGE_DIR}/${ARCHIVE_BASE}/README.md"
-          bash scripts/package-guides.sh "${STAGE_DIR}/${ARCHIVE_BASE}"
+          bash scripts/package-guides.sh "${STAGE_DIR}/${ARCHIVE_BASE}" "${VERSION}" wasm32
           tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
           (cd dist && sha256sum "${ARCHIVE_BASE}.tar.gz" > "${ARCHIVE_BASE}.tar.gz.sha256")
           cat "dist/${ARCHIVE_BASE}.tar.gz.sha256"

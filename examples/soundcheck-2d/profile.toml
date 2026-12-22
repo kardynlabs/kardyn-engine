@@ -1,0 +1,16 @@
+[scene]
+name = "listener-profile"
+mode = "2d"
+seed = 161
+gravity = [0, 0, 0]
+background = [0.006, 0.015, 0.027, 1]
+default_ticks = 90
+
+[[scripts]]
+path = "profile.ts"
+
+[[audio]]
+name = "ready"
+frequency_hz = 523.25
+duration_secs = 0.3
+gain = 0.18

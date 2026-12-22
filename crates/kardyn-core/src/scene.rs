@@ -1506,6 +1506,29 @@ impl Scene {
                     message: "must be finite and >= 0.0".into(),
                 });
             }
+            if clip.stream {
+                match clip.path.as_deref().map(str::trim) {
+                    None | Some("") => {
+                        issues.push(ValidationIssue {
+                            path: format!("audio[{idx}].stream"),
+                            message: "streaming clips require a non-empty .wav file path".into(),
+                        });
+                    }
+                    Some(path) => {
+                        let is_wav = Path::new(path)
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"));
+                        if !is_wav {
+                            issues.push(ValidationIssue {
+                                path: format!("audio[{idx}].path"),
+                                message: "streaming audio currently supports .wav files only"
+                                    .into(),
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         for (idx, script) in self.scripts.iter().enumerate() {
@@ -2662,6 +2685,67 @@ tiles = [1, 2]
 "#;
         let tm_err = Scene::from_toml_str(bad_tilemap_atlas).unwrap_err();
         assert!(tm_err.to_string().contains("atlas capacity"));
+    }
+
+    #[test]
+    fn validates_streaming_audio_clip_declarations() {
+        let valid = r#"
+[scene]
+name = "stream-audio-valid"
+mode = "2d"
+[[audio]]
+name = "bgm"
+path = "audio/bgm.wav"
+gain = 0.6
+stream = true
+[[audio]]
+name = "bgm_upper"
+path = "audio/THEME.WAV"
+stream = true
+[[audio]]
+name = "sfx"
+path = "audio/hit.wav"
+"#;
+        let scene = Scene::from_toml_str(valid).unwrap();
+        assert!(scene.audio[0].stream);
+        assert!(scene.audio[1].stream);
+        assert!(!scene.audio[2].stream);
+
+        let missing_path = r#"
+[scene]
+name = "stream-no-path"
+mode = "2d"
+[[audio]]
+name = "synth"
+frequency_hz = 440.0
+stream = true
+"#;
+        let err = Scene::from_toml_str(missing_path).unwrap_err().to_string();
+        assert!(err.contains("audio[0].stream"), "unexpected error: {err}");
+
+        let empty_path = r#"
+[scene]
+name = "stream-empty-path"
+mode = "2d"
+[[audio]]
+name = "bgm"
+path = "   "
+stream = true
+"#;
+        let err = Scene::from_toml_str(empty_path).unwrap_err().to_string();
+        assert!(err.contains("audio[0].stream"), "unexpected error: {err}");
+
+        let ogg_stream = r#"
+[scene]
+name = "stream-ogg"
+mode = "2d"
+[[audio]]
+name = "bgm"
+path = "audio/bgm.ogg"
+stream = true
+"#;
+        let err = Scene::from_toml_str(ogg_stream).unwrap_err().to_string();
+        assert!(err.contains("audio[0].path"), "unexpected error: {err}");
     }
 
     #[test]

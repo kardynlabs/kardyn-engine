@@ -23,6 +23,19 @@ pub enum InputError {
     Json(#[from] serde_json::Error),
 }
 
+/// Maximum committed UTF-8 bytes delivered in one simulation tick.
+pub const MAX_TEXT_INPUT_BYTES: usize = 4096;
+
+/// Append printable committed text without splitting UTF-8 code points.
+pub fn append_text_input(target: &mut String, text: &str) {
+    for ch in text.chars().filter(|ch| !ch.is_control()) {
+        if target.len() + ch.len_utf8() > MAX_TEXT_INPUT_BYTES {
+            break;
+        }
+        target.push(ch);
+    }
+}
+
 fn default_mouse_pos() -> [f32; 2] {
     [0.5, 0.5]
 }
@@ -52,7 +65,10 @@ pub struct InputFrame {
     pub scroll_delta: [f32; 2],
 }
 
-type ActionBindings = BTreeMap<String, Vec<String>>;
+mod profiles;
+pub use profiles::InputProfiles;
+
+pub type ActionBindings = BTreeMap<String, Vec<String>>;
 
 /// Sparse keyframe-based input log for deterministic replay.
 ///
@@ -67,6 +83,9 @@ pub struct InputLog {
     /// Resolved controls only. Older logs use the scene's default bindings.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bindings: BTreeMap<u64, ActionBindings>,
+    /// Committed text events at exact ticks, never held across sparse keyframes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub text: BTreeMap<u64, String>,
 }
 
 impl InputLog {
@@ -77,6 +96,7 @@ impl InputLog {
             fixed_dt,
             frames: Vec::new(),
             bindings: BTreeMap::new(),
+            text: BTreeMap::new(),
         }
     }
 
@@ -175,6 +195,21 @@ impl InputLog {
         true
     }
 
+    /// Record a tick's accepted text, including identical text on adjacent ticks.
+    pub fn record_text(&mut self, tick: u64, text: &str) {
+        let mut accepted = String::new();
+        append_text_input(&mut accepted, text);
+        if accepted.is_empty() {
+            self.text.remove(&tick);
+        } else {
+            self.text.insert(tick, accepted);
+        }
+    }
+
+    pub fn sample_text(&self, tick: u64) -> &str {
+        self.text.get(&tick).map(String::as_str).unwrap_or("")
+    }
+
     /// Return the active keyframe at `tick` (latest frame with `frame.tick <= tick`).
     pub fn sample(&self, tick: u64) -> Option<&InputFrame> {
         let idx = self.frames.partition_point(|f| f.tick <= tick);
@@ -196,24 +231,42 @@ pub fn normalize_mouse_button(button: &str) -> &str {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputState {
     bindings: ActionBindings,
+    profiles: BTreeMap<String, ActionBindings>,
+    active_profile: String,
+    resynced_actions: BTreeSet<String>,
     current_keys: BTreeSet<String>,
     previous_keys: BTreeSet<String>,
     axes: BTreeMap<String, f32>,
     current_mouse_pos: [f32; 2],
     previous_mouse_pos: [f32; 2],
     scroll_delta: [f32; 2],
+    text_input: String,
+    gameplay_suppressed: bool,
+    gameplay_prepared: bool,
+    gameplay_keys: Option<BTreeSet<String>>,
+    previous_gameplay_keys: Option<BTreeSet<String>>,
+    captured_keys: BTreeSet<String>,
 }
 
 impl Default for InputState {
     fn default() -> Self {
         Self {
             bindings: BTreeMap::new(),
+            profiles: [("default".into(), BTreeMap::new())].into(),
+            active_profile: "default".into(),
+            resynced_actions: BTreeSet::new(),
             current_keys: BTreeSet::new(),
             previous_keys: BTreeSet::new(),
             axes: BTreeMap::new(),
             current_mouse_pos: default_mouse_pos(),
             previous_mouse_pos: default_mouse_pos(),
             scroll_delta: [0.0, 0.0],
+            text_input: String::new(),
+            gameplay_suppressed: false,
+            gameplay_prepared: false,
+            gameplay_keys: None,
+            previous_gameplay_keys: None,
+            captured_keys: BTreeSet::new(),
         }
     }
 }
@@ -236,6 +289,24 @@ impl InputState {
         mouse_pos: [f32; 2],
         scroll_delta: [f32; 2],
     ) {
+        self.text_input.clear();
+        self.gameplay_suppressed = false;
+        self.gameplay_prepared = false;
+        let next_gameplay_keys = if self.captured_keys.is_empty() {
+            None
+        } else {
+            self.captured_keys.retain(|key| keys_down.contains(key));
+            if self.captured_keys.is_empty() {
+                None
+            } else if keys_down.len() == self.captured_keys.len() {
+                Some(BTreeSet::new())
+            } else {
+                Some(keys_down.difference(&self.captured_keys).cloned().collect())
+            }
+        };
+        self.previous_gameplay_keys =
+            std::mem::replace(&mut self.gameplay_keys, next_gameplay_keys);
+        self.resynced_actions.clear();
         self.previous_keys = std::mem::replace(&mut self.current_keys, keys_down);
         self.axes = axes;
         self.previous_mouse_pos = self.current_mouse_pos;
@@ -265,6 +336,65 @@ impl InputState {
         ];
     }
 
+    /// Committed text accepted during this tick. Cleared on every advance.
+    pub fn text_input(&self) -> &str {
+        &self.text_input
+    }
+
+    /// Set this tick's text after advancing input, applying the native input bound.
+    pub fn set_text_input(&mut self, text: &str) {
+        self.text_input.clear();
+        append_text_input(&mut self.text_input, text);
+    }
+
+    /// Consume editor controls before gameplay scripts inspect input.
+    pub fn suppress_gameplay_input(&mut self) {
+        self.gameplay_suppressed = true;
+        for key in &self.current_keys {
+            if !self.captured_keys.contains(key) {
+                self.captured_keys.insert(key.clone());
+            }
+        }
+        self.gameplay_keys = Some(BTreeSet::new());
+        self.previous_gameplay_keys = Some(BTreeSet::new());
+        self.axes.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "uiWidth"
+                    | "uiHeight"
+                    | "uiScale"
+                    | "uiInsetLeft"
+                    | "uiInsetTop"
+                    | "uiInsetRight"
+                    | "uiInsetBottom"
+            )
+        });
+    }
+
+    /// Switch from physical menu input to gameplay history after menu processing.
+    /// Controls consumed by an editor remain captured until physically released.
+    pub fn prepare_gameplay_input(&mut self) {
+        self.gameplay_prepared = true;
+    }
+
+    fn active_keys(&self) -> &BTreeSet<String> {
+        if self.gameplay_prepared {
+            self.gameplay_keys.as_ref().unwrap_or(&self.current_keys)
+        } else {
+            &self.current_keys
+        }
+    }
+
+    fn prior_keys(&self) -> &BTreeSet<String> {
+        if self.gameplay_prepared {
+            self.previous_gameplay_keys
+                .as_ref()
+                .unwrap_or(&self.previous_keys)
+        } else {
+            &self.previous_keys
+        }
+    }
+
     fn valid_binding(action: &str, keys: &[String]) -> bool {
         !action.is_empty()
             && action.len() <= 64
@@ -272,18 +402,22 @@ impl InputState {
             && keys.iter().all(|k| !k.is_empty() && k.len() <= 64)
     }
 
-    /// Replacing a binding evaluates both ticks with the new keys so rebinding
-    /// a held key never fabricates a press. Empty bindings remove the action.
+    /// Replace a binding and resynchronize its edges for this tick.
+    /// Empty bindings remove the action. Invalid changes leave state intact.
     pub fn bind_action(&mut self, action: String, keys: Vec<String>) -> bool {
         if !Self::valid_binding(&action, &keys) {
             return false;
         }
+        if !keys.is_empty() && self.bindings.len() >= 256 && !self.bindings.contains_key(&action) {
+            return false;
+        }
+        let changed = self.bindings.get(&action).map(Vec::as_slice).unwrap_or(&[]) != keys;
+        if changed {
+            self.resynced_actions.insert(action.clone());
+        }
         if keys.is_empty() {
             self.bindings.remove(&action);
         } else {
-            if self.bindings.len() >= 256 && !self.bindings.contains_key(&action) {
-                return false;
-            }
             self.bindings.insert(action, keys);
         }
         true
@@ -291,25 +425,35 @@ impl InputState {
 
     /// Held now and on the preceding tick, aggregated over all bound devices.
     pub fn action_state(&self, action: &str) -> (bool, bool) {
+        if self.gameplay_suppressed {
+            return (false, false);
+        }
         let Some(keys) = self.bindings.get(action) else {
             return (false, false);
         };
-        (
-            keys.iter().any(|k| self.current_keys.contains(k)),
-            keys.iter().any(|k| self.previous_keys.contains(k)),
-        )
+        let now = keys.iter().any(|k| self.active_keys().contains(k));
+        let previous = if self.resynced_actions.contains(action) {
+            now
+        } else {
+            keys.iter().any(|k| self.prior_keys().contains(k))
+        };
+        (now, previous)
     }
 
     pub fn is_key_down(&self, key: &str) -> bool {
-        self.current_keys.contains(key)
+        !self.gameplay_suppressed && self.active_keys().contains(key)
     }
 
     pub fn was_key_pressed(&self, key: &str) -> bool {
-        self.current_keys.contains(key) && !self.previous_keys.contains(key)
+        !self.gameplay_suppressed
+            && self.active_keys().contains(key)
+            && !self.prior_keys().contains(key)
     }
 
     pub fn was_key_released(&self, key: &str) -> bool {
-        !self.current_keys.contains(key) && self.previous_keys.contains(key)
+        !self.gameplay_suppressed
+            && !self.active_keys().contains(key)
+            && self.prior_keys().contains(key)
     }
 
     pub fn is_mouse_down(&self, button: &str) -> bool {
@@ -329,6 +473,9 @@ impl InputState {
     }
 
     pub fn mouse_delta(&self) -> [f32; 2] {
+        if self.gameplay_suppressed {
+            return [0.0; 2];
+        }
         [
             self.current_mouse_pos[0] - self.previous_mouse_pos[0],
             self.current_mouse_pos[1] - self.previous_mouse_pos[1],
@@ -336,11 +483,20 @@ impl InputState {
     }
 
     pub fn scroll_delta(&self) -> [f32; 2] {
-        self.scroll_delta
+        if self.gameplay_suppressed {
+            [0.0; 2]
+        } else {
+            self.scroll_delta
+        }
     }
 
     pub fn keys_down(&self) -> &BTreeSet<String> {
-        &self.current_keys
+        static EMPTY: BTreeSet<String> = BTreeSet::new();
+        if self.gameplay_suppressed {
+            &EMPTY
+        } else {
+            self.active_keys()
+        }
     }
 
     pub fn axes(&self) -> &BTreeMap<String, f32> {
@@ -349,6 +505,9 @@ impl InputState {
 
     /// Read a named axis, falling back to virtual WASD/Arrow/Gamepad axes for `"horizontal"` and `"vertical"`.
     pub fn axis(&self, name: &str) -> f32 {
+        if self.gameplay_suppressed {
+            return 0.0;
+        }
         if let Some(&v) = self.axes.get(name) {
             return v.clamp(-1.0, 1.0);
         }
@@ -379,6 +538,123 @@ impl InputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_input_is_bounded_unicode_filtered_and_never_sticky() {
+        let mut input = InputState::new();
+        input.set_text_input("a\n\r\t\u{7f}é🙂漢");
+        assert_eq!(input.text_input(), "aé🙂漢");
+        input.set_text_input(&"🙂".repeat(MAX_TEXT_INPUT_BYTES));
+        assert_eq!(input.text_input().len(), MAX_TEXT_INPUT_BYTES);
+        input.advance(BTreeSet::new(), BTreeMap::new());
+        assert!(input.text_input().is_empty());
+        let mut log: InputLog =
+            serde_json::from_str(r#"{"scene":"old","seed":1,"fixed_dt":0.02,"frames":[]}"#)
+                .unwrap();
+        assert_eq!(log.sample_text(1), "");
+        assert!(!serde_json::to_string(&log).unwrap().contains("text"));
+        log.record_text(1, "é");
+        log.record_text(2, "é");
+        assert_eq!(log.text.len(), 2);
+        assert_eq!(log.sample_text(3), "");
+    }
+
+    #[test]
+    fn text_input_gameplay_mask_preserves_physical_edges() {
+        let mut input = InputState::new();
+        input.advance(
+            ["Tab".into()].into(),
+            [("uiInsetLeft".into(), 20.), ("horizontal".into(), 1.)].into(),
+        );
+        assert!(input.was_key_pressed("Tab"));
+        input.suppress_gameplay_input();
+        assert!(!input.was_key_pressed("Tab"));
+        assert!(input.keys_down().is_empty());
+        assert_eq!(input.axes().get("uiInsetLeft"), Some(&20.));
+        assert!(!input.axes().contains_key("horizontal"));
+        input.advance(["Tab".into()].into(), BTreeMap::new());
+        assert!(input.is_key_down("Tab"));
+        assert!(!input.was_key_pressed("Tab"));
+        input.advance(BTreeSet::new(), BTreeMap::new());
+        assert!(input.was_key_released("Tab"));
+    }
+
+    #[test]
+    fn text_input_capture_preserves_menu_edges_and_blocks_gameplay_until_release() {
+        let mut input = InputState::new();
+        input.bind_action("jump".into(), vec!["Space".into(), "GamepadSouth".into()]);
+        for keys in [
+            vec!["Space", "MouseLeft"],
+            vec!["Space", "MouseLeft", "Tab"],
+        ] {
+            input.advance(
+                keys.into_iter().map(str::to_owned).collect(),
+                BTreeMap::new(),
+            );
+            input.suppress_gameplay_input();
+            input.prepare_gameplay_input();
+            assert_eq!(input.action_state("jump"), (false, false));
+        }
+        input.advance(
+            ["Space".into(), "MouseLeft".into(), "Tab".into()].into(),
+            BTreeMap::new(),
+        );
+        assert!(input.is_key_down("Tab"));
+        assert!(!input.was_key_pressed("Tab"));
+        input.prepare_gameplay_input();
+        assert!(input.keys_down().is_empty());
+        assert_eq!(input.action_state("jump"), (false, false));
+        assert!(!input.is_mouse_down("left"));
+        input.advance(BTreeSet::new(), BTreeMap::new());
+        input.prepare_gameplay_input();
+        assert!(!input.was_key_released("Space"));
+        assert!(!input.was_mouse_released("left"));
+        assert_eq!(input.action_state("jump"), (false, false));
+        input.advance(["GamepadSouth".into()].into(), BTreeMap::new());
+        input.prepare_gameplay_input();
+        assert_eq!(input.action_state("jump"), (true, false));
+    }
+
+    #[test]
+    fn mixed_captured_and_uncaptured_keys_preserve_edges_independently() {
+        let mut input = InputState::new();
+        input.bind_action("jump".into(), vec!["Space".into()]);
+        input.bind_action("dash".into(), vec!["KeyD".into()]);
+
+        // Space is held during editing and becomes captured.
+        input.advance(["Space".into()].into(), BTreeMap::new());
+        input.suppress_gameplay_input();
+        input.prepare_gameplay_input();
+        assert_eq!(input.action_state("jump"), (false, false));
+
+        // Editing ends while Space stays held and KeyD is newly pressed.
+        input.advance(["Space".into(), "KeyD".into()].into(), BTreeMap::new());
+        assert!(input.is_key_down("Space"));
+        assert!(!input.was_key_pressed("Space"));
+        assert!(input.was_key_pressed("KeyD"));
+        input.prepare_gameplay_input();
+        assert_eq!(input.action_state("jump"), (false, false));
+        assert_eq!(input.action_state("dash"), (true, false));
+
+        // Both Space (captured) and KeyD (uncaptured) are released together.
+        input.advance(BTreeSet::new(), BTreeMap::new());
+        assert!(input.was_key_released("Space"));
+        assert!(input.was_key_released("KeyD"));
+        input.prepare_gameplay_input();
+        assert!(!input.was_key_released("Space"));
+        assert!(input.was_key_released("KeyD"));
+        assert_eq!(input.action_state("jump"), (false, false));
+        assert_eq!(input.action_state("dash"), (false, true));
+
+        // Normal gameplay resumes cleanly once all captured keys are released.
+        input.advance(["Space".into()].into(), BTreeMap::new());
+        input.prepare_gameplay_input();
+        assert_eq!(input.action_state("jump"), (true, false));
+        input.advance(BTreeSet::new(), BTreeMap::new());
+        input.prepare_gameplay_input();
+        assert!(input.was_key_released("Space"));
+        assert_eq!(input.action_state("jump"), (false, true));
+    }
 
     #[test]
     fn recorded_bindings_are_sparse_and_invalid_replacements_leave_controls_intact() {

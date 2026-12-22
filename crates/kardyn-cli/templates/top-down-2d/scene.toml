@@ -1,0 +1,95 @@
+[scene]
+name = __PROJECT_NAME__
+mode = "2d"
+fixed_dt = 0.016666668
+gravity = [0.0, 0.0, 0.0]
+seed = 1
+background = [0.035, 0.07, 0.09, 1.0]
+default_ticks = 120
+
+[camera]
+position = [0.0, 0.0, 10.0]
+target = [0.0, 0.0, 0.0]
+ortho_height = 11.0
+
+[[scripts]]
+path = "script.ts"
+
+[[entities]]
+name = "player"
+tags = ["player"]
+[entities.body]
+body_type = "kinematic"
+[entities.collider]
+shape = "circle"
+radius = 0.4
+[entities.render]
+primitive = "circle"
+size = [0.4, 0.4, 0.4]
+color = [0.25, 0.95, 0.72, 1.0]
+
+[[entities]]
+name = "spark"
+tags = ["collectible"]
+[entities.transform]
+position = [2.0, 0.0, 0.0]
+[entities.render]
+primitive = "circle"
+size = [0.25, 0.25, 0.25]
+color = [1.0, 0.78, 0.2, 1.0]
+
+[[entities]]
+name = "wall_north"
+[entities.transform]
+position = [0, 4.15, 0]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [6.3, 0.15, 0.1]
+[entities.render]
+primitive = "box"
+size = [6.3, 0.15, 0.1]
+color = [0.18, 0.42, 0.40, 1.0]
+
+[[entities]]
+name = "wall_south"
+[entities.transform]
+position = [0, -4.15, 0]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [6.3, 0.15, 0.1]
+[entities.render]
+primitive = "box"
+size = [6.3, 0.15, 0.1]
+color = [0.18, 0.42, 0.40, 1.0]
+
+[[entities]]
+name = "wall_east"
+[entities.transform]
+position = [6.15, 0, 0]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.15, 4, 0.1]
+[entities.render]
+primitive = "box"
+size = [0.15, 4, 0.1]
+color = [0.18, 0.42, 0.40, 1.0]
+
+[[entities]]
+name = "wall_west"
+[entities.transform]
+position = [-6.15, 0, 0]
+[entities.body]
+body_type = "static"
+[entities.collider]
+shape = "box"
+half_extents = [0.15, 4, 0.1]
+[entities.render]
+primitive = "box"
+size = [0.15, 4, 0.1]
+color = [0.18, 0.42, 0.40, 1.0]

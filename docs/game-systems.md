@@ -24,9 +24,9 @@ An action stays down while any bound button is held. Switching from keyboard to 
 
 A scene can bind 256 actions with up to 16 inputs each. Names and keys must be nonempty and at most 64 UTF-8 bytes. Invalid bindings return `false` and leave the old binding intact.
 
-### Linux rumble
+### Controller rumble
 
-Interactive Linux windows use the first accessible gamepad among `js0` through `js3`. Vibration requires a matching writable input event device with rumble support. The latest pulse replaces any active pulse. Strength caps at 1 and duration at 5 seconds. Zero cancels, and negative or non-finite arguments are ignored. Unsupported devices, other platforms, tests and replays skip vibration.
+On Linux, interactive windows scan `/dev/input/js*` and prefer gamepads. Vibration requires a matching writable input event device with rumble support. On Windows, the engine uses one [XInput controller](input-profiles.md#native-controller-support) and drives both vibration motors. The latest pulse replaces any active pulse. Strength caps at 1 and duration at 5 seconds. Zero cancels, and negative or non-finite arguments are ignored. Unsupported devices, other platforms, tests and replays skip vibration.
 
 For a hardware check, run `kardyn run examples/relay-3d/scene.toml --window`. Press the south button as the marker enters the orange band. A hit should produce a short pulse. Unplug the pad and continue with Space, then reconnect and try again after the next device scan.
 
@@ -39,6 +39,8 @@ Native projects store preferences under the initial save directory in `preferenc
 Native tests and replays start with empty in-memory preferences. New recordings include resolved action bindings alongside raw buttons so remapped controls replay correctly. Other preferences stay out of the log. Older logs use the bindings set by the scene.
 
 ## Music and spatial sound
+
+See [native audio mixing](audio-mixing.md) for separate voice, ambience and UI levels, per-bus filters, shared effects and music crossfades.
 
 ```ts
 world.playMusic("theme", 0.5, true, 1, 0.75);

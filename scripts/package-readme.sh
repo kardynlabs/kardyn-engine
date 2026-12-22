@@ -30,17 +30,22 @@ Extract the entire archive, open a terminal in the extracted directory and use t
 $bin --version
 $bin test --headless examples/third-person-3d/scene.toml --replay examples/third-person-3d/equipment.json
 $bin run examples/third-person-3d/scene.toml --window
+$bin test --headless examples/soundcheck-2d/profile.toml --replay examples/soundcheck-2d/profile.json
 $bin --help
 \`\`\`
 
-The first command should print \`kardyn ${tag#v}\`. See [Beacon 03](examples/third-person-3d/README.md) for controls and replay scenarios. Try [Caldera](examples/sanctuary-3d/CALDERA.md) to check terrain and reflections or [stress-test large scenes](docs/benchmarks/stress-scenes.md).
+The first command should print \`kardyn ${tag#v}\`. See [Beacon 03](examples/third-person-3d/README.md) for controls and replay scenarios. The [listener profile](examples/soundcheck-2d/README.md#listener-profile) demonstrates text entry, scrolling and language selection. Try [Caldera](examples/sanctuary-3d/CALDERA.md) to check terrain and reflections or [stress-test large scenes](docs/benchmarks/stress-scenes.md).
 GUIDE
 fi
 cat <<'GUIDE'
 
 ## Guides
 
+See the [v0.16.0 upgrade notes](docs/v0.16.0.md) for changes to native input and audio, replay compatibility and platform limits.
+
 Start with [architecture](docs/architecture.md) and [game systems](docs/game-systems.md). The native runtime supports [inventory and equipment](docs/inventory.md), [abilities](docs/abilities.md), [animation](docs/animation.md) and [combat](docs/combat.md).
+
+The [top-down 2D starter](docs/top-down-2d.md), [native menu controls](docs/menu-controls.md), [text input](docs/text-input.md), [localization](docs/localization.md), [input profiles](docs/input-profiles.md), [audio mixing](docs/audio-mixing.md) and [WAV streaming](docs/audio-streaming.md) cover desktop projects.
 
 For multi-scene games, see [components and events](docs/components.md), [entity pools](docs/entity-pools.md), [scene transitions](docs/scene-transitions.md) and [project validation](docs/project-validation.md).
 
