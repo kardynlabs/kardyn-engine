@@ -462,11 +462,22 @@ def publish(api, plan, source, assets, current, trigger=None):
     require(matching_release(release_list(api), plan["tag"]) is None,
             "A release already exists for recovery tag")
     # Capture the create response: no later lookup by tag may select our draft.
+    notes = []
+    if plan["tag"] == "v0.13.0":
+        notes = ["-f", (
+            "body=## Native save compatibility\n\n"
+            "Back up your save directory before upgrading. Reading a v0.12.0 slot leaves it "
+            "unchanged. The next save writes schema version 1. Use a separate save directory "
+            "if you return to v0.12.0, which can overwrite slots it cannot read.\n\n"
+            "In v0.13.0, successful `saveSlot` and `settings.set` calls inside `onInit` "
+            "persist even if scene initialization later fails. Defer these writes until "
+            "the first fixed update after the scene starts successfully.\n\n"
+        )]
     created = subprocess.run([
         "gh", "api", "--method", "POST", f"repos/{REPO}/releases",
         "-f", "tag_name=" + plan["tag"], "-f", "target_commitish=" + plan["sha"],
         "-f", "name=Kardyn " + plan["tag"], "-F", "draft=true",
-        "-F", "prerelease=false", "-F", "generate_release_notes=true"],
+        "-F", "prerelease=false", "-F", "generate_release_notes=true", *notes],
         check=True, capture_output=True, text=True)
     draft = json.loads(created.stdout)
     draft_id = draft["id"]
