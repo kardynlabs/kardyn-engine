@@ -41,4 +41,4 @@ Use enough grid samples to resolve sharp transitions. Adjacent grids need matchi
 
 ## Inspecting collisions
 
-Use F2 in a window or `kardyn capture examples/sanctuary-3d/caldera.toml --ticks 60 --physics-debug --out grid.png`. Cyan lines follow the height samples in world space. Large grids use up to 40 spans per axis in the overlay. Physics and rendering still use the full-resolution grid.
+Use F2 in a window or `kardyn capture examples/sanctuary-3d/caldera.toml --ticks 60 --physics-debug --out grid.png`. Cyan lines follow the height samples in world space, including the entity transform. Large grids use up to 40 spans per axis in the overlay. Physics and rendering still use the full-resolution grid.

@@ -4126,7 +4126,7 @@ impl Simulation {
                     let vertex = |r, c| {
                         col.shape
                             .heightfield_vertex(r, c)
-                            .map(|v| pos + rot * Vec3::from(v))
+                            .map(|v| pos + rot * (Vec3::from(v) * rec.scale))
                     };
                     for r in (0..last_r).step_by(dr as usize).chain([last_r]) {
                         for c in (0..last_c).step_by(dc as usize).chain([last_c]) {
