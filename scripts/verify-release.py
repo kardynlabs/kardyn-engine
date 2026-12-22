@@ -83,7 +83,7 @@ def verify_archive(directory, tag, target, public_key, require_signed):
                 for file in ("CALDERA.md", "caldera.toml", "caldera.ts", "assets/twilight_skybox.png"):
                     read(f"examples/sanctuary-3d/{file}")
         if version >= (0, 16, 0):
-            for doc in ("menu-controls", "input-profiles", "top-down-2d", "audio-mixing",
+            for doc in ("v0.16.0", "menu-controls", "input-profiles", "top-down-2d", "audio-mixing",
                         "audio-streaming", "text-input", "localization"):
                 read(f"docs/{doc}.md")
             if target != "wasm32":

@@ -41,6 +41,8 @@ cat <<'GUIDE'
 
 ## Guides
 
+See the [v0.16.0 upgrade notes](docs/v0.16.0.md) for changes to native input and audio, replay compatibility and platform limits.
+
 Start with [architecture](docs/architecture.md) and [game systems](docs/game-systems.md). The native runtime supports [inventory and equipment](docs/inventory.md), [abilities](docs/abilities.md), [animation](docs/animation.md) and [combat](docs/combat.md).
 
 The [top-down 2D starter](docs/top-down-2d.md), [native menu controls](docs/menu-controls.md), [text input](docs/text-input.md), [localization](docs/localization.md), [input profiles](docs/input-profiles.md), [audio mixing](docs/audio-mixing.md) and [WAV streaming](docs/audio-streaming.md) cover desktop projects.
