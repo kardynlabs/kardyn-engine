@@ -1099,3 +1099,722 @@ fn count_half_pixels(
         })
         .count()
 }
+
+fn set_mtime_secs(path: &Path, secs: u64) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+fn build_triangle_bin(x_offset: f32) -> Vec<u8> {
+    let positions: [[f32; 3]; 3] = [
+        [x_offset - 1.2, -1.2, 0.0],
+        [x_offset + 1.2, -1.2, 0.0],
+        [x_offset, 1.4, 0.0],
+    ];
+    let normals: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];
+    let indices: [u16; 3] = [0, 1, 2];
+
+    let mut bin = Vec::new();
+    for p in positions {
+        for v in p {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for n in normals {
+        for v in n {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for i in indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    bin
+}
+
+fn write_triangle_bin_with_mtime(bin_path: &Path, x_offset: f32, mtime_secs: u64) {
+    std::fs::write(bin_path, build_triangle_bin(x_offset)).unwrap();
+    set_mtime_secs(bin_path, mtime_secs);
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn write_inline_triangle_gltf(path: &Path, x_offset: f32, mtime_secs: u64) {
+    let bin = build_triangle_bin(x_offset);
+    let data_uri = format!(
+        "data:application/octet-stream;base64,{}",
+        encode_base64(&bin)
+    );
+    let min_x = x_offset - 1.2;
+    let max_x = x_offset + 1.2;
+    let json = format!(
+        r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0] }}],
+  "nodes": [{{ "mesh": 0 }}],
+  "materials": [{{
+    "doubleSided": true,
+    "pbrMetallicRoughness": {{
+      "baseColorFactor": [0.2, 0.8, 0.3, 1.0],
+      "metallicFactor": 0.0,
+      "roughnessFactor": 0.9
+    }}
+  }}],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0, "NORMAL": 1 }},
+      "indices": 2,
+      "material": 0,
+      "mode": 4
+    }}]
+  }}],
+  "buffers": [{{ "uri": "{data_uri}", "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+    {{ "buffer": 0, "byteOffset": 36, "byteLength": 36 }},
+    {{ "buffer": 0, "byteOffset": 72, "byteLength": 6 }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [{min_x}, -1.2, 0.0], "max": [{max_x}, 1.4, 0.0] }},
+    {{ "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" }},
+    {{ "bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR" }}
+  ]
+}}"#,
+        bin.len()
+    );
+    std::fs::write(path, json).unwrap();
+    set_mtime_secs(path, mtime_secs);
+}
+
+fn single_mip_bc7_ktx2_fixture(width: u32, height: u32, srgb: bool) -> Vec<u8> {
+    let block_bytes = (width.div_ceil(4) as usize) * (height.div_ceil(4) as usize) * 16;
+    let data_offset = 160usize;
+    let mut bytes = vec![0u8; data_offset + block_bytes];
+    bytes[..12].copy_from_slice(b"\xabKTX 20\xbb\r\n\x1a\n");
+    for (i, word) in [
+        if srgb { 146u32 } else { 145 },
+        1,
+        width,
+        height,
+        0,
+        0,
+        1,
+        1,
+        0,
+        104,
+        44,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bytes[12 + i * 4..16 + i * 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let index = ktx2::LevelIndex {
+        byte_offset: data_offset as u64,
+        byte_length: block_bytes as u64,
+        uncompressed_byte_length: block_bytes as u64,
+    };
+    bytes[80..104].copy_from_slice(&index.as_bytes());
+    bytes[104..124].copy_from_slice(&[
+        44,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+        40,
+        0,
+        134,
+        1,
+        if srgb { 2 } else { 1 },
+        0,
+        3,
+        3,
+        0,
+        0,
+    ]);
+    bytes[124] = 16;
+    bytes[134] = 127;
+    bytes[144..148].fill(255);
+    let block = 64u128 | 32u128 << 7 | 32u128 << 14 | 127 << 49 | 127 << 56;
+    for chunk in bytes[data_offset..].as_chunks_mut::<16>().0 {
+        chunk.copy_from_slice(&block.to_le_bytes());
+    }
+    bytes
+}
+
+fn mesh_first_vertex_x(mesh: &LoadedMesh) -> f32 {
+    mesh.evaluate(None)[0].vertices[0].position[0]
+}
+
+#[test]
+fn cold_gltf_mid_decode_bin_edit_reloads_fresh_geometry_and_handles_retry_race() {
+    let dir = TempDirGuard::new("cold_gltf_race");
+
+    // 1. Cold load where external .bin changes mid-decode without touching .gltf.
+    let (cold_gltf, cold_bin) =
+        write_triangle_gltf(dir.path(), "cold", -1.4, [0.2, 0.85, 0.3, 1.0]);
+    set_mtime_secs(&cold_gltf, 1_700_000_010);
+    set_mtime_secs(&cold_bin, 1_700_000_010);
+
+    let mut cache = AssetCache::new();
+    let mut streamer = AssetStreamer::new(
+        StreamConfig::default()
+            .with_max_workers(1)
+            .with_hot_reload_interval(Duration::from_secs(60)),
+    )
+    .unwrap();
+
+    let cold_calls = Arc::new(AtomicUsize::new(0));
+    let cold_calls_c = Arc::clone(&cold_calls);
+    let cold_bin_c = cold_bin.clone();
+    streamer.set_test_post_decode_hook(Some(Arc::new(move |_path, kind, attempt| {
+        assert_eq!(kind, StreamAssetKind::Mesh);
+        let call = cold_calls_c.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            assert_eq!(attempt, 0);
+            write_triangle_bin_with_mtime(&cold_bin_c, 1.6, 1_700_000_020);
+        }
+    })));
+
+    assert_eq!(streamer.prefetch_mesh(&cold_gltf), StreamSubmit::Queued);
+    let cold_report = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert!(!cold_report.timed_out);
+    assert_eq!(cold_report.meshes_committed, 1);
+    assert_eq!(
+        cold_calls.load(Ordering::SeqCst),
+        2,
+        "mid-decode .bin change on cold load must trigger retry"
+    );
+
+    let (_, _, cached_cold) = cache
+        .get_cached_mesh(&normalize_path(&cold_gltf))
+        .expect("cold mesh cached");
+    assert!(
+        (mesh_first_vertex_x(&cached_cold) - 0.4).abs() < 1e-4,
+        "expected retried v2 vertex x=0.4, got {}",
+        mesh_first_vertex_x(&cached_cold)
+    );
+    let recheck = streamer.check_hot_reload(&cache);
+    assert_eq!(recheck.already_ready, 1);
+    assert_eq!(recheck.queued, 0);
+
+    // 2. Cold load where .bin changes on attempt 0 AND again during retry attempt 1:
+    // the streamer must not stamp v2 geometry with v3's mtime.
+    let (retry_gltf, retry_bin) =
+        write_triangle_gltf(dir.path(), "retry", -1.4, [0.9, 0.2, 0.2, 1.0]);
+    set_mtime_secs(&retry_gltf, 1_700_000_010);
+    set_mtime_secs(&retry_bin, 1_700_000_010);
+
+    let retry_calls = Arc::new(AtomicUsize::new(0));
+    let retry_calls_c = Arc::clone(&retry_calls);
+    let retry_bin_c = retry_bin.clone();
+    streamer.set_test_post_decode_hook(Some(Arc::new(move |_path, kind, attempt| {
+        assert_eq!(kind, StreamAssetKind::Mesh);
+        match retry_calls_c.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert_eq!(attempt, 0);
+                write_triangle_bin_with_mtime(&retry_bin_c, 0.0, 1_700_000_020);
+            }
+            1 => {
+                assert_eq!(attempt, 1);
+                write_triangle_bin_with_mtime(&retry_bin_c, 2.4, 1_700_000_030);
+            }
+            _ => {}
+        }
+    })));
+
+    assert_eq!(streamer.prefetch_mesh(&retry_gltf), StreamSubmit::Queued);
+    let first_pass = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert!(!first_pass.timed_out);
+    assert_eq!(first_pass.meshes_committed, 1);
+    assert_eq!(retry_calls.load(Ordering::SeqCst), 2);
+
+    let (_, _, mid_mesh) = cache
+        .get_cached_mesh(&normalize_path(&retry_gltf))
+        .expect("retry mesh cached");
+    assert!(
+        (mesh_first_vertex_x(&mid_mesh) - (-1.2)).abs() < 1e-4,
+        "attempt 1 decoded v2 (-1.2), got {}",
+        mesh_first_vertex_x(&mid_mesh)
+    );
+
+    // Even with a 60s hot_reload_interval, the stale retry stamp forces an immediate follow-up
+    // reload rather than caching v2 permanently under v3's mtime.
+    assert_eq!(
+        streamer.prefetch_mesh(&retry_gltf),
+        StreamSubmit::Queued,
+        "stale retry read must trigger a follow-up reload"
+    );
+    let second_pass = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert!(!second_pass.timed_out);
+    assert_eq!(second_pass.meshes_committed, 1);
+    let (_, _, final_mesh) = cache
+        .get_cached_mesh(&normalize_path(&retry_gltf))
+        .expect("final mesh cached");
+    assert!(
+        (mesh_first_vertex_x(&final_mesh) - 1.2).abs() < 1e-4,
+        "expected final v3 vertex x=1.2, got {}",
+        mesh_first_vertex_x(&final_mesh)
+    );
+    let final_check = streamer.check_hot_reload(&cache);
+    assert_eq!(final_check.queued, 0);
+    assert_eq!(final_check.already_ready, 2);
+}
+
+#[test]
+fn gltf_reload_introducing_new_external_dep_edited_mid_decode_reloads_cleanly() {
+    let dir = TempDirGuard::new("new_dep_race");
+    let gltf_path = dir.path().join("evolve.gltf");
+    write_inline_triangle_gltf(&gltf_path, -2.0, 1_700_000_010);
+
+    let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    renderer
+        .enable_streaming(StreamConfig::default().with_max_workers(1))
+        .unwrap();
+
+    // Cold load inline glTF (zero external dependencies in known_deps).
+    assert_eq!(renderer.prefetch_mesh(&gltf_path), StreamSubmit::Queued);
+    let init = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!init.timed_out);
+    assert_eq!(init.meshes_committed, 1);
+    let (_, deps0, mesh0) = renderer
+        .core
+        .assets
+        .get_cached_mesh(&normalize_path(&gltf_path))
+        .expect("inline mesh cached");
+    assert!(deps0.is_empty());
+    assert!((mesh_first_vertex_x(&mesh0) - (-3.2)).abs() < 1e-4);
+
+    // Replace manifest so it now references a brand-new external .bin dependency.
+    let (rewritten_gltf, new_bin) =
+        write_triangle_gltf(dir.path(), "evolve", 0.0, [0.2, 0.8, 0.3, 1.0]);
+    assert_eq!(rewritten_gltf, gltf_path);
+    set_mtime_secs(&gltf_path, 1_700_000_015);
+    set_mtime_secs(&new_bin, 1_700_000_015);
+
+    // Mutate the newly introduced external .bin during attempt 0 and attempt 1 without touching .gltf.
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_c = Arc::clone(&hook_calls);
+    let new_bin_c = new_bin.clone();
+    renderer.set_test_post_decode_hook(Some(Arc::new(move |_path, kind, attempt| {
+        assert_eq!(kind, StreamAssetKind::Mesh);
+        match hook_calls_c.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert_eq!(attempt, 0);
+                write_triangle_bin_with_mtime(&new_bin_c, 1.0, 1_700_000_025);
+            }
+            1 => {
+                assert_eq!(attempt, 1);
+                write_triangle_bin_with_mtime(&new_bin_c, 3.0, 1_700_000_035);
+            }
+            _ => {}
+        }
+    })));
+
+    let reload = renderer.check_asset_hot_reload();
+    assert_eq!(reload.queued, 1);
+    let r1 = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!r1.timed_out);
+    assert_eq!(r1.meshes_committed, 1);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+
+    // Follow-up reload must detect the edit that happened during retry attempt 1.
+    let followup = renderer.check_asset_hot_reload();
+    assert_eq!(
+        followup.queued, 1,
+        "newly introduced dep modified during retry must not be stamped as up-to-date"
+    );
+    let r2 = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!r2.timed_out);
+    assert_eq!(r2.meshes_committed, 1);
+
+    let (_, deps_final, mesh_final) = renderer
+        .core
+        .assets
+        .get_cached_mesh(&normalize_path(&gltf_path))
+        .expect("reloaded mesh cached");
+    assert_eq!(deps_final, &[normalize_path(&new_bin)]);
+    assert!(
+        (mesh_first_vertex_x(&mesh_final) - 1.8).abs() < 1e-4,
+        "expected final v3 vertex x=1.8, got {}",
+        mesh_first_vertex_x(&mesh_final)
+    );
+}
+
+#[test]
+fn bc7_upload_failure_preserves_fallback_skips_retries_and_recovers_without_disk_edit() {
+    let dir = TempDirGuard::new("bc7_fallback");
+    let panel_path = dir.path().join("panel.ktx2");
+    std::fs::write(&panel_path, bc7_ktx2_fixture(8, true)).unwrap();
+    set_mtime_secs(&panel_path, 1_700_000_010);
+
+    let cam = CameraDesc {
+        position: [0.0, 0.0, 4.2],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 50.0,
+        ..Default::default()
+    };
+    let mut albedo_box = make_entity(
+        EntityId::new(1, 1),
+        "panel_albedo",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Box,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.6, 1.6, 1.6],
+    );
+    albedo_box.texture_path = Some("panel.ktx2".into());
+    let albedo_snap = make_snapshot("bc7-albedo", cam.clone(), vec![albedo_box]);
+
+    let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+    renderer
+        .enable_streaming(StreamConfig::default().with_max_workers(1))
+        .unwrap();
+
+    // 1. Initial valid sRGB BC7 load and upload.
+    assert_eq!(renderer.prefetch_texture(&panel_path), StreamSubmit::Queued);
+    let init = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!init.timed_out);
+    assert_eq!(init.textures_committed, 1);
+
+    let frame1 = renderer
+        .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let canon = normalize_path(&panel_path);
+    let (s1_stamp, _) = renderer
+        .core
+        .assets
+        .get_cached_material(&canon)
+        .expect("validated sRGB BC7 cached");
+    let st1 = renderer.streaming_status().unwrap();
+    assert_eq!(st1.cached_textures, 1);
+    assert_eq!(st1.total_completed, 1);
+    assert_eq!(st1.total_reloads, 0);
+    assert_eq!(st1.total_failed, 0);
+    assert!(st1.errors.is_empty());
+    assert_eq!(renderer.core.gpu_texture_upload_failures, 0);
+
+    // 2. Hot-reload to a linear BC7 while still bound to sRGB albedo slot.
+    std::fs::write(&panel_path, bc7_ktx2_fixture(8, false)).unwrap();
+    set_mtime_secs(&panel_path, 1_700_000_020);
+    let reload = renderer.check_asset_hot_reload();
+    assert_eq!(reload.queued, 1);
+    assert_eq!(reload.deduplicated, 0);
+    let wait_reload = renderer.wait_for_streaming(Duration::from_secs(5));
+    assert!(!wait_reload.timed_out);
+    assert_eq!(wait_reload.textures_committed, 1);
+
+    // CPU fallback must remain intact even before rendering validates the new BC7.
+    let (cached_before_render, _) = renderer
+        .core
+        .assets
+        .get_cached_material(&canon)
+        .expect("CPU fallback preserved before render");
+    assert_eq!(cached_before_render, s1_stamp);
+
+    let frame2 = renderer
+        .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(
+        frame2, frame1,
+        "failed BC7 reload must keep rendering the prior valid sRGB GPU texture"
+    );
+    let (cached_after_fail, _) = renderer
+        .core
+        .assets
+        .get_cached_material(&canon)
+        .expect("CPU fallback preserved after failed upload");
+    assert_eq!(cached_after_fail, s1_stamp);
+    assert_eq!(renderer.core.gpu_texture_upload_failures, 1);
+
+    let st2 = renderer.streaming_status().unwrap();
+    assert_eq!(st2.cached_textures, 1);
+    assert_eq!(st2.total_completed, 1);
+    assert_eq!(st2.total_reloads, 0);
+    assert_eq!(st2.total_failed, 1);
+    assert_eq!(st2.errors.len(), 1);
+    assert!(st2.errors[0].has_fallback);
+    assert_eq!(st2.errors[0].attempts, 1);
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &panel_path),
+        AssetStreamState::Failed {
+            has_fallback: true,
+            attempts: 1,
+            ..
+        }
+    ));
+
+    // 3. Subsequent unchanged frames must NOT retry the failing GPU upload.
+    for _ in 0..3 {
+        let repeat = renderer
+            .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+            .unwrap();
+        assert_eq!(repeat, frame1);
+    }
+    assert_eq!(
+        renderer.core.gpu_texture_upload_failures, 1,
+        "unchanged failing BC7 must not re-fail ensure_gpu_texture every frame"
+    );
+    let st_repeat = renderer.streaming_status().unwrap();
+    assert_eq!(st_repeat.total_failed, 1);
+    assert_eq!(st_repeat.errors[0].attempts, 1);
+
+    // 4. Rebind panel.ktx2 to a linear normal slot with NO disk edit: error clears and texture uploads.
+    let mut normal_box = make_entity(
+        EntityId::new(1, 1),
+        "panel_normal",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Box,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.6, 1.6, 1.6],
+    );
+    normal_box.normal_texture_path = Some("panel.ktx2".into());
+    let normal_snap = make_snapshot("bc7-normal", cam.clone(), vec![normal_box]);
+
+    let frame_normal = renderer
+        .render_to_rgba(&normal_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let st_rebound = renderer.streaming_status().unwrap();
+    assert!(
+        st_rebound.errors.is_empty(),
+        "rebinding to a matching linear slot must clear the upload error, got {:?}",
+        st_rebound.errors
+    );
+    assert_eq!(st_rebound.cached_textures, 1);
+    assert_eq!(st_rebound.total_completed, 2);
+    assert_eq!(st_rebound.total_reloads, 1);
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &panel_path),
+        AssetStreamState::Ready { stamp } if stamp != s1_stamp
+    ));
+    let (s2_stamp, _) = renderer
+        .core
+        .assets
+        .get_cached_material(&canon)
+        .expect("promoted linear BC7 cached");
+    assert_ne!(s2_stamp, s1_stamp);
+
+    // 5. Hot-reload linear BC7 to an oversized linear BC7 exceeding device limits:
+    // fallback stays visible, has_fallback == true, and retries are suppressed.
+    let max_dim = renderer.core.device.limits().max_texture_dimension_2d;
+    std::fs::write(
+        &panel_path,
+        single_mip_bc7_ktx2_fixture(max_dim + 4, 1, false),
+    )
+    .unwrap();
+    set_mtime_secs(&panel_path, 1_700_000_030);
+    assert_eq!(renderer.check_asset_hot_reload().queued, 1);
+    let _ = renderer.wait_for_streaming(Duration::from_secs(5));
+
+    let frame_oversized = renderer
+        .render_to_rgba(&normal_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(frame_oversized, frame_normal);
+    assert_eq!(renderer.core.gpu_texture_upload_failures, 2);
+    let st_over = renderer.streaming_status().unwrap();
+    assert_eq!(st_over.errors.len(), 1);
+    assert!(st_over.errors[0].has_fallback);
+    assert!(
+        st_over.errors[0]
+            .message
+            .contains("exceeds device texture limits")
+    );
+    assert_eq!(
+        renderer.core.assets.get_cached_material(&canon).unwrap().0,
+        s2_stamp
+    );
+
+    for _ in 0..2 {
+        let repeat_over = renderer
+            .render_to_rgba(&normal_snap, &cam, 96, 96, Some(dir.path()))
+            .unwrap();
+        assert_eq!(repeat_over, frame_normal);
+    }
+    assert_eq!(renderer.core.gpu_texture_upload_failures, 2);
+
+    // 6. Cold-load mismatched BC7 is not double-counted in completed/cached, does not retry
+    // per frame, and recovers when moved to a matching slot with no disk edit.
+    let cold_linear = dir.path().join("cold_linear.ktx2");
+    std::fs::write(&cold_linear, bc7_ktx2_fixture(8, false)).unwrap();
+    set_mtime_secs(&cold_linear, 1_700_000_040);
+
+    let mut cold_albedo_box = make_entity(
+        EntityId::new(2, 1),
+        "cold_albedo",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Box,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.4, 1.4, 1.4],
+    );
+    cold_albedo_box.texture_path = Some("cold_linear.ktx2".into());
+    let cold_albedo_snap = make_snapshot("cold-bc7-bad", cam.clone(), vec![cold_albedo_box]);
+
+    let _ = renderer
+        .render_to_rgba(&cold_albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let _ = renderer.wait_for_streaming(Duration::from_secs(5));
+    let _ = renderer
+        .render_to_rgba(&cold_albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+
+    let cold_canon = normalize_path(&cold_linear);
+    assert!(
+        renderer
+            .core
+            .assets
+            .get_cached_material(&cold_canon)
+            .is_none()
+    );
+    assert_eq!(renderer.core.gpu_texture_upload_failures, 3);
+    let st_cold_fail = renderer.streaming_status().unwrap();
+    assert_eq!(st_cold_fail.cached_textures, 1);
+    assert_eq!(st_cold_fail.total_completed, 2);
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &cold_linear),
+        AssetStreamState::Failed {
+            has_fallback: false,
+            attempts: 1,
+            ..
+        }
+    ));
+
+    // Unchanged frame must not re-fail upload.
+    let _ = renderer
+        .render_to_rgba(&cold_albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(renderer.core.gpu_texture_upload_failures, 3);
+
+    // Move cold_linear.ktx2 to normal slot with NO disk edit: clears its error and caches it.
+    let mut cold_normal_box = make_entity(
+        EntityId::new(2, 1),
+        "cold_normal",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Box,
+        [1.0, 1.0, 1.0, 1.0],
+        [1.4, 1.4, 1.4],
+    );
+    cold_normal_box.normal_texture_path = Some("cold_linear.ktx2".into());
+    let cold_normal_snap = make_snapshot("cold-bc7-ok", cam.clone(), vec![cold_normal_box]);
+
+    let _ = renderer
+        .render_to_rgba(&cold_normal_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert!(
+        renderer
+            .core
+            .assets
+            .get_cached_material(&cold_canon)
+            .is_some()
+    );
+    assert!(matches!(
+        renderer.asset_stream_state(StreamAssetKind::Texture, &cold_linear),
+        AssetStreamState::Ready { .. }
+    ));
+    let st_cold_ok = renderer.streaming_status().unwrap();
+    assert_eq!(st_cold_ok.cached_textures, 2);
+    assert_eq!(st_cold_ok.total_completed, 3);
+    assert!(!st_cold_ok.errors.iter().any(|e| e.path == cold_canon));
+}
+
+#[test]
+fn check_hot_reload_deduplicates_cached_assets_with_active_reload_errors() {
+    let dir = TempDirGuard::new("hot_reload_dedup");
+    let tex = dir.path().join("wall.png");
+    write_solid_png(&tex, 8, 8, [220, 40, 40, 255]);
+    set_mtime_secs(&tex, 1_700_000_010);
+
+    let mut cache = AssetCache::new();
+    let mut streamer = AssetStreamer::new(StreamConfig::default().with_max_workers(1)).unwrap();
+
+    assert_eq!(streamer.prefetch_texture(&tex), StreamSubmit::Queued);
+    let init = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert_eq!(init.textures_committed, 1);
+
+    // Corrupt cached texture so it sits in both AssetCache (fallback) and coord.errors.
+    std::fs::write(&tex, b"broken png bytes").unwrap();
+    set_mtime_secs(&tex, 1_700_000_020);
+    let r_fail = streamer.check_hot_reload(&cache);
+    assert_eq!(
+        r_fail,
+        PrefetchReport {
+            queued: 1,
+            deduplicated: 0,
+            already_ready: 0,
+            already_failed: 0,
+            deferred: 0,
+        }
+    );
+    let failed_wait = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert_eq!(failed_wait.failed, 1);
+    assert!(matches!(
+        streamer.asset_state(StreamAssetKind::Texture, &tex),
+        AssetStreamState::Failed {
+            has_fallback: true,
+            ..
+        }
+    ));
+
+    // Re-checking while still broken must submit the asset once (not twice).
+    let r_still_broken = streamer.check_hot_reload(&cache);
+    assert_eq!(
+        r_still_broken,
+        PrefetchReport {
+            queued: 0,
+            deduplicated: 0,
+            already_ready: 0,
+            already_failed: 1,
+            deferred: 0,
+        }
+    );
+    assert_eq!(streamer.status_with_cache(&cache).total_deduplicated, 0);
+
+    // Fixing on disk and re-checking must queue once without incrementing total_deduplicated.
+    write_solid_png(&tex, 16, 16, [40, 220, 80, 255]);
+    set_mtime_secs(&tex, 1_700_000_030);
+    let r_fix = streamer.check_hot_reload(&cache);
+    assert_eq!(
+        r_fix,
+        PrefetchReport {
+            queued: 1,
+            deduplicated: 0,
+            already_ready: 0,
+            already_failed: 0,
+            deferred: 0,
+        }
+    );
+    assert_eq!(streamer.status_with_cache(&cache).total_deduplicated, 0);
+    let done = streamer.wait_idle(&mut cache, Duration::from_secs(5));
+    assert_eq!(done.textures_committed, 1);
+    assert!(streamer.status_with_cache(&cache).errors.is_empty());
+}

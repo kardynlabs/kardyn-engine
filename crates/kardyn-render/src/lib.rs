@@ -452,6 +452,8 @@ pub(crate) struct RenderCore {
     hud_buf: DynamicBatchBuffer,
     assets: AssetCache,
     streamer: Option<AssetStreamer>,
+    #[cfg(test)]
+    gpu_texture_upload_failures: usize,
     pub color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
     quality: QualitySettings,
@@ -2062,6 +2064,8 @@ impl RenderCore {
             hud_buf,
             assets: AssetCache::new(),
             streamer: None,
+            #[cfg(test)]
+            gpu_texture_upload_failures: 0,
             color_format,
             depth_format,
             quality,
@@ -2695,6 +2699,9 @@ impl RenderCore {
         self.profiler.mark_prepare_start();
         self.ensure_font(snapshot.font.as_deref(), asset_root)?;
         self.poll_streaming();
+        if let Some(streamer) = self.streamer.as_mut() {
+            streamer.begin_render_frame();
+        }
         let (render_width, render_height) = self.render_dimensions(width, height);
         let scaled = (render_width, render_height) != (width, height);
         self.ensure_msaa_targets(render_width, render_height);
@@ -2801,6 +2808,7 @@ impl RenderCore {
             skinned_batches,
             joint_mats,
             pending_textures,
+            suppressed_texture_slots,
             pending_static_meshes,
             pending_skinned_meshes,
             pending_heightfield_meshes,
@@ -2818,13 +2826,57 @@ impl RenderCore {
             &self.cached_heightfields,
         )?;
         self.profiler.mark_upload_start();
-        for (key, is_srgb, stamp, img) in pending_textures {
-            if let Err(err) = self.ensure_gpu_texture(&key, is_srgb, stamp, &img) {
-                if let Some(streamer) = self.streamer.as_mut() {
-                    streamer.record_texture_upload_error(&key, stamp, err.to_string());
-                } else {
-                    return Err(err);
+        if self.streamer.is_some() {
+            let mut succeeded_bc7 = Vec::new();
+            let mut failed_uploads = Vec::new();
+            let mut active_failed_slots: std::collections::HashSet<(PathBuf, bool)> =
+                suppressed_texture_slots.into_iter().collect();
+            for (key, is_srgb, stamp, img) in pending_textures {
+                match self.ensure_gpu_texture(&key, is_srgb, stamp, &img) {
+                    Ok(()) => {
+                        if let MaterialImage::Bc7(bc7) = img {
+                            succeeded_bc7.push((key, is_srgb, stamp, bc7));
+                        }
+                    }
+                    Err(err) => {
+                        #[cfg(test)]
+                        {
+                            self.gpu_texture_upload_failures += 1;
+                        }
+                        active_failed_slots.insert((PathBuf::from(&key), is_srgb));
+                        failed_uploads.push((key, is_srgb, stamp, err.to_string()));
+                    }
                 }
+            }
+            if let Some(streamer) = self.streamer.as_mut() {
+                for (key, is_srgb, stamp, bc7) in succeeded_bc7 {
+                    streamer.record_texture_upload_success(
+                        &mut self.assets,
+                        &key,
+                        is_srgb,
+                        stamp,
+                        &bc7,
+                        &active_failed_slots,
+                    );
+                }
+                for (key, is_srgb, stamp, message) in failed_uploads {
+                    let has_gpu_fallback = if is_srgb {
+                        self.gpu_srgb_textures.contains_key(&key)
+                    } else {
+                        self.gpu_linear_textures.contains_key(&key)
+                    };
+                    streamer.record_texture_upload_error(
+                        &key,
+                        Some(is_srgb),
+                        stamp,
+                        message,
+                        has_gpu_fallback,
+                    );
+                }
+            }
+        } else {
+            for (key, is_srgb, stamp, img) in pending_textures {
+                self.ensure_gpu_texture(&key, is_srgb, stamp, &img)?;
             }
         }
         for (canon_key, stamp, loaded) in pending_static_meshes {
@@ -4852,6 +4904,7 @@ struct BuiltScene {
     skinned_batches: Vec<SkinnedBatch>,
     joint_mats: Vec<[[f32; 4]; 4]>,
     pending_textures: Vec<(String, bool, u64, MaterialImage)>,
+    suppressed_texture_slots: Vec<(PathBuf, bool)>,
     pending_static_meshes: Vec<(String, u64, Arc<LoadedMesh>)>,
     pending_skinned_meshes: Vec<(String, u64, Arc<LoadedMesh>)>,
     pending_heightfield_meshes: Vec<(String, MeshSection)>,
@@ -4964,6 +5017,9 @@ fn build_scene_batches_with_streaming(
     let mut pending_textures: Vec<(String, bool, u64, MaterialImage)> = Vec::new();
     let mut seen_pending_textures: std::collections::HashSet<(String, bool)> =
         std::collections::HashSet::new();
+    let mut suppressed_texture_slots: Vec<(PathBuf, bool)> = Vec::new();
+    let mut seen_suppressed_slots: std::collections::HashSet<(PathBuf, bool)> =
+        std::collections::HashSet::new();
     let mut pending_static_meshes: Vec<(String, u64, Arc<LoadedMesh>)> = Vec::new();
     let mut seen_static_meshes: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -4972,9 +5028,13 @@ fn build_scene_batches_with_streaming(
         std::collections::HashSet::new();
     let mut pending_heightfield_meshes: Vec<(String, MeshSection)> = Vec::new();
     let mut seen_heightfields: std::collections::HashSet<String> = std::collections::HashSet::new();
-    type FrameMapEntry = Option<(String, u64, MaterialImage)>;
+    enum FrameMapEntry {
+        Missing,
+        FallbackOnly(String),
+        Upload(String, u64, MaterialImage),
+    }
     type FrameMeshEntry = Option<(String, u64, Arc<LoadedMesh>)>;
-    let mut frame_maps: HashMap<String, FrameMapEntry> = HashMap::new();
+    let mut frame_maps: HashMap<(String, bool), FrameMapEntry> = HashMap::new();
     let mut frame_meshes: HashMap<&str, FrameMeshEntry> = HashMap::new();
     let cam_pos = Vec3::from_array(camera.position);
     let projection_scale = viewport[1] as f32 / camera.tan_half_fov(aspect);
@@ -5001,26 +5061,54 @@ fn build_scene_batches_with_streaming(
                                streamer: &mut Option<&mut AssetStreamer>,
                                push_tex: &mut PushTexFn<'_>|
      -> Result<Option<String>, RenderError> {
-        if let Some(cached) = frame_maps.get(tex_rel) {
-            return Ok(cached.as_ref().map(|(key, stamp, img)| {
-                push_tex(key, is_srgb, *stamp, img);
-                key.clone()
-            }));
+        let cache_key = (tex_rel.to_string(), is_srgb);
+        if let Some(cached) = frame_maps.get(&cache_key) {
+            return Ok(match cached {
+                FrameMapEntry::Missing => None,
+                FrameMapEntry::FallbackOnly(key) => Some(key.clone()),
+                FrameMapEntry::Upload(key, stamp, img) => {
+                    push_tex(key, is_srgb, *stamp, img);
+                    Some(key.clone())
+                }
+            });
         }
         let full = resolve_asset_path(tex_rel, asset_root);
-        let loaded = if let Some(s) = streamer.as_deref_mut() {
-            s.request_material(assets, &full)
+        let entry = if let Some(s) = streamer.as_deref_mut() {
+            match s.request_material(assets, &full, is_srgb) {
+                streaming::StreamedMaterial::Pending => FrameMapEntry::Missing,
+                streaming::StreamedMaterial::Suppressed {
+                    canonical,
+                    fallback_key,
+                } => {
+                    let suppressed = (canonical, is_srgb);
+                    if seen_suppressed_slots.insert(suppressed.clone()) {
+                        suppressed_texture_slots.push(suppressed);
+                    }
+                    match fallback_key {
+                        Some(canon) => FrameMapEntry::FallbackOnly(canon.display().to_string()),
+                        None => FrameMapEntry::Missing,
+                    }
+                }
+                streaming::StreamedMaterial::Upload((canon, stamp), img) => {
+                    let key = canon.display().to_string();
+                    push_tex(&key, is_srgb, stamp, &img);
+                    FrameMapEntry::Upload(key, stamp, img)
+                }
+            }
         } else {
-            Some(assets.load_material(&full)?)
+            let ((canon, stamp), img) = assets.load_material(&full)?;
+            let key = canon.display().to_string();
+            push_tex(&key, is_srgb, stamp, &img);
+            FrameMapEntry::Upload(key, stamp, img)
         };
-        let Some(((canon, stamp), img)) = loaded else {
-            frame_maps.insert(tex_rel.to_string(), None);
-            return Ok(None);
+        let out = match &entry {
+            FrameMapEntry::Missing => None,
+            FrameMapEntry::FallbackOnly(key) | FrameMapEntry::Upload(key, _, _) => {
+                Some(key.clone())
+            }
         };
-        let key = canon.display().to_string();
-        push_tex(&key, is_srgb, stamp, &img);
-        frame_maps.insert(tex_rel.to_string(), Some((key.clone(), stamp, img)));
-        Ok(Some(key))
+        frame_maps.insert(cache_key, entry);
+        Ok(out)
     };
 
     let get_batch = |batches: &mut Vec<MeshBatch>,
@@ -5933,6 +6021,7 @@ fn build_scene_batches_with_streaming(
         skinned_batches,
         joint_mats,
         pending_textures,
+        suppressed_texture_slots,
         pending_static_meshes,
         pending_skinned_meshes,
         pending_heightfield_meshes,

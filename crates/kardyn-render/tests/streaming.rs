@@ -660,3 +660,136 @@ fn window_host_streaming_is_opt_in_by_default() {
     opt_in.on_streaming_update(&status, &prefetcher);
     assert_eq!(opt_in.updates, 1);
 }
+
+#[test]
+fn bc7_reload_color_space_mismatch_keeps_fallback_and_recovers_on_slot_rebind() {
+    let dir = TempDir::new("bc7_rebind");
+    let tex_path = dir.path().join("surface.ktx2");
+    std::fs::write(&tex_path, bc7_ktx2_fixture(8, true)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tex_path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_010))
+        .unwrap();
+
+    let cam = CameraDesc {
+        position: [0.0, 0.0, 4.2],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 50.0,
+        ..Default::default()
+    };
+    let mut albedo_ent = base_entity(
+        EntityId::new(1, 1),
+        "surface_albedo",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Box,
+    );
+    albedo_ent.render_size = [1.6, 1.6, 1.6];
+    albedo_ent.texture_path = Some("surface.ktx2".into());
+    let albedo_snap = base_snapshot(PhysicsMode::Mode3D, cam.clone(), vec![albedo_ent]);
+
+    let mut sync = HeadlessRenderer::new().expect("headless renderer");
+    let expected_srgb = sync
+        .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+
+    let mut streamed = HeadlessRenderer::new().expect("headless renderer");
+    streamed
+        .enable_streaming(StreamConfig::default().with_max_workers(2))
+        .unwrap();
+    assert_eq!(streamed.prefetch_texture(&tex_path), StreamSubmit::Queued);
+    let init = streamed.wait_for_streaming(Duration::from_secs(5));
+    assert!(!init.timed_out);
+    assert_eq!(init.textures_committed, 1);
+
+    let px_initial = streamed
+        .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(px_initial, expected_srgb);
+
+    // Hot-reload surface.ktx2 to linear BC7 while still bound to sRGB albedo.
+    std::fs::write(&tex_path, bc7_ktx2_fixture(8, false)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tex_path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_020))
+        .unwrap();
+
+    let reload = streamed.check_asset_hot_reload();
+    assert_eq!(reload.queued, 1);
+    assert_eq!(reload.deduplicated, 0);
+    let reload_done = streamed.wait_for_streaming(Duration::from_secs(5));
+    assert!(!reload_done.timed_out);
+    assert_eq!(reload_done.textures_committed, 1);
+
+    // Render fails GPU upload for albedo but keeps prior sRGB pixels and reports has_fallback.
+    let px_fallback = streamed
+        .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(px_fallback, expected_srgb);
+
+    let st_failed = streamed.streaming_status().unwrap();
+    assert_eq!(st_failed.cached_textures, 1);
+    assert_eq!(st_failed.total_completed, 1);
+    assert_eq!(st_failed.total_reloads, 0);
+    assert_eq!(st_failed.total_failed, 1);
+    assert_eq!(st_failed.errors.len(), 1);
+    assert!(st_failed.errors[0].has_fallback);
+    assert_eq!(st_failed.errors[0].attempts, 1);
+    assert!(matches!(
+        streamed.asset_stream_state(StreamAssetKind::Texture, &tex_path),
+        AssetStreamState::Failed {
+            has_fallback: true,
+            attempts: 1,
+            ..
+        }
+    ));
+
+    // Repeated frames and hot-reload checks do not spam failures or duplicate submissions.
+    for _ in 0..3 {
+        let px_repeat = streamed
+            .render_to_rgba(&albedo_snap, &cam, 96, 96, Some(dir.path()))
+            .unwrap();
+        assert_eq!(px_repeat, expected_srgb);
+    }
+    let repeat_check = streamed.check_asset_hot_reload();
+    assert_eq!(repeat_check.queued, 0);
+    assert_eq!(repeat_check.deduplicated, 0);
+    assert_eq!(repeat_check.already_failed, 1);
+    let st_after_repeat = streamed.streaming_status().unwrap();
+    assert_eq!(st_after_repeat.total_failed, 1);
+    assert_eq!(st_after_repeat.total_deduplicated, 0);
+    assert_eq!(st_after_repeat.errors[0].attempts, 1);
+
+    // Move surface.ktx2 to a linear normal map slot with NO disk edit: error clears and matches sync.
+    let mut normal_ent = base_entity(
+        EntityId::new(1, 1),
+        "surface_normal",
+        [0.0, 0.0, 0.0],
+        RenderPrimitive::Box,
+    );
+    normal_ent.render_size = [1.6, 1.6, 1.6];
+    normal_ent.normal_texture_path = Some("surface.ktx2".into());
+    let normal_snap = base_snapshot(PhysicsMode::Mode3D, cam.clone(), vec![normal_ent]);
+
+    let expected_linear = sync
+        .render_to_rgba(&normal_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    let px_rebound = streamed
+        .render_to_rgba(&normal_snap, &cam, 96, 96, Some(dir.path()))
+        .unwrap();
+    assert_eq!(px_rebound, expected_linear);
+
+    let st_recovered = streamed.streaming_status().unwrap();
+    assert!(st_recovered.errors.is_empty());
+    assert_eq!(st_recovered.cached_textures, 1);
+    assert_eq!(st_recovered.total_completed, 2);
+    assert_eq!(st_recovered.total_reloads, 1);
+    assert!(matches!(
+        streamed.asset_stream_state(StreamAssetKind::Texture, &tex_path),
+        AssetStreamState::Ready { .. }
+    ));
+}

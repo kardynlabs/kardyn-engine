@@ -13,7 +13,7 @@ use crate::assets::{
 use crate::compressed::{Bc7, MaterialImage};
 use crate::{EnvCacheKey, HeadlessRenderer, RenderCore, RenderError, resolve_asset_path};
 use kardyn_core::{PhysicsMode, RenderPrimitive, WorldSnapshot};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -272,8 +272,33 @@ struct CompletedJob {
     epoch: u64,
     stamp: u64,
     is_reload: bool,
+    needs_recheck: bool,
     error_deps: Vec<PathBuf>,
     result: Result<DecodedPayload, String>,
+}
+
+#[derive(Debug, Clone)]
+struct StagedBc7 {
+    stamp: u64,
+    img: Arc<Bc7>,
+    is_reload: bool,
+    prior_attempts: u64,
+    failed_srgb: bool,
+    failed_linear: bool,
+    last_checked: Instant,
+}
+
+pub(crate) enum StreamedMaterial {
+    /// Not cached and no valid fallback available yet.
+    Pending,
+    /// Cached or staged image that should be checked/uploaded on the render thread.
+    Upload(AssetStamp, MaterialImage),
+    /// Previously failed GPU upload for this `(path, is_srgb, stamp)`: skip retrying
+    /// `ensure_gpu_texture`, and optionally keep binding the prior live GPU fallback.
+    Suppressed {
+        canonical: PathBuf,
+        fallback_key: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -298,14 +323,19 @@ struct ErrorMeta {
     message: String,
     attempts: u64,
     has_fallback: bool,
+    failed_slot: Option<bool>,
     last_checked: Instant,
 }
 
 #[cfg(test)]
 pub(crate) type TestDecodeHook = Arc<dyn Fn(&Path, StreamAssetKind) + Send + Sync>;
 
+#[cfg(test)]
+pub(crate) type TestPostDecodeHook = Arc<dyn Fn(&Path, StreamAssetKind, usize) + Send + Sync>;
+
 struct Coordinator {
     config: StreamConfig,
+    gpu_validated_bc7: bool,
     closed: bool,
     epoch: u64,
     next_gen: u64,
@@ -316,6 +346,8 @@ struct Coordinator {
     latest_job: HashMap<AssetKey, InFlightRecord>,
     min_valid_gen: HashMap<AssetKey, u64>,
     cached_meta: HashMap<AssetKey, CachedMeta>,
+    staged_bc7: HashMap<PathBuf, StagedBc7>,
+    failed_gpu_uploads: HashMap<(PathBuf, bool), u64>,
     errors: HashMap<AssetKey, ErrorMeta>,
     total_queued: u64,
     total_completed: u64,
@@ -327,12 +359,15 @@ struct Coordinator {
     total_failed: u64,
     #[cfg(test)]
     decode_hook: Option<TestDecodeHook>,
+    #[cfg(test)]
+    post_decode_hook: Option<TestPostDecodeHook>,
 }
 
 impl Coordinator {
-    fn new(config: StreamConfig) -> Self {
+    fn new(config: StreamConfig, gpu_validated_bc7: bool) -> Self {
         Self {
             config,
+            gpu_validated_bc7,
             closed: false,
             epoch: 1,
             next_gen: 1,
@@ -343,6 +378,8 @@ impl Coordinator {
             latest_job: HashMap::new(),
             min_valid_gen: HashMap::new(),
             cached_meta: HashMap::new(),
+            staged_bc7: HashMap::new(),
+            failed_gpu_uploads: HashMap::new(),
             errors: HashMap::new(),
             total_queued: 0,
             total_completed: 0,
@@ -354,6 +391,8 @@ impl Coordinator {
             total_failed: 0,
             #[cfg(test)]
             decode_hook: None,
+            #[cfg(test)]
+            post_decode_hook: None,
         }
     }
 
@@ -473,6 +512,19 @@ impl StreamerInner {
                     });
             }
             if !bypass_interval && !coord.config.hot_reload_interval.is_zero() {
+                if let Some(err) = coord.errors.get(&key)
+                    && !coord.latest_job.contains_key(&key)
+                    && now.duration_since(err.last_checked) < coord.config.hot_reload_interval
+                {
+                    return StreamSubmit::AlreadyFailed;
+                }
+                if key.kind == StreamAssetKind::Texture
+                    && let Some(staged) = coord.staged_bc7.get(&key.canonical)
+                    && !coord.latest_job.contains_key(&key)
+                    && now.duration_since(staged.last_checked) < coord.config.hot_reload_interval
+                {
+                    return StreamSubmit::AlreadyReady;
+                }
                 if let Some(meta) = coord.cached_meta.get(&key)
                     && now.duration_since(meta.last_checked) < coord.config.hot_reload_interval
                 {
@@ -481,12 +533,6 @@ impl StreamerInner {
                         return StreamSubmit::AlreadyInFlight;
                     }
                     return StreamSubmit::AlreadyReady;
-                }
-                if let Some(err) = coord.errors.get(&key)
-                    && !coord.latest_job.contains_key(&key)
-                    && now.duration_since(err.last_checked) < coord.config.hot_reload_interval
-                {
-                    return StreamSubmit::AlreadyFailed;
                 }
             }
             coord
@@ -506,13 +552,6 @@ impl StreamerInner {
             return StreamSubmit::Deferred;
         }
 
-        if let Some(meta) = coord.cached_meta.get_mut(&key)
-            && meta.stamp == disk_stamp
-        {
-            meta.last_checked = checked_at;
-            return StreamSubmit::AlreadyReady;
-        }
-
         if let Some(rec) = coord.latest_job.get(&key)
             && coord.is_job_valid(&key, rec.epoch, rec.generation)
         {
@@ -529,6 +568,39 @@ impl StreamerInner {
         {
             err.last_checked = checked_at;
             return StreamSubmit::AlreadyFailed;
+        }
+
+        if let Some(meta) = coord.cached_meta.get_mut(&key)
+            && meta.stamp == disk_stamp
+        {
+            meta.last_checked = checked_at;
+            if coord
+                .errors
+                .get(&key)
+                .is_some_and(|e| e.stamp != disk_stamp)
+            {
+                coord.errors.remove(&key);
+            }
+            if key.kind == StreamAssetKind::Texture
+                && coord
+                    .staged_bc7
+                    .get(&key.canonical)
+                    .is_some_and(|s| s.stamp != disk_stamp)
+            {
+                coord.staged_bc7.remove(&key.canonical);
+                coord
+                    .failed_gpu_uploads
+                    .retain(|(p, _), _| p != &key.canonical);
+            }
+            return StreamSubmit::AlreadyReady;
+        }
+
+        if key.kind == StreamAssetKind::Texture
+            && let Some(staged) = coord.staged_bc7.get_mut(&key.canonical)
+            && staged.stamp == disk_stamp
+        {
+            staged.last_checked = checked_at;
+            return StreamSubmit::AlreadyReady;
         }
 
         if coord.total_in_flight() >= coord.config.max_in_flight {
@@ -631,6 +703,14 @@ impl StreamerInner {
                 attempts: err.attempts,
             };
         }
+        if kind == StreamAssetKind::Texture && coord.staged_bc7.contains_key(&key.canonical) {
+            if let Some(meta) = cached {
+                return AssetStreamState::Reloading {
+                    cached_stamp: meta.stamp,
+                };
+            }
+            return AssetStreamState::Pending;
+        }
         if let Some(meta) = cached {
             return AssetStreamState::Ready { stamp: meta.stamp };
         }
@@ -682,6 +762,7 @@ impl StreamPrefetcher {
 pub struct AssetStreamer {
     inner: Arc<StreamerInner>,
     workers: Vec<JoinHandle<()>>,
+    frame_failed_skybox: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for AssetStreamer {
@@ -699,10 +780,18 @@ impl std::fmt::Debug for AssetStreamer {
 impl AssetStreamer {
     /// Spawn a bounded worker pool configured by `config`.
     pub fn new(config: StreamConfig) -> Result<Self, RenderError> {
+        Self::new_with_mode(config, false)
+    }
+
+    pub(crate) fn new_for_renderer(config: StreamConfig) -> Result<Self, RenderError> {
+        Self::new_with_mode(config, true)
+    }
+
+    fn new_with_mode(config: StreamConfig, gpu_validated_bc7: bool) -> Result<Self, RenderError> {
         let config = config.normalized();
         let worker_count = config.max_workers;
         let inner = Arc::new(StreamerInner {
-            coord: Mutex::new(Coordinator::new(config)),
+            coord: Mutex::new(Coordinator::new(config, gpu_validated_bc7)),
             work_cv: Condvar::new(),
             done_cv: Condvar::new(),
         });
@@ -732,13 +821,23 @@ impl AssetStreamer {
             };
             workers.push(handle);
         }
-        Ok(Self { inner, workers })
+        Ok(Self {
+            inner,
+            workers,
+            frame_failed_skybox: None,
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn set_test_decode_hook(&self, hook: Option<TestDecodeHook>) {
         let mut coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
         coord.decode_hook = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_post_decode_hook(&self, hook: Option<TestPostDecodeHook>) {
+        let mut coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
+        coord.post_decode_hook = hook;
     }
 
     /// Return a cloneable `Send + Sync` handle for queuing prefetches or inspecting status.
@@ -845,15 +944,60 @@ impl AssetStreamer {
             }
             committed += 1;
 
+            let checked_at = if done.needs_recheck {
+                now.checked_sub(coord.config.hot_reload_interval)
+                    .unwrap_or(now)
+            } else {
+                now
+            };
+
             match done.result {
+                Ok(DecodedPayload::Bc7(img)) if coord.gpu_validated_bc7 => {
+                    let prior_attempts = coord
+                        .errors
+                        .remove(&done.key)
+                        .map(|e| e.attempts)
+                        .or_else(|| {
+                            coord
+                                .staged_bc7
+                                .get(&done.key.canonical)
+                                .map(|s| s.prior_attempts)
+                        })
+                        .unwrap_or(0);
+                    coord
+                        .failed_gpu_uploads
+                        .retain(|(p, _), _| p != &done.key.canonical);
+                    let is_reload = cache.get_cached_material(&done.key.canonical).is_some();
+                    coord.staged_bc7.insert(
+                        done.key.canonical.clone(),
+                        StagedBc7 {
+                            stamp: done.stamp,
+                            img,
+                            is_reload,
+                            prior_attempts,
+                            failed_srgb: false,
+                            failed_linear: false,
+                            last_checked: checked_at,
+                        },
+                    );
+                    report.textures_committed += 1;
+                }
                 Ok(payload) => {
                     let deps = match payload {
                         DecodedPayload::Png(img) => {
+                            coord.staged_bc7.remove(&done.key.canonical);
+                            coord
+                                .failed_gpu_uploads
+                                .retain(|(p, _), _| p != &done.key.canonical);
                             cache.insert_png(done.key.canonical.clone(), done.stamp, img);
                             report.textures_committed += 1;
                             Vec::new()
                         }
                         DecodedPayload::Bc7(img) => {
+                            coord.staged_bc7.remove(&done.key.canonical);
+                            coord
+                                .failed_gpu_uploads
+                                .retain(|(p, _), _| p != &done.key.canonical);
                             cache.insert_bc7(done.key.canonical.clone(), done.stamp, img);
                             report.textures_committed += 1;
                             Vec::new()
@@ -874,7 +1018,7 @@ impl AssetStreamer {
                         CachedMeta {
                             stamp: done.stamp,
                             deps,
-                            last_checked: now,
+                            last_checked: checked_at,
                         },
                     );
                     coord.errors.remove(&done.key);
@@ -884,6 +1028,18 @@ impl AssetStreamer {
                     }
                 }
                 Err(message) => {
+                    let prior_staged_attempts = if done.key.kind == StreamAssetKind::Texture {
+                        coord
+                            .failed_gpu_uploads
+                            .retain(|(p, _), _| p != &done.key.canonical);
+                        coord
+                            .staged_bc7
+                            .remove(&done.key.canonical)
+                            .map(|s| s.prior_attempts)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
                     let has_fallback = match done.key.kind {
                         StreamAssetKind::Texture => {
                             cache.get_cached_material(&done.key.canonical).is_some()
@@ -896,7 +1052,7 @@ impl AssetStreamer {
                         .errors
                         .get(&done.key)
                         .map(|e| e.attempts + 1)
-                        .unwrap_or(1);
+                        .unwrap_or_else(|| prior_staged_attempts + 1);
                     coord.errors.insert(
                         done.key,
                         ErrorMeta {
@@ -905,7 +1061,8 @@ impl AssetStreamer {
                             message,
                             attempts,
                             has_fallback,
-                            last_checked: now,
+                            failed_slot: None,
+                            last_checked: checked_at,
                         },
                     );
                     coord.total_failed += 1;
@@ -981,9 +1138,16 @@ impl AssetStreamer {
         let canonical = normalize_path(path.as_ref());
         let mut removed = cache.remove_texture(&canonical);
         removed |= cache.remove_mesh(&canonical);
+        if self.frame_failed_skybox.as_ref() == Some(&canonical) {
+            self.frame_failed_skybox = None;
+        }
 
         let mut coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
         let mut touched = removed;
+        let removed_staged = coord.staged_bc7.remove(&canonical).is_some();
+        let before_failed_gpu = coord.failed_gpu_uploads.len();
+        coord.failed_gpu_uploads.retain(|(p, _), _| p != &canonical);
+        let removed_failed_gpu = coord.failed_gpu_uploads.len() != before_failed_gpu;
         for kind in [StreamAssetKind::Texture, StreamAssetKind::Mesh] {
             let key = AssetKey {
                 kind,
@@ -991,7 +1155,8 @@ impl AssetStreamer {
             };
             let had_state = coord.cached_meta.remove(&key).is_some()
                 | coord.errors.remove(&key).is_some()
-                | coord.latest_job.contains_key(&key);
+                | coord.latest_job.contains_key(&key)
+                | (kind == StreamAssetKind::Texture && (removed_staged || removed_failed_gpu));
             if had_state {
                 touched = true;
             }
@@ -1010,6 +1175,7 @@ impl AssetStreamer {
     pub fn invalidate_all(&mut self, cache: &mut AssetCache) {
         let (tex_count, mesh_count) = cache.cached_counts();
         cache.clear_assets();
+        self.frame_failed_skybox = None;
 
         let mut coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
         let discarded = coord.queue.len() + coord.ready.len();
@@ -1019,6 +1185,8 @@ impl AssetStreamer {
         coord.latest_job.clear();
         coord.min_valid_gen.clear();
         coord.cached_meta.clear();
+        coord.staged_bc7.clear();
+        coord.failed_gpu_uploads.clear();
         coord.errors.clear();
         coord.total_stale_discarded += discarded as u64;
         coord.total_invalidated += (tex_count + mesh_count).max(1) as u64;
@@ -1028,28 +1196,35 @@ impl AssetStreamer {
     /// any file (or glTF external dependency) whose stamp changed.
     pub fn check_hot_reload(&mut self, cache: &AssetCache) -> PrefetchReport {
         self.sync_from_cache(cache);
-        let mut report = PrefetchReport::default();
+        let mut keys = BTreeSet::new();
 
         for (canonical, _) in cache.cached_texture_entries() {
-            let key = AssetKey {
+            keys.insert(AssetKey {
                 kind: StreamAssetKind::Texture,
                 canonical,
-            };
-            report.record(self.inner.submit_normalized(key, true, None));
+            });
         }
         for (canonical, _, _) in cache.cached_mesh_entries() {
-            let key = AssetKey {
+            keys.insert(AssetKey {
                 kind: StreamAssetKind::Mesh,
                 canonical,
-            };
-            report.record(self.inner.submit_normalized(key, true, None));
+            });
+        }
+        {
+            let coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
+            for canonical in coord.staged_bc7.keys() {
+                keys.insert(AssetKey {
+                    kind: StreamAssetKind::Texture,
+                    canonical: canonical.clone(),
+                });
+            }
+            for key in coord.errors.keys() {
+                keys.insert(key.clone());
+            }
         }
 
-        let error_keys: Vec<AssetKey> = {
-            let coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
-            coord.errors.keys().cloned().collect()
-        };
-        for key in error_keys {
+        let mut report = PrefetchReport::default();
+        for key in keys {
             report.record(self.inner.submit_normalized(key, true, None));
         }
 
@@ -1074,13 +1249,19 @@ impl AssetStreamer {
         coord.status_snapshot(Some(counts))
     }
 
-    /// Non-blocking material texture lookup for render frames: returns cached data immediately
-    /// (including last-known-good during hot reload) and queues off-thread loads when missing or stale.
+    pub(crate) fn begin_render_frame(&mut self) {
+        self.frame_failed_skybox = None;
+    }
+
+    /// Non-blocking material texture lookup for render frames: returns cached or staged data
+    /// immediately (including last-known-good during hot reload) and queues off-thread loads
+    /// when missing or stale.
     pub(crate) fn request_material(
         &mut self,
         cache: &mut AssetCache,
         path: &Path,
-    ) -> Option<(AssetStamp, MaterialImage)> {
+        is_srgb: bool,
+    ) -> StreamedMaterial {
         let canonical = normalize_path(path);
         let cached = cache.get_cached_material(&canonical);
         let seeded = cached.as_ref().map(|(stamp, _)| (*stamp, Vec::new()));
@@ -1088,8 +1269,52 @@ impl AssetStreamer {
             kind: StreamAssetKind::Texture,
             canonical: canonical.clone(),
         };
-        let _ = self.inner.submit_normalized(key, false, seeded);
-        cached.map(|(stamp, img)| ((canonical, stamp), img))
+        let submit = self.inner.submit_normalized(key.clone(), false, seeded);
+
+        let is_ktx2 = canonical
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"));
+        if is_ktx2 {
+            let coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
+            let disk_matches_staged = matches!(
+                submit,
+                StreamSubmit::AlreadyReady | StreamSubmit::AlreadyFailed
+            );
+
+            if disk_matches_staged && let Some(staged) = coord.staged_bc7.get(&canonical) {
+                let slot_failed = if is_srgb {
+                    staged.failed_srgb
+                } else {
+                    staged.failed_linear
+                };
+                if !slot_failed {
+                    return StreamedMaterial::Upload(
+                        (canonical, staged.stamp),
+                        MaterialImage::Bc7(Arc::clone(&staged.img)),
+                    );
+                }
+                return StreamedMaterial::Suppressed {
+                    fallback_key: cached.map(|_| canonical.clone()),
+                    canonical,
+                };
+            }
+
+            if let Some((stamp, img)) = cached {
+                if coord.failed_gpu_uploads.get(&(canonical.clone(), is_srgb)) == Some(&stamp) {
+                    return StreamedMaterial::Suppressed {
+                        fallback_key: Some(canonical.clone()),
+                        canonical,
+                    };
+                }
+                return StreamedMaterial::Upload((canonical, stamp), img);
+            }
+            return StreamedMaterial::Pending;
+        }
+
+        match cached {
+            Some((stamp, img)) => StreamedMaterial::Upload((canonical, stamp), img),
+            None => StreamedMaterial::Pending,
+        }
     }
 
     /// Non-blocking PNG texture lookup (used by skybox env maps).
@@ -1103,14 +1328,17 @@ impl AssetStreamer {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"))
         {
+            self.frame_failed_skybox = Some(canonical.clone());
             let stamp = mtime_fingerprint(&[canonical.as_path()]);
             self.record_texture_upload_error(
                 &canonical.display().to_string(),
+                None,
                 stamp,
                 format!(
                     "{}: skybox requires a PNG texture, not KTX2",
                     canonical.display()
                 ),
+                false,
             );
             return None;
         }
@@ -1146,27 +1374,108 @@ impl AssetStreamer {
         cached.map(|(stamp, _, mesh)| ((canonical, stamp), mesh))
     }
 
+    /// Promote a GPU-validated BC7 texture into `AssetCache` and clear any matching upload error
+    /// when no failing slot for the same texture remains active in this frame.
+    pub(crate) fn record_texture_upload_success(
+        &mut self,
+        cache: &mut AssetCache,
+        texture_key: &str,
+        is_srgb: bool,
+        stamp: u64,
+        img: &Arc<Bc7>,
+        active_failed_slots: &HashSet<(PathBuf, bool)>,
+    ) {
+        let canonical = PathBuf::from(texture_key);
+        let key = AssetKey {
+            kind: StreamAssetKind::Texture,
+            canonical: canonical.clone(),
+        };
+        let now = Instant::now();
+        let mut coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
+
+        if coord
+            .staged_bc7
+            .get(&canonical)
+            .is_some_and(|s| s.stamp == stamp)
+        {
+            let staged = coord.staged_bc7.remove(&canonical).unwrap();
+            cache.insert_bc7(canonical.clone(), stamp, Arc::clone(img));
+            coord.cached_meta.insert(
+                key.clone(),
+                CachedMeta {
+                    stamp,
+                    deps: Vec::new(),
+                    last_checked: now,
+                },
+            );
+            coord.total_completed += 1;
+            if staged.is_reload {
+                coord.total_reloads += 1;
+            }
+            coord.failed_gpu_uploads.retain(|(p, slot), _| {
+                p != &canonical || active_failed_slots.contains(&(p.clone(), *slot))
+            });
+        } else {
+            coord
+                .failed_gpu_uploads
+                .remove(&(canonical.clone(), is_srgb));
+        }
+
+        let other_slot_still_failing = active_failed_slots.iter().any(|(p, _)| p == &canonical)
+            || self.frame_failed_skybox.as_ref() == Some(&canonical);
+        if !other_slot_still_failing && coord.errors.get(&key).is_some_and(|e| e.stamp == stamp) {
+            coord.errors.remove(&key);
+            coord.failed_gpu_uploads.retain(|(p, _), _| p != &canonical);
+        }
+    }
+
     /// Record a render-thread GPU upload error (such as BC7 sRGB/linear mismatch or oversized map)
     /// without aborting the frame or spamming counters across identical frames.
     pub(crate) fn record_texture_upload_error(
         &mut self,
         texture_key: &str,
+        failed_slot: Option<bool>,
         stamp: u64,
         message: String,
+        has_fallback: bool,
     ) {
+        let canonical = PathBuf::from(texture_key);
         let key = AssetKey {
             kind: StreamAssetKind::Texture,
-            canonical: PathBuf::from(texture_key),
+            canonical: canonical.clone(),
         };
         let mut coord = self.inner.coord.lock().unwrap_or_else(|e| e.into_inner());
-        let same_already_recorded = coord
-            .errors
-            .get(&key)
-            .is_some_and(|e| e.stamp == stamp && e.message == message);
+
+        let mut prior_attempts = 0u64;
+        if let Some(staged) = coord.staged_bc7.get_mut(&canonical)
+            && staged.stamp == stamp
+        {
+            match failed_slot {
+                Some(true) => staged.failed_srgb = true,
+                Some(false) => staged.failed_linear = true,
+                None => {}
+            }
+            prior_attempts = staged.prior_attempts;
+            staged.prior_attempts = 0;
+        }
+        if let Some(is_srgb) = failed_slot {
+            coord.failed_gpu_uploads.insert((canonical, is_srgb), stamp);
+        }
+
+        let same_already_recorded = coord.errors.get(&key).is_some_and(|e| {
+            e.stamp == stamp
+                && e.message == message
+                && e.has_fallback == has_fallback
+                && e.failed_slot == failed_slot
+        });
         if same_already_recorded {
             return;
         }
-        let attempts = coord.errors.get(&key).map(|e| e.attempts + 1).unwrap_or(1);
+        let attempts = coord
+            .errors
+            .get(&key)
+            .map(|e| e.attempts + 1)
+            .unwrap_or_else(|| prior_attempts + 1);
         coord.errors.insert(
             key,
             ErrorMeta {
@@ -1174,7 +1483,8 @@ impl AssetStreamer {
                 deps: Vec::new(),
                 message,
                 attempts,
-                has_fallback: false,
+                has_fallback,
+                failed_slot,
                 last_checked: Instant::now(),
             },
         );
@@ -1215,7 +1525,7 @@ impl Drop for ActiveWorkerGuard<'_> {
 
 fn worker_loop(inner: Arc<StreamerInner>) {
     loop {
-        let (job, hook) =
+        let (job, hook, post_hook) =
             {
                 let mut coord = inner.coord.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
@@ -1238,10 +1548,11 @@ fn worker_loop(inner: Arc<StreamerInner>) {
                             coord.peak_active_workers = coord.active_workers;
                         }
                         #[cfg(test)]
-                        let hook = coord.decode_hook.clone();
+                        let (hook, post_hook) =
+                            (coord.decode_hook.clone(), coord.post_decode_hook.clone());
                         #[cfg(not(test))]
-                        let hook: Option<()> = None;
-                        break (job, hook);
+                        let (hook, post_hook): (Option<()>, Option<()>) = (None, None);
+                        break (job, hook, post_hook);
                     }
                     coord = inner.work_cv.wait(coord).unwrap_or_else(|e| e.into_inner());
                 }
@@ -1253,10 +1564,10 @@ fn worker_loop(inner: Arc<StreamerInner>) {
         };
 
         #[cfg(test)]
-        let completed = decode_job(job, hook.as_ref());
+        let completed = decode_job(job, hook.as_ref(), post_hook.as_ref());
         #[cfg(not(test))]
         let completed = {
-            let _ = hook;
+            let _ = (hook, post_hook);
             decode_job(job)
         };
 
@@ -1282,70 +1593,126 @@ fn worker_loop(inner: Arc<StreamerInner>) {
     }
 }
 
-fn decode_job(job: StreamJob, #[cfg(test)] hook: Option<&TestDecodeHook>) -> CompletedJob {
+fn stale_stamp(stamp_before: u64, stamp_after: u64) -> u64 {
+    if stamp_before != stamp_after {
+        stamp_before
+    } else {
+        stamp_after ^ 1
+    }
+}
+
+fn decode_job(
+    job: StreamJob,
+    #[cfg(test)] hook: Option<&TestDecodeHook>,
+    #[cfg(test)] post_hook: Option<&TestPostDecodeHook>,
+) -> CompletedJob {
     #[cfg(test)]
     if let Some(hook) = hook {
         hook(&job.key.canonical, job.key.kind);
     }
 
-    let canonical = &job.key.canonical;
     match job.key.kind {
-        StreamAssetKind::Texture => decode_texture_job(job),
-        StreamAssetKind::Mesh => {
-            let main_before = mtime_fingerprint(&[canonical.as_path()]);
-            let known_before = if !job.known_deps.is_empty() {
-                Some(compute_asset_stamp(canonical, &job.known_deps))
-            } else {
-                None
-            };
-            let mut attempt = decode_gltf_file_with_deps(canonical);
-            if let Ok((_, ref deps)) = attempt {
-                let main_after = mtime_fingerprint(&[canonical.as_path()]);
-                let changed_during_read = main_before != main_after
-                    || known_before.is_some_and(|b| b != compute_asset_stamp(canonical, deps));
-                if changed_during_read {
-                    attempt = decode_gltf_file_with_deps(canonical);
-                }
-            }
-            match attempt {
-                Ok((mesh, deps)) => {
-                    let stamp = compute_asset_stamp(canonical, &deps);
-                    CompletedJob {
-                        key: job.key,
-                        generation: job.generation,
-                        epoch: job.epoch,
-                        stamp,
-                        is_reload: job.is_reload,
-                        error_deps: Vec::new(),
-                        result: Ok(DecodedPayload::Mesh {
-                            mesh: Arc::new(mesh),
-                            deps,
-                        }),
-                    }
-                }
-                Err(err) => {
-                    let error_deps: Vec<PathBuf> = gltf_external_dependencies(canonical)
-                        .unwrap_or_else(|_| job.known_deps.clone())
-                        .into_iter()
-                        .map(|p| normalize_path(&p))
-                        .collect();
-                    let stamp = compute_asset_stamp(canonical, &error_deps);
-                    CompletedJob {
-                        key: job.key,
-                        generation: job.generation,
-                        epoch: job.epoch,
-                        stamp,
-                        is_reload: job.is_reload,
-                        error_deps,
-                        result: Err(err.to_string()),
-                    }
-                }
-            }
-        }
+        StreamAssetKind::Texture => decode_texture_job(
+            job,
+            #[cfg(test)]
+            post_hook,
+        ),
+        StreamAssetKind::Mesh => decode_mesh_job(
+            job,
+            #[cfg(test)]
+            post_hook,
+        ),
     }
 }
 
-fn decode_texture_job(job: StreamJob) -> CompletedJob {
+fn decode_mesh_job(
+    job: StreamJob,
+    #[cfg(test)] post_hook: Option<&TestPostDecodeHook>,
+) -> CompletedJob {
+    let canonical = &job.key.canonical;
+
+    for retry in 0..2 {
+        let pre_deps: Option<Vec<PathBuf>> = gltf_external_dependencies(canonical)
+            .ok()
+            .map(|deps| deps.into_iter().map(|p| normalize_path(&p)).collect());
+        let stamp_before = match &pre_deps {
+            Some(deps) => compute_asset_stamp(canonical, deps),
+            None => compute_asset_stamp(canonical, &job.known_deps),
+        };
+
+        let attempt = decode_gltf_file_with_deps(canonical);
+
+        #[cfg(test)]
+        if let Some(hook) = post_hook {
+            hook(canonical, StreamAssetKind::Mesh, retry);
+        }
+
+        match attempt {
+            Ok((mesh, raw_deps)) => {
+                let deps: Vec<PathBuf> = raw_deps.into_iter().map(|p| normalize_path(&p)).collect();
+                let stamp_after = compute_asset_stamp(canonical, &deps);
+                let changed_during_read =
+                    pre_deps.as_ref() != Some(&deps) || stamp_before != stamp_after;
+                if changed_during_read && retry == 0 {
+                    continue;
+                }
+                let stamp = if changed_during_read {
+                    stale_stamp(stamp_before, stamp_after)
+                } else {
+                    stamp_after
+                };
+                return CompletedJob {
+                    key: job.key,
+                    generation: job.generation,
+                    epoch: job.epoch,
+                    stamp,
+                    is_reload: job.is_reload,
+                    needs_recheck: changed_during_read,
+                    error_deps: Vec::new(),
+                    result: Ok(DecodedPayload::Mesh {
+                        mesh: Arc::new(mesh),
+                        deps,
+                    }),
+                };
+            }
+            Err(err) => {
+                let post_deps: Option<Vec<PathBuf>> = gltf_external_dependencies(canonical)
+                    .ok()
+                    .map(|deps| deps.into_iter().map(|p| normalize_path(&p)).collect());
+                let error_deps = post_deps
+                    .clone()
+                    .or_else(|| pre_deps.clone())
+                    .unwrap_or_else(|| job.known_deps.clone());
+                let stamp_after = compute_asset_stamp(canonical, &error_deps);
+                let changed_during_read = pre_deps != post_deps || stamp_before != stamp_after;
+                if changed_during_read && retry == 0 {
+                    continue;
+                }
+                let stamp = if changed_during_read {
+                    stale_stamp(stamp_before, stamp_after)
+                } else {
+                    stamp_after
+                };
+                return CompletedJob {
+                    key: job.key,
+                    generation: job.generation,
+                    epoch: job.epoch,
+                    stamp,
+                    is_reload: job.is_reload,
+                    needs_recheck: changed_during_read,
+                    error_deps,
+                    result: Err(err.to_string()),
+                };
+            }
+        }
+    }
+    unreachable!("mesh decode loop always returns by retry 1")
+}
+
+fn decode_texture_job(
+    job: StreamJob,
+    #[cfg(test)] post_hook: Option<&TestPostDecodeHook>,
+) -> CompletedJob {
     let canonical = &job.key.canonical;
     let is_ktx2 = canonical
         .extension()
@@ -1372,16 +1739,21 @@ fn decode_texture_job(job: StreamJob) -> CompletedJob {
                 .map(|rgba| DecodedPayload::Png(Arc::new(rgba)))
                 .map_err(|e| e.to_string())
         };
+        #[cfg(test)]
+        if let Some(hook) = post_hook {
+            hook(canonical, StreamAssetKind::Texture, retry);
+        }
         let stamp_after = mtime_fingerprint(&[canonical.as_path()]);
-        if stamp_before != stamp_after && retry == 0 {
+        let changed_during_read = stamp_before != stamp_after;
+        if changed_during_read && retry == 0 {
             continue;
         }
         // If the file kept changing on the second read, stamp with `stamp_before` so the
         // next frame notices the newer disk stamp and schedules a clean follow-up reload.
-        let stamp = if stamp_before == stamp_after {
-            stamp_after
+        let stamp = if changed_during_read {
+            stale_stamp(stamp_before, stamp_after)
         } else {
-            stamp_before
+            stamp_after
         };
         return CompletedJob {
             key: job.key,
@@ -1389,6 +1761,7 @@ fn decode_texture_job(job: StreamJob) -> CompletedJob {
             epoch: job.epoch,
             stamp,
             is_reload: job.is_reload,
+            needs_recheck: changed_during_read,
             error_deps: Vec::new(),
             result: decoded,
         };
@@ -1516,7 +1889,7 @@ impl WindowStreamBridge {
 
 impl RenderCore {
     pub(crate) fn enable_streaming(&mut self, config: StreamConfig) -> Result<(), RenderError> {
-        let streamer = AssetStreamer::new(config)?;
+        let streamer = AssetStreamer::new_for_renderer(config)?;
         streamer.sync_from_cache(&self.assets);
         self.streamer = Some(streamer);
         Ok(())
@@ -1729,6 +2102,13 @@ impl HeadlessRenderer {
     pub(crate) fn set_test_decode_hook(&self, hook: Option<TestDecodeHook>) {
         if let Some(streamer) = self.core.streamer.as_ref() {
             streamer.set_test_decode_hook(hook);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_post_decode_hook(&self, hook: Option<TestPostDecodeHook>) {
+        if let Some(streamer) = self.core.streamer.as_ref() {
+            streamer.set_test_post_decode_hook(hook);
         }
     }
 }

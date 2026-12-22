@@ -17,8 +17,8 @@ Workers read files, discover dependencies and decode PNGs, KTX2/BC7 textures and
 At frame start the renderer commits completed assets to its `AssetCache`. GPU uploads, mip generation and bind groups still run on the render thread. Fonts, procedural geometry and simulation queries such as bone sockets remain synchronous. The browser and mobile 2D renderers are unchanged.
 
 - On the first load, pending materials use neutral textures and the sky uses a procedural gradient or clear color. Meshes appear once ready.
-- On reload, the last valid asset stays visible until a replacement succeeds. A failed reload sets `has_fallback` if the previous asset is available. Check `AssetStreamState::Failed`, `StreamStatus::errors` and stderr for details.
-- A changed source file or tracked dependency can trigger a retry. Use `check_asset_hot_reload()` to check explicitly. A newer generation or invalidation makes older results stale.
+- On reload, the last valid asset stays visible until a replacement succeeds. KTX2/BC7 textures are validated against the material slot color space and device limits on the render thread before replacing the cached texture. A failed reload sets `has_fallback` if the previous asset is available. Check `AssetStreamState::Failed`, `StreamStatus::errors` and stderr for details.
+- A changed source file or tracked dependency can trigger a retry, and moving a rejected KTX2/BC7 texture to a matching material slot clears its error on the next render without editing the file on disk. Use `check_asset_hot_reload()` to check explicitly. A newer generation or invalidation makes older results stale.
 - Cached assets remain resident until replaced or explicitly cleared. Use `invalidate_asset` for one path or `invalidate_all_assets` to clear the renderer's asset cache.
 
 ## Bound the work
@@ -45,7 +45,7 @@ assert!(!report.timed_out);
 assert_eq!(report.total_committed(), 2);
 ```
 
-For an offscreen test with an existing snapshot and asset directory, enable streaming explicitly. Check for deferred work, timeouts and errors before comparing pixels.
+For an offscreen test with an existing snapshot and asset directory, enable streaming explicitly. Check for deferred work, timeouts and errors before comparing pixels. For KTX2/BC7 textures, `wait_for_streaming` drains the decode queue. The first frame that uses a texture validates it against its material slot and the GPU limits. Check for upload errors after rendering too.
 
 ```rust
 use kardyn_render::{HeadlessRenderer, StreamConfig};
@@ -58,6 +58,7 @@ assert_eq!(batch.deferred, 0);
 assert!(!renderer.wait_for_streaming(Duration::from_secs(10)).timed_out);
 assert_eq!(renderer.streaming_status().unwrap().total_failed, 0);
 let rgba = renderer.render_to_rgba(&snapshot, &snapshot.camera, 1280, 720, Some(asset_root))?;
+assert_eq!(renderer.streaming_status().unwrap().total_failed, 0);
 assert_eq!(rgba.len(), 1280 * 720 * 4);
 ```
 
