@@ -63,7 +63,7 @@ cp "${ROOT_DIR}/LICENSE" "${PKG_DIR}/"
 bash "${ROOT_DIR}/scripts/package-readme.sh" "${VERSION}" "${TRIPLE}" > "${PKG_DIR}/README.md"
 cp "${ROOT_DIR}"/{ROADMAP,CLA,COMMERCIAL-USE,CONTRIBUTING,THIRD-PARTY-LICENSES}.md "${PKG_DIR}/"
 mkdir -p "${PKG_DIR}/docs" "${PKG_DIR}/keys"
-bash "${ROOT_DIR}/scripts/package-guides.sh" "${PKG_DIR}"
+bash "${ROOT_DIR}/scripts/package-guides.sh" "${PKG_DIR}" "${VERSION}" "${TRIPLE}"
 mkdir -p "${PKG_DIR}/scripts"
 cp "${ROOT_DIR}"/scripts/{check-ios-simulator,stress-scenes}.py "${PKG_DIR}/scripts/"
 wrapper=crates/kardyn-cli/src/mobile/android/gradle/wrapper

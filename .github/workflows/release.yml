@@ -263,7 +263,7 @@ jobs:
           cp -R web "${STAGE_DIR}/${ARCHIVE_BASE}/web"
           cp LICENSE ROADMAP.md "${STAGE_DIR}/${ARCHIVE_BASE}/"
           bash scripts/package-readme.sh "${VERSION}" wasm32 > "${STAGE_DIR}/${ARCHIVE_BASE}/README.md"
-          bash scripts/package-guides.sh "${STAGE_DIR}/${ARCHIVE_BASE}"
+          bash scripts/package-guides.sh "${STAGE_DIR}/${ARCHIVE_BASE}" "${VERSION}" wasm32
           tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
           (cd dist && sha256sum "${ARCHIVE_BASE}.tar.gz" > "${ARCHIVE_BASE}.tar.gz.sha256")
           cat "dist/${ARCHIVE_BASE}.tar.gz.sha256"
