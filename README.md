@@ -263,7 +263,7 @@ Open `http://localhost:8080/flappy-2d/`, `/flappy-3d/`, or `/fps-3d/` (or play t
 
 The browser player uses Canvas for 2D sprites and HUD, WebGL for detailed static glTF/GLB meshes (including camera-space viewmodels), and a projected Canvas fallback. Browser collision response uses boxes, capsules, spheres, circles, and planes, with mesh hulls approximated by their bounds. It does not reproduce the native Box2D/Jolt solver or skeletal animations.
 
-The `Playable web demos` workflow exports Flappy 2D, Flappy 3D, and East Dock 07 and publishes a switchable landing page using free GitHub Pages. Select **GitHub Actions** as the repository's Pages source, then run the workflow or push changes to `web/`, `examples/flappy-bird*`, or `examples/fps-3d` on `main`.
+The `Playable web demos` workflow exports Flappy 2D, Flappy 3D, and East Dock 07 and publishes a switchable landing page using free GitHub Pages. The selector also links to [Sparkshift](https://kardynlabs.github.io/website/demo/sparkshift/), a portrait maze chase hosted on the Kardyn website. Swipe or use WASD or the arrow keys to steer. Select **GitHub Actions** as the repository's Pages source, then run the workflow or push changes to `web/`, `examples/flappy-bird*`, or `examples/fps-3d` on `main`.
 
 Runtime checks can also run without a browser:
 
