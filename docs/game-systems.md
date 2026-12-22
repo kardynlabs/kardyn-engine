@@ -40,6 +40,8 @@ Native tests and replays start with empty in-memory preferences. New recordings 
 
 ## Music and spatial sound
 
+See [native audio mixing](audio-mixing.md) for separate voice, ambience and UI levels, per-bus filters, shared effects and music crossfades.
+
 ```ts
 world.playMusic("theme", 0.5, true, 1, 0.75);
 world.playSoundAt("bell", [3, 1, 0], 1, 1, 20, 2);

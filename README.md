@@ -138,7 +138,7 @@ Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`exampl
 
 ### In development for v0.16.0
 
-Build this branch to try the [top-down 2D starter](docs/top-down-2d.md) and [Soundcheck](examples/soundcheck-2d/README.md). The native SDK adds [menu controls](docs/menu-controls.md) and [input profiles](docs/input-profiles.md). The v0.15.0 installers above still provide the stable CLI.
+Build this branch to try the [top-down 2D starter](docs/top-down-2d.md) and [Soundcheck](examples/soundcheck-2d/README.md). The native SDK adds [menu controls](docs/menu-controls.md), [input profiles](docs/input-profiles.md) and [audio mixing with music transitions](docs/audio-mixing.md). The v0.15.0 installers above still provide the stable CLI.
 
 ```sh
 cargo run --locked -p kardyn-cli --bin kardyn -- init relay-garden --template top-down-2d

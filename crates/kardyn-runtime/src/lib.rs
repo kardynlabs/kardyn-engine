@@ -180,6 +180,7 @@ struct SimCore {
     audio_events: Vec<AudioEvent>,
     pending_live_audio: Vec<AudioEvent>,
     audio_buses: AudioBusVolumes,
+    audio_mixer: kardyn_core::audio::AudioMixerState,
     record_full_audio: bool,
     recorded_audio_events: Vec<AudioEvent>,
     persistent_state: BTreeMap<String, String>,
@@ -357,9 +358,10 @@ impl SimCore {
         if self.record_full_audio {
             self.recorded_audio_events.push(ev.clone());
         }
-        if self.pending_live_audio.len() < MAX_AUDIO_EVENT_HISTORY {
-            self.pending_live_audio.push(ev.clone());
+        if self.pending_live_audio.len() >= MAX_AUDIO_EVENT_HISTORY {
+            self.pending_live_audio.remove(0);
         }
+        self.pending_live_audio.push(ev.clone());
         if self.audio_events.len() >= MAX_AUDIO_EVENT_HISTORY {
             self.audio_events.remove(0);
         }
@@ -1841,7 +1843,27 @@ impl ScriptHost for SimCore {
     }
 
     fn play_sound(&mut self, clip: String, volume: f32, pitch: f32) {
-        self.push_audio_event(AudioEvent::one_shot(self.clock.tick(), clip, volume, pitch));
+        self.play_sound_on_bus(clip, volume, pitch, None);
+    }
+
+    fn play_sound_on_bus(&mut self, clip: String, volume: f32, pitch: f32, bus: Option<&str>) {
+        if !volume.is_finite() || !pitch.is_finite() {
+            return;
+        }
+        let target_bus = match bus {
+            None => AudioBus::Sfx,
+            Some(name) => match AudioBus::parse_sub_bus(name) {
+                Some(b) => b,
+                None => return,
+            },
+        };
+        self.push_audio_event(AudioEvent::one_shot_on_bus(
+            self.clock.tick(),
+            clip,
+            volume,
+            pitch,
+            target_bus,
+        ));
     }
 
     fn play_sound_at(
@@ -1853,9 +1875,29 @@ impl ScriptHost for SimCore {
         max_distance: f32,
         radius: f32,
     ) {
+        self.play_sound_at_on_bus(clip, position, volume, pitch, max_distance, radius, None);
+    }
+
+    fn play_sound_at_on_bus(
+        &mut self,
+        clip: String,
+        position: [f32; 3],
+        volume: f32,
+        pitch: f32,
+        max_distance: f32,
+        radius: f32,
+        bus: Option<&str>,
+    ) {
         if !position.iter().all(|v| v.is_finite()) || !volume.is_finite() || !pitch.is_finite() {
             return;
         }
+        let target_bus = match bus {
+            None => AudioBus::Sfx,
+            Some(name) => match AudioBus::parse_sub_bus(name) {
+                Some(b) => b,
+                None => return,
+            },
+        };
         let (pan, atten) = kardyn_core::audio::spatial_with_radius(
             position,
             self.camera.position,
@@ -1883,6 +1925,8 @@ impl ScriptHost for SimCore {
             is_music: false,
             fade_secs: 0.0,
             bus_change: None,
+            bus: (target_bus != AudioBus::Sfx).then_some(target_bus),
+            mixer_command: None,
         });
     }
 
@@ -1905,6 +1949,8 @@ impl ScriptHost for SimCore {
                 0.
             },
             bus_change: None,
+            bus: None,
+            mixer_command: None,
         });
     }
 
@@ -1924,20 +1970,41 @@ impl ScriptHost for SimCore {
                 0.
             },
             bus_change: None,
+            bus: None,
+            mixer_command: None,
         });
     }
 
+    fn transition_music(&mut self, spec: kardyn_core::audio::MusicTransitionSpec) -> bool {
+        if !spec.validate() {
+            return false;
+        }
+        if !self.scene.audio.iter().any(|c| c.name == spec.clip) {
+            return false;
+        }
+        self.push_audio_event(AudioEvent::music_transition(self.clock.tick(), spec));
+        true
+    }
+
     fn set_audio_bus_volume(&mut self, bus: &str, volume: f32) -> bool {
+        self.set_audio_bus_volume_ramp(bus, volume, 0.0)
+    }
+
+    fn set_audio_bus_volume_ramp(&mut self, bus: &str, volume: f32, fade_secs: f32) -> bool {
         let Some(bus) = AudioBus::parse(bus) else {
             return false;
         };
+        if !kardyn_core::audio::is_valid_audio_ramp_secs(fade_secs) {
+            return false;
+        }
         if !self.audio_buses.set(bus, volume) {
             return false;
         }
-        self.push_audio_event(AudioEvent::bus_volume(
+        self.push_audio_event(AudioEvent::bus_volume_ramp(
             self.clock.tick(),
             bus,
             self.audio_buses.get(bus),
+            fade_secs,
         ));
         true
     }
@@ -1946,6 +2013,57 @@ impl ScriptHost for SimCore {
         AudioBus::parse(bus)
             .map(|b| self.audio_buses.get(b))
             .unwrap_or(1.0)
+    }
+
+    fn set_audio_bus_filter(&mut self, bus: &str, spec: kardyn_core::audio::BusFilterSpec) -> bool {
+        let Some(bus) = AudioBus::parse(bus) else {
+            return false;
+        };
+        if !self.audio_mixer.set_filter(bus, spec) {
+            return false;
+        }
+        self.push_audio_event(AudioEvent::bus_filter(self.clock.tick(), bus, spec));
+        true
+    }
+
+    fn get_audio_bus_filter(&self, bus: &str) -> kardyn_core::audio::BusFilterSpec {
+        AudioBus::parse(bus)
+            .map(|b| self.audio_mixer.get_filter(b))
+            .unwrap_or_default()
+    }
+
+    fn set_audio_bus_send(&mut self, bus: &str, level: f32, fade_secs: f32) -> bool {
+        let Some(bus) = AudioBus::parse_sub_bus(bus) else {
+            return false;
+        };
+        if !self.audio_mixer.set_send(bus, level, fade_secs) {
+            return false;
+        }
+        self.push_audio_event(AudioEvent::bus_send(
+            self.clock.tick(),
+            bus,
+            level,
+            fade_secs,
+        ));
+        true
+    }
+
+    fn get_audio_bus_send(&self, bus: &str) -> f32 {
+        AudioBus::parse_sub_bus(bus)
+            .map(|b| self.audio_mixer.get_send(b))
+            .unwrap_or(0.0)
+    }
+
+    fn set_audio_aux_effect(&mut self, spec: kardyn_core::audio::AuxEffectSpec) -> bool {
+        if !self.audio_mixer.set_aux_effect(spec) {
+            return false;
+        }
+        self.push_audio_event(AudioEvent::aux_effect(self.clock.tick(), spec));
+        true
+    }
+
+    fn get_audio_aux_effect(&self) -> kardyn_core::audio::AuxEffectSpec {
+        self.audio_mixer.get_aux_effect()
     }
 
     fn preload_scene(&mut self, path: String) -> bool {
@@ -2889,6 +3007,7 @@ impl Simulation {
             audio_events: Vec::new(),
             pending_live_audio: Vec::new(),
             audio_buses: AudioBusVolumes::default(),
+            audio_mixer: Default::default(),
             record_full_audio,
             recorded_audio_events: Vec::new(),
             persistent_state: BTreeMap::new(),
@@ -3150,6 +3269,63 @@ impl Simulation {
         }
     }
 
+    /// Configure a bus volume with optional smooth ramp duration.
+    pub fn set_audio_bus_volume(&mut self, bus: AudioBus, volume: f32, fade_secs: f32) -> bool {
+        let name = match bus {
+            AudioBus::Master => "master",
+            AudioBus::Sfx => "sfx",
+            AudioBus::Music => "music",
+            AudioBus::Ambience => "ambience",
+            AudioBus::Voice => "voice",
+            AudioBus::Ui => "ui",
+        };
+        self.core
+            .borrow_mut()
+            .set_audio_bus_volume_ramp(name, volume, fade_secs)
+    }
+
+    /// Configure a per-bus filter from Rust host code.
+    pub fn set_audio_bus_filter(
+        &mut self,
+        bus: AudioBus,
+        spec: kardyn_core::audio::BusFilterSpec,
+    ) -> bool {
+        let name = match bus {
+            AudioBus::Master => "master",
+            AudioBus::Sfx => "sfx",
+            AudioBus::Music => "music",
+            AudioBus::Ambience => "ambience",
+            AudioBus::Voice => "voice",
+            AudioBus::Ui => "ui",
+        };
+        self.core.borrow_mut().set_audio_bus_filter(name, spec)
+    }
+
+    /// Configure a sub-bus aux effect send level from Rust host code.
+    pub fn set_audio_bus_send(&mut self, bus: AudioBus, level: f32, fade_secs: f32) -> bool {
+        let name = match bus {
+            AudioBus::Master => "master",
+            AudioBus::Sfx => "sfx",
+            AudioBus::Music => "music",
+            AudioBus::Ambience => "ambience",
+            AudioBus::Voice => "voice",
+            AudioBus::Ui => "ui",
+        };
+        self.core
+            .borrow_mut()
+            .set_audio_bus_send(name, level, fade_secs)
+    }
+
+    /// Configure the shared stereo aux effect processor from Rust host code.
+    pub fn set_audio_aux_effect(&mut self, spec: kardyn_core::audio::AuxEffectSpec) -> bool {
+        self.core.borrow_mut().set_audio_aux_effect(spec)
+    }
+
+    /// Trigger a dynamic music transition from Rust host code.
+    pub fn transition_music(&mut self, spec: kardyn_core::audio::MusicTransitionSpec) -> bool {
+        self.core.borrow_mut().transition_music(spec)
+    }
+
     pub fn camera(&self) -> CameraDesc {
         self.core.borrow().camera.clone()
     }
@@ -3237,10 +3413,28 @@ impl Simulation {
                 SimulationConfig {
                     is_test: self.core.borrow().is_test,
                     replay: self.replay.clone(),
+                    record_full_audio: self.core.borrow().record_full_audio,
                     ..Default::default()
                 },
                 self.core.borrow().storage.clone(),
             )?;
+            // A fresh scene starts a new recording timeline. Publish its reset before
+            // any initialization events, only after replacement has succeeded.
+            {
+                let mut core = fresh.core.borrow_mut();
+                let reset = AudioEvent::scene_reset(0);
+                if core.pending_live_audio.len() >= MAX_AUDIO_EVENT_HISTORY {
+                    core.pending_live_audio.remove(0);
+                }
+                if core.audio_events.len() >= MAX_AUDIO_EVENT_HISTORY {
+                    core.audio_events.remove(0);
+                }
+                core.pending_live_audio.insert(0, reset.clone());
+                core.audio_events.insert(0, reset.clone());
+                if core.record_full_audio {
+                    core.recorded_audio_events.insert(0, reset);
+                }
+            }
             // Keep recording active on a clean monotonic timeline after scene reload.
             if self.recorder.is_some() {
                 fresh.enable_recording();
@@ -3287,7 +3481,6 @@ impl Simulation {
             }
             core.input
                 .advance_full(keys_down, axes, mouse_pos, scroll_delta);
-            core.pending_live_audio.clear();
             core.hud.clear();
             let SimCore {
                 menu,
@@ -3504,6 +3697,16 @@ impl Simulation {
         }
         next_sim.recorded_audio_clips = merged_clips;
         next_sim.refresh_watched_mtimes();
+        // Retain outgoing events from this tick before the destination reset/init.
+        // Do not consume them until every fallible part of replacement has passed.
+        {
+            let mut pending = std::mem::take(&mut self.core.borrow_mut().pending_live_audio);
+            let mut next = next_sim.core.borrow_mut();
+            pending.append(&mut next.pending_live_audio);
+            let excess = pending.len().saturating_sub(MAX_AUDIO_EVENT_HISTORY);
+            pending.drain(..excess);
+            next.pending_live_audio = pending;
+        }
         *self = next_sim;
         Ok(())
     }
@@ -3735,6 +3938,7 @@ impl Simulation {
             audio_events: prev_audio_events,
             pending_live_audio: Vec::new(),
             audio_buses: AudioBusVolumes::default(),
+            audio_mixer: Default::default(),
             record_full_audio,
             recorded_audio_events: prev_recorded_audio,
             persistent_state,
@@ -3765,6 +3969,12 @@ impl Simulation {
             c.update_camera_follow();
         }
 
+        // No mixer state exists before the first audio event. A silent scene
+        // change should leave the snapshot and replay history silent as well.
+        if !core.borrow().audio_events.is_empty() {
+            core.borrow_mut()
+                .push_audio_event(AudioEvent::scene_reset(start_tick));
+        }
         let mut scripts = ScriptRuntime::new(core.clone())?;
         if let Some(snapshot) = script_snapshot {
             scripts.load_snapshot(snapshot)?;
@@ -4394,7 +4604,7 @@ impl WindowHost for InteractiveHost {
             fresh.enable_recording();
         }
         self.audio
-            .reload_clips(&fresh.audio_clips(), Some(fresh.base_dir()));
+            .reset_and_reload_clips(&fresh.audio_clips(), Some(fresh.base_dir()));
         let init_events = fresh.drain_live_audio();
         self.audio.push_events(&init_events);
         self.sim = fresh;

@@ -42,7 +42,7 @@ cat <<'GUIDE'
 
 Start with [architecture](docs/architecture.md) and [game systems](docs/game-systems.md). The native runtime supports [inventory and equipment](docs/inventory.md), [abilities](docs/abilities.md), [animation](docs/animation.md) and [combat](docs/combat.md).
 
-The [top-down 2D starter](docs/top-down-2d.md), [native menu controls](docs/menu-controls.md) and [input profiles](docs/input-profiles.md) cover project creation and interaction on desktop.
+The [top-down 2D starter](docs/top-down-2d.md), [native menu controls](docs/menu-controls.md), [input profiles](docs/input-profiles.md) and [audio mixing](docs/audio-mixing.md) cover desktop projects.
 
 For multi-scene games, see [components and events](docs/components.md), [entity pools](docs/entity-pools.md), [scene transitions](docs/scene-transitions.md) and [project validation](docs/project-validation.md).
 

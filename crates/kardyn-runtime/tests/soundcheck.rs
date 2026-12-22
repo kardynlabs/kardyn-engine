@@ -219,6 +219,11 @@ fn preview_toggle_controls_rendered_sound_without_muting_the_mix() {
         .unwrap();
         assert!(!pcm.is_empty());
         assert_eq!(pcm.iter().any(|&sample| sample != 0), preview);
-        assert!(pcm.chunks_exact(2).all(|frame| frame[0] == frame[1]));
+        assert!(
+            pcm.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| frame[0] == frame[1])
+        );
     }
 }

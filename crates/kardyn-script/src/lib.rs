@@ -416,6 +416,11 @@ pub trait ScriptHost {
         None
     }
     fn play_sound(&mut self, _clip: String, _volume: f32, _pitch: f32) {}
+    fn play_sound_on_bus(&mut self, clip: String, volume: f32, pitch: f32, bus: Option<&str>) {
+        if bus.is_none() {
+            self.play_sound(clip, volume, pitch);
+        }
+    }
     fn play_sound_at(
         &mut self,
         _clip: String,
@@ -425,6 +430,21 @@ pub trait ScriptHost {
         _max_distance: f32,
         _radius: f32,
     ) {
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn play_sound_at_on_bus(
+        &mut self,
+        clip: String,
+        position: [f32; 3],
+        volume: f32,
+        pitch: f32,
+        max_distance: f32,
+        radius: f32,
+        bus: Option<&str>,
+    ) {
+        if bus.is_none() {
+            self.play_sound_at(clip, position, volume, pitch, max_distance, radius);
+        }
     }
     fn play_music(
         &mut self,
@@ -436,11 +456,43 @@ pub trait ScriptHost {
     ) {
     }
     fn stop_music(&mut self, _fade_secs: f32) {}
+    fn transition_music(&mut self, _spec: kardyn_core::audio::MusicTransitionSpec) -> bool {
+        false
+    }
     fn set_audio_bus_volume(&mut self, _bus: &str, _volume: f32) -> bool {
         false
     }
+    fn set_audio_bus_volume_ramp(&mut self, bus: &str, volume: f32, fade_secs: f32) -> bool {
+        if fade_secs == 0.0 {
+            self.set_audio_bus_volume(bus, volume)
+        } else {
+            false
+        }
+    }
     fn get_audio_bus_volume(&self, _bus: &str) -> f32 {
         1.0
+    }
+    fn set_audio_bus_filter(
+        &mut self,
+        _bus: &str,
+        _spec: kardyn_core::audio::BusFilterSpec,
+    ) -> bool {
+        false
+    }
+    fn get_audio_bus_filter(&self, _bus: &str) -> kardyn_core::audio::BusFilterSpec {
+        kardyn_core::audio::BusFilterSpec::default()
+    }
+    fn set_audio_bus_send(&mut self, _bus: &str, _level: f32, _fade_secs: f32) -> bool {
+        false
+    }
+    fn get_audio_bus_send(&self, _bus: &str) -> f32 {
+        0.0
+    }
+    fn set_audio_aux_effect(&mut self, _spec: kardyn_core::audio::AuxEffectSpec) -> bool {
+        false
+    }
+    fn get_audio_aux_effect(&self) -> kardyn_core::audio::AuxEffectSpec {
+        kardyn_core::audio::AuxEffectSpec::default()
     }
     fn preload_scene(&mut self, _path: String) -> bool {
         false
@@ -1063,6 +1115,11 @@ impl ScriptHost for SwitchableHost {
             h.borrow_mut().play_sound(clip, volume, pitch);
         }
     }
+    fn play_sound_on_bus(&mut self, clip: String, volume: f32, pitch: f32, bus: Option<&str>) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().play_sound_on_bus(clip, volume, pitch, bus);
+        }
+    }
     fn play_sound_at(
         &mut self,
         clip: String,
@@ -1077,6 +1134,28 @@ impl ScriptHost for SwitchableHost {
                 .play_sound_at(clip, position, volume, pitch, max_distance, radius);
         }
     }
+    fn play_sound_at_on_bus(
+        &mut self,
+        clip: String,
+        position: [f32; 3],
+        volume: f32,
+        pitch: f32,
+        max_distance: f32,
+        radius: f32,
+        bus: Option<&str>,
+    ) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().play_sound_at_on_bus(
+                clip,
+                position,
+                volume,
+                pitch,
+                max_distance,
+                radius,
+                bus,
+            );
+        }
+    }
     fn play_music(&mut self, clip: String, volume: f32, looping: bool, pitch: f32, fade_secs: f32) {
         if let Some(h) = &self.live {
             h.borrow_mut()
@@ -1088,16 +1167,60 @@ impl ScriptHost for SwitchableHost {
             h.borrow_mut().stop_music(fade_secs);
         }
     }
+    fn transition_music(&mut self, spec: kardyn_core::audio::MusicTransitionSpec) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().transition_music(spec))
+    }
     fn set_audio_bus_volume(&mut self, bus: &str, volume: f32) -> bool {
         self.live
             .as_ref()
             .is_some_and(|h| h.borrow_mut().set_audio_bus_volume(bus, volume))
+    }
+    fn set_audio_bus_volume_ramp(&mut self, bus: &str, volume: f32, fade_secs: f32) -> bool {
+        self.live.as_ref().is_some_and(|h| {
+            h.borrow_mut()
+                .set_audio_bus_volume_ramp(bus, volume, fade_secs)
+        })
     }
     fn get_audio_bus_volume(&self, bus: &str) -> f32 {
         self.live
             .as_ref()
             .map(|h| h.borrow().get_audio_bus_volume(bus))
             .unwrap_or(1.0)
+    }
+    fn set_audio_bus_filter(&mut self, bus: &str, spec: kardyn_core::audio::BusFilterSpec) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_audio_bus_filter(bus, spec))
+    }
+    fn get_audio_bus_filter(&self, bus: &str) -> kardyn_core::audio::BusFilterSpec {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().get_audio_bus_filter(bus))
+            .unwrap_or_default()
+    }
+    fn set_audio_bus_send(&mut self, bus: &str, level: f32, fade_secs: f32) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_audio_bus_send(bus, level, fade_secs))
+    }
+    fn get_audio_bus_send(&self, bus: &str) -> f32 {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().get_audio_bus_send(bus))
+            .unwrap_or(0.0)
+    }
+    fn set_audio_aux_effect(&mut self, spec: kardyn_core::audio::AuxEffectSpec) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().set_audio_aux_effect(spec))
+    }
+    fn get_audio_aux_effect(&self) -> kardyn_core::audio::AuxEffectSpec {
+        self.live
+            .as_ref()
+            .map(|h| h.borrow().get_audio_aux_effect())
+            .unwrap_or_default()
     }
     fn preload_scene(&mut self, path: String) -> bool {
         self.live
@@ -2679,12 +2802,15 @@ fn install_in_ctx<'js>(
         let f = Function::new(
             ctx.clone(),
             move |clip: String,
-                  vol: rquickjs::function::Opt<f64>,
-                  pitch: rquickjs::function::Opt<f64>| {
-                h.borrow_mut().play_sound(
+                  vol: rquickjs::function::Opt<Option<f64>>,
+                  pitch: rquickjs::function::Opt<Option<f64>>,
+                  bus: rquickjs::function::Opt<Option<String>>| {
+                let bus_opt = bus.0.flatten();
+                h.borrow_mut().play_sound_on_bus(
                     clip,
-                    vol.0.unwrap_or(1.0) as f32,
-                    pitch.0.unwrap_or(1.0) as f32,
+                    vol.0.flatten().unwrap_or(1.0) as f32,
+                    pitch.0.flatten().unwrap_or(1.0) as f32,
+                    bus_opt.as_deref(),
                 );
             },
         )
@@ -2700,17 +2826,20 @@ fn install_in_ctx<'js>(
                   vol: rquickjs::function::Opt<f64>,
                   pitch: rquickjs::function::Opt<f64>,
                   max_dist: rquickjs::function::Opt<f64>,
-                  radius: rquickjs::function::Opt<f64>| {
+                  radius: rquickjs::function::Opt<f64>,
+                  bus: rquickjs::function::Opt<Option<String>>| {
                 let Ok(position) = position.try_into() else {
                     return;
                 };
-                h.borrow_mut().play_sound_at(
+                let bus_opt = bus.0.flatten();
+                h.borrow_mut().play_sound_at_on_bus(
                     clip,
                     position,
                     vol.0.unwrap_or(1.0) as f32,
                     pitch.0.unwrap_or(1.0) as f32,
                     max_dist.0.unwrap_or(20.0) as f32,
                     radius.0.unwrap_or(0.) as f32,
+                    bus_opt.as_deref(),
                 );
             },
         )
@@ -2748,9 +2877,33 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |bus: String, volume: f64| -> bool {
-            h.borrow_mut().set_audio_bus_volume(&bus, volume as f32)
+        let f = Function::new(ctx.clone(), move |json: String| -> bool {
+            let Ok(spec) = serde_json::from_str::<kardyn_core::audio::MusicTransitionSpec>(&json)
+            else {
+                return false;
+            };
+            h.borrow_mut().transition_music(spec)
         })
+        .map_err(js_err)?;
+        bridge.set("_transitionMusicJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |bus: String, volume: f64, fade: rquickjs::function::Opt<Value<'js>>| -> bool {
+                let fade_secs = match fade.0 {
+                    None => 0.0f32,
+                    Some(v) if v.is_undefined() => 0.0f32,
+                    Some(v) => match v.as_number() {
+                        Some(n) if n.is_finite() => n as f32,
+                        _ => return false,
+                    },
+                };
+                h.borrow_mut()
+                    .set_audio_bus_volume_ramp(&bus, volume as f32, fade_secs)
+            },
+        )
         .map_err(js_err)?;
         bridge.set("setAudioBusVolume", f).map_err(js_err)?;
     }
@@ -2761,6 +2914,80 @@ fn install_in_ctx<'js>(
         })
         .map_err(js_err)?;
         bridge.set("getAudioBusVolume", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |bus: String, json: String| -> bool {
+            let Ok(parsed) =
+                serde_json::from_str::<Option<kardyn_core::audio::BusFilterSpec>>(&json)
+            else {
+                return false;
+            };
+            let spec = parsed.unwrap_or_default();
+            h.borrow_mut().set_audio_bus_filter(&bus, spec)
+        })
+        .map_err(js_err)?;
+        bridge.set("_setAudioBusFilterJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |bus: String| -> String {
+            let spec = h.borrow().get_audio_bus_filter(&bus);
+            serde_json::to_string(&spec).unwrap_or_else(|_| r#"{"mode":"off"}"#.to_string())
+        })
+        .map_err(js_err)?;
+        bridge.set("_getAudioBusFilterJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |bus: String, level: f64, fade: rquickjs::function::Opt<Value<'js>>| -> bool {
+                let fade_secs = match fade.0 {
+                    None => 0.0f32,
+                    Some(v) if v.is_undefined() => 0.0f32,
+                    Some(v) => match v.as_number() {
+                        Some(n) if n.is_finite() => n as f32,
+                        _ => return false,
+                    },
+                };
+                h.borrow_mut()
+                    .set_audio_bus_send(&bus, level as f32, fade_secs)
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("setAudioBusSend", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |bus: String| -> f64 {
+            h.borrow().get_audio_bus_send(&bus) as f64
+        })
+        .map_err(js_err)?;
+        bridge.set("getAudioBusSend", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |json: String| -> bool {
+            let Ok(parsed) =
+                serde_json::from_str::<Option<kardyn_core::audio::AuxEffectSpec>>(&json)
+            else {
+                return false;
+            };
+            let spec = parsed.unwrap_or_default();
+            h.borrow_mut().set_audio_aux_effect(spec)
+        })
+        .map_err(js_err)?;
+        bridge.set("_setAudioAuxEffectJson", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move || -> String {
+            let spec = h.borrow().get_audio_aux_effect();
+            serde_json::to_string(&spec).unwrap_or_else(|_| r#"{"mode":"off"}"#.to_string())
+        })
+        .map_err(js_err)?;
+        bridge.set("_getAudioAuxEffectJson", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -3372,7 +3599,7 @@ fn install_in_ctx<'js>(
                 p[0], p[1], p[2], r, c[0], c[1], c[2], c[3],
             );
         };
-        globalThis.__kardyn_world.playSoundAt = function(clip, pos, volume, pitch, maxDistance, radius) {
+        globalThis.__kardyn_world.playSoundAt = function(clip, pos, volume, pitch, maxDistance, radius, bus) {
             const p = pos || [0, 0, 0];
             globalThis.__kardyn_bridge._playSoundAt(
                 clip,
@@ -3381,7 +3608,32 @@ fn install_in_ctx<'js>(
                 pitch === undefined ? 1.0 : pitch,
                 maxDistance === undefined ? 20.0 : maxDistance,
                 radius === undefined ? 0.0 : radius,
+                bus === undefined ? null : bus,
             );
+        };
+        globalThis.__kardyn_world.transitionMusic = function(spec) {
+            if (!spec || typeof spec !== "object" || Array.isArray(spec)) return false;
+            try { return globalThis.__kardyn_bridge._transitionMusicJson(JSON.stringify(spec)); }
+            catch (_) { return false; }
+        };
+        globalThis.__kardyn_world.setAudioBusFilter = function(bus, spec) {
+            if (typeof bus !== "string") return false;
+            if (spec === null) return globalThis.__kardyn_bridge._setAudioBusFilterJson(bus, "null");
+            if (!spec || typeof spec !== "object" || Array.isArray(spec)) return false;
+            try { return globalThis.__kardyn_bridge._setAudioBusFilterJson(bus, JSON.stringify(spec)); }
+            catch (_) { return false; }
+        };
+        globalThis.__kardyn_world.getAudioBusFilter = function(bus) {
+            return JSON.parse(globalThis.__kardyn_bridge._getAudioBusFilterJson(String(bus)));
+        };
+        globalThis.__kardyn_world.setAudioAuxEffect = function(spec) {
+            if (spec === null) return globalThis.__kardyn_bridge._setAudioAuxEffectJson("null");
+            if (!spec || typeof spec !== "object" || Array.isArray(spec)) return false;
+            try { return globalThis.__kardyn_bridge._setAudioAuxEffectJson(JSON.stringify(spec)); }
+            catch (_) { return false; }
+        };
+        globalThis.__kardyn_world.getAudioAuxEffect = function() {
+            return JSON.parse(globalThis.__kardyn_bridge._getAudioAuxEffectJson());
         };
         globalThis.__kardyn_world.moveCharacter = function(name, dx, dy, dz, options) {
             return globalThis.__kardyn_bridge._moveCharacter(

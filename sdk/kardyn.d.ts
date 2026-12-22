@@ -315,7 +315,83 @@ export interface InputApi {
 }
 
 export type TextAlign = "left" | "center" | "right";
-export type AudioBus = "master" | "sfx" | "music";
+export type AudioBus = "master" | "sfx" | "music" | "ambience" | "voice" | "ui";
+export type AudioSubBus = Exclude<AudioBus, "master">;
+
+export type AudioBusFilterSpec =
+  | {
+      mode: "off";
+      /** Optional ramp duration in seconds ([0, 60], default 0). */
+      fadeSeconds?: number;
+    }
+  | {
+      mode: "lowPass" | "highPass" | "bandPass";
+      /** Cutoff or center frequency in Hz ([20, 20000]). */
+      cutoffHz: number;
+      /** Filter resonance Q ([0.5, 10], default 0.7071). */
+      q?: number;
+      /** Wet/dry blend ([0, 1], default 1). */
+      mix?: number;
+      /** Optional parameter ramp duration in seconds ([0, 60], default 0). */
+      fadeSeconds?: number;
+    };
+
+export type AudioAuxEffectSpec =
+  | {
+      mode: "off";
+      /** Optional return fade-out duration in seconds ([0, 60], default 0). */
+      fadeSeconds?: number;
+    }
+  | {
+      mode: "delay";
+      /** Delay time in seconds ([0.01, 1.0], default 0.25). */
+      delaySeconds?: number;
+      /** Feedback gain ([0, 0.85], default 0.35). */
+      feedback?: number;
+      /** Feedback low-pass damping cutoff in Hz ([200, 20000], default 6000). */
+      dampingHz?: number;
+      /** Stereo ping-pong cross-feedback ([0, 1], default 0.25). */
+      crossFeed?: number;
+      /** Return gain into master ([0, 1], default 1). */
+      returnGain?: number;
+      /** Optional return gain ramp duration in seconds ([0, 60], default 0). */
+      fadeSeconds?: number;
+    }
+  | {
+      mode: "room";
+      /** Room size scale factor ([0.25, 2.0], default 1.0). */
+      roomSize?: number;
+      /** Decay feedback ([0, 0.85], default 0.55). */
+      feedback?: number;
+      /** High-frequency damping cutoff in Hz ([200, 20000], default 4500). */
+      dampingHz?: number;
+      /** Return gain into master ([0, 1], default 1). */
+      returnGain?: number;
+      /** Optional return gain ramp duration in seconds ([0, 60], default 0). */
+      fadeSeconds?: number;
+    };
+
+export type MusicTransitionMode = "crossfade" | "fadeOutIn" | "replace";
+export type MusicFadeCurve = "linear" | "equalPower";
+export type MusicContinuity = "restart" | "syncTime";
+
+export interface MusicTransitionSpec {
+  clip: string;
+  /** Target linear volume ((0, 2], default 0.6). */
+  volume?: number;
+  /** Loop playback until stopped or replaced (default true). */
+  looping?: boolean;
+  /** Playback rate multiplier ([0.125, 8], default 1). */
+  pitch?: number;
+  /** Transition duration in seconds ([0, 60], default 0.5). */
+  fadeSeconds?: number;
+  /** Transition overlap behavior (default "crossfade"). */
+  mode?: MusicTransitionMode;
+  /** Fade envelope shape (default "equalPower"). */
+  curve?: MusicFadeCurve;
+  /** Playback position policy for the incoming track (default "restart"). */
+  continuity?: MusicContinuity;
+}
 
 export type MenuTheme = "dark" | "light" | "contrast";
 export interface MenuChoiceOption { value: string; text: string }
@@ -789,7 +865,7 @@ export interface WorldApi {
   setPostProcess(spec: PostProcessSpec): void;
   cameraRay(normX: number, normY: number, aspect?: number): Ray;
 
-  playSound(clip: string, volume?: number, pitch?: number): void;
+  playSound(clip: string, volume?: number, pitch?: number, bus?: AudioSubBus): void;
   playSoundAt(
     clip: string,
     position: [number, number, number],
@@ -798,13 +874,26 @@ export interface WorldApi {
     maxDistance?: number,
     /** Full-volume radius. Values outside [0, maxDistance) use 0. */
     radius?: number,
+    bus?: AudioSubBus,
   ): void;
   /** Replaces music immediately. Omitted, non-positive and non-finite fades are instant. */
   playMusic(clip: string, volume?: number, looping?: boolean, pitch?: number, fadeInSeconds?: number): void;
   /** Fade from the current gain. Omitted, non-positive and non-finite fades are instant. */
   stopMusic(fadeOutSeconds?: number): void;
-  setAudioBusVolume(bus: AudioBus, volume: number): boolean;
+  /** Native. Transition music with crossfade or fade-out-in, curve, and optional time continuity. */
+  transitionMusic(spec: MusicTransitionSpec): boolean;
+  /** Set linear bus volume in [0, 2]. Optional fadeSeconds in [0, 60] ramps from the current gain. */
+  setAudioBusVolume(bus: AudioBus, volume: number, fadeSeconds?: number): boolean;
   getAudioBusVolume(bus: AudioBus): number;
+  /** Native. Configure a per-bus filter, or pass null to bypass. Invalid input preserves the current filter. */
+  setAudioBusFilter(bus: AudioBus, spec: AudioBusFilterSpec | null): boolean;
+  getAudioBusFilter(bus: AudioBus): AudioBusFilterSpec;
+  /** Native. Set a sub-bus send level in [0, 1] to the shared aux effect bus. Rejects "master". */
+  setAudioBusSend(bus: AudioSubBus, level: number, fadeSeconds?: number): boolean;
+  getAudioBusSend(bus: AudioSubBus): number;
+  /** Native. Configure the shared stereo aux effect ("delay" or "room"), or pass null to disable. */
+  setAudioAuxEffect(spec: AudioAuxEffectSpec | null): boolean;
+  getAudioAuxEffect(): AudioAuxEffectSpec;
   /** Native. Prepare one declared scene and its scripts on a worker. Activate with loadScene. */
   preloadScene(relativePath: string): boolean;
   /** Native. Carry a scene-defined root and its components across same-mode scene changes. */
