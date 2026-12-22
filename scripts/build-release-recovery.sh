@@ -5,7 +5,8 @@ plan="${1:?expected recovery plan}"
 source_dir="${2:?expected immutable source checkout}"
 assets="${3:?expected asset directory}"
 helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-python3 "$helper_dir/release-recovery.py" validate-source --plan "$plan" --source "$source_dir"
+env -u SIGNING_KEY python3 "$helper_dir/release-recovery.py" validate-source --plan "$plan" --source "$source_dir"
+unset GH_TOKEN
 key_path="${RUNNER_TEMP:?}/kardyn-recovery-signing.key"
 trap 'rm -f "$key_path"' EXIT
 umask 077

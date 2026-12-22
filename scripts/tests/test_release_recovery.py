@@ -97,7 +97,7 @@ class FakeApi:
         self.calls.append(path)
         if path.startswith(f"actions/workflows/{r.WORKFLOW_ID}/runs?"):
             return self.runs
-        if path.startswith("actions/workflows/release-recovery.yml/runs?"):
+        if path.startswith(f"actions/workflows/{r.RECOVERY_ID}/runs?"):
             return self.history
         if path == f"actions/runs/{self.run['id']}/jobs?filter=all":
             return self.jobs
@@ -112,7 +112,10 @@ class FakeApi:
         raise AssertionError("Unexpected collection: " + path)
 
     def reserve(self, run_id, *, artifact=True, job=False):
-        self.history.append({"id": run_id, "path": r.RECOVERY, "event": "schedule"})
+        run = copy.deepcopy(self.run)
+        run.update(id=run_id, workflow_id=r.RECOVERY_ID, path=r.RECOVERY,
+                   name="Release recovery", event="schedule", head_branch="main")
+        self.history.append(run)
         name = f"recovery-source-{self.run['id']}"
         self.reservations[run_id] = [{"name": name, "expired": False}] if artifact else []
         self.history_jobs[run_id] = [{"name": name, "steps": [], "runner_id": 0,
@@ -166,25 +169,28 @@ class RecoveryPolicyTests(unittest.TestCase):
         self.assertEqual(plan["missing"], list(r.MACS))
         self.assertEqual(len(plan["artifacts"]), 3)
 
-    def test_unsafe_source_identity_is_refused(self):
-        mutations = [lambda a: a.run.update(event="workflow_dispatch"),
-                     lambda a: a.run.update(head_sha="a" * 40),
-                     lambda a: a.run.update(path=".github/workflows/other.yml"),
-                     lambda a: a.run.update(run_attempt=2),
-                     lambda a: a.run.update(status="in_progress"),
-                     lambda a: a.run.update(conclusion="success"),
-                     lambda a: a.run.update(workflow_id=1),
-                     lambda a: a.run["actor"].update(login="intruder"),
-                     lambda a: a.run["triggering_actor"].update(login="intruder"),
-                     lambda a: a.run["head_repository"].update(id=1),
-                     lambda a: a.run["repository"].update(full_name="other/repo"),
-                     lambda a: a.runs.append(copy.deepcopy(a.run)),
-                     lambda a: a.tags.update({"v0.13.0": "a" * 40}),
-                     lambda a: a.tags.update({"v0.12.0": "a" * 40}),
-                     lambda a: setattr(a, "version", "0.99.0"),
-                     lambda a: setattr(a, "key", b"wrong"),
-                     lambda a: setattr(a, "comparison_status", "diverged")]
-        for mutate in mutations:
+    def test_untrusted_source_runs_are_noops_and_corrupt_metadata_is_refused(self):
+        noops = [lambda a: a.run.update(event="workflow_dispatch"),
+                 lambda a: a.run.update(head_sha="a" * 40),
+                 lambda a: a.run.update(path=".github/workflows/other.yml"),
+                 lambda a: a.run.update(run_attempt=2),
+                 lambda a: a.run.update(workflow_id=1),
+                 lambda a: a.run["actor"].update(login="intruder"),
+                 lambda a: a.run["triggering_actor"].update(login="intruder"),
+                 lambda a: a.run["head_repository"].update(id=1),
+                 lambda a: a.run["repository"].update(full_name="other/repo")]
+        errors = [lambda a: a.runs.append(copy.deepcopy(a.run)),
+                  lambda a: a.tags.update({"v0.13.0": "a" * 40}),
+                  lambda a: a.tags.update({"v0.12.0": "a" * 40}),
+                  lambda a: setattr(a, "version", "0.99.0"),
+                  lambda a: setattr(a, "key", b"wrong"),
+                  lambda a: setattr(a, "comparison_status", "diverged")]
+        for mutate in noops:
+            with self.subTest(mutation=mutate):
+                self.api = FakeApi()
+                mutate(self.api)
+                self.assertIsNone(self.select())
+        for mutate in errors:
             with self.subTest(mutation=mutate):
                 self.api = FakeApi()
                 mutate(self.api)
@@ -337,6 +343,206 @@ class RecoveryPolicyTests(unittest.TestCase):
                         r.main()
 
 
+class CompletionTests(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeApi()
+        self.current = copy.deepcopy(self.api.run)
+        self.current.update(id=CURRENT, workflow_id=r.RECOVERY_ID, path=r.RECOVERY,
+                            name="Release recovery", event="workflow_run", head_branch="main")
+        self.upstream = copy.deepcopy(self.api.run)
+        self.upstream.update(id=900, workflow_id=r.CI_ID, path=r.CI, name="CI",
+                             head_branch="main", conclusion="success", pull_requests=[])
+        self.payload = {"action": "completed", "repository": {
+            "id": r.REPO_ID, "full_name": r.REPO, "default_branch": "main"},
+            "sender": {"login": "youhanasheriff"}, "workflow_run": self.upstream}
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.event_file = Path(self.temp.name) / "event.json"
+        self.env = {"GITHUB_REPOSITORY": r.REPO, "GITHUB_EVENT_NAME": "workflow_run",
+                    "GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_ID": str(CURRENT),
+                    "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": r.BASE_SHA,
+                    "GITHUB_WORKFLOW_REF": f"{r.REPO}/{r.RECOVERY}@refs/heads/main",
+                    "GITHUB_EVENT_PATH": str(self.event_file)}
+
+    def context(self, live=None):
+        self.event_file.write_text(json.dumps(self.payload))
+        original_get = self.api.get
+        def get(path, optional=False):
+            if path == f"actions/runs/{CURRENT}":
+                return self.current
+            if path == f"actions/runs/{self.upstream['id']}":
+                return self.upstream if live is None else live
+            return original_get(path, optional)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(self.api, "get", side_effect=get):
+            return r.context(self.api)
+
+    def test_successful_main_push_ci_is_eligible_without_upstream_artifacts(self):
+        trigger = self.context()
+        self.assertEqual(r.select(self.api, CURRENT, NOW, trigger=trigger)["attempt"], 1)
+        self.assertFalse(any("900/artifacts" in c or "900/jobs" in c for c in self.api.calls))
+
+    def test_original_release_completion_binds_exact_selected_source(self):
+        self.upstream.clear()
+        self.upstream.update(copy.deepcopy(self.api.run))
+        trigger = self.context()
+        self.assertEqual(r.select(self.api, CURRENT, NOW, trigger=trigger)["source_run"], r.HISTORICAL_RUN)
+        trigger = copy.deepcopy(trigger)
+        trigger["id"] += 1
+        with self.assertRaisesRegex(RuntimeError, "Selected source differs"):
+            r.select(self.api, CURRENT, NOW, trigger=trigger)
+        trigger["head_branch"] = "v0.14.0"
+        self.assertIsNone(r.select(self.api, CURRENT, NOW, trigger=trigger))
+
+    def test_future_approved_release_completions_recover_consolidated_mac_job(self):
+        for index, tag in enumerate(r.TAGS[1:], 1):
+            with self.subTest(tag=tag):
+                self.api = FakeApi()
+                for prior_index, prior in enumerate(r.TAGS[:index]):
+                    self.api.releases[prior] = public_release(prior, prior_index + 2)
+                    self.api.tags[prior] = r.BASE_SHA if prior_index == 0 else "a" * 40
+                sha = "a" * 40 if index == 1 else "b" * 40
+                self.api.tags[tag] = sha
+                self.api.version = tag[1:]
+                self.api.main = self.current["head_sha"] = self.env["GITHUB_SHA"] = sha
+                self.api.run.update(id=700 + index, head_branch=tag, head_sha=sha)
+                self.api.jobs = [j for j in self.api.jobs if "x86_64-apple-darwin" not in j["name"]]
+                for job in self.api.jobs:
+                    job.update(run_id=self.api.run["id"], head_sha=sha)
+                    if "aarch64-apple-darwin" in job["name"]:
+                        job["name"] = "Build macOS packages"
+                self.api.artifacts = [a for a in self.api.artifacts if "apple" not in a["name"]]
+                for artifact in self.api.artifacts:
+                    artifact["workflow_run"].update(id=self.api.run["id"], head_branch=tag, head_sha=sha)
+                self.upstream.clear()
+                self.upstream.update(copy.deepcopy(self.api.run))
+                trigger = self.context()
+                plan = r.select(self.api, CURRENT, NOW, trigger=trigger)
+                self.assertEqual(plan["tag"], tag)
+                self.assertEqual(plan["missing"], list(r.MACS))
+                self.api.reserve(CURRENT)
+                with patch.object(r, "datetime") as clock:
+                    clock.now.return_value = NOW
+                    clock.fromisoformat.side_effect = datetime.fromisoformat
+                    r.recheck(self.api, plan, CURRENT, trigger=trigger)
+                    trigger = copy.deepcopy(trigger)
+                    trigger["id"] += 1
+                    with self.assertRaisesRegex(RuntimeError, "Selected source differs"):
+                        r.recheck(self.api, plan, CURRENT, trigger=trigger)
+
+    def test_untrusted_upstream_variants_are_rejected(self):
+        mutations = [lambda u: u.update(event="pull_request"),
+                     lambda u: u.update(event="workflow_dispatch"),
+                     lambda u: u.update(head_branch="topic"),
+                     lambda u: u.update(workflow_id=r.WORKFLOW_ID),
+                     lambda u: u.update(path=r.WORKFLOW),
+                     lambda u: u.update(name="Release"),
+                     lambda u: u.update(status="in_progress"),
+                     lambda u: u.update(conclusion="failure"),
+                     lambda u: u.update(run_attempt=2),
+                     lambda u: u.update(head_sha="invalid"),
+                     lambda u: u.update(pull_requests=[{"number": 1}]),
+                     lambda u: u["actor"].update(login="intruder"),
+                     lambda u: u["triggering_actor"].update(login="intruder"),
+                     lambda u: u["repository"].update(id=1),
+                     lambda u: u["head_repository"].update(full_name="fork/repo")]
+        original = copy.deepcopy(self.upstream)
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                self.upstream.clear()
+                self.upstream.update(copy.deepcopy(original))
+                mutate(self.upstream)
+                with self.assertRaises(RuntimeError):
+                    self.context()
+
+    def test_current_invocation_and_payload_must_be_trusted(self):
+        for key, value in (("event", "pull_request"), ("run_attempt", 2),
+                           ("head_sha", "a" * 40), ("path", r.CI),
+                           ("head_branch", "topic"), ("workflow_id", r.CI_ID)):
+            with self.subTest(key=key):
+                original = self.current[key]
+                self.current[key] = value
+                with self.assertRaises(RuntimeError):
+                    self.context()
+                self.current[key] = original
+        for field, key, value in (("repository", "default_branch", "other"),
+                                  ("repository", "id", 1), ("sender", "login", "intruder")):
+            original = self.payload[field][key]
+            self.payload[field][key] = value
+            with self.assertRaises(RuntimeError):
+                self.context()
+            self.payload[field][key] = original
+        live = copy.deepcopy(self.upstream)
+        live["head_sha"] = "a" * 40
+        with self.assertRaisesRegex(RuntimeError, "differs"):
+            self.context(live)
+        live = copy.deepcopy(self.upstream)
+        live["run_attempt"] = 2
+        with self.assertRaises(RuntimeError):
+            self.context(live)
+        self.api.comparison_status = "diverged"
+        self.upstream["head_sha"] = "a" * 40
+        with self.assertRaises(RuntimeError):
+            self.context()
+
+    def test_release_success_rerun_unapproved_tag_and_moved_tag_are_rejected(self):
+        original = copy.deepcopy(self.api.run)
+        for changes in ({"conclusion": "success"}, {"run_attempt": 2},
+                        {"head_branch": "v0.16.0"}, {"head_sha": "a" * 40}):
+            with self.subTest(changes=changes):
+                self.upstream.clear()
+                self.upstream.update(copy.deepcopy(original) | changes)
+                with self.assertRaises(RuntimeError):
+                    self.context()
+
+    def test_schedule_remains_supported_and_environment_guards_apply(self):
+        self.env["GITHUB_EVENT_NAME"] = self.current["event"] = "schedule"
+        self.assertIsNone(self.context())
+        for key, value in (("GITHUB_EVENT_NAME", "pull_request"), ("GITHUB_RUN_ATTEMPT", "2"),
+                           ("GITHUB_REF", "refs/tags/v0.13.0"),
+                           ("GITHUB_WORKFLOW_REF", f"{r.REPO}/{r.RECOVERY}@refs/heads/topic")):
+            original = self.env[key]
+            self.env[key] = value
+            with self.assertRaises(RuntimeError):
+                self.context()
+            self.env[key] = original
+
+    def test_pending_successful_absent_and_unrelated_originals_are_noops(self):
+        for changes in ({"status": "queued"}, {"status": "in_progress"},
+                        {"conclusion": "success"}, {"event": "pull_request"},
+                        {"head_branch": "other"}, {"run_attempt": 2}):
+            api = FakeApi()
+            api.run.update(changes)
+            self.assertIsNone(r.select(api, CURRENT, NOW))
+            self.assertFalse(any("/jobs" in c or "/artifacts" in c for c in api.calls))
+        self.api.runs = []
+        self.assertIsNone(r.select(self.api, CURRENT, NOW))
+
+    def test_attempt_limit_is_shared_by_events_and_retains_rerun_receipts(self):
+        for events in (("schedule", "workflow_run"), ("workflow_run", "schedule"),
+                       ("workflow_run", "workflow_run")):
+            api = FakeApi()
+            api.reserve(101, artifact=False, job=True)
+            api.history[-1].update(event=events[0], run_attempt=2,
+                                  triggering_actor={"login": "intruder"})
+            self.assertEqual(r.select(api, CURRENT, NOW)["attempt"], 2)
+            api.reserve(102)
+            api.history[-1]["event"] = events[1]
+            with self.assertRaisesRegex(RuntimeError, "attempt limit"):
+                r.select(api, CURRENT, NOW)
+            self.assertFalse(any("event=schedule" in c for c in api.calls))
+
+    def test_ignored_and_noop_runs_do_not_consume_attempts(self):
+        self.api.reserve(101, artifact=False, job=False)
+        self.api.history[-1].update(event="workflow_run", actor={"login": "intruder"})
+        self.api.reserve(102, artifact=False, job=False)
+        self.api.history[-1]["event"] = "pull_request"
+        self.api.reserve(103)
+        self.api.history[-1]["workflow_id"] = 1
+        self.api.reserve(104, artifact=False, job=False)
+        self.api.reservations[104] = [{"name": "recovery-source-999", "expired": False}]
+        self.assertEqual(r.select(self.api, CURRENT, NOW)["attempt"], 1)
+
+
 class ArtifactTests(unittest.TestCase):
     def test_binary_source_uses_exact_git_blob_bytes(self):
         api = r.Api()
@@ -418,7 +624,7 @@ class PublicationTests(unittest.TestCase):
             self.publish()
         self.assertEqual(verify.call_count, 2)  # Local packages and bytes downloaded from draft.
         self.assertEqual(recheck.call_count, 2)
-        self.assertEqual(recheck.call_args.kwargs, {"draft_id": 44})
+        self.assertEqual(recheck.call_args.kwargs, {"draft_id": 44, "trigger": None})
         create = self.commands[0]
         self.assertEqual(create[:5], ["gh", "api", "--method", "POST", f"repos/{r.REPO}/releases"])
         self.assertIn("draft=true", create)
@@ -487,7 +693,7 @@ class PublicationTests(unittest.TestCase):
         for mutate in mutations:
             with self.subTest(mutation=mutate):
                 self.setUp()
-                def recheck(api, plan, current, draft_id=None):
+                def recheck(api, plan, current, draft_id=None, trigger=None):
                     if draft_id is not None:
                         mutate(self.draft)
                 with patch.object(r, "verify_assets"), patch.object(r, "recheck", side_effect=recheck), \
