@@ -422,8 +422,10 @@ pub(crate) struct RenderCore {
     post_ubuf_comp: wgpu::Buffer,
     main_frame_bgl: wgpu::BindGroupLayout,
     main_ubuf: wgpu::Buffer,
+    default_main_frame_bg: wgpu::BindGroup,
     main_frame_bg: wgpu::BindGroup,
     env_sampler: wgpu::Sampler,
+    default_env_view: wgpu::TextureView,
     env_view: wgpu::TextureView,
     env_cache_key: EnvCacheKey,
     skin_bgl: wgpu::BindGroupLayout,
@@ -1877,8 +1879,9 @@ impl RenderCore {
         });
 
         let default_env_img = bake_procedural_sky_equirect([0.20, 0.28, 0.42], [0.42, 0.48, 0.58]);
-        let env_view =
+        let default_env_view =
             upload_prefiltered_env_view(&device, &queue, "kardyn-default-env", &default_env_img);
+        let env_view = default_env_view.clone();
 
         let main_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kardyn-main-ubuf"),
@@ -1886,15 +1889,16 @@ impl RenderCore {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let main_frame_bg = create_main_frame_bg(
+        let default_main_frame_bg = create_main_frame_bg(
             &device,
             &main_frame_bgl,
             &main_ubuf,
             &shadow_array_view,
             &shadow_sampler,
-            &env_view,
+            &default_env_view,
             &env_sampler,
         );
+        let main_frame_bg = default_main_frame_bg.clone();
 
         let joint_cap = (std::mem::size_of::<[[f32; 4]; 4]>() * 64) as u64;
         let joint_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2030,8 +2034,10 @@ impl RenderCore {
             post_ubuf_comp,
             main_frame_bgl,
             main_ubuf,
+            default_main_frame_bg,
             main_frame_bg,
             env_sampler,
+            default_env_view,
             env_view,
             env_cache_key: EnvCacheKey::Default,
             skin_bgl,
@@ -2556,6 +2562,12 @@ impl RenderCore {
         Ok(false)
     }
 
+    pub(crate) fn reset_env_to_default(&mut self) {
+        self.env_view = self.default_env_view.clone();
+        self.main_frame_bg = self.default_main_frame_bg.clone();
+        self.env_cache_key = EnvCacheKey::Default;
+    }
+
     fn ensure_static_skinned_meshes(&mut self, canon_key: &str, stamp: u64, loaded: &LoadedMesh) {
         for (sec_idx, section) in loaded.skinned_sections.iter().enumerate() {
             if section.indices.is_empty() {
@@ -2696,9 +2708,35 @@ impl RenderCore {
         camera: &CameraDesc,
         asset_root: Option<&Path>,
     ) -> Result<(), RenderError> {
+        self.render_into_view_with_streaming_poll(
+            encoder,
+            resolve_view,
+            width,
+            height,
+            snapshot,
+            camera,
+            asset_root,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_into_view_with_streaming_poll(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        resolve_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        snapshot: &WorldSnapshot,
+        camera: &CameraDesc,
+        asset_root: Option<&Path>,
+        poll_streaming: bool,
+    ) -> Result<(), RenderError> {
         self.profiler.mark_prepare_start();
         self.ensure_font(snapshot.font.as_deref(), asset_root)?;
-        self.poll_streaming();
+        if poll_streaming {
+            self.poll_streaming();
+        }
         if let Some(streamer) = self.streamer.as_mut() {
             streamer.begin_render_frame();
         }
@@ -7766,6 +7804,127 @@ mod tests {
         assert!(
             !renderer.core.static_skinned_meshes.is_empty(),
             "animated skinned glTF should route through retained GPU skinning buffers"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalidating_skybox_releases_uploaded_env_texture_view() {
+        let dir =
+            std::env::temp_dir().join(format!("kardyn-skybox-invalidate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sky_path = dir.join("sky.png");
+        {
+            let file = File::create(&sky_path).unwrap();
+            let mut enc = png::Encoder::new(BufWriter::new(file), 256, 128);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let data = vec![180u8; 256 * 128 * 4];
+            writer.write_image_data(&data).unwrap();
+        }
+
+        let cam = CameraDesc {
+            position: [0.0, 1.5, 4.0],
+            target: [0.0, 0.5, 0.0],
+            ..Default::default()
+        };
+        let mut snap = WorldSnapshot {
+            scene_name: "skybox-invalidate".into(),
+            font: None,
+            mode: PhysicsMode::Mode3D,
+            tick: 1,
+            elapsed_secs: 0.016,
+            background: [0.05, 0.07, 0.1, 1.0],
+            camera: cam.clone(),
+            lighting: LightingDesc {
+                skybox: Some("sky.png".into()),
+                ..Default::default()
+            },
+            post_process: Default::default(),
+            point_lights: vec![],
+            entities: vec![],
+            tile_visuals: vec![],
+            particles: vec![],
+            trails: vec![],
+            debug_lines: vec![],
+            hud: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            inventories: Default::default(),
+            impacts: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
+            logs: vec![],
+        };
+
+        let mut renderer = HeadlessRenderer::new().unwrap();
+        let default_size = (
+            renderer.core.default_env_view.texture().width(),
+            renderer.core.default_env_view.texture().height(),
+        );
+        assert_eq!(default_size, (128, 64));
+
+        let _ = renderer
+            .render_to_rgba(&snap, &cam, 64, 64, Some(&dir))
+            .unwrap();
+        assert_eq!(
+            (
+                renderer.core.env_view.texture().width(),
+                renderer.core.env_view.texture().height(),
+            ),
+            (256, 128)
+        );
+        assert!(matches!(
+            renderer.core.env_cache_key,
+            EnvCacheKey::File(_, _)
+        ));
+
+        assert!(renderer.invalidate_asset(&sky_path));
+        assert_eq!(renderer.core.env_cache_key, EnvCacheKey::Default);
+        assert_eq!(
+            (
+                renderer.core.env_view.texture().width(),
+                renderer.core.env_view.texture().height(),
+            ),
+            default_size
+        );
+
+        let _ = renderer
+            .render_to_rgba(&snap, &cam, 64, 64, Some(&dir))
+            .unwrap();
+        assert_eq!(
+            (
+                renderer.core.env_view.texture().width(),
+                renderer.core.env_view.texture().height(),
+            ),
+            (256, 128)
+        );
+
+        renderer.invalidate_all_assets();
+        assert_eq!(renderer.core.env_cache_key, EnvCacheKey::Default);
+        assert_eq!(
+            (
+                renderer.core.env_view.texture().width(),
+                renderer.core.env_view.texture().height(),
+            ),
+            default_size
+        );
+
+        snap.lighting.skybox = None;
+        let _ = renderer
+            .render_to_rgba(&snap, &cam, 64, 64, Some(&dir))
+            .unwrap();
+        assert_eq!(
+            (
+                renderer.core.env_view.texture().width(),
+                renderer.core.env_view.texture().height(),
+            ),
+            default_size
         );
 
         let _ = std::fs::remove_dir_all(&dir);

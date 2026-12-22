@@ -1954,7 +1954,7 @@ impl RenderCore {
             .retain(|(k, _, _), _| k.starts_with("__heightfield::"));
         self.static_skinned_meshes.clear();
         if matches!(self.env_cache_key, EnvCacheKey::File(_, _)) {
-            self.env_cache_key = EnvCacheKey::Default;
+            self.reset_env_to_default();
         }
         self.shadow_signatures = [None; 3];
     }
@@ -1983,7 +1983,7 @@ impl RenderCore {
         removed |= self.static_skinned_meshes.len() != before;
 
         if matches!(&self.env_cache_key, EnvCacheKey::File(k, _) if k == canon_str) {
-            self.env_cache_key = EnvCacheKey::Default;
+            self.reset_env_to_default();
             removed = true;
         }
 
