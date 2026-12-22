@@ -543,6 +543,151 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(r.select(self.api, CURRENT, NOW)["attempt"], 1)
 
 
+class HistoricalReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.release = public_release("v0.13.0", 424242)
+        self.release.update(author={"login": "youhanasheriff", "id": 75086598},
+                            target_commitish=r.BASE_SHA)
+        for index, asset in enumerate(self.release["assets"], 1):
+            asset.update(id=1000 + index, digest="sha256:" + f"{index:064x}")
+        rows = sorted([a[k] for k in ("id", "name", "size", "state", "digest")]
+                      for a in self.release["assets"])
+        self.digest = hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode("ascii")).hexdigest()
+        # Fixture identities must never depend on real release IDs or digests.
+        for name, value in (("RECONCILED_V013_RELEASE_ID", 424242),
+                            ("RECONCILED_V013_MANIFEST_SHA256", self.digest)):
+            replacement = patch.object(r, name, value)
+            replacement.start()
+            self.addCleanup(replacement.stop)
+
+    def test_exact_historical_public_release_and_asset_order(self):
+        r.published(self.release, "v0.13.0")
+        self.release["assets"].reverse()
+        r.published(self.release, "v0.13.0")
+        self.assertEqual(r.historical_manifest_sha256(self.release["assets"]), self.digest)
+
+    def test_every_identity_mismatch_is_refused(self):
+        mutations = [lambda d: d.update(id=424243), lambda d: d.update(id="424242"),
+                     lambda d: d.update(tag_name="v0.14.0"),
+                     lambda d: d.update(target_commitish="main"),
+                     lambda d: d.update(target_commitish="a" * 40),
+                     lambda d: d.pop("target_commitish"), lambda d: d.update(draft=True),
+                     lambda d: d.update(prerelease=True), lambda d: d.update(published_at=None),
+                     lambda d: d["author"].update(login="intruder"),
+                     lambda d: d["author"].update(login="github-actions[bot]"),
+                     lambda d: d["author"].update(id=75086599),
+                     lambda d: d["author"].update(id="75086598"),
+                     lambda d: d["author"].pop("id")]
+        for index, mutate in enumerate(mutations):
+            with self.subTest(mutation=index):
+                release = copy.deepcopy(self.release)
+                mutate(release)
+                with self.assertRaises(RuntimeError):
+                    r.published(release, "v0.13.0")
+        with self.assertRaises(RuntimeError):
+            r.published(self.release, "v0.14.0")
+
+    def test_every_manifest_field_and_asset_set_is_pinned(self):
+        mutations = [lambda a: a[0].update(id=999), lambda a: a[0].update(id=True),
+                     lambda a: a[0].update(name="unexpected"), lambda a: a[0].update(size=11),
+                     lambda a: a[0].update(size=True), lambda a: a[0].update(size=10.0),
+                     lambda a: a[0].update(state="new"),
+                     lambda a: a[0].update(digest="sha256:" + "0" * 64),
+                     lambda a: a[0].update(digest="SHA256:" + "0" * 64),
+                     lambda a: a[0].pop("digest"), lambda a: a.pop(),
+                     lambda a: a.append(copy.deepcopy(a[0])),
+                     lambda a: a[0].update(id=a[1]["id"]),
+                     lambda a: a[0].update(name=a[1]["name"])]
+        for index, mutate in enumerate(mutations):
+            with self.subTest(mutation=index):
+                release = copy.deepcopy(self.release)
+                mutate(release["assets"])
+                with self.assertRaises(RuntimeError):
+                    r.published(release, "v0.13.0")
+        with patch.object(r, "RECONCILED_V013_MANIFEST_SHA256", "0" * 64):
+            with self.assertRaisesRegex(RuntimeError, "manifest changed"):
+                r.published(self.release, "v0.13.0")
+
+    def test_personal_author_is_never_a_generic_fallback(self):
+        for tag in ("v0.12.0", "v0.13.0", "v0.14.0", "v0.15.0"):
+            for release_id in (424242, 424243):
+                with self.subTest(tag=tag, release_id=release_id):
+                    release = public_release(tag, release_id)
+                    release.update(author=copy.deepcopy(self.release["author"]),
+                                   target_commitish=r.BASE_SHA)
+                    # Same tag and author alone cannot bypass the pinned asset manifest.
+                    with self.assertRaises(RuntimeError):
+                        r.published(release, tag)
+
+    def test_other_bot_releases_keep_existing_policy(self):
+        for tag in ("v0.12.0", "v0.13.0", "v0.14.0", "v0.15.0"):
+            with self.subTest(tag=tag):
+                r.published(public_release(tag, 90), tag)
+                release = public_release(tag, 90)
+                release["assets"].pop()
+                with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                    r.published(release, tag)
+
+    def test_personal_draft_is_never_accepted_for_uploads(self):
+        draft = copy.deepcopy(self.release)
+        draft.update(draft=True, published_at=None)
+        with self.assertRaisesRegex(RuntimeError, "identity changed"):
+            r.draft_identity(draft, "v0.13.0", r.BASE_SHA, 424242)
+        draft["author"]["login"] = "github-actions[bot]"
+        r.draft_identity(draft, "v0.13.0", r.BASE_SHA, 424242)
+
+    def future_api(self, tag):
+        api = FakeApi()
+        api.releases["v0.13.0"] = copy.deepcopy(self.release)
+        if tag == "v0.15.0":
+            api.releases["v0.14.0"] = public_release("v0.14.0", 90)
+            api.tags["v0.14.0"] = "c" * 40
+        api.tags[tag] = "a" * 40
+        api.main = "b" * 40
+        api.version = tag[1:]
+        api.run.update(id=700, head_branch=tag, head_sha="a" * 40)
+        api.jobs = [j for j in api.jobs if "x86_64-apple-darwin" not in j["name"]]
+        for job in api.jobs:
+            job.update(run_id=700, head_sha="a" * 40)
+            if "aarch64-apple-darwin" in job["name"]:
+                job["name"] = "Build macOS packages"
+        api.artifacts = [a for a in api.artifacts if "apple" not in a["name"]]
+        for artifact in api.artifacts:
+            artifact["workflow_run"].update(id=700, head_branch=tag, head_sha="a" * 40)
+        return api
+
+    def test_reconciled_release_allows_later_plans_and_rechecks(self):
+        for tag in ("v0.14.0", "v0.15.0"):
+            with self.subTest(tag=tag):
+                api = self.future_api(tag)
+                plan = r.select(api, CURRENT, NOW)
+                self.assertEqual(plan["tag"], tag)
+                self.assertEqual(plan["prior_sha"], r.BASE_SHA if tag == "v0.14.0" else "c" * 40)
+                api.reserve(CURRENT)
+                with patch.object(r, "datetime") as clock:
+                    clock.now.return_value = NOW
+                    clock.fromisoformat.side_effect = datetime.fromisoformat
+                    r.recheck(api, plan, CURRENT)
+                api.releases["v0.13.0"]["assets"][0]["size"] += 1
+                with self.assertRaisesRegex(RuntimeError, "manifest changed"):
+                    r.select(api, CURRENT, NOW)
+
+    def test_historical_tag_and_duplicate_release_checks_remain_active(self):
+        api = self.future_api("v0.14.0")
+        api.tags["v0.13.0"] = "d" * 40
+        with self.assertRaisesRegex(RuntimeError, "Historical release tag moved"):
+            r.select(api, CURRENT, NOW)
+        api = self.future_api("v0.14.0")
+        duplicate = copy.deepcopy(self.release)
+        duplicate["id"] += 1
+        api.releases["duplicate"] = duplicate
+        with self.assertRaisesRegex(RuntimeError, "Multiple releases"):
+            r.select(api, CURRENT, NOW)
+        api.releases["duplicate"] = copy.deepcopy(self.release)
+        with self.assertRaisesRegex(RuntimeError, "Duplicate release IDs"):
+            r.select(api, CURRENT, NOW)
+
+
 class ArtifactTests(unittest.TestCase):
     def test_binary_source_uses_exact_git_blob_bytes(self):
         api = r.Api()

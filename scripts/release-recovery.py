@@ -30,6 +30,9 @@ TAGS = ("v0.13.0", "v0.14.0", "v0.15.0")
 BASE_SHA = "474db44e35bdb81352bed63a74330ccaeb6168d0"
 PRIOR_SHA = "277379bdccfcbfcac0548a62c82783cb3451e7c7"
 KEY_SHA256 = "e6c41b21256c2a482a98598f2bc5a029b003754b28ed61e6e72350e2249d2b21"
+# Sole manually reconciled release after recovery job 51009485241.
+RECONCILED_V013_RELEASE_ID = 492496621
+RECONCILED_V013_MANIFEST_SHA256 = "61b4bcd869291736b64805e13ad9f74b78241b73c9cee633e3d9f3b69cdac792"
 HISTORICAL_RUN = 50882065295
 HISTORICAL_ARTIFACTS = {
     "x86_64-pc-windows-msvc": 17473932764,
@@ -146,10 +149,43 @@ def all_filenames(tag):
     return {"kardyn-release.pub"}.union(*(filenames(tag, target) for target in TARGETS))
 
 
+def historical_manifest_sha256(assets):
+    require(isinstance(assets, list) and len(assets) == 15
+            and all(isinstance(a, dict)
+                    and type(a.get("id")) is int and a["id"] > 0
+                    and isinstance(a.get("name"), str)
+                    and type(a.get("size")) is int and a["size"] > 0
+                    and a.get("state") == "uploaded"
+                    and isinstance(a.get("digest"), str)
+                    and re.fullmatch(r"sha256:[0-9a-f]{64}", a["digest"])
+                    for a in assets), "Invalid historical asset manifest")
+    require(len({a["id"] for a in assets}) == 15
+            and {a["name"] for a in assets} == all_filenames("v0.13.0"),
+            "Duplicate or unexpected historical assets")
+    manifest = sorted((a["id"], a["name"], a["size"], a["state"], a["digest"])
+                      for a in assets)
+    # Match checked-manifest.json: compact JSON of sorted five-field rows, no newline.
+    encoded = json.dumps(manifest, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def published(release, tag):
     require(release["tag_name"] == tag and not release["draft"] and not release["prerelease"]
-            and release["published_at"] and release["author"]["login"] == "github-actions[bot]",
-            "Prior release is not a trusted public release")
+            and release["published_at"], "Prior release is not a trusted public release")
+    # The reconciled release is pinned even if its author login is later changed.
+    if (release["author"]["login"] != "github-actions[bot]"
+            or release["id"] == RECONCILED_V013_RELEASE_ID):
+        require(type(RECONCILED_V013_RELEASE_ID) is int and RECONCILED_V013_RELEASE_ID > 0
+                and type(release["id"]) is int and release["id"] == RECONCILED_V013_RELEASE_ID
+                and tag == "v0.13.0" and release["tag_name"] == "v0.13.0"
+                and release["author"]["login"] == "youhanasheriff"
+                and type(release["author"].get("id")) is int
+                and release["author"]["id"] == 75086598
+                and release.get("target_commitish") == BASE_SHA
+                and release["draft"] is False and release["prerelease"] is False,
+                "Prior release is not the pinned historical release")
+        require(historical_manifest_sha256(release["assets"]) == RECONCILED_V013_MANIFEST_SHA256,
+                "Historical release asset manifest changed")
     assets = release["assets"]
     require(len(assets) == 15 and {a["name"] for a in assets} == all_filenames(tag)
             and all(a["state"] == "uploaded" and a["size"] > 0 for a in assets),
