@@ -307,6 +307,7 @@ fn sample_process_memory() -> Option<ProcessMemory> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_status_kib(content: &str, field: &str) -> Option<u64> {
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix(field) {
