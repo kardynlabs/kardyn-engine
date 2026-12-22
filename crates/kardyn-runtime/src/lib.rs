@@ -3518,6 +3518,7 @@ impl Simulation {
             if editing || menu.as_ref().is_some_and(|menu| menu.accepts_text()) {
                 input.suppress_gameplay_input();
             }
+            input.prepare_gameplay_input();
             core.debug_lines.clear();
             (tick, core.clock.fixed_dt())
         };

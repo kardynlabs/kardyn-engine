@@ -242,6 +242,10 @@ pub struct InputState {
     scroll_delta: [f32; 2],
     text_input: String,
     gameplay_suppressed: bool,
+    gameplay_prepared: bool,
+    gameplay_keys: Option<BTreeSet<String>>,
+    previous_gameplay_keys: Option<BTreeSet<String>>,
+    captured_keys: BTreeSet<String>,
 }
 
 impl Default for InputState {
@@ -259,6 +263,10 @@ impl Default for InputState {
             scroll_delta: [0.0, 0.0],
             text_input: String::new(),
             gameplay_suppressed: false,
+            gameplay_prepared: false,
+            gameplay_keys: None,
+            previous_gameplay_keys: None,
+            captured_keys: BTreeSet::new(),
         }
     }
 }
@@ -283,6 +291,21 @@ impl InputState {
     ) {
         self.text_input.clear();
         self.gameplay_suppressed = false;
+        self.gameplay_prepared = false;
+        let next_gameplay_keys = if self.captured_keys.is_empty() {
+            None
+        } else {
+            self.captured_keys.retain(|key| keys_down.contains(key));
+            if self.captured_keys.is_empty() {
+                None
+            } else if keys_down.len() == self.captured_keys.len() {
+                Some(BTreeSet::new())
+            } else {
+                Some(keys_down.difference(&self.captured_keys).cloned().collect())
+            }
+        };
+        self.previous_gameplay_keys =
+            std::mem::replace(&mut self.gameplay_keys, next_gameplay_keys);
         self.resynced_actions.clear();
         self.previous_keys = std::mem::replace(&mut self.current_keys, keys_down);
         self.axes = axes;
@@ -327,6 +350,13 @@ impl InputState {
     /// Consume editor controls before gameplay scripts inspect input.
     pub fn suppress_gameplay_input(&mut self) {
         self.gameplay_suppressed = true;
+        for key in &self.current_keys {
+            if !self.captured_keys.contains(key) {
+                self.captured_keys.insert(key.clone());
+            }
+        }
+        self.gameplay_keys = Some(BTreeSet::new());
+        self.previous_gameplay_keys = Some(BTreeSet::new());
         self.axes.retain(|name, _| {
             matches!(
                 name.as_str(),
@@ -339,6 +369,30 @@ impl InputState {
                     | "uiInsetBottom"
             )
         });
+    }
+
+    /// Switch from physical menu input to gameplay history after menu processing.
+    /// Controls consumed by an editor remain captured until physically released.
+    pub fn prepare_gameplay_input(&mut self) {
+        self.gameplay_prepared = true;
+    }
+
+    fn active_keys(&self) -> &BTreeSet<String> {
+        if self.gameplay_prepared {
+            self.gameplay_keys.as_ref().unwrap_or(&self.current_keys)
+        } else {
+            &self.current_keys
+        }
+    }
+
+    fn prior_keys(&self) -> &BTreeSet<String> {
+        if self.gameplay_prepared {
+            self.previous_gameplay_keys
+                .as_ref()
+                .unwrap_or(&self.previous_keys)
+        } else {
+            &self.previous_keys
+        }
     }
 
     fn valid_binding(action: &str, keys: &[String]) -> bool {
@@ -377,29 +431,29 @@ impl InputState {
         let Some(keys) = self.bindings.get(action) else {
             return (false, false);
         };
-        let now = keys.iter().any(|k| self.current_keys.contains(k));
+        let now = keys.iter().any(|k| self.active_keys().contains(k));
         let previous = if self.resynced_actions.contains(action) {
             now
         } else {
-            keys.iter().any(|k| self.previous_keys.contains(k))
+            keys.iter().any(|k| self.prior_keys().contains(k))
         };
         (now, previous)
     }
 
     pub fn is_key_down(&self, key: &str) -> bool {
-        !self.gameplay_suppressed && self.current_keys.contains(key)
+        !self.gameplay_suppressed && self.active_keys().contains(key)
     }
 
     pub fn was_key_pressed(&self, key: &str) -> bool {
         !self.gameplay_suppressed
-            && self.current_keys.contains(key)
-            && !self.previous_keys.contains(key)
+            && self.active_keys().contains(key)
+            && !self.prior_keys().contains(key)
     }
 
     pub fn was_key_released(&self, key: &str) -> bool {
         !self.gameplay_suppressed
-            && !self.current_keys.contains(key)
-            && self.previous_keys.contains(key)
+            && !self.active_keys().contains(key)
+            && self.prior_keys().contains(key)
     }
 
     pub fn is_mouse_down(&self, button: &str) -> bool {
@@ -441,7 +495,7 @@ impl InputState {
         if self.gameplay_suppressed {
             &EMPTY
         } else {
-            &self.current_keys
+            self.active_keys()
         }
     }
 
@@ -523,6 +577,83 @@ mod tests {
         assert!(!input.was_key_pressed("Tab"));
         input.advance(BTreeSet::new(), BTreeMap::new());
         assert!(input.was_key_released("Tab"));
+    }
+
+    #[test]
+    fn text_input_capture_preserves_menu_edges_and_blocks_gameplay_until_release() {
+        let mut input = InputState::new();
+        input.bind_action("jump".into(), vec!["Space".into(), "GamepadSouth".into()]);
+        for keys in [
+            vec!["Space", "MouseLeft"],
+            vec!["Space", "MouseLeft", "Tab"],
+        ] {
+            input.advance(
+                keys.into_iter().map(str::to_owned).collect(),
+                BTreeMap::new(),
+            );
+            input.suppress_gameplay_input();
+            input.prepare_gameplay_input();
+            assert_eq!(input.action_state("jump"), (false, false));
+        }
+        input.advance(
+            ["Space".into(), "MouseLeft".into(), "Tab".into()].into(),
+            BTreeMap::new(),
+        );
+        assert!(input.is_key_down("Tab"));
+        assert!(!input.was_key_pressed("Tab"));
+        input.prepare_gameplay_input();
+        assert!(input.keys_down().is_empty());
+        assert_eq!(input.action_state("jump"), (false, false));
+        assert!(!input.is_mouse_down("left"));
+        input.advance(BTreeSet::new(), BTreeMap::new());
+        input.prepare_gameplay_input();
+        assert!(!input.was_key_released("Space"));
+        assert!(!input.was_mouse_released("left"));
+        assert_eq!(input.action_state("jump"), (false, false));
+        input.advance(["GamepadSouth".into()].into(), BTreeMap::new());
+        input.prepare_gameplay_input();
+        assert_eq!(input.action_state("jump"), (true, false));
+    }
+
+    #[test]
+    fn mixed_captured_and_uncaptured_keys_preserve_edges_independently() {
+        let mut input = InputState::new();
+        input.bind_action("jump".into(), vec!["Space".into()]);
+        input.bind_action("dash".into(), vec!["KeyD".into()]);
+
+        // Space is held during editing and becomes captured.
+        input.advance(["Space".into()].into(), BTreeMap::new());
+        input.suppress_gameplay_input();
+        input.prepare_gameplay_input();
+        assert_eq!(input.action_state("jump"), (false, false));
+
+        // Editing ends while Space stays held and KeyD is newly pressed.
+        input.advance(["Space".into(), "KeyD".into()].into(), BTreeMap::new());
+        assert!(input.is_key_down("Space"));
+        assert!(!input.was_key_pressed("Space"));
+        assert!(input.was_key_pressed("KeyD"));
+        input.prepare_gameplay_input();
+        assert_eq!(input.action_state("jump"), (false, false));
+        assert_eq!(input.action_state("dash"), (true, false));
+
+        // Both Space (captured) and KeyD (uncaptured) are released together.
+        input.advance(BTreeSet::new(), BTreeMap::new());
+        assert!(input.was_key_released("Space"));
+        assert!(input.was_key_released("KeyD"));
+        input.prepare_gameplay_input();
+        assert!(!input.was_key_released("Space"));
+        assert!(input.was_key_released("KeyD"));
+        assert_eq!(input.action_state("jump"), (false, false));
+        assert_eq!(input.action_state("dash"), (false, true));
+
+        // Normal gameplay resumes cleanly once all captured keys are released.
+        input.advance(["Space".into()].into(), BTreeMap::new());
+        input.prepare_gameplay_input();
+        assert_eq!(input.action_state("jump"), (true, false));
+        input.advance(BTreeSet::new(), BTreeMap::new());
+        input.prepare_gameplay_input();
+        assert!(input.was_key_released("Space"));
+        assert_eq!(input.action_state("jump"), (false, true));
     }
 
     #[test]
