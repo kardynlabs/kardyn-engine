@@ -210,6 +210,9 @@ enum Command {
         dir: PathBuf,
         #[arg(long, value_enum, default_value_t = InitMode::Mode2D)]
         mode: InitMode,
+        /// Playable starter template (top-down-2d requires --mode 2d).
+        #[arg(long, value_enum)]
+        template: Option<init::ProjectTemplate>,
         #[arg(long)]
         name: Option<String>,
         /// Overwrite existing files in the target directory.
@@ -546,6 +549,7 @@ fn execute(command: Command) -> Result<()> {
         Command::Init {
             dir,
             mode,
+            template,
             name,
             force,
         } => {
@@ -553,7 +557,7 @@ fn execute(command: Command) -> Result<()> {
                 InitMode::Mode2D => PhysicsMode::Mode2D,
                 InitMode::Mode3D => PhysicsMode::Mode3D,
             };
-            init::scaffold_project(&dir, pm, name.as_deref(), force)?;
+            init::scaffold_project(&dir, pm, template, name.as_deref(), force)?;
             println!("Initialized Kardyn ({:?}) project in {}", pm, dir.display());
         }
         Command::Package {
