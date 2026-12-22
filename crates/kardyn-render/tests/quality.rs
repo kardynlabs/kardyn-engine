@@ -2,7 +2,7 @@ use kardyn_core::{
     CameraDesc, EntityId, EntitySnapshot, HudItem, LightingDesc, PhysicsMode, PointLightDesc,
     PostProcessDesc, RenderPrimitive, TextAlign, WorldSnapshot,
 };
-use kardyn_render::quality::{MSAA_ENV, QUALITY_ENV, RENDER_SCALE_ENV};
+use kardyn_render::quality::{MAX_BLOOM_BLUR_PASSES, MSAA_ENV, QUALITY_ENV, RENDER_SCALE_ENV};
 use kardyn_render::{AntiAliasing, HeadlessRenderer, QualityPreset, QualitySettings};
 use std::fs::File;
 use std::io::BufReader;
@@ -545,4 +545,89 @@ fn env_override_child_probe() {
         info.device_type,
     );
     assert_eq!(QualitySettings::from_env(), q);
+}
+
+#[test]
+fn manual_bloom_blur_passes_are_clamped_and_preserve_gpu_timestamps() {
+    let manual = QualitySettings {
+        bloom: true,
+        bloom_blur_passes: 20,
+        ..QualityPreset::High.settings()
+    };
+    let mut renderer = HeadlessRenderer::with_quality(manual).unwrap();
+    assert_eq!(renderer.quality().bloom_blur_passes, MAX_BLOOM_BLUR_PASSES);
+
+    let cam = CameraDesc {
+        position: [0.0, 2.2, 6.0],
+        target: [0.0, 0.6, 0.0],
+        ..Default::default()
+    };
+    let mut snap = empty_snapshot(PhysicsMode::Mode3D, cam.clone());
+    snap.lighting = LightingDesc {
+        intensity: 1.0,
+        shadows: true,
+        ..Default::default()
+    };
+    let mut cube = make_entity(
+        1,
+        "cube",
+        [0.0, 0.6, 0.0],
+        RenderPrimitive::Box,
+        [0.9, 0.5, 0.2, 1.0],
+        [1.0, 1.0, 1.0],
+    );
+    cube.cast_shadow = true;
+    cube.emissive = [2.0, 0.8, 0.2];
+    snap.entities.push(cube);
+    snap.point_lights.push(PointLightDesc {
+        name: "spot".into(),
+        position: [0.0, 4.0, 0.5],
+        color: [1.0, 0.9, 0.7],
+        intensity: 12.0,
+        range: 12.0,
+        direction: Some([0.0, -1.0, 0.0]),
+        cone_deg: Some(45.0),
+        shadow_caster: true,
+    });
+    snap.post_process = PostProcessDesc {
+        tonemap: true,
+        exposure: 1.0,
+        bloom_intensity: 0.6,
+        bloom_threshold: 0.8,
+        ssao_intensity: 0.8,
+        ssao_radius: 0.75,
+        ..Default::default()
+    };
+
+    renderer.set_profiling_enabled(true);
+    let pixels = renderer
+        .render_to_rgba(&snap, &cam, 160, 120, None)
+        .unwrap();
+    assert_eq!(pixels.len(), 160 * 120 * 4);
+
+    if renderer.gpu_timestamp_capabilities().supported {
+        let gpu = renderer
+            .last_frame_profile()
+            .and_then(|p| p.gpu.as_ref())
+            .expect("GPU timestamps collected");
+        assert!(
+            gpu.passes.iter().any(|p| p.name == "post_composite_hud"),
+            "trailing post_composite_hud pass must not be truncated: {:?}",
+            gpu.passes
+        );
+        assert_eq!(
+            gpu.passes
+                .iter()
+                .filter(|p| p.name == "bloom_blur_h")
+                .count(),
+            MAX_BLOOM_BLUR_PASSES as usize
+        );
+        assert_eq!(
+            gpu.passes
+                .iter()
+                .filter(|p| p.name == "bloom_blur_v")
+                .count(),
+            MAX_BLOOM_BLUR_PASSES as usize
+        );
+    }
 }

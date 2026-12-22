@@ -48,7 +48,7 @@ These settings affect desktop visuals. Replays, physics, simulation snapshots, m
 
 ## Rust hosts
 
-Build settings with `QualitySettings::from_env()` or construct them directly. Recreate the renderer to change MSAA or shadow map resolution.
+Build settings with `QualitySettings::from_env()` or construct them directly. Recreate the renderer to change MSAA or shadow map resolution. Manually constructed values are clamped to renderer bounds (`render_scale` in `0.25` to `2.0`, `shadow_map_size` in `256` to `4096`, and `bloom_blur_passes` up to `8` when bloom is enabled or `0` when disabled).
 
 ```rust
 use kardyn_render::{AntiAliasing, HeadlessRenderer, QualityPreset};

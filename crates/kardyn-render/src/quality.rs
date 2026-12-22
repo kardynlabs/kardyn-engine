@@ -23,6 +23,13 @@ pub const MIN_RENDER_SCALE: f32 = 0.25;
 /// Maximum supported linear internal resolution scale.
 pub const MAX_RENDER_SCALE: f32 = 2.0;
 
+/// Maximum separable ping-pong bloom blur iterations allowed by [`QualitySettings::sanitized`].
+///
+/// Each iteration encodes two render passes (`bloom_blur_h` and `bloom_blur_v`). Capping at 8
+/// keeps worst-case per-frame render passes (9 non-blur plus 16 blur = 25) within
+/// [`crate::profiler::MAX_TIMESTAMPED_PASSES`] (32) and guards against runaway blur loops.
+pub const MAX_BLOOM_BLUR_PASSES: u32 = 8;
+
 /// Desktop native graphics quality preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum QualityPreset {
@@ -136,7 +143,7 @@ pub struct QualitySettings {
     pub contact_shadows: bool,
     /// Allow scene-configured HDR bloom extract and blur passes to run.
     pub bloom: bool,
-    /// Number of separable ping-pong blur iterations when bloom is active.
+    /// Number of separable ping-pong blur iterations when bloom is active (clamped to `0..=MAX_BLOOM_BLUR_PASSES`).
     pub bloom_blur_passes: u32,
 }
 
@@ -243,7 +250,9 @@ impl QualitySettings {
             self.render_scale = Self::from_preset(self.preset).render_scale;
         }
         self.shadow_map_size = self.shadow_map_size.clamp(256, 4096);
-        if !self.bloom {
+        if self.bloom {
+            self.bloom_blur_passes = self.bloom_blur_passes.min(MAX_BLOOM_BLUR_PASSES);
+        } else {
             self.bloom_blur_passes = 0;
         }
         self
@@ -519,6 +528,36 @@ mod tests {
         assert_eq!(custom.render_scale, 0.75);
         assert_eq!(custom.shadow_map_size, 256);
         assert_eq!(custom.bloom_blur_passes, 0);
+
+        // Supported presets and bounded manual blur counts remain unchanged.
+        for preset in [
+            QualityPreset::Low,
+            QualityPreset::Medium,
+            QualityPreset::High,
+        ] {
+            let s = QualitySettings::from_preset(preset);
+            assert_eq!(s.sanitized(), s);
+        }
+        for passes in [0, 1, 2, 4, MAX_BLOOM_BLUR_PASSES] {
+            let s = QualitySettings {
+                bloom: true,
+                bloom_blur_passes: passes,
+                ..QualityPreset::High.settings()
+            }
+            .sanitized();
+            assert_eq!(s.bloom_blur_passes, passes);
+        }
+
+        // Excessive manual bloom blur pass counts clamp to MAX_BLOOM_BLUR_PASSES.
+        for excessive in [MAX_BLOOM_BLUR_PASSES + 1, 14, 64, u32::MAX] {
+            let clamped = QualitySettings {
+                bloom: true,
+                bloom_blur_passes: excessive,
+                ..QualityPreset::High.settings()
+            }
+            .sanitized();
+            assert_eq!(clamped.bloom_blur_passes, MAX_BLOOM_BLUR_PASSES);
+        }
     }
 
     fn test_scene(mode: kardyn_core::PhysicsMode, use_post: bool) -> kardyn_core::WorldSnapshot {

@@ -15,6 +15,14 @@ pub const MAX_TIMESTAMPED_PASSES: usize = 32;
 const MAX_QUERIES_PER_FRAME: u32 = (MAX_TIMESTAMPED_PASSES * 2) as u32;
 const QUERY_BUFFER_BYTES: u64 = (MAX_QUERIES_PER_FRAME as u64) * (wgpu::QUERY_SIZE as u64);
 
+/// Worst-case non-blur render passes emitted in one frame by `RenderCore::render_into_view`:
+/// 3 shadow passes + `hdr_main` + 3 SSAO passes + `bloom_extract` + `post_composite_hud`.
+const MAX_NON_BLUR_PASSES_PER_FRAME: usize = 9;
+const _: () = assert!(
+    MAX_NON_BLUR_PASSES_PER_FRAME + (crate::quality::MAX_BLOOM_BLUR_PASSES as usize) * 2
+        <= MAX_TIMESTAMPED_PASSES
+);
+
 const MAP_PENDING: u8 = 0;
 const MAP_OK: u8 = 1;
 const MAP_ERR: u8 = 2;
@@ -137,6 +145,7 @@ struct GpuSlotResources {
     resolve_buf: wgpu::Buffer,
     readback_buf: wgpu::Buffer,
     recorded_passes: Vec<RecordedPass>,
+    dropped_passes: usize,
     pending_resolve: bool,
     mapped_len: u64,
     map_state: Arc<AtomicU8>,
@@ -170,6 +179,7 @@ impl GpuSlotResources {
             resolve_buf,
             readback_buf,
             recorded_passes: Vec::with_capacity(MAX_TIMESTAMPED_PASSES),
+            dropped_passes: 0,
             pending_resolve: false,
             mapped_len: 0,
             map_state: Arc::new(AtomicU8::new(MAP_PENDING)),
@@ -203,6 +213,7 @@ struct ProfileSlot {
 pub(crate) struct RenderProfiler {
     enabled: bool,
     gpu_timestamps_enabled: bool,
+    warned_pass_cap: bool,
     capabilities: GpuTimestampCapabilities,
     active_slot: Option<usize>,
     slots: [ProfileSlot; 2],
@@ -214,6 +225,7 @@ impl RenderProfiler {
         Self {
             enabled: false,
             gpu_timestamps_enabled: true,
+            warned_pass_cap: false,
             capabilities: GpuTimestampCapabilities::probe(device, queue),
             active_slot: None,
             slots: [ProfileSlot::default(), ProfileSlot::default()],
@@ -234,6 +246,7 @@ impl RenderProfiler {
                 if let Some(gpu) = slot.gpu.as_mut() {
                     gpu.cancel_map();
                     gpu.recorded_passes.clear();
+                    gpu.dropped_passes = 0;
                 }
             }
         }
@@ -266,9 +279,11 @@ impl RenderProfiler {
                 .get_or_insert_with(|| GpuSlotResources::new(device, slot_idx));
             gpu.cancel_map();
             gpu.recorded_passes.clear();
+            gpu.dropped_passes = 0;
         } else if let Some(gpu) = slot.gpu.as_mut() {
             gpu.cancel_map();
             gpu.recorded_passes.clear();
+            gpu.dropped_passes = 0;
         }
         self.active_slot = Some(slot_idx);
     }
@@ -280,6 +295,7 @@ impl RenderProfiler {
             if let Some(gpu) = slot.gpu.as_mut() {
                 gpu.cancel_map();
                 gpu.recorded_passes.clear();
+                gpu.dropped_passes = 0;
             }
         }
     }
@@ -331,6 +347,13 @@ impl RenderProfiler {
         let idx = self.active_slot?;
         let gpu = self.slots[idx].gpu.as_mut()?;
         if gpu.recorded_passes.len() >= MAX_TIMESTAMPED_PASSES {
+            gpu.dropped_passes += 1;
+            if !self.warned_pass_cap {
+                self.warned_pass_cap = true;
+                eprintln!(
+                    "[profiler] frame exceeded MAX_TIMESTAMPED_PASSES ({MAX_TIMESTAMPED_PASSES}); omitting GPU timestamp for pass {name:?}"
+                );
+            }
             return None;
         }
         let begin_index = (gpu.recorded_passes.len() * 2) as u32;
@@ -823,5 +846,122 @@ mod tests {
         assert!(profile.gpu.is_none());
         assert!(profile.gpu_unavailable_reason.is_some());
         assert!(profile.cpu.total_submit_ms() >= 0.0);
+    }
+
+    #[test]
+    fn manual_excessive_bloom_blur_passes_clamps_and_keeps_all_gpu_pass_timestamps() {
+        use crate::quality::{MAX_BLOOM_BLUR_PASSES, QualityPreset, QualitySettings};
+        use kardyn_core::PointLightDesc;
+
+        let manual = QualitySettings {
+            bloom: true,
+            bloom_blur_passes: 24,
+            ..QualityPreset::High.settings()
+        };
+        let mut renderer = HeadlessRenderer::with_quality(manual).unwrap();
+        assert_eq!(renderer.quality().bloom_blur_passes, MAX_BLOOM_BLUR_PASSES);
+
+        let mut snap = sample_3d_snapshot();
+        snap.point_lights.push(PointLightDesc {
+            name: "spot".into(),
+            position: [0.0, 4.0, 0.5],
+            color: [1.0, 0.9, 0.7],
+            intensity: 12.0,
+            range: 12.0,
+            direction: Some([0.0, -1.0, 0.0]),
+            cone_deg: Some(45.0),
+            shadow_caster: true,
+        });
+
+        renderer.set_profiling_enabled(true);
+        let _ = renderer
+            .render_to_rgba(&snap, &snap.camera, 160, 120, None)
+            .unwrap();
+        let profile = renderer.last_frame_profile().expect("frame profile");
+
+        if renderer.gpu_timestamp_capabilities().supported {
+            let gpu = profile.gpu.as_ref().expect("GPU timestamps collected");
+            let expected_passes =
+                MAX_NON_BLUR_PASSES_PER_FRAME + (MAX_BLOOM_BLUR_PASSES as usize) * 2;
+            assert_eq!(
+                gpu.passes.len(),
+                expected_passes,
+                "expected all {expected_passes} passes without truncation, got {:?}",
+                gpu.passes
+            );
+            assert!(gpu.passes.len() <= MAX_TIMESTAMPED_PASSES);
+            for required in [
+                "shadow_near",
+                "shadow_far",
+                "shadow_spot",
+                "hdr_main",
+                "ssao",
+                "ssao_blur_h",
+                "ssao_blur_v",
+                "bloom_extract",
+                "post_composite_hud",
+            ] {
+                assert!(
+                    gpu.passes.iter().any(|p| p.name == required),
+                    "missing {required} in {:?}",
+                    gpu.passes
+                );
+            }
+            assert_eq!(
+                gpu.passes
+                    .iter()
+                    .filter(|p| p.name == "bloom_blur_h")
+                    .count(),
+                MAX_BLOOM_BLUR_PASSES as usize
+            );
+            assert_eq!(
+                gpu.passes
+                    .iter()
+                    .filter(|p| p.name == "bloom_blur_v")
+                    .count(),
+                MAX_BLOOM_BLUR_PASSES as usize
+            );
+            assert_eq!(
+                gpu.passes.last().map(|p| p.name),
+                Some("post_composite_hud")
+            );
+            assert_eq!(
+                renderer.core.profiler.slots[0]
+                    .gpu
+                    .as_ref()
+                    .map(|g| g.dropped_passes),
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
+    fn profiler_tracks_dropped_passes_when_pass_cap_is_exceeded() {
+        let renderer = HeadlessRenderer::new().unwrap();
+        if !renderer.gpu_timestamp_capabilities().supported {
+            return;
+        }
+        let mut profiler = RenderProfiler::new(&renderer.core.device, &renderer.core.queue);
+        profiler.set_enabled(true);
+        profiler.begin_frame(0, &renderer.core.device);
+
+        for _ in 0..MAX_TIMESTAMPED_PASSES {
+            assert!(profiler.pass_timestamp_writes("bloom_blur_h").is_some());
+        }
+        assert!(
+            profiler
+                .pass_timestamp_writes("post_composite_hud")
+                .is_none()
+        );
+        assert!(
+            profiler
+                .pass_timestamp_writes("scale_resample_hud")
+                .is_none()
+        );
+        assert_eq!(profiler.slots[0].gpu.as_ref().unwrap().dropped_passes, 2);
+        assert!(profiler.warned_pass_cap);
+
+        profiler.abort_frame();
+        assert_eq!(profiler.slots[0].gpu.as_ref().unwrap().dropped_passes, 0);
     }
 }
