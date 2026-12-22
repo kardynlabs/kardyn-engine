@@ -195,7 +195,7 @@ impl BenchProfileCollector {
                 "time": "ms"
             },
             "coverage": {
-                "cpu_simulation": "Per-run wall-clock distributions for pure simulation time (total excluding render callback), script callbacks (script), physics stepping (physics), remaining runtime work (other), and render observer wall time (render_observer).",
+                "cpu_simulation": "Per-run wall-clock distributions for pure simulation time (total excluding render callback), script callbacks (script), physics stepping (physics), remaining runtime work (other), and full render observer wall time (render_observer, including snapshot creation and drop, render submit/readback, and frame profile recording).",
                 "cpu_render": "Per-frame CPU render breakdown inside render.cpu_ms when --render is enabled (snapshot, prepare, scene_build, upload, encode, submit, readback_wait, total_submit).",
                 "gpu_render": "Actual wgpu render-pass timestamp queries inside render.gpu when --render is enabled and the graphics device supports wgpu::Features::TIMESTAMP_QUERY; explicit graceful absence otherwise."
             },

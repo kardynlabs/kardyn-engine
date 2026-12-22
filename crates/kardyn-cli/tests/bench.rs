@@ -451,3 +451,75 @@ fn bench_schema_is_valid_json_and_preserves_existing_report_compatibility() {
         }
     }
 }
+
+#[test]
+fn rendered_bench_keeps_observer_time_separate_from_simulation_breakdown() {
+    let base_args = [
+        "examples/fps-3d/scene.toml",
+        "--replay",
+        "examples/fps-3d/replay.json",
+        "--ticks",
+        "4",
+        "--warmup",
+        "1",
+        "--samples",
+        "1",
+    ];
+    let headless = report(&base_args);
+    let mut rendered_args = base_args.to_vec();
+    rendered_args.extend(["--render", "--width", "128", "--height", "96"]);
+    let rendered = report(&rendered_args);
+
+    assert_eq!(
+        rendered["final_snapshot_sha256"],
+        headless["final_snapshot_sha256"]
+    );
+
+    // Headless has zero observer time and simulation_ms.total equals sample.total_ms.
+    let h_sample = &headless["samples"][0];
+    let h_sim = &headless["profiling"]["simulation_ms"];
+    assert_eq!(h_sim["render_observer"]["p50"].as_f64().unwrap(), 0.0);
+    assert!(
+        (h_sim["total"]["p50"].as_f64().unwrap() - h_sample["total_ms"].as_f64().unwrap()).abs()
+            < 1e-9
+    );
+
+    // Rendered observer time covers at least the sum of frame_ms (snapshot through readback)
+    // plus snapshot teardown and profile recording, and never exceeds sample.total_ms.
+    let r_sample = &rendered["samples"][0];
+    let r_sim = &rendered["profiling"]["simulation_ms"];
+    let sample_total = r_sample["total_ms"].as_f64().unwrap();
+    let sample_script = r_sample["script_ms"].as_f64().unwrap();
+    let sample_physics = r_sample["physics_ms"].as_f64().unwrap();
+    let sim_total = r_sim["total"]["p50"].as_f64().unwrap();
+    let sim_script = r_sim["script"]["p50"].as_f64().unwrap();
+    let sim_physics = r_sim["physics"]["p50"].as_f64().unwrap();
+    let sim_other = r_sim["other"]["p50"].as_f64().unwrap();
+    let observer = r_sim["render_observer"]["p50"].as_f64().unwrap();
+
+    let ticks = 4usize;
+    let frame_dist = &rendered["render"]["frame_ms"];
+    assert_eq!(frame_dist["count"], ticks);
+    let frame_min = frame_dist["min"].as_f64().unwrap();
+    let frame_max = frame_dist["max"].as_f64().unwrap();
+    let snap_min = rendered["render"]["cpu_ms"]["snapshot"]["min"]
+        .as_f64()
+        .unwrap();
+
+    assert!(observer > 0.0);
+    assert!(observer <= sample_total + 1e-6);
+    // Exact lower bound on sum(frame_ms): one frame reached max and the other (ticks - 1) >= min.
+    let min_frame_sum = frame_max + frame_min * (ticks - 1) as f64;
+    assert!(
+        observer + 1e-9 >= min_frame_sum,
+        "observer ({observer}) must cover at least frame_ms sum lower bound ({min_frame_sum})"
+    );
+    assert!(
+        frame_min + 1e-9 >= snap_min,
+        "min frame_ms ({frame_min}) must be at least min snapshot ({snap_min})"
+    );
+    assert!((sim_total - (sample_total - observer).max(0.0)).abs() < 1e-9);
+    assert!((sim_script - sample_script).abs() < 1e-9);
+    assert!((sim_physics - sample_physics).abs() < 1e-9);
+    assert!((sim_other - (sim_total - sim_script - sim_physics).max(0.0)).abs() < 1e-9);
+}

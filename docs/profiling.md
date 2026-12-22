@@ -41,7 +41,7 @@ Units: `ms` per measured run (`count`, `min`, `p50`, `p95`, `p99`, `max` using n
 - `script`: Fixed-update, collision, and post-step script callbacks (`sample.script_ms`).
 - `physics`: Runtime physics step phase (`sample.physics_ms`).
 - `other`: Remaining runtime work outside script, physics, and the render callback (input sampling, entity/animation/particle/audio stepping, and clock book-keeping).
-- `render_observer`: Total wall-clock time spent inside the per-tick offscreen render callback (`0.0` when `--render` is omitted).
+- `render_observer`: Total wall-clock time spent inside the per-tick offscreen render callback, including snapshot creation and teardown, render submission and readback, and frame profile recording (`0.0` when `--render` is omitted). `render.frame_ms` still measures snapshot creation through synchronous RGBA readback only.
 
 ### Offscreen render CPU phases (`render.cpu_ms`)
 
