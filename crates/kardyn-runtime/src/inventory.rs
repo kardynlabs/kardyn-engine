@@ -121,6 +121,45 @@ mod tests {
     }
 
     #[test]
+    fn init_commit_rechecks_disk_slots_before_publishing_any_prepared_file() {
+        for existed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scene.toml");
+            std::fs::write(&path, "[scene]\nname='save'\nmode='2d'").unwrap();
+            let sim = Simulation::from_scene_file_with_storage(
+                path,
+                SimulationConfig::default(),
+                SaveStorage::Directory(dir.path().join("saves")),
+            )
+            .unwrap();
+            let saves = dir.path().join("saves");
+            std::fs::create_dir_all(&saves).unwrap();
+            let slot = saves.join("run.json");
+            if existed {
+                std::fs::write(&slot, br#"{"level":"1"}"#).unwrap();
+            }
+            let mut core = sim.core.borrow_mut();
+            core.pending_writes = Some(storage::PendingWrites::default());
+            core.state_set("level".into(), "2".into());
+            assert!(core.save_slot("a"));
+            assert!(core.save_slot("run"));
+            assert!(!saves.join("a.json").exists());
+            if existed {
+                assert_eq!(std::fs::read(&slot).unwrap(), br#"{"level":"1"}"#);
+            } else {
+                assert!(!slot.exists());
+            }
+            // A destination changed after staging must still be protected.
+            let unsupported = br#"{"schema_version":2,"state":{},"inventories":{}}"#;
+            std::fs::write(&slot, unsupported).unwrap();
+            assert!(core.commit_initialization().is_err());
+            assert_eq!(std::fs::read(&slot).unwrap(), unsupported);
+            assert!(!saves.join("a.json").exists());
+            assert_eq!(std::fs::read_dir(saves).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn kit_survives_restarts_reload_and_dropping_without_duplication() {
         let dir = tempfile::tempdir().unwrap();
         let restart = || {

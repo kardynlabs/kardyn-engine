@@ -30,7 +30,12 @@ impl Settings {
         self.values.get(key).cloned()
     }
 
-    pub fn set(&mut self, key: String, value: String) -> bool {
+    pub fn set(
+        &mut self,
+        key: String,
+        value: String,
+        writes: Option<&mut super::storage::PendingWrites>,
+    ) -> bool {
         if key.is_empty() || key.len() > 128 || value.len() > 4096 {
             return false;
         }
@@ -46,17 +51,12 @@ impl Settings {
             return false;
         }
         if let Some(path) = &self.path {
-            let save = || -> std::io::Result<()> {
-                use std::io::Write;
-                let parent = path.parent().unwrap();
-                std::fs::create_dir_all(parent)?;
-                let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-                tmp.write_all(&data)?;
-                tmp.as_file().sync_all()?;
-                tmp.persist(path)?;
-                Ok(())
+            let result = if let Some(writes) = writes {
+                writes.stage(path, &data, true, false)
+            } else {
+                super::storage::write(path, &data, true)
             };
-            if save().is_err() {
+            if result.is_err() {
                 return false;
             }
         }
@@ -74,12 +74,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = Some(dir.path().to_owned());
         let mut prefs = Settings::load(path.clone());
-        assert!(prefs.set("jump".into(), "KeyJ".into()));
-        assert!(!prefs.set("jump".into(), "x".repeat(4097)));
+        assert!(prefs.set("jump".into(), "KeyJ".into(), None));
+        assert!(!prefs.set("jump".into(), "x".repeat(4097), None));
         let mut fresh = Settings::load(path);
         assert_eq!(fresh.get("jump").as_deref(), Some("KeyJ"));
         fresh.path = Some(dir.path().to_owned());
-        assert!(!fresh.set("jump".into(), "Space".into()));
+        assert!(!fresh.set("jump".into(), "Space".into(), None));
         assert_eq!(fresh.get("jump").as_deref(), Some("KeyJ"));
         assert_eq!(Settings::load(None).get("jump"), None);
     }

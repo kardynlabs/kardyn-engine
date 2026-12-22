@@ -49,7 +49,7 @@ Pass the resulting damage to [startMelee](combat.md) when starting a strike. The
 
 Use `world.loadSlotStatus(slot)` in place of `loadSlot` if the game saves automatically. It performs the load and returns `"loaded"` on success or `"missing"` for a new slot. For `"invalid"` (bad name, malformed data or incompatible catalog) and `"unavailable"` (storage error or unsupported platform), keep the original slot untouched and offer recovery. The boolean `loadSlot` API returns true only for `"loaded"`.
 
-Disk loads read the file each time. A missing or truncated file, malformed state value, missing item definition, incompatible slot or capacity overflow makes `loadSlot` return `false`. The current progress and file stay intact. You can restore a backup and retry in the same session. Avoid automatically overwriting a slot after a failed load.
+Outside initialization, disk loads read the file each time. A missing or truncated file, malformed state value, missing item definition, incompatible slot or capacity overflow makes `loadSlot` return `false`. The current progress and file stay intact. You can restore a backup and retry in the same session. Avoid automatically overwriting a slot after a failed load.
 
 By default, `kardyn run` looks for slots in `.kardyn-saves` beside the current scene. Use `SaveStorage::Directory` in an embedded native runtime to share a save directory across scenes in different folders. Tests and input replays use in-memory slots, so scripts can save and reload without accessing the player's files.
 
@@ -72,6 +72,16 @@ The loader recognizes both earlier formats. A flat map of strings restores scrip
 Migration happens in memory. Reading a slot leaves the file unchanged. The next successful `saveSlot` writes version 1, even for a game without inventories. Back up older slots before upgrading if you need to run an earlier build again.
 
 Unsupported versions, unreadable files and invalid data block replacement, even if a script calls `saveSlot` without loading first. Register every previously saved owner with a compatible catalog before saving over a slot. To reset a compatible slot, reset both game state and bag contents and call `saveSlot` again. To start fresh after a failed load, choose a new slot or move the old file to a backup first.
+
+### Initialization writes
+
+Starting in v0.14.0, the native runtime stages saves and preferences during startup and scene changes. It replaces the files only after every script finishes `onInit`. If a hook throws, the runtime removes temporary files and leaves the original files untouched. Newly created empty directories may remain.
+
+During initialization, `true` from `saveSlot` or `settings.set` means the runtime staged the write. Later reads, including reads from other scripts, see the latest staged value. The runtime still checks slot compatibility. If it cannot commit the files, startup or the scene change returns an error. Tests, recordings started in isolation and input replays keep their data in memory.
+
+The runtime syncs and replaces each file separately. A crash, power loss or I/O failure during replacement can leave some files updated and others unchanged. Keep backups and avoid concurrent writers.
+
+On v0.13.0 and earlier, defer saves and preferences until the first fixed update after successful initialization. A write in `onInit` can persist even if a later hook throws. Back up saves before downgrading. v0.12.0 can overwrite a slot it failed to load.
 
 ### Inventory limits
 

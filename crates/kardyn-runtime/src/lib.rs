@@ -14,6 +14,7 @@ mod perception;
 mod pool;
 mod scene_history;
 mod settings;
+mod storage;
 mod third_person;
 mod transitions;
 use inventory::SavedProgress;
@@ -181,6 +182,7 @@ struct SimCore {
     recorded_audio_events: Vec<AudioEvent>,
     persistent_state: BTreeMap<String, String>,
     storage: SaveStorage,
+    pending_writes: Option<storage::PendingWrites>,
     inventories: Inventories,
     incoming: HashMap<EntityId, Vec3>,
     impacts: BTreeMap<String, kardyn_core::impacts::ImpactWatch>,
@@ -197,6 +199,23 @@ struct SimCore {
 }
 
 impl SimCore {
+    fn slot_read_path<'a>(&'a self, path: &'a Path) -> &'a Path {
+        self.pending_writes
+            .as_ref()
+            .map_or(path, |writes| writes.path(path))
+    }
+
+    fn commit_initialization(&mut self) -> Result<()> {
+        if let Some(writes) = self.pending_writes.take() {
+            writes.commit(|path| match SavedProgress::read(path) {
+                Ok(old) if old.compatible(&self.inventories) => Ok(()),
+                Err(SlotLoad::Missing) => Ok(()),
+                _ => anyhow::bail!("slot cannot be replaced: {}", path.display()),
+            })?;
+        }
+        Ok(())
+    }
+
     fn entity_view(&self, rec: &EntityRecord) -> ScriptEntityView {
         if rec.body_type.is_some()
             && let Some(state) = self.physics.body_state(rec.id)
@@ -1588,22 +1607,18 @@ impl ScriptHost for SimCore {
         if let Some(dir) = self.storage.directory(&self.base_dir) {
             let path = dir.join(format!("{clean}.json"));
             // Protect unreadable and newer saves even if a script skips loadSlot.
-            let replace = match SavedProgress::read(&path) {
+            let replace = match SavedProgress::read(self.slot_read_path(&path)) {
                 Ok(old) if old.compatible(&self.inventories) => true,
                 Err(SlotLoad::Missing) => false,
                 _ => return false,
             };
-            let save = || -> Result<()> {
-                std::fs::create_dir_all(&dir)?;
-                let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
-                serde_json::to_writer_pretty(&mut staged, &saved)?;
-                staged.as_file().sync_all()?;
-                if replace {
-                    staged.persist(path)?;
+            let mut save = || -> Result<()> {
+                let data = serde_json::to_vec_pretty(&saved)?;
+                if let Some(writes) = &mut self.pending_writes {
+                    writes.stage(&path, &data, replace, true)
                 } else {
-                    staged.persist_noclobber(path)?;
+                    storage::write(&path, &data, replace)
                 }
-                Ok(())
             };
             if let Err(error) = save() {
                 eprintln!("[save] failed to write slot {clean}: {error}");
@@ -1626,7 +1641,7 @@ impl ScriptHost for SimCore {
         // A file may have been replaced or damaged since the last successful save.
         let saved = if let Some(dir) = self.storage.directory(&self.base_dir) {
             let path = dir.join(format!("{clean}.json"));
-            match SavedProgress::read(&path) {
+            match SavedProgress::read(self.slot_read_path(&path)) {
                 Ok(progress) => progress,
                 Err(status) => return status,
             }
@@ -2154,7 +2169,7 @@ impl ScriptHost for SimCore {
         self.settings.get(key)
     }
     fn set_setting(&mut self, key: String, value: String) -> bool {
-        self.settings.set(key, value)
+        self.settings.set(key, value, self.pending_writes.as_mut())
     }
 
     fn is_key_down(&self, key: &str) -> bool {
@@ -2825,6 +2840,7 @@ impl Simulation {
             events: Default::default(),
             pools: Default::default(),
             inventories: Inventories::default(),
+            pending_writes: Some(storage::PendingWrites::default()),
             save_slots: BTreeMap::new(),
             scene_history,
             pending_scene_transition: None,
@@ -2856,6 +2872,7 @@ impl Simulation {
         scripts.call_init()?;
         core.borrow_mut().sync_hierarchy_transforms();
         core.borrow_mut().place_orbit();
+        core.borrow_mut().commit_initialization()?;
 
         let initial_clips: Vec<AudioClipDesc> = core
             .borrow()
@@ -3658,6 +3675,7 @@ impl Simulation {
             pools: Default::default(),
             inventories,
             save_slots,
+            pending_writes: Some(storage::PendingWrites::default()),
             scene_history,
             pending_scene_transition: None,
             preload: None,
@@ -3687,6 +3705,7 @@ impl Simulation {
         scripts.call_init()?;
         core.borrow_mut().sync_hierarchy_transforms();
         core.borrow_mut().place_orbit();
+        core.borrow_mut().commit_initialization()?;
 
         Ok(Self {
             scene_path: None,
@@ -4490,7 +4509,7 @@ export function onFixedUpdate(w) {
         )
         .unwrap();
         let mut prefs = Settings::load(Some(dir.path().join(".kardyn-saves")));
-        assert!(prefs.set("jumpKey".into(), "KeyJ".into()));
+        assert!(prefs.set("jumpKey".into(), "KeyJ".into(), None));
         let mut sim = Simulation::from_scene_file(&path).unwrap();
         sim.enable_recording();
         sim.step_once_with_input(["KeyJ".to_owned()].into(), BTreeMap::new())
