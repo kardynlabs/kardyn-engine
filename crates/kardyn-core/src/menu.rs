@@ -217,14 +217,48 @@ impl Widget {
             })
     }
 
-    fn place<'a>(
+    fn leaf_count(&self) -> usize {
+        match self {
+            Self::Panel { child, .. } | Self::Scroll { child, .. } => child.leaf_count(),
+            Self::Flex {
+                children, weights, ..
+            } => {
+                if children.is_empty()
+                    || (!weights.is_empty()
+                        && (weights.len() != children.len() || weights.contains(&0)))
+                {
+                    0
+                } else {
+                    children.iter().map(Self::leaf_count).sum()
+                }
+            }
+            Self::Grid { children, .. } => children.iter().map(Self::leaf_count).sum(),
+            _ => 1,
+        }
+    }
+
+    fn has_scroll(&self) -> bool {
+        match self {
+            Self::Scroll { .. } => true,
+            Self::Panel { child, .. } => child.has_scroll(),
+            Self::Flex { children, .. } | Self::Grid { children, .. } => {
+                children.iter().any(Self::has_scroll)
+            }
+            _ => false,
+        }
+    }
+
+    fn visit<'a, V: LayoutVisitor<'a>>(
         &'a self,
         bounds: Bounds,
         style: Placement,
-        cells: &mut Vec<Cell<'a>>,
-        ancestors: &[usize],
-        scroll: &mut ScrollLayout,
+        offsets: &BTreeMap<usize, u32>,
+        next_scroll: &mut usize,
+        visitor: &mut V,
     ) {
+        if visitor.is_done() {
+            return;
+        }
         let Placement {
             scale,
             theme,
@@ -237,39 +271,41 @@ impl Widget {
                 disabled,
                 child,
             } => {
-                child.place(
+                child.visit(
                     bounds,
                     Placement {
                         theme: *theme,
                         enabled: enabled && !disabled,
                         ..style
                     },
-                    cells,
-                    ancestors,
-                    scroll,
+                    offsets,
+                    next_scroll,
+                    visitor,
                 );
             }
             Self::Scroll { height, child } => {
-                let index = scroll.regions.len();
+                let index = *next_scroll;
+                *next_scroll += 1;
                 let content_height = (*height as f32 * scale).max(bounds.h);
                 let max = if scale > 0. {
                     (content_height - bounds.h) / scale
                 } else {
                     0.
                 };
-                let offset = (*scroll.offsets.get(&index).unwrap_or(&0) as f32).min(max);
+                let offset = (*offsets.get(&index).unwrap_or(&0) as f32).min(max);
                 let clip = clip.intersect(bounds);
-                scroll.regions.push(ScrollRegion {
-                    bounds,
-                    clip,
-                    max,
-                    offset,
-                    theme,
-                    enabled,
-                });
-                let mut ancestors = ancestors.to_vec();
-                ancestors.push(index);
-                child.place(
+                visitor.on_scroll_enter(
+                    index,
+                    ScrollRegion {
+                        bounds,
+                        clip,
+                        max,
+                        offset,
+                        theme,
+                        enabled,
+                    },
+                );
+                child.visit(
                     Bounds {
                         y: bounds.y - offset * scale,
                         h: content_height,
@@ -282,10 +318,11 @@ impl Widget {
                         ..bounds
                     },
                     Placement { clip, ..style },
-                    cells,
-                    &ancestors,
-                    scroll,
+                    offsets,
+                    next_scroll,
+                    visitor,
                 );
+                visitor.on_scroll_exit();
             }
             Self::Flex {
                 row,
@@ -309,6 +346,9 @@ impl Widget {
                 };
                 let mut offset = 0.;
                 for (i, child) in children.iter().enumerate() {
+                    if visitor.is_done() {
+                        return;
+                    }
                     let length = space * weights.get(i).copied().unwrap_or(1) as f32 / total;
                     let rect = if *row {
                         Bounds {
@@ -323,7 +363,7 @@ impl Widget {
                             ..bounds
                         }
                     };
-                    child.place(rect, style, cells, ancestors, scroll);
+                    child.visit(rect, style, offsets, next_scroll, visitor);
                     offset += length + gap;
                 }
             }
@@ -339,7 +379,10 @@ impl Widget {
                 let w = (bounds.w + gx) / cols as f32 - gx;
                 let h = (bounds.h + gy) / rows as f32 - gy;
                 for (i, child) in children.iter().enumerate() {
-                    child.place(
+                    if visitor.is_done() {
+                        return;
+                    }
+                    child.visit(
                         Bounds {
                             x: bounds.x + (i % cols) as f32 * (w + gx),
                             y: bounds.y + (i / cols) as f32 * (h + gy),
@@ -347,20 +390,13 @@ impl Widget {
                             h,
                         },
                         style,
-                        cells,
-                        ancestors,
-                        scroll,
+                        offsets,
+                        next_scroll,
+                        visitor,
                     );
                 }
             }
-            _ => cells.push(Cell {
-                widget: self,
-                bounds,
-                clip: clip.intersect(bounds),
-                scrolls: ancestors.to_vec(),
-                theme,
-                enabled,
-            }),
+            _ => visitor.on_cell(self, bounds, clip.intersect(bounds), style),
         }
     }
 }
@@ -409,7 +445,6 @@ pub struct Cell<'a> {
     pub widget: &'a Widget,
     pub bounds: Bounds,
     pub clip: Bounds,
-    scrolls: Vec<usize>,
 }
 
 /// A scroll viewport and logical position used to paint its reserved gutter.
@@ -428,9 +463,518 @@ struct Placement {
     enabled: bool,
     clip: Bounds,
 }
-struct ScrollLayout<'a> {
+
+trait LayoutVisitor<'a> {
+    fn is_done(&self) -> bool {
+        false
+    }
+    fn on_scroll_enter(&mut self, _index: usize, _region: ScrollRegion) {}
+    fn on_scroll_exit(&mut self) {}
+    fn on_cell(&mut self, widget: &'a Widget, bounds: Bounds, clip: Bounds, style: Placement);
+}
+
+#[derive(Clone, Copy)]
+struct PanelFrame {
+    panel: Bounds,
+    scale: f32,
+}
+
+fn spec_theme(spec: &MenuSpec) -> Theme {
+    match spec.root {
+        Widget::Panel { theme, .. } => theme,
+        _ => Theme::Dark,
+    }
+}
+
+fn panel_frame(
+    spec: &MenuSpec,
+    dpi_milli: u16,
+    insets: [u32; 4],
+    width: u32,
+    height: u32,
+) -> Result<PanelFrame, Bounds> {
+    let [left, top, right, bottom] = insets.map(|n| n as f32);
+    let left = left.min(width as f32);
+    let top = top.min(height as f32);
+    let width = (width as f32 - left - right).max(0.);
+    let height = (height as f32 - top - bottom).max(0.);
+    if width == 0. || height == 0. {
+        return Err(Bounds {
+            x: left,
+            y: top,
+            w: 0.,
+            h: 0.,
+        });
+    }
+    let dpi = dpi_milli as f32 / 1000.;
+    let scale = dpi
+        .min(height / (spec.height as f32 + 32.))
+        .min(width / 320.);
+    let w = (spec.width as f32 * scale).min(width - 32. * scale);
+    let h = spec.height as f32 * scale;
+    let panel = Bounds {
+        x: left + (width - w) * 0.5,
+        y: top + (height - h) * 0.5,
+        w,
+        h,
+    };
+    Ok(PanelFrame { panel, scale })
+}
+
+fn visit_root<'a, V: LayoutVisitor<'a>>(
+    spec: &'a MenuSpec,
+    frame: PanelFrame,
+    offsets: &BTreeMap<usize, u32>,
+    visitor: &mut V,
+) {
+    let mut next_scroll = 0;
+    spec.root.visit(
+        frame.panel.inset(24. * frame.scale),
+        Placement {
+            scale: frame.scale,
+            theme: spec_theme(spec),
+            enabled: true,
+            clip: frame.panel,
+        },
+        offsets,
+        &mut next_scroll,
+        visitor,
+    );
+}
+
+#[derive(Clone, Copy)]
+struct ScrollAncestor {
+    index: usize,
+    bounds: Bounds,
+    max: f32,
+}
+
+const EMPTY_SCROLL: ScrollAncestor = ScrollAncestor {
+    index: 0,
+    bounds: Bounds {
+        x: 0.,
+        y: 0.,
+        w: 0.,
+        h: 0.,
+    },
+    max: 0.,
+};
+
+struct ScrollStack {
+    inline: [ScrollAncestor; 16],
+    len: usize,
+    overflow: Vec<ScrollAncestor>,
+}
+
+impl ScrollStack {
+    fn new() -> Self {
+        Self {
+            inline: [EMPTY_SCROLL; 16],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, item: ScrollAncestor) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = item;
+        } else {
+            self.overflow.push(item);
+        }
+        self.len += 1;
+    }
+
+    fn pop(&mut self) {
+        if self.len > self.inline.len() {
+            self.overflow.pop();
+        }
+        self.len = self.len.saturating_sub(1);
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn last(&self) -> Option<ScrollAncestor> {
+        self.len.checked_sub(1).map(|i| self.get(i))
+    }
+
+    fn get(&self, index: usize) -> ScrollAncestor {
+        if index < self.inline.len() {
+            self.inline[index]
+        } else {
+            self.overflow[index - self.inline.len()]
+        }
+    }
+
+    fn snapshot(&self) -> Self {
+        Self {
+            inline: self.inline,
+            len: self.len,
+            overflow: self.overflow.clone(),
+        }
+    }
+}
+
+struct BuildLayoutVisitor<'a> {
+    cells: Vec<Cell<'a>>,
+    scrolls: Vec<ScrollRegion>,
+}
+
+impl<'a> LayoutVisitor<'a> for BuildLayoutVisitor<'a> {
+    fn on_scroll_enter(&mut self, _index: usize, region: ScrollRegion) {
+        self.scrolls.push(region);
+    }
+
+    fn on_cell(&mut self, widget: &'a Widget, bounds: Bounds, clip: Bounds, style: Placement) {
+        self.cells.push(Cell {
+            widget,
+            bounds,
+            clip,
+            theme: style.theme,
+            enabled: style.enabled,
+        });
+    }
+}
+
+struct WheelVisitor<'a> {
+    x: f32,
+    y: f32,
+    wheel: f32,
     offsets: &'a BTreeMap<usize, u32>,
-    regions: Vec<ScrollRegion>,
+    target: Option<(usize, u32)>,
+}
+
+impl<'a> LayoutVisitor<'a> for WheelVisitor<'_> {
+    fn on_scroll_enter(&mut self, index: usize, region: ScrollRegion) {
+        if !region.enabled || !region.clip.contains(self.x, self.y) {
+            return;
+        }
+        let old = *self.offsets.get(&index).unwrap_or(&0);
+        let next = (old as f32 - self.wheel * 40.)
+            .clamp(0., region.max)
+            .round() as u32;
+        if old != next {
+            self.target = Some((index, next));
+        }
+    }
+
+    fn on_cell(&mut self, _: &'a Widget, _: Bounds, _: Bounds, _: Placement) {}
+}
+
+#[derive(Clone, Copy)]
+struct ControlRef<'a> {
+    id: &'a str,
+    widget: &'a Widget,
+    bounds: Bounds,
+    inner_scroll: Option<ScrollAncestor>,
+    nested_scroll: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ScanStop {
+    FirstOnly,
+    ActiveOnly,
+    HitOnly,
+    NavForward,
+    NavBackward,
+    Full,
+}
+
+struct ControlScanVisitor<'a, 'f> {
+    focus: Option<&'f str>,
+    hit_point: Option<(f32, f32)>,
+    stop: ScanStop,
+    scrolls: ScrollStack,
+    first: Option<ControlRef<'a>>,
+    second: Option<ControlRef<'a>>,
+    last: Option<ControlRef<'a>>,
+    active: Option<ControlRef<'a>>,
+    prev_before_active: Option<ControlRef<'a>>,
+    next_after_active: Option<ControlRef<'a>>,
+    hit: Option<ControlRef<'a>>,
+}
+
+impl<'a, 'f> ControlScanVisitor<'a, 'f> {
+    fn new(focus: Option<&'f str>, hit_point: Option<(f32, f32)>, stop: ScanStop) -> Self {
+        Self {
+            focus,
+            hit_point,
+            stop,
+            scrolls: ScrollStack::new(),
+            first: None,
+            second: None,
+            last: None,
+            active: None,
+            prev_before_active: None,
+            next_after_active: None,
+            hit: None,
+        }
+    }
+}
+
+impl<'a> LayoutVisitor<'a> for ControlScanVisitor<'a, '_> {
+    fn is_done(&self) -> bool {
+        match self.stop {
+            ScanStop::FirstOnly => self.first.is_some(),
+            ScanStop::ActiveOnly => self.active.is_some(),
+            ScanStop::HitOnly => self.hit.is_some(),
+            ScanStop::NavForward => self.active.is_some() && self.next_after_active.is_some(),
+            ScanStop::NavBackward => self.active.is_some() && self.prev_before_active.is_some(),
+            ScanStop::Full => false,
+        }
+    }
+
+    fn on_scroll_enter(&mut self, index: usize, region: ScrollRegion) {
+        self.scrolls.push(ScrollAncestor {
+            index,
+            bounds: region.bounds,
+            max: region.max,
+        });
+    }
+
+    fn on_scroll_exit(&mut self) {
+        self.scrolls.pop();
+    }
+
+    fn on_cell(&mut self, widget: &'a Widget, bounds: Bounds, clip: Bounds, style: Placement) {
+        if !style.enabled || bounds.w <= 0. || bounds.h <= 0. {
+            return;
+        }
+        let Some(id) = widget.id() else {
+            return;
+        };
+        let ctrl = ControlRef {
+            id,
+            widget,
+            bounds,
+            inner_scroll: self.scrolls.last(),
+            nested_scroll: self.scrolls.len() > 1,
+        };
+        if self.first.is_none() {
+            self.first = Some(ctrl);
+        } else if self.second.is_none() {
+            self.second = Some(ctrl);
+        }
+        if self.active.is_none() {
+            if self.focus == Some(id) {
+                self.active = Some(ctrl);
+            } else {
+                self.prev_before_active = Some(ctrl);
+            }
+        } else if self.next_after_active.is_none() {
+            self.next_after_active = Some(ctrl);
+        }
+        self.last = Some(ctrl);
+        if let Some((hx, hy)) = self.hit_point
+            && self.hit.is_none()
+            && clip.contains(hx, hy)
+        {
+            self.hit = Some(ctrl);
+        }
+    }
+}
+
+struct RevealVisitor<'a> {
+    target_id: &'a str,
+    scrolls: ScrollStack,
+    found: Option<(Bounds, ScrollStack)>,
+}
+
+impl<'a> LayoutVisitor<'a> for RevealVisitor<'a> {
+    fn is_done(&self) -> bool {
+        self.found.is_some()
+    }
+
+    fn on_scroll_enter(&mut self, index: usize, region: ScrollRegion) {
+        self.scrolls.push(ScrollAncestor {
+            index,
+            bounds: region.bounds,
+            max: region.max,
+        });
+    }
+
+    fn on_scroll_exit(&mut self) {
+        self.scrolls.pop();
+    }
+
+    fn on_cell(&mut self, widget: &'a Widget, bounds: Bounds, _: Bounds, _: Placement) {
+        if self.found.is_none() && widget.id() == Some(self.target_id) {
+            self.found = Some((bounds, self.scrolls.snapshot()));
+        }
+    }
+}
+
+fn assign_string(slot: &mut Option<String>, value: &str) {
+    match slot {
+        Some(existing) => {
+            existing.clear();
+            existing.push_str(value);
+        }
+        None => *slot = Some(value.to_owned()),
+    }
+}
+
+fn upsert_str_key<V>(map: &mut BTreeMap<String, V>, key: &str, value: V) {
+    if let Some(slot) = map.get_mut(key) {
+        *slot = value;
+    } else {
+        map.insert(key.to_owned(), value);
+    }
+}
+
+fn caret_for(carets: &BTreeMap<String, usize>, id: &str, value: &str) -> usize {
+    let mut index = carets
+        .get(id)
+        .copied()
+        .unwrap_or(value.len())
+        .min(value.len());
+    while !value.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn choice_index_for(
+    values: &BTreeMap<String, u8>,
+    id: &str,
+    initial: &str,
+    options: &[ChoiceOption],
+) -> usize {
+    let initial = options.iter().position(|o| o.value == initial).unwrap_or(0);
+    let raw = values.get(id).copied().unwrap_or(initial as u8);
+    usize::from(raw).min(options.len().saturating_sub(1))
+}
+
+fn apply_scroll_reveal(
+    scroll_offsets: &mut BTreeMap<usize, u32>,
+    scale: f32,
+    cell_bounds: Bounds,
+    region: ScrollAncestor,
+) -> bool {
+    let delta = if cell_bounds.y < region.bounds.y {
+        cell_bounds.y - region.bounds.y
+    } else {
+        (cell_bounds.y + cell_bounds.h - region.bounds.y - region.bounds.h).max(0.)
+    };
+    let old = *scroll_offsets.get(&region.index).unwrap_or(&0);
+    let offset = (old as f32 + delta / scale).clamp(0., region.max).round() as u32;
+    scroll_offsets.insert(region.index, offset);
+    offset != old
+}
+
+fn reveal_focus_for(
+    spec: &MenuSpec,
+    frame: PanelFrame,
+    focus: Option<&str>,
+    scroll_offsets: &mut BTreeMap<usize, u32>,
+) {
+    let Some(target_id) = focus else {
+        return;
+    };
+    let mut visitor = RevealVisitor {
+        target_id,
+        scrolls: ScrollStack::new(),
+        found: None,
+    };
+    visit_root(spec, frame, scroll_offsets, &mut visitor);
+    let Some((mut cell_bounds, mut ancestors)) = visitor.found else {
+        return;
+    };
+    let depth = ancestors.len();
+    if depth == 0 {
+        return;
+    }
+    let mut changed = apply_scroll_reveal(
+        scroll_offsets,
+        frame.scale,
+        cell_bounds,
+        ancestors.get(depth - 1),
+    );
+    for level in (0..depth - 1).rev() {
+        if changed {
+            let mut next = RevealVisitor {
+                target_id,
+                scrolls: ScrollStack::new(),
+                found: None,
+            };
+            visit_root(spec, frame, scroll_offsets, &mut next);
+            let Some(updated) = next.found else {
+                break;
+            };
+            cell_bounds = updated.0;
+            ancestors = updated.1;
+        }
+        changed = apply_scroll_reveal(
+            scroll_offsets,
+            frame.scale,
+            cell_bounds,
+            ancestors.get(level),
+        );
+    }
+}
+
+fn reveal_control(
+    spec: &MenuSpec,
+    frame: PanelFrame,
+    ctrl: ControlRef<'_>,
+    scroll_offsets: &mut BTreeMap<usize, u32>,
+) {
+    let Some(inner) = ctrl.inner_scroll else {
+        return;
+    };
+    if !ctrl.nested_scroll {
+        apply_scroll_reveal(scroll_offsets, frame.scale, ctrl.bounds, inner);
+    } else {
+        reveal_focus_for(spec, frame, Some(ctrl.id), scroll_offsets);
+    }
+}
+
+fn apply_text_deletes(buf: &mut String, caret: &mut usize, backspace: bool, delete: bool) {
+    if backspace && *caret > 0 {
+        let previous = buf[..*caret].char_indices().next_back().unwrap().0;
+        buf.replace_range(previous..*caret, "");
+        *caret = previous;
+    }
+    if delete && *caret < buf.len() {
+        let end = *caret + buf[*caret..].chars().next().unwrap().len_utf8();
+        buf.replace_range(*caret..end, "");
+    }
+}
+
+/// Returns the non-control prefix slice if the first `available` chars are all non-control,
+/// otherwise `None` indicating filtered collection is needed.
+fn clean_insert_prefix(text: &str, available: usize) -> Option<&str> {
+    if available == 0 || text.is_empty() {
+        return Some("");
+    }
+    for (count, (idx, ch)) in text.char_indices().enumerate() {
+        if count == available {
+            return Some(&text[..idx]);
+        }
+        if ch.is_control() {
+            return None;
+        }
+    }
+    Some(text)
+}
+
+fn insert_bounded_text(buf: &mut String, caret: &mut usize, text_in: &str, available: usize) {
+    if available == 0 || text_in.is_empty() {
+        return;
+    }
+    if let Some(prefix) = clean_insert_prefix(text_in, available) {
+        buf.insert_str(*caret, prefix);
+        *caret += prefix.len();
+    } else {
+        let inserted: String = text_in
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(available)
+            .collect();
+        buf.insert_str(*caret, &inserted);
+        *caret += inserted.len();
+    }
 }
 
 pub struct Layout<'a> {
@@ -488,13 +1032,14 @@ impl Menu {
             carets: BTreeMap::new(),
             scroll_offsets: BTreeMap::new(),
         };
-        menu.focus = menu.layout(800, 600).cells.iter().find_map(|cell| {
-            cell.enabled
-                .then(|| cell.widget.id())
-                .flatten()
-                .map(str::to_owned)
-        });
-        menu.reveal_focus(800, 600);
+        if let Ok(frame) = panel_frame(&menu.spec, menu.dpi_milli, menu.insets, 800, 600) {
+            let mut scan = ControlScanVisitor::new(None, None, ScanStop::FirstOnly);
+            visit_root(&menu.spec, frame, &menu.scroll_offsets, &mut scan);
+            if let Some(ctrl) = scan.first {
+                menu.focus = Some(ctrl.id.to_owned());
+                reveal_control(&menu.spec, frame, ctrl, &mut menu.scroll_offsets);
+            }
+        }
         Some(menu)
     }
 
@@ -503,84 +1048,53 @@ impl Menu {
     }
 
     pub fn layout(&self, width: u32, height: u32) -> Layout<'_> {
-        let [left, top, right, bottom] = self.insets.map(|n| n as f32);
-        let left = left.min(width as f32);
-        let top = top.min(height as f32);
-        let width = (width as f32 - left - right).max(0.);
-        let height = (height as f32 - top - bottom).max(0.);
-        if width == 0. || height == 0. {
-            return Layout {
-                panel: Bounds {
-                    x: left,
-                    y: top,
-                    w: 0.,
-                    h: 0.,
-                },
-                scale: 0.,
-                cells: Vec::new(),
-                scrolls: Vec::new(),
-            };
-        }
-        let dpi = self.dpi_milli as f32 / 1000.;
-        let scale = dpi
-            .min(height / (self.spec.height as f32 + 32.))
-            .min(width / 320.);
-        let w = (self.spec.width as f32 * scale).min(width - 32. * scale);
-        let h = self.spec.height as f32 * scale;
-        let panel = Bounds {
-            x: left + (width - w) * 0.5,
-            y: top + (height - h) * 0.5,
-            w,
-            h,
+        let frame = match panel_frame(&self.spec, self.dpi_milli, self.insets, width, height) {
+            Ok(frame) => frame,
+            Err(panel) => {
+                return Layout {
+                    panel,
+                    scale: 0.,
+                    cells: Vec::new(),
+                    scrolls: Vec::new(),
+                };
+            }
         };
-        let mut cells = Vec::new();
-        let mut scroll = ScrollLayout {
-            offsets: &self.scroll_offsets,
-            regions: Vec::new(),
+        let mut visitor = BuildLayoutVisitor {
+            cells: Vec::with_capacity(self.spec.root.leaf_count()),
+            scrolls: Vec::new(),
         };
-        self.spec.root.place(
-            panel.inset(24. * scale),
-            Placement {
-                scale,
-                theme: self.theme(),
-                enabled: true,
-                clip: panel,
-            },
-            &mut cells,
-            &[],
-            &mut scroll,
-        );
+        visit_root(&self.spec, frame, &self.scroll_offsets, &mut visitor);
         Layout {
-            panel,
-            scale,
-            cells,
-            scrolls: scroll.regions,
+            panel: frame.panel,
+            scale: frame.scale,
+            cells: visitor.cells,
+            scrolls: visitor.scrolls,
         }
     }
 
     pub fn theme(&self) -> Theme {
-        match self.spec.root {
-            Widget::Panel { theme, .. } => theme,
-            _ => Theme::Dark,
-        }
+        spec_theme(&self.spec)
     }
 
     /// True only while an enabled text field owns focus.
     pub fn accepts_text(&self) -> bool {
-        fn accepts(widget: &Widget, focus: Option<&str>, enabled: bool) -> bool {
+        let Some(focus) = self.focus.as_deref() else {
+            return false;
+        };
+        fn accepts(widget: &Widget, focus: &str) -> bool {
             match widget {
                 Widget::Panel {
                     disabled, child, ..
-                } => accepts(child, focus, enabled && !disabled),
-                Widget::Scroll { child, .. } => accepts(child, focus, enabled),
+                } => !disabled && accepts(child, focus),
+                Widget::Scroll { child, .. } => accepts(child, focus),
                 Widget::Flex { children, .. } | Widget::Grid { children, .. } => {
-                    children.iter().any(|child| accepts(child, focus, enabled))
+                    children.iter().any(|child| accepts(child, focus))
                 }
-                Widget::Input { id, .. } => enabled && Some(id.as_str()) == focus,
+                Widget::Input { id, .. } => id == focus,
                 _ => false,
             }
         }
-        accepts(&self.spec.root, self.focus.as_deref(), true)
+        accepts(&self.spec.root, focus)
     }
 
     pub fn text_value<'a>(&'a self, id: &str, initial: &'a str) -> &'a str {
@@ -591,50 +1105,7 @@ impl Menu {
     }
 
     pub fn caret(&self, id: &str, value: &str) -> usize {
-        let mut index = self
-            .carets
-            .get(id)
-            .copied()
-            .unwrap_or(value.len())
-            .min(value.len());
-        while !value.is_char_boundary(index) {
-            index -= 1;
-        }
-        index
-    }
-
-    fn reveal_focus(&mut self, w: u32, h: u32) {
-        if self.focus.is_none() {
-            return;
-        }
-        let ancestors = self
-            .layout(w, h)
-            .cells
-            .iter()
-            .find(|c| c.widget.id() == self.focus.as_deref())
-            .map(|c| c.scrolls.clone())
-            .unwrap_or_default();
-        for index in ancestors.into_iter().rev() {
-            let layout = self.layout(w, h);
-            let Some(cell) = layout
-                .cells
-                .iter()
-                .find(|c| c.widget.id() == self.focus.as_deref())
-            else {
-                break;
-            };
-            let region = &layout.scrolls[index];
-            let delta = if cell.bounds.y < region.bounds.y {
-                cell.bounds.y - region.bounds.y
-            } else {
-                (cell.bounds.y + cell.bounds.h - region.bounds.y - region.bounds.h).max(0.)
-            };
-            let offset = (*self.scroll_offsets.get(&index).unwrap_or(&0) as f32
-                + delta / layout.scale)
-                .clamp(0., region.max)
-                .round() as u32;
-            self.scroll_offsets.insert(index, offset);
-        }
+        caret_for(&self.carets, id, value)
     }
 
     pub fn checked(&self, id: &str, initial: bool) -> bool {
@@ -642,8 +1113,7 @@ impl Menu {
     }
 
     pub fn choice_index(&self, id: &str, initial: &str, options: &[ChoiceOption]) -> usize {
-        let initial = options.iter().position(|o| o.value == initial).unwrap_or(0);
-        usize::from(self.value(id, initial as u8)).min(options.len().saturating_sub(1))
+        choice_index_for(&self.values, id, initial, options)
     }
 
     pub fn value(&self, id: &str, initial: u8) -> u8 {
@@ -652,203 +1122,293 @@ impl Menu {
 
     /// Apply the current display scale without consuming an opening click or key.
     pub fn sync_scale(&mut self, input: &InputState) {
-        let dpi = input
-            .axes()
+        let axes = input.axes();
+        if axes.is_empty() {
+            self.insets = [0; 4];
+            self.dpi_milli = 1000;
+            return;
+        }
+        let dpi = axes
             .get("uiScale")
             .copied()
             .filter(|value| value.is_finite() && *value > 0.)
             .unwrap_or(1.);
         self.insets = ["uiInsetLeft", "uiInsetTop", "uiInsetRight", "uiInsetBottom"]
-            .map(|name| input.axes().get(name).copied().unwrap_or_default().round() as u32);
+            .map(|name| axes.get(name).copied().unwrap_or_default().round() as u32);
         self.dpi_milli = (dpi.clamp(0.5, 8.) * 1000.).round() as u16;
     }
 
     pub fn update(&mut self, input: &InputState) -> Option<Action> {
+        self.sync_scale(input);
+        let keys_down = input.keys_down();
+        let mut mouse_left_down = false;
+        let mut shift_down = false;
+        let mut click = false;
+        let mut tab = false;
+        let mut down = false;
+        let mut up = false;
+        let mut left = false;
+        let mut right = false;
+        let mut enter = false;
+        let mut space = false;
+        let mut home = false;
+        let mut end = false;
+        let mut backspace = false;
+        let mut delete = false;
+        for k in keys_down {
+            match k.as_str() {
+                "MouseLeft" => {
+                    mouse_left_down = true;
+                    if input.was_key_pressed("MouseLeft") {
+                        click = true;
+                    }
+                }
+                "Shift" | "ShiftLeft" | "ShiftRight" => shift_down = true,
+                "Tab" => tab |= input.was_key_pressed("Tab"),
+                "ArrowDown" | "GamepadDPadDown" => down |= input.was_key_pressed(k),
+                "ArrowUp" | "GamepadDPadUp" => up |= input.was_key_pressed(k),
+                "ArrowLeft" | "GamepadDPadLeft" => left |= input.was_key_pressed(k),
+                "ArrowRight" | "GamepadDPadRight" => right |= input.was_key_pressed(k),
+                "Enter" | "GamepadSouth" => enter |= input.was_key_pressed(k),
+                "Space" => space |= input.was_key_pressed("Space"),
+                "Home" => home |= input.was_key_pressed("Home"),
+                "End" => end |= input.was_key_pressed("End"),
+                "Backspace" => backspace |= input.was_key_pressed("Backspace"),
+                "Delete" => delete |= input.was_key_pressed("Delete"),
+                _ => {}
+            }
+        }
+        if !mouse_left_down {
+            self.drag = None;
+        }
+        let wheel = input.scroll_delta()[1];
+        let has_wheel = wheel.is_finite() && wheel != 0.;
+        let text_in = input.text_input();
+        let has_text = !text_in.is_empty();
+        let navigate = tab || down || up;
+        let has_control_input = self.drag.is_some()
+            || click
+            || navigate
+            || left
+            || right
+            || enter
+            || space
+            || home
+            || end
+            || backspace
+            || delete
+            || has_text;
+        if !has_wheel && !has_control_input {
+            return None;
+        }
+
+        let axes = input.axes();
         let axis = |name: &str, default: f32| {
-            input
-                .axes()
-                .get(name)
+            axes.get(name)
                 .copied()
                 .filter(|v| v.is_finite() && *v > 0.)
                 .unwrap_or(default)
         };
-        let w = axis("uiWidth", 800.) as u32;
-        let h = axis("uiHeight", 600.) as u32;
-        self.sync_scale(input);
-        if !input.is_mouse_down("left") {
-            self.drag = None;
-        }
-        let key = |k| {
-            input.was_key_pressed(k)
-                || match k {
-                    "ArrowDown" => input.was_key_pressed("GamepadDPadDown"),
-                    "ArrowUp" => input.was_key_pressed("GamepadDPadUp"),
-                    "ArrowLeft" => input.was_key_pressed("GamepadDPadLeft"),
-                    "ArrowRight" => input.was_key_pressed("GamepadDPadRight"),
-                    "Enter" => input.was_key_pressed("GamepadSouth"),
-                    _ => false,
-                }
+        let (w, h) = if axes.is_empty() {
+            (800, 600)
+        } else {
+            (axis("uiWidth", 800.) as u32, axis("uiHeight", 600.) as u32)
+        };
+        let Ok(frame) = panel_frame(&self.spec, self.dpi_milli, self.insets, w, h) else {
+            return None;
         };
         let [mx, my] = input.mouse_position();
         let x = mx * w as f32;
         let y = my * h as f32;
-        let wheel = input.scroll_delta()[1];
-        if wheel.is_finite() && wheel != 0. {
-            let layout = self.layout(w, h);
-            let target = layout
-                .scrolls
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(index, region)| {
-                    if !region.enabled || !region.clip.contains(x, y) {
-                        return None;
-                    }
-                    let old = *self.scroll_offsets.get(&index).unwrap_or(&0);
-                    let next = (old as f32 - wheel * 40.).clamp(0., region.max).round() as u32;
-                    (old != next).then_some((index, next))
-                });
-            if let Some((index, offset)) = target {
+
+        if has_wheel && self.spec.root.has_scroll() {
+            let mut wheel_visitor = WheelVisitor {
+                x,
+                y,
+                wheel,
+                offsets: &self.scroll_offsets,
+                target: None,
+            };
+            visit_root(&self.spec, frame, &self.scroll_offsets, &mut wheel_visitor);
+            if let Some((index, offset)) = wheel_visitor.target {
                 self.scroll_offsets.insert(index, offset);
             }
         }
-        let layout = self.layout(w, h);
-        let controls: Vec<_> = layout
-            .cells
-            .iter()
-            .filter(|cell| cell.enabled && cell.bounds.w > 0. && cell.bounds.h > 0.)
-            .filter_map(|cell| Some((cell.widget.id()?, cell)))
-            .collect();
-        if controls.is_empty() {
+        if !has_control_input {
             return None;
         }
-        let active = controls
-            .iter()
-            .position(|(id, _)| Some(*id) == self.focus.as_deref())
-            .unwrap_or(0);
+
+        let backwards = navigate && (up || (tab && shift_down));
+        let stop = if !navigate && !click {
+            ScanStop::ActiveOnly
+        } else if !navigate && click && !has_text {
+            ScanStop::HitOnly
+        } else if navigate && !click {
+            if backwards {
+                ScanStop::NavBackward
+            } else {
+                ScanStop::NavForward
+            }
+        } else {
+            ScanStop::Full
+        };
+        let mut scan =
+            ControlScanVisitor::new(self.focus.as_deref(), click.then_some((x, y)), stop);
+        visit_root(&self.spec, frame, &self.scroll_offsets, &mut scan);
+        let first = scan.first?;
+        let active_matched = scan.active.is_some();
+        let active = scan.active.unwrap_or(first);
+
         // A commit belongs to the field that had focus at the start of the tick.
         // Focus may still move, but only one menu action can be delivered.
-        let committing = !input.text_input().is_empty()
-            && matches!(controls[active].1.widget, Widget::Input { .. });
-        let navigate = key("Tab") || key("ArrowDown") || key("ArrowUp");
-        let click = input.was_mouse_pressed("left");
-        let hit = || {
-            controls
-                .iter()
-                .copied()
-                .find(|(_, cell)| cell.clip.contains(x, y))
-        };
-        let next_focus = if navigate {
-            let backwards = key("ArrowUp")
-                || (key("Tab")
-                    && (input.is_key_down("Shift")
-                        || input.is_key_down("ShiftLeft")
-                        || input.is_key_down("ShiftRight")));
-            let next = if backwards {
-                active + controls.len() - 1
+        let committing = has_text && matches!(active.widget, Widget::Input { .. });
+        let next_ctrl = if navigate {
+            Some(if backwards {
+                if active_matched {
+                    scan.prev_before_active.or(scan.last).unwrap_or(first)
+                } else {
+                    scan.last.unwrap_or(first)
+                }
+            } else if active_matched {
+                scan.next_after_active.unwrap_or(first)
             } else {
-                active + 1
-            };
-            Some(controls[next % controls.len()].0.to_owned())
+                scan.second.unwrap_or(first)
+            })
         } else if click && committing {
-            hit().map(|(id, _)| id.to_owned())
+            scan.hit
         } else {
             None
         };
         if navigate && !committing {
-            self.focus = next_focus;
-            self.reveal_focus(w, h);
+            let next = next_ctrl.unwrap();
+            assign_string(&mut self.focus, next.id);
+            reveal_control(&self.spec, frame, next, &mut self.scroll_offsets);
             self.drag = None;
             return None;
         }
         let click = click && !committing;
-        let (id, cell) = if click { hit()? } else { controls[active] };
-        let id = id.to_owned();
-        let bounds = cell.bounds.inset(16. * layout.scale);
-        let slider = match cell.widget {
-            Widget::Slider { value, step, .. } => Some((self.value(&id, *value), *step)),
-            _ => None,
-        };
-        let widget = cell.widget.clone();
-        if let Some(next) = next_focus {
-            self.focus = Some(next);
+        let target = if click { scan.hit? } else { active };
+        let id = target.id;
+        let is_slider = matches!(target.widget, Widget::Slider { .. });
+        if let Some(next) = next_ctrl {
+            assign_string(&mut self.focus, next.id);
             self.drag = None;
             if navigate {
-                self.reveal_focus(w, h);
+                reveal_control(&self.spec, frame, next, &mut self.scroll_offsets);
             }
         } else if click {
-            self.focus = Some(id.clone());
-            self.drag = slider.map(|_| id.clone());
+            assign_string(&mut self.focus, id);
+            if is_slider {
+                assign_string(&mut self.drag, id);
+            } else {
+                self.drag = None;
+            }
         }
-        let activate = click || key("Enter") || key("Space");
-        let adjust = key("ArrowLeft") || key("ArrowRight");
-        match &widget {
+        let activate = click || enter || space;
+        let adjust = left || right;
+        match target.widget {
             Widget::Input {
-                value, max_length, ..
+                value: initial,
+                max_length,
+                ..
             } => {
-                let mut value = self.text_value(&id, value).to_owned();
-                let old = value.clone();
-                let mut caret = self.caret(&id, &value);
-                if click || key("End") {
-                    caret = value.len();
+                let current = self
+                    .text_values
+                    .get(id)
+                    .map(String::as_str)
+                    .unwrap_or(initial);
+                let mut caret = caret_for(&self.carets, id, current);
+                if click || end {
+                    caret = current.len();
                 }
-                if key("Home") {
+                if home {
                     caret = 0;
                 }
-                if key("ArrowLeft") && caret > 0 {
-                    caret = value[..caret]
+                if left && caret > 0 {
+                    caret = current[..caret]
                         .char_indices()
                         .next_back()
                         .map(|(i, _)| i)
                         .unwrap_or(0);
                 }
-                if key("ArrowRight") && caret < value.len() {
-                    caret += value[caret..].chars().next().unwrap().len_utf8();
+                if right && caret < current.len() {
+                    caret += current[caret..].chars().next().unwrap().len_utf8();
                 }
-                if key("Backspace") && caret > 0 {
-                    let previous = value[..caret].char_indices().next_back().unwrap().0;
-                    value.replace_range(previous..caret, "");
-                    caret = previous;
+                let do_del = (backspace && caret > 0) || (delete && caret < current.len());
+                let available_without_del = if has_text && !do_del {
+                    usize::from(*max_length).saturating_sub(current.chars().count())
+                } else {
+                    0
+                };
+                let can_insert = has_text
+                    && (do_del || available_without_del > 0)
+                    && text_in.chars().any(|c| !c.is_control());
+                if !do_del && !can_insert {
+                    upsert_str_key(&mut self.carets, id, caret);
+                    return enter.then(|| Action::Submit {
+                        id: id.to_owned(),
+                        value: current.to_owned(),
+                    });
                 }
-                if key("Delete") && caret < value.len() {
-                    let end = caret + value[caret..].chars().next().unwrap().len_utf8();
-                    value.replace_range(caret..end, "");
+                if !(do_del && can_insert) {
+                    // Pure delete or pure bounded insert always modifies the buffer.
+                    let buf = match self.text_values.get_mut(id) {
+                        Some(buf) => buf,
+                        None => self
+                            .text_values
+                            .entry(id.to_owned())
+                            .or_insert_with(|| initial.to_owned()),
+                    };
+                    apply_text_deletes(buf, &mut caret, backspace, delete);
+                    if can_insert {
+                        insert_bounded_text(buf, &mut caret, text_in, available_without_del);
+                    }
+                    upsert_str_key(&mut self.carets, id, caret);
+                    return Some(Action::Edit {
+                        id: id.to_owned(),
+                        value: buf.clone(),
+                    });
                 }
+                // Simultaneous delete and insert: check net change before mutating stored text.
+                let mut value = current.to_owned();
+                apply_text_deletes(&mut value, &mut caret, backspace, delete);
                 let available = usize::from(*max_length).saturating_sub(value.chars().count());
-                let inserted: String = input
-                    .text_input()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(available)
-                    .collect();
-                value.insert_str(caret, &inserted);
-                caret += inserted.len();
-                self.carets.insert(id.clone(), caret);
-                if value != old {
-                    self.text_values.insert(id.clone(), value.clone());
-                    return Some(Action::Edit { id, value });
+                insert_bounded_text(&mut value, &mut caret, text_in, available);
+                let changed = value != current;
+                upsert_str_key(&mut self.carets, id, caret);
+                if changed {
+                    upsert_str_key(&mut self.text_values, id, value.clone());
+                    return Some(Action::Edit {
+                        id: id.to_owned(),
+                        value,
+                    });
                 }
-                return key("Enter").then_some(Action::Submit { id, value });
+                enter.then(|| Action::Submit {
+                    id: id.to_owned(),
+                    value,
+                })
             }
-
             Widget::Toggle { value, .. } if activate || adjust => {
-                let old = self.checked(&id, *value);
-                let value = if key("ArrowLeft") {
+                let old = self.values.get(id).copied().unwrap_or(u8::from(*value)) != 0;
+                let next = if left {
                     false
-                } else if key("ArrowRight") {
+                } else if right {
                     true
                 } else {
                     !old
                 };
-                if value == old {
+                if next == old {
                     return None;
                 }
-                self.values.insert(id.clone(), u8::from(value));
-                return Some(Action::Toggle { id, value });
+                upsert_str_key(&mut self.values, id, u8::from(next));
+                Some(Action::Toggle {
+                    id: id.to_owned(),
+                    value: next,
+                })
             }
             Widget::Choice { value, options, .. } if activate || adjust => {
-                let old = self.choice_index(&id, value, options);
-                let next = if key("ArrowLeft") {
+                let old = choice_index_for(&self.values, id, value, options);
+                let next = if left {
                     (old + options.len() - 1) % options.len()
                 } else {
                     (old + 1) % options.len()
@@ -856,33 +1416,37 @@ impl Menu {
                 if next == old {
                     return None;
                 }
-                let value = options[next].value.clone();
-                self.values.insert(id.clone(), next as u8);
-                return Some(Action::Select { id, value });
+                let selected = options[next].value.clone();
+                upsert_str_key(&mut self.values, id, next as u8);
+                Some(Action::Select {
+                    id: id.to_owned(),
+                    value: selected,
+                })
             }
-            Widget::Toggle { .. } | Widget::Choice { .. } => return None,
-            _ => {}
-        }
-        if let Some((old, step)) = slider {
-            let value = if self.drag.as_ref() == Some(&id) {
-                let frac = ((x - bounds.x) / bounds.w).clamp(0., 1.);
-                (frac * 100.).round() as u8
-            } else if key("ArrowLeft") {
-                old.saturating_sub(step)
-            } else if key("ArrowRight") {
-                old.saturating_add(step).min(100)
-            } else {
-                return None;
-            };
-            if value == old {
-                return None;
+            Widget::Slider { value, step, .. } => {
+                let old = self.values.get(id).copied().unwrap_or(*value);
+                let next = if self.drag.as_deref() == Some(id) {
+                    let bounds = target.bounds.inset(16. * frame.scale);
+                    let frac = ((x - bounds.x) / bounds.w).clamp(0., 1.);
+                    (frac * 100.).round() as u8
+                } else if left {
+                    old.saturating_sub(*step)
+                } else if right {
+                    old.saturating_add(*step).min(100)
+                } else {
+                    return None;
+                };
+                if next == old {
+                    return None;
+                }
+                upsert_str_key(&mut self.values, id, next);
+                Some(Action::Change {
+                    id: id.to_owned(),
+                    value: next,
+                })
             }
-            self.values.insert(id.clone(), value);
-            Some(Action::Change { id, value })
-        } else if click || key("Enter") || key("Space") {
-            Some(Action::Press { id })
-        } else {
-            None
+            Widget::Button { .. } if activate => Some(Action::Press { id: id.to_owned() }),
+            _ => None,
         }
     }
 }
@@ -1551,5 +2115,118 @@ mod tests {
         assert_eq!(menu.update(&input), None);
         assert!(menu.layout(800, 600).cells.is_empty());
         assert!(menu.layout(800, 600).panel.x <= 800.);
+    }
+
+    #[test]
+    fn idle_tick_preserves_clean_input_state_and_same_tick_combos_work() {
+        // Idle update does not spuriously populate carets on a fresh Input menu.
+        let mut menu = field("aé", 8);
+        let mut input = InputState::new();
+        input.advance(BTreeSet::new(), BTreeMap::new());
+        assert_eq!(menu.update(&input), None);
+        assert!(menu.carets.is_empty());
+        assert!(menu.text_values.is_empty());
+
+        // Simultaneous Backspace + re-typing the same char does not emit a no-op Edit,
+        // and Enter still submits on that tick.
+        input.advance(
+            BTreeSet::from(["Backspace".into(), "Enter".into()]),
+            BTreeMap::new(),
+        );
+        input.set_text_input("é");
+        assert_eq!(
+            menu.update(&input),
+            Some(Action::Submit {
+                id: "name".into(),
+                value: "aé".into()
+            })
+        );
+
+        // Simultaneous Backspace + Delete around a multi-byte char.
+        key(&mut menu, &mut input, &["ArrowLeft"]);
+        assert_eq!(
+            key(&mut menu, &mut input, &["Backspace", "Delete"]),
+            Some(Action::Edit {
+                id: "name".into(),
+                value: "".into()
+            })
+        );
+    }
+
+    #[test]
+    fn same_tick_wheel_and_click_uses_post_wheel_positions() {
+        let mut menu = scrolling();
+        let mut input = InputState::new();
+        // Scroll all the way down and click control "d" on the same tick.
+        let mut expected = scrolling();
+        let mut wheel_only = InputState::new();
+        wheel_only.advance_full(BTreeSet::new(), BTreeMap::new(), [0.5, 0.5], [0., -100.]);
+        expected.update(&wheel_only);
+        let d = expected.layout(800, 600).cells[3].clip;
+        assert!(d.h > 0.);
+        input.advance_full(
+            BTreeSet::from(["MouseLeft".into()]),
+            BTreeMap::new(),
+            [(d.x + d.w * 0.5) / 800., (d.y + d.h * 0.5) / 600.],
+            [0., -100.],
+        );
+        assert_eq!(menu.update(&input), Some(Action::Press { id: "d".into() }));
+        assert_eq!(menu.focus.as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn same_tick_text_commit_with_backward_navigation_moves_focus_and_commits() {
+        let mut menu = make(json!({"kind":"flex","children":[
+            {"kind":"input","id":"first","text":"First","value":"Ren"},
+            {"kind":"button","id":"last","text":"Last"}
+        ]}))
+        .unwrap();
+        let mut input = InputState::new();
+        input.advance(
+            BTreeSet::from(["ShiftLeft".into(), "Tab".into()]),
+            BTreeMap::new(),
+        );
+        input.set_text_input("ée");
+        assert_eq!(
+            menu.update(&input),
+            Some(Action::Edit {
+                id: "first".into(),
+                value: "Renée".into()
+            })
+        );
+        assert_eq!(menu.focus.as_deref(), Some("last"));
+    }
+
+    #[test]
+    fn slider_click_at_current_value_still_starts_drag() {
+        let mut menu = example();
+        let mut input = InputState::new();
+        let vol = menu.layout(800, 600).cells[0].bounds;
+        let inner = vol.inset(16.);
+        // Initial value is 95 -> click at 95% (no Change yet, but drag must engage).
+        let x95 = (inner.x + inner.w * 0.95) / 800.;
+        let y = (vol.y + vol.h * 0.5) / 600.;
+        input.advance_full(
+            BTreeSet::from(["MouseLeft".into()]),
+            BTreeMap::new(),
+            [x95, y],
+            [0.; 2],
+        );
+        assert_eq!(menu.update(&input), None);
+        // Move while MouseLeft stays held -> must drag to 25%.
+        let x25 = (inner.x + inner.w * 0.25) / 800.;
+        input.advance_full(
+            BTreeSet::from(["MouseLeft".into()]),
+            BTreeMap::new(),
+            [x25, y],
+            [0.; 2],
+        );
+        assert_eq!(
+            menu.update(&input),
+            Some(Action::Change {
+                id: "vol".into(),
+                value: 25
+            })
+        );
     }
 }
