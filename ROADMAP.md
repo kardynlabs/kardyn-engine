@@ -1,6 +1,6 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The v0.17.0 development focus is native multiplayer. The latest stable release is v0.16.0. Defer mobile stability work and further editor changes.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The latest stable release is [v0.17.0](docs/v0.17.0.md), which includes the native multiplayer preview. Defer mobile stability work and further editor changes.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.

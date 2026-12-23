@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in [v0.16.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.16.0)** Adjust music and effects in [Soundcheck](examples/soundcheck-2d/README.md), try the localized listener profile or start a [top-down 2D game](docs/top-down-2d.md).
+> **New in [v0.17.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.17.0)** Race a friend or a bot in Sparkshift Crystal Race. Each desktop archive includes the game and a [native multiplayer guide](docs/multiplayer.md).
 
 ### Native gameplay systems in v0.12.0
 
@@ -63,14 +63,16 @@ Run these commands from the extracted desktop archive. On Windows, use `.\kardyn
 
 ### Native multiplayer in v0.17.0
 
-Run `cargo run --locked -p kardyn-runtime --example sparkshift -- host --bot`
-to race a bot. The [multiplayer guide](docs/multiplayer.md) covers trusted LAN
-play, 2D and 3D replication, [hosted TypeScript](docs/network-scripting.md)
-and the four- and eight-player loopback test. See the [v0.17.0 upgrade notes](docs/v0.17.0.md) for desktop archive commands.
+From the extracted desktop archive, start a two-player Sparkshift Crystal Race against a bot.
+
+- Linux and macOS: `./examples/sparkshift/sparkshift host --bot`
+- Windows PowerShell: `.\examples\sparkshift\sparkshift.exe host --bot`
+
+The native preview supports two to eight players on trusted private networks. The [multiplayer guide](docs/multiplayer.md) covers LAN play, 2D and 3D replication, [hosted TypeScript](docs/network-scripting.md) and loopback tests. The browser game remains single-player. See the [v0.17.0 upgrade notes](docs/v0.17.0.md) for compatibility and limits.
 
 ## Install
 
-The installers download the prebuilt `kardyn` v0.16.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.16.0).
+The installers download the prebuilt `kardyn` v0.17.0 CLI. For Sparkshift, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.17.0).
 
 **Linux / macOS:**
 
@@ -166,7 +168,7 @@ Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`exampl
 - **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 3-layer 2048x2048 shadow array (2-cascade CSM directional shadows + primary spotlight perspective shadow map with four bilinear PCF samples), retained static GPU mesh cache with hardware instancing, GPU skeletal skinning via joint-matrix storage buffers, equirectangular skybox dome with 5-mip prefiltered diffuse/specular IBL and grounded hemisphere ambient attenuation, Screen-Space Ambient Occlusion (SSAO), back-to-front sorted `blend` alpha transparency and `mask` alpha cutoff, 6-plane 3D frustum culling, up to 64 clustered Cook-Torrance PBR point and cone spotlights, atmospheric distance fog with solar in-scattering, `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive maps, billboard particles, world-space debug gizmos (`world.debug.*`), anti-aliased TrueType HUD text and framed panels (`world.ui.*`), and interactive `--window` debug tools (`F1` free-fly camera, `F2` collider wireframes, [F3 frame-time graph](docs/frame-timing.md), `F5`/`F6` pause and single-step).
 - **TypeScript Scripting on QuickJS-ng**: In-process TypeScript transpilation with relative imports, transactional hot reload, deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process/parent mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
 - **Spatial Stereo Audio**: WAV and OGG/Vorbis decoding, equal-power camera-oriented 3D panning (`world.playSoundAt`), [music fades and spatial sound radii](docs/game-systems.md#music-and-spatial-sound), runtime `master`/`sfx`/`music` bus volumes (`world.setAudioBusVolume`), offline stereo WAV export and video audio muxing, plus live PulseAudio/PipeWire, ALSA, CoreAudio (macOS), and WASAPI (Windows) stereo output in `--window` mode.
-- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.16.0-wasm32.tar.gz`).
+- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.17.0-wasm32.tar.gz`).
 
 ## Scene & Script Example
 
