@@ -7,6 +7,7 @@ pub mod combat;
 pub mod components;
 pub mod inventory;
 pub mod navigation;
+pub mod network;
 pub mod pool;
 pub mod third_person;
 use third_person::{Motion, MotorInput, OrbitInput, OrbitView};
@@ -334,6 +335,12 @@ pub enum SlotLoad {
 
 /// Host interface implemented by the simulation runtime and called by JS scripts.
 pub trait ScriptHost {
+    fn network_snapshot(&self) -> network::SessionSnapshot {
+        network::SessionSnapshot::default()
+    }
+    fn network_submit_input(&mut self, _input: network::LocalInput) -> bool {
+        false
+    }
     fn tick(&self) -> u64;
     fn dt(&self) -> f32;
     fn elapsed_secs(&self) -> f64;
@@ -963,6 +970,18 @@ impl SwitchableHost {
 }
 
 impl ScriptHost for SwitchableHost {
+    fn network_snapshot(&self) -> network::SessionSnapshot {
+        self.live
+            .as_ref()
+            .map_or_else(network::SessionSnapshot::default, |h| {
+                h.borrow().network_snapshot()
+            })
+    }
+    fn network_submit_input(&mut self, input: network::LocalInput) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|h| h.borrow_mut().network_submit_input(input))
+    }
     fn tick(&self) -> u64 {
         self.live.as_ref().map_or(0, |h| h.borrow().tick())
     }
@@ -2082,6 +2101,7 @@ fn install_in_ctx<'js>(
     third_person::install(&ctx, &bridge, host.clone()).map_err(js_err)?;
     combat::install(&ctx, &bridge, host.clone()).map_err(js_err)?;
     pool::install(&ctx, &bridge, host.clone()).map_err(js_err)?;
+    network::install(&ctx, &bridge, host.clone()).map_err(js_err)?;
     let input_obj = Object::new(ctx.clone()).map_err(js_err)?;
 
     {
@@ -3499,6 +3519,15 @@ fn install_in_ctx<'js>(
     ctx.eval::<(), _>(
         r#"
         globalThis.__kardyn_world = Object.create(globalThis.__kardyn_bridge);
+        globalThis.__kardyn_world.network = {
+            snapshot: () => JSON.parse(globalThis.__kardyn_bridge._networkSnapshot()),
+            submitInput: input => {
+                try {
+                    const json = JSON.stringify(input);
+                    return typeof json === "string" && globalThis.__kardyn_bridge._networkSubmitInput(json);
+                } catch (_) { return false; }
+            }
+        };
         globalThis.__kardyn_world.tick = 0;
         globalThis.__kardyn_world.dt = 0;
         globalThis.__kardyn_world.elapsedSecs = 0;

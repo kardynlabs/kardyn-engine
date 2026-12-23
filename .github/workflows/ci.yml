@@ -118,3 +118,13 @@ jobs:
       - name: Run workspace tests (Windows)
         if: runner.os == 'Windows'
         run: cargo test --workspace --locked
+
+      - name: Verify four- and eight-player sessions
+        run: cargo run --locked -p kardyn-net --example soak
+
+      - name: Test Sparkshift over an impaired connection
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          cargo build --locked -p kardyn-runtime --example sparkshift
+          python3 scripts/test-sparkshift.py target/debug/examples/sparkshift

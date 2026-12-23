@@ -12,6 +12,8 @@ mod mixing;
 mod navigation;
 mod perception;
 mod pool;
+pub mod replicated_state;
+pub mod replication;
 mod scene_history;
 mod settings;
 mod storage;
@@ -171,6 +173,9 @@ struct SimCore {
     assets: AssetCache,
     motion_meshes: HashMap<String, std::sync::Arc<kardyn_render::LoadedMesh>>,
     input: InputState,
+    network_pending: Option<kardyn_script::network::SessionSnapshot>,
+    network_active: kardyn_script::network::SessionSnapshot,
+    network_input: Option<kardyn_script::network::LocalInput>,
     settings: Settings,
     localization: kardyn_core::localization::Localization,
     pending_rumble: Option<(f32, f32)>,
@@ -220,26 +225,29 @@ impl SimCore {
         Ok(())
     }
 
-    fn entity_view(&self, rec: &EntityRecord) -> ScriptEntityView {
+    fn motion(&self, rec: &EntityRecord) -> kardyn_physics::BodyState {
         if rec.body_type.is_some()
             && let Some(state) = self.physics.body_state(rec.id)
         {
-            return ScriptEntityView {
-                name: rec.name.clone(),
-                tags: rec.tags.clone(),
-                position: state.position.to_array(),
-                rotation: state.rotation.to_array(),
-                linear_velocity: state.linear_velocity.to_array(),
-                angular_velocity: state.angular_velocity.to_array(),
-            };
+            return state;
         }
+        kardyn_physics::BodyState {
+            position: rec.static_pos,
+            rotation: rec.static_rot,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        }
+    }
+
+    fn entity_view(&self, rec: &EntityRecord) -> ScriptEntityView {
+        let motion = self.motion(rec);
         ScriptEntityView {
             name: rec.name.clone(),
             tags: rec.tags.clone(),
-            position: rec.static_pos.to_array(),
-            rotation: rec.static_rot.to_array(),
-            linear_velocity: [0.0; 3],
-            angular_velocity: [0.0; 3],
+            position: motion.position.to_array(),
+            rotation: motion.rotation.to_array(),
+            linear_velocity: motion.linear_velocity.to_array(),
+            angular_velocity: motion.angular_velocity.to_array(),
         }
     }
 
@@ -1239,34 +1247,18 @@ impl SimCore {
             .entities
             .iter()
             .map(|rec| {
-                let (pos, rot, lin, ang) = if rec.body_type.is_some()
-                    && let Some(state) = self.physics.body_state(rec.id)
-                {
-                    (
-                        state.position.to_array(),
-                        state.rotation.to_array(),
-                        state.linear_velocity.to_array(),
-                        state.angular_velocity.to_array(),
-                    )
-                } else {
-                    (
-                        rec.static_pos.to_array(),
-                        rec.static_rot.to_array(),
-                        [0.0; 3],
-                        [0.0; 3],
-                    )
-                };
+                let motion = self.motion(rec);
                 EntitySnapshot {
                     npc: self.navigation.npc_state(rec.id).cloned().map(Box::new),
                     combat: rec.combat.clone(),
                     id: rec.id,
                     name: rec.name.clone(),
                     tags: rec.tags.clone(),
-                    position: pos,
-                    rotation: rot,
+                    position: motion.position.to_array(),
+                    rotation: motion.rotation.to_array(),
                     scale: rec.scale.to_array(),
-                    linear_velocity: lin,
-                    angular_velocity: ang,
+                    linear_velocity: motion.linear_velocity.to_array(),
+                    angular_velocity: motion.angular_velocity.to_array(),
                     heightfield: rec
                         .collider
                         .as_ref()
@@ -1406,6 +1398,16 @@ impl SimCore {
 }
 
 impl ScriptHost for SimCore {
+    fn network_snapshot(&self) -> kardyn_script::network::SessionSnapshot {
+        self.network_active.clone()
+    }
+    fn network_submit_input(&mut self, input: kardyn_script::network::LocalInput) -> bool {
+        if !self.network_active.online || !input.valid() {
+            return false;
+        }
+        self.network_input = Some(input);
+        true
+    }
     fn tick(&self) -> u64 {
         self.clock.tick()
     }
@@ -3013,6 +3015,9 @@ impl Simulation {
             assets: AssetCache::new(),
             motion_meshes: HashMap::new(),
             input: InputState::new(),
+            network_pending: None,
+            network_active: Default::default(),
+            network_input: None,
             has_replay: replay.is_some(),
             is_test,
             last_collisions: Vec::new(),
@@ -3488,6 +3493,8 @@ impl Simulation {
                     "invalid action bindings at tick {tick}"
                 );
             }
+            core.network_active = core.network_pending.take().unwrap_or_default();
+            core.network_input = None;
             let tick = core.clock.advance_tick();
             core.events.advance();
             let editing = core.menu.as_ref().is_some_and(|menu| menu.accepts_text());
@@ -3740,6 +3747,7 @@ impl Simulation {
             pending.drain(..excess);
             next.pending_live_audio = pending;
         }
+        next_sim.core.borrow_mut().network_input = self.core.borrow_mut().network_input.take();
         *self = next_sim;
         Ok(())
     }
@@ -3965,6 +3973,9 @@ impl Simulation {
             assets: AssetCache::new(),
             motion_meshes: HashMap::new(),
             input: InputState::new(),
+            network_pending: None,
+            network_active: Default::default(),
+            network_input: None,
             has_replay,
             is_test,
             last_collisions: Vec::new(),
@@ -4051,6 +4062,23 @@ impl Simulation {
     /// Return all audio clip definitions collected across the initial scene and any transitioned scenes.
     pub fn all_recorded_audio_clips(&self) -> Vec<AudioClipDesc> {
         self.recorded_audio_clips.clone()
+    }
+
+    /// Stage a validated session snapshot for the next fixed tick.
+    pub fn set_network_snapshot(
+        &mut self,
+        snapshot: kardyn_script::network::SessionSnapshot,
+    ) -> bool {
+        if !snapshot.valid() {
+            return false;
+        }
+        self.core.borrow_mut().network_pending = Some(snapshot);
+        true
+    }
+
+    /// Take the last input submitted during the most recent fixed tick.
+    pub fn take_network_input(&mut self) -> Option<kardyn_script::network::LocalInput> {
+        self.core.borrow_mut().network_input.take()
     }
 
     pub fn step_once_with_input(
@@ -5956,3 +5984,6 @@ collider = { shape = "box", half_extents = [1.0, 1.0, 1.0], is_sensor = true }
 
 #[cfg(test)]
 mod ballistics_tests;
+
+#[cfg(test)]
+mod network_script;

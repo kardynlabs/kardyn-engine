@@ -822,6 +822,21 @@ export interface LocalizationApi {
   t(key: string, params?: Record<string, string>): string;
 }
 
+/** Host-supplied data for one fixed tick. No transport is exposed to scripts. */
+export interface NetworkInput { buttons: number; axes: [number, number]; }
+export interface NetworkPlayerInput { playerId: number; input: NetworkInput; }
+export interface NetworkSnapshot {
+  online: boolean;
+  tick: number;
+  localPlayerId: number | null;
+  players: NetworkPlayerInput[];
+}
+export interface NetworkApi {
+  snapshot(): NetworkSnapshot;
+  /** Replace this tick's local input. Returns false offline or for invalid input. */
+  submitInput(input: NetworkInput): boolean;
+}
+
 export interface WorldApi {
   readonly tick: number;
   readonly dt: number;
@@ -830,6 +845,7 @@ export interface WorldApi {
   readonly isTest: boolean;
   /** A native menu is currently suspending gameplay. */
   isPaused(): boolean;
+  readonly network: NetworkApi;
   readonly input: InputApi;
   readonly ui: HudApi;
   readonly state: StateApi;

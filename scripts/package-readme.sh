@@ -21,6 +21,8 @@ GUIDE
 else
     bin='./kardyn'
     if [[ "$target" == *windows* ]]; then bin='.\kardyn.exe'; fi
+    race='./examples/sparkshift/sparkshift'
+    if [[ "$target" == *windows* ]]; then race='.\examples\sparkshift\sparkshift.exe'; fi
     cat <<GUIDE
 ## Run the bundled CLI
 
@@ -32,6 +34,8 @@ $bin test --headless examples/third-person-3d/scene.toml --replay examples/third
 $bin run examples/third-person-3d/scene.toml --window
 $bin test --headless examples/soundcheck-2d/profile.toml --replay examples/soundcheck-2d/profile.json
 $bin --help
+$race check
+$race host --bot
 \`\`\`
 
 The first command should print \`kardyn ${tag#v}\`. See [Beacon 03](examples/third-person-3d/README.md) for controls and replay scenarios. The [listener profile](examples/soundcheck-2d/README.md#listener-profile) demonstrates text entry, scrolling and language selection. Try [Caldera](examples/sanctuary-3d/CALDERA.md) to check terrain and reflections or [stress-test large scenes](docs/benchmarks/stress-scenes.md).
@@ -40,6 +44,8 @@ fi
 cat <<'GUIDE'
 
 ## Guides
+
+See the [v0.17.0 upgrade notes](docs/v0.17.0.md) for [native multiplayer](docs/multiplayer.md), [hosted script input](docs/network-scripting.md) and trusted LAN requirements. The browser runtime remains single-player.
 
 See the [v0.16.0 upgrade notes](docs/v0.16.0.md) for changes to native input and audio, replay compatibility and platform limits.
 

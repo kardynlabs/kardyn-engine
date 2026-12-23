@@ -1,6 +1,6 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The v0.16.0 development focus is native UI, audio and input. The latest stable release is v0.15.0. Defer mobile stability work and further editor changes.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The v0.17.0 development focus is native multiplayer. The latest stable release is v0.16.0. Defer mobile stability work and further editor changes.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
@@ -39,7 +39,7 @@ Deferred. Revisit mobile save persistence and device verification in a later mil
 2. **Controls and persistence**. [Named actions and preferences](docs/game-systems.md) support keyboard, mouse and controller bindings, Linux and Windows XInput rumble [#7](https://github.com/kardynlabs/kardyn-engine/issues/7) and player settings independent of save slots. [Input profiles](docs/input-profiles.md) add digital rebinding and map switching. Verify physical disconnects, reconnects and rumble on Linux and Windows. A macOS controller backend remains open.
 3. **Audio**. The [Rust mixer](docs/game-systems.md#music-and-spatial-sound) supports music fades [#6](https://github.com/kardynlabs/kardyn-engine/issues/6) and full-volume radii for spatial sounds. The [native audio guide](docs/audio-mixing.md) covers filters, shared delay or room effects and music transitions. Live playback supports [opt-in PCM WAV streaming](docs/audio-streaming.md). Browser support for these controls remains open.
 4. **Character gameplay**. [Beacon 03](examples/third-person-3d/README.md) covers third-person movement, camera collision and [animation transitions](docs/animation.md). [Signal Duel](examples/third-person-3d/README.md#signal-duel) exercises [melee timing](docs/combat.md) and [NPC decisions](docs/npcs.md). The controller requires native 3D. Native 2D and 3D games share combat, NPCs, [inventory and equipment](docs/inventory.md) and [abilities and status effects](docs/abilities.md).
-5. **Multiplayer**. Build Rust networking primitives for input exchange and state snapshots. Keep packet processing out of scripts.
+5. **Multiplayer**. The [native preview](docs/multiplayer.md) supports two to eight players on trusted networks. Sparkshift exercises two-player prediction and reconnects. Loopback tests cover four and eight players. Replication covers selected transforms, component keys and manual animation playback. Larger scenes, wider cross-platform testing and browser transport remain open.
 
 ## Track 5. Agent-first creator tooling and original games
 

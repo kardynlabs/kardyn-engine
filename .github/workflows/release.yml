@@ -104,6 +104,9 @@ jobs:
           "$bin" init "$tmp/relay-garden" --template top-down-2d
           cmp sdk/kardyn.d.ts "$tmp/relay-garden/sdk/kardyn.d.ts"
           "$bin" test --headless "$tmp/relay-garden/scene.toml"
+          race=./examples/sparkshift/sparkshift
+          if [[ "${{ matrix.target }}" == *windows* ]]; then race="$race.exe"; fi
+          "$race" check
           soundcheck=examples/soundcheck-2d
           "$bin" test --headless "$soundcheck/scene.toml" --replay "$soundcheck/replay.json"
           "$bin" test --headless "$soundcheck/profile.toml" --replay "$soundcheck/profile.json"
@@ -211,7 +214,8 @@ jobs:
             test -s "$out/$base.tar.gz.sha256"
             test -s "$out/$base.sig"
             test "$(find "$out" -type f | wc -l | tr -d ' ')" = 3
-            tar -xzf "$out/$base.tar.gz" -C "$tmp" "$base/kardyn"
+            tar -xzf "$out/$base.tar.gz" -C "$tmp" "$base/kardyn" "$base/examples/sparkshift/sparkshift"
+            test "$(lipo -archs "$tmp/$base/examples/sparkshift/sparkshift")" = "$arch"
             test "$(lipo -archs "$tmp/$base/kardyn")" = "$arch"
           done
 
