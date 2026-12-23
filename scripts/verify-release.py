@@ -102,6 +102,14 @@ def verify_archive(directory, tag, target, public_key, require_signed):
                 for file in ("README.md", "scene.toml", "script.ts", "replay.json",
                              "profile.toml", "profile.ts", "profile.json"):
                     read(f"examples/soundcheck-2d/{file}")
+        if version >= (0, 17, 0):
+            for doc in ("v0.17.0", "multiplayer", "network-scripting"):
+                read(f"docs/{doc}.md")
+            if target != "wasm32":
+                for sprite in ("cell", "circuit", "crystal", "hunter", "ship"):
+                    read(f"examples/sparkshift/assets/{sprite}.png")
+                require(b"readonly network: NetworkApi" in read("sdk/kardyn.d.ts"),
+                        f"Missing network declarations for {target}")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")
@@ -111,20 +119,34 @@ def verify_archive(directory, tag, target, public_key, require_signed):
             read("sdk/kardyn.d.ts")
             require(read("keys/kardyn-release.pub") == public_key, f"Wrong key in {archive.name}")
             binary = "kardyn.exe" if windows else "kardyn"
-            digest = hashlib.sha256(read(binary)).hexdigest()
+            executables = [binary]
+            if version >= (0, 17, 0):
+                executables.append("examples/sparkshift/sparkshift" + (".exe" if windows else ""))
             sig = directory / (base + ".sig")
-            if require_signed or sig.exists() or f"{base}/{binary}.sig" in names:
-                require(read(binary + ".sig") == sig.read_bytes(), f"Signature mismatch for {target}")
-                require(read(binary + ".pub") == public_key, f"Unexpected signer for {target}")
+            signed = require_signed or sig.exists() or any(
+                f"{base}/{exe}.sig" in names for exe in executables)
+            for exe in executables:
+                digest = hashlib.sha256(read(exe)).hexdigest()
+                if not windows:
+                    require(package.getmember(f"{base}/{exe}").mode & 0o111,
+                            f"Missing execute permission for {exe} on {target}")
+                if not signed:
+                    continue
+                signature = read(exe + ".sig")
+                if exe == binary:
+                    require(signature == sig.read_bytes(), f"Signature mismatch for {target}")
+                require(read(exe + ".pub") == public_key, f"Unexpected signer for {exe} on {target}")
                 with tempfile.TemporaryDirectory() as temp:
                     key = Path(temp) / "public.der"
                     # RFC 8410 SubjectPublicKeyInfo prefix for the pinned Ed25519 key.
                     key.write_bytes(bytes.fromhex("302a300506032b6570032100") + public_key)
                     message = Path(temp) / "digest"
                     message.write_text(digest)
+                    sigfile = Path(temp) / "signature"
+                    sigfile.write_bytes(signature)
                     subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
                                     "-keyform", "DER", "-inkey", key, "-in", message,
-                                    "-sigfile", sig], check=True)
+                                    "-sigfile", sigfile], check=True)
     print("Verified", archive.name)
 
 

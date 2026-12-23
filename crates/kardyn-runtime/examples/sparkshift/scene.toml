@@ -1,0 +1,53 @@
+[scene]
+name = "sparkshift"
+mode = "2d"
+seed = 16
+fixed_dt = 0.016666668
+gravity = [0, 0, 0]
+background = [0.002, 0.003, 0.01, 1]
+default_ticks = 1620
+
+[camera]
+position = [0.0, 0.0, 10.0]
+target = [0.0, 0.0, 0.0]
+ortho_height = 19.2
+
+[[entities]]
+name = "circuit"
+[entities.transform]
+position = [0.000, 0.000, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [5.400, 9.600, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/circuit.png"
+
+[[entities]]
+name = "crystal"
+[entities.transform]
+position = [-4.320, 5.800, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.240, 0.240, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/crystal.png"
+
+[[entities]]
+name = "jet"
+[entities.transform]
+position = [0.000, -1.400, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.575, 0.575, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/ship.png"
+
+[[entities]]
+name = "rival"
+[entities.transform]
+position = [0.000, -1.400, 0.0]
+[entities.render]
+primitive = "sprite"
+size = [0.575, 0.575, 0.1]
+color = [1.0, 1.0, 1.0, 1.0]
+texture = "assets/hunter.png"

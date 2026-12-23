@@ -1,0 +1,13 @@
+[package]
+name = "kardyn-net"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Fixed-tick UDP sessions for two to eight native Kardyn players."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid = { version = "1", features = ["v4", "serde"] }

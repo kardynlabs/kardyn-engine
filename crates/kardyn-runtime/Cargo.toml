@@ -19,3 +19,15 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tempfile = "3"
+
+[dev-dependencies]
+kardyn-net = { path = "../kardyn-net" }
+clap.workspace = true
+
+[[example]]
+name = "sparkshift"
+test = true
+
+[[example]]
+name = "replication"
+test = true

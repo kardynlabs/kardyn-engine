@@ -61,6 +61,13 @@ Run these commands from the extracted desktop archive. On Windows, use `.\kardyn
 ./kardyn run examples/soundcheck-2d/scene.toml --window
 ```
 
+### Native multiplayer in v0.17.0
+
+Run `cargo run --locked -p kardyn-runtime --example sparkshift -- host --bot`
+to race a bot. The [multiplayer guide](docs/multiplayer.md) covers trusted LAN
+play, 2D and 3D replication, [hosted TypeScript](docs/network-scripting.md)
+and the four- and eight-player loopback test. See the [v0.17.0 upgrade notes](docs/v0.17.0.md) for desktop archive commands.
+
 ## Install
 
 The installers download the prebuilt `kardyn` v0.16.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.16.0).

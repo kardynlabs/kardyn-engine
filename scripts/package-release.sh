@@ -16,13 +16,13 @@ if [[ -z "${VERSION}" ]]; then
   exit 1
 fi
 
+BUILD_ARGS=(--release --locked -p kardyn-cli --bin kardyn -p kardyn-runtime --example sparkshift)
 if [[ -n "${TARGET}" ]]; then
   TRIPLE="${TARGET}"
-  BUILD_ARGS=(--release --locked --bin kardyn --target "${TARGET}")
+  BUILD_ARGS+=(--target "${TARGET}")
   BIN_DIR="${ROOT_DIR}/target/${TARGET}/release"
 else
   TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
-  BUILD_ARGS=(--release --locked --bin kardyn)
   BIN_DIR="${ROOT_DIR}/target/release"
 fi
 
@@ -55,8 +55,14 @@ PKG_DIR="${STAGE_DIR}/${ARCHIVE_BASE}"
 mkdir -p "${PKG_DIR}/sdk" "${OUT_DIR}"
 
 cp "${BIN_PATH}" "${PKG_DIR}/${BIN_NAME}"
+RACE_DIR="${PKG_DIR}/examples/sparkshift"
+RACE_BIN="sparkshift${BIN_NAME#kardyn}"
+mkdir -p "$RACE_DIR"
+cp "$BIN_DIR/examples/$RACE_BIN" "$RACE_DIR/"
+cp -R "$ROOT_DIR/crates/kardyn-runtime/examples/sparkshift/assets" "$RACE_DIR/"
 if [[ -n "${KARDYN_SIGNING_KEY_FILE:-}" ]]; then
   "${ROOT_DIR}/scripts/sign-engine.sh" "${PKG_DIR}/${BIN_NAME}" "$KARDYN_SIGNING_KEY_FILE"
+  "$ROOT_DIR/scripts/sign-engine.sh" "$RACE_DIR/$RACE_BIN" "$KARDYN_SIGNING_KEY_FILE"
   cp "${PKG_DIR}/${BIN_NAME}.sig" "${OUT_DIR}/${ARCHIVE_BASE}.sig"
 fi
 cp "${ROOT_DIR}/LICENSE" "${PKG_DIR}/"
@@ -72,7 +78,7 @@ cp "${ROOT_DIR}/${wrapper}"/{LICENSE,NOTICE} "${PKG_DIR}/${wrapper}/"
 cp "${ROOT_DIR}/keys/kardyn-release.pub" "${PKG_DIR}/keys/"
 cp "${ROOT_DIR}/sdk/kardyn.d.ts" "${PKG_DIR}/sdk/"
 cp -R "${ROOT_DIR}/skills" "${PKG_DIR}/skills"
-cp -R "${ROOT_DIR}/examples" "${PKG_DIR}/examples"
+cp -R "${ROOT_DIR}/examples/." "${PKG_DIR}/examples/"
 # Exclude local progress and player preferences from the staged copy.
 find "${PKG_DIR}/examples" -name .kardyn-saves -prune -exec rm -rf '{}' +
 

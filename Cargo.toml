@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kardyn-core",
+    "crates/kardyn-net",
     "crates/kardyn-audio",
     "crates/kardyn-physics",
     "crates/kardyn-script",
@@ -13,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 license-file = "LICENSE"
 authors = ["Youhana Sheriff <youhanasheriff@gmail.com>"]
