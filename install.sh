@@ -2,7 +2,7 @@
 set -eu
 
 REPO="kardynlabs/kardyn-engine"
-DEFAULT_VERSION="v0.16.0"
+DEFAULT_VERSION="v0.17.0"
 VERSION="${KARDYN_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${KARDYN_INSTALL_DIR:-$HOME/.local/bin}"
 
