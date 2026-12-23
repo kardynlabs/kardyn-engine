@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in [v0.15.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.15.0)** Explore terrain, reflections and particles in [Caldera](examples/sanctuary-3d/CALDERA.md). Compare [graphics settings](docs/quality.md) with the [native profiler](docs/profiling.md).
+> **New in [v0.16.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.16.0)** Adjust music and effects in [Soundcheck](examples/soundcheck-2d/README.md), try the localized listener profile or start a [top-down 2D game](docs/top-down-2d.md).
 
 ### Native gameplay systems in v0.12.0
 
@@ -48,9 +48,22 @@ Run `kardyn test --headless examples/third-person-3d/impact.toml` to verify [con
 
 [Caldera](examples/sanctuary-3d/CALDERA.md) combines heightfield terrain, a local reflection probe and particle curves. Run `kardyn capture examples/sanctuary-3d/caldera.toml --ticks 60 --out caldera.png` with the native build. Use the [graphics settings](docs/quality.md), [profiler](docs/profiling.md) and [large-scene checks](docs/benchmarks/stress-scenes.md) to compare workloads on your machine.
 
+### Native audio, menus and input in v0.16.0
+
+See the [v0.16.0 upgrade notes](docs/v0.16.0.md) for compatibility and platform limits.
+
+Try the [top-down 2D starter](docs/top-down-2d.md) and [Soundcheck](examples/soundcheck-2d/README.md). The native SDK adds [menu controls](docs/menu-controls.md), [input profiles](docs/input-profiles.md), [audio mixing with music transitions](docs/audio-mixing.md) and [WAV streaming](docs/audio-streaming.md). Use the [listener profile](examples/soundcheck-2d/README.md#listener-profile) for [text entry](docs/text-input.md), scrolling and [localization](docs/localization.md).
+
+Run these commands from the extracted desktop archive. On Windows, use `.\kardyn.exe`.
+
+```sh
+./kardyn init relay-garden --template top-down-2d
+./kardyn run examples/soundcheck-2d/scene.toml --window
+```
+
 ## Install
 
-The installers download the prebuilt `kardyn` v0.15.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.15.0).
+The installers download the prebuilt `kardyn` v0.16.0 CLI. For the example games, SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.16.0).
 
 **Linux / macOS:**
 
@@ -136,17 +149,6 @@ https://github.com/user-attachments/assets/616bc484-7672-47db-8490-425e2b78a835
 
 Additional examples live in [`examples/bounce-2d`](examples/bounce-2d), [`examples/stack-3d`](examples/stack-3d), [`examples/gltf-3d`](examples/gltf-3d), and [`examples/animated-3d`](examples/animated-3d).
 
-### In development for v0.16.0
-
-See the [v0.16.0 upgrade notes](docs/v0.16.0.md) for compatibility and platform limits.
-
-Build this branch to try the [top-down 2D starter](docs/top-down-2d.md) and [Soundcheck](examples/soundcheck-2d/README.md). The native SDK adds [menu controls](docs/menu-controls.md), [input profiles](docs/input-profiles.md), [audio mixing with music transitions](docs/audio-mixing.md) and [WAV streaming](docs/audio-streaming.md). Try the [listener profile](examples/soundcheck-2d/README.md#listener-profile) for [text entry](docs/text-input.md), scrolling and [localization](docs/localization.md). The v0.15.0 installers above still provide the stable CLI.
-
-```sh
-cargo run --locked -p kardyn-cli --bin kardyn -- init relay-garden --template top-down-2d
-cargo run --locked -p kardyn-cli --bin kardyn -- run examples/soundcheck-2d/scene.toml --window
-```
-
 ## Core Capabilities
 
 - **Deterministic Fixed-Timestep Core**: Simulation runs without a window or GPU, driven by a fixed clock, seeded PRNG, and sparse JSON keyboard/mouse/scroll/gamepad input logs. Re-running any scene verifies bit-exact parity across every tick, including across `world.loadScene` transitions and `world.saveSlot` / `world.loadSlot` checkpoints.
@@ -157,7 +159,7 @@ cargo run --locked -p kardyn-cli --bin kardyn -- run examples/soundcheck-2d/scen
 - **Headless & Windowed `wgpu` Rendering**: 4x MSAA, 3-layer 2048x2048 shadow array (2-cascade CSM directional shadows + primary spotlight perspective shadow map with four bilinear PCF samples), retained static GPU mesh cache with hardware instancing, GPU skeletal skinning via joint-matrix storage buffers, equirectangular skybox dome with 5-mip prefiltered diffuse/specular IBL and grounded hemisphere ambient attenuation, Screen-Space Ambient Occlusion (SSAO), back-to-front sorted `blend` alpha transparency and `mask` alpha cutoff, 6-plane 3D frustum culling, up to 64 clustered Cook-Torrance PBR point and cone spotlights, atmospheric distance fog with solar in-scattering, `Rgba16Float` HDR separable bloom + ACES filmic tone-mapping, PBR albedo/normal/ORM/emissive maps, billboard particles, world-space debug gizmos (`world.debug.*`), anti-aliased TrueType HUD text and framed panels (`world.ui.*`), and interactive `--window` debug tools (`F1` free-fly camera, `F2` collider wireframes, [F3 frame-time graph](docs/frame-timing.md), `F5`/`F6` pause and single-step).
 - **TypeScript Scripting on QuickJS-ng**: In-process TypeScript transpilation with relative imports, transactional hot reload, deterministic `Math.random`/`Date`/`performance.now`, memory and timeout guards, runtime entity/material/post-process/parent mutation, camera shake, and strict [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) types.
 - **Spatial Stereo Audio**: WAV and OGG/Vorbis decoding, equal-power camera-oriented 3D panning (`world.playSoundAt`), [music fades and spatial sound radii](docs/game-systems.md#music-and-spatial-sound), runtime `master`/`sfx`/`music` bus volumes (`world.setAudioBusVolume`), offline stereo WAV export and video audio muxing, plus live PulseAudio/PipeWire, ALSA, CoreAudio (macOS), and WASAPI (Windows) stereo output in `--window` mode.
-- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.15.0-wasm32.tar.gz`).
+- **CLI, MCP, Exports, Signed Releases & WebAssembly**: Single signed `kardyn` binary (`kardyn verify` with built-in Ed25519 release public key), a 7-tool stdio MCP server, standalone project bundler (`kardyn package`), playable static web export (`kardyn export --web`), single-binary native game export (`kardyn export --native`), and a prebuilt `wasm32` browser runtime bundle (`kardyn-v0.16.0-wasm32.tar.gz`).
 
 ## Scene & Script Example
 
