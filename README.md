@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in [v0.19.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.19.0)** Trace missing assets, prefabs and broken imports with [`kardyn validate`](docs/project-validation.md), replace builds safely with `--force` and walk [Relay Garden](docs/v0.19.0.md) from init to verified desktop and browser exports.
+> **New in [v0.20.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.20.0)** Synthesize `frequency_hz` browser audio cues, simulate `revolute`, `fixed` and `distance` physics joints in web exports, host script-level multiplayer with `kardyn host` and `?ws=`, and play the 3-scene [Signal Drift](docs/signal-drift.md) vertical slice ([release notes](docs/v0.20.0.md)).
 
 ### Browser player and crossplay in v0.18.0
 
@@ -76,7 +76,7 @@ The native preview supports two to eight players on trusted private networks. Th
 
 ## Install
 
-The installers download the prebuilt `kardyn` v0.19.0 CLI. For Sparkshift, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.19.0).
+The installers download the prebuilt `kardyn` v0.20.0 CLI. For Sparkshift, Signal Drift, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.20.0).
 
 **Linux / macOS:**
 
