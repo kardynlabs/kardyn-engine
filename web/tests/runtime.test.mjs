@@ -491,6 +491,33 @@ for (const dir of JSON.parse(process.env.KARDYN_WEB_EXPORTS || "[]"))
       assert.ok(p.hud.length > 0, "FPS HUD must render");
       return;
     }
+    if (desc.scene?.name === "signal-drift") {
+      // Exercise Signal Drift: transition from title into the arena, steer, and render HUD.
+      let active = p;
+      active.down.add("Enter");
+      active.pressed.add("Enter");
+      active.step();
+      active.down.delete("Enter");
+      for (let i = 0; i < 12 && !active.nextScene; i++) active.step();
+      assert.ok(active.nextScene, "Signal Drift title must request arena transition");
+      const next = await active.transition(active.nextScene, "signal-drift-arena");
+      active.dispose();
+      active = next;
+      assert.equal(active.scene.scene.name, "signal-drift-arena");
+      assert.ok(active.world.getEntity("player"), "Signal Drift arena must spawn player");
+      const startX = active.world.getEntity("player").position.x;
+      active.down.add("KeyD");
+      for (let i = 0; i < 20; i++) active.step();
+      active.down.delete("KeyD");
+      assert.ok(
+        active.world.getEntity("player").position.x > startX + 0.5,
+        "Signal Drift player must move right",
+      );
+      active.render();
+      assert.ok(active.hud.length > 0, "Signal Drift HUD must render");
+      active.dispose();
+      return;
+    }
     if (!p.world.getEntity("bird")) {
       for (let i = 0; i < 240; i++) p.step();
       p.render();
