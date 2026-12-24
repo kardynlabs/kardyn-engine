@@ -804,3 +804,84 @@ test("debug geometry renders before the HUD and expires after one fixed step", (
   player.render();
   assert.equal(strokes.length, 4);
 });
+
+test("Player registers frequency_hz audio cues without fetching and stays offline without ws", async () => {
+  const desc = scene();
+  desc.audio = [
+    { name: "chime", frequency_hz: 660, duration_secs: 0.12, gain: 0.3 },
+    { name: "bad", frequency_hz: 0, duration_secs: 0.1 },
+  ];
+  let openedSockets = 0;
+  class SpySocket {
+    constructor() {
+      openedSockets++;
+    }
+  }
+  const p = new Player(desc, fakeCanvas(), undefined, null, { WebSocket: SpySocket });
+  await p.load();
+  assert.equal(openedSockets, 0);
+  assert.equal(p.clips.has("chime"), true);
+  assert.equal(p.clips.get("chime").frequency_hz, 660);
+  assert.equal(p.clips.has("bad"), false);
+  assert.equal(p.world.network.snapshot().online, false);
+  assert.equal(p.world.network.submitInput({ buttons: 1, axes: [0, 0] }), false);
+  p.dispose();
+});
+
+test("Player with ws option attaches world.network and carries the connection across scene transitions", async (t) => {
+  const sockets = [];
+  class FakeSocket {
+    static OPEN = 1;
+    readyState = 1;
+    sent = [];
+    closed = false;
+    listeners = new Map();
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+      queueMicrotask(() => this.emit("open"));
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    emit(type, event = {}) {
+      for (const fn of this.listeners.get(type) ?? []) fn(event);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+      this.emit("close");
+    }
+  }
+  const src = scene();
+  src.scene.scenes = ["next.toml"];
+  const p = new Player(src, fakeCanvas(), undefined, null, {
+    ws: "ws://127.0.0.1:47718",
+    players: 2,
+    WebSocket: FakeSocket,
+  });
+  await p.load();
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].url, "ws://127.0.0.1:47718");
+  const client = p.netClient;
+  assert.ok(client);
+  const destination = scene();
+  t.mock.method(globalThis, "fetch", async () => Response.json(destination));
+  assert.ok(p.world.loadScene("next.toml"));
+  const next = await p.transition(p.nextScene, "net-next");
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].closed, false);
+  assert.equal(next.netClient, client);
+  assert.equal(p.netClient, null);
+  p.dispose();
+  assert.equal(sockets[0].closed, false, "disposing source scene must keep transferred socket open");
+  next.dispose();
+  assert.equal(sockets[0].closed, true, "disposing final scene must close socket");
+});

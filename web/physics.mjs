@@ -37,6 +37,7 @@ function engineState(p) {
       surface: null,
       orbit: null,
       contacts: new Set(),
+      jointFrames: new WeakMap(),
     });
   return state.get(p);
 }
@@ -275,10 +276,8 @@ const colliders = (p) => [
   ...sorted(p).filter((e) => e.collider),
   ...(is2d(p) ? buildTilemapSpans(p.scene) : []),
 ];
-function inverseInertia(e, torque, two) {
-  if (!invMass(e) || e.body.fixed_rotation || patches.has(e)) return [0, 0, 0];
-  const g = geometry(e, two),
-    m = 1 / invMass(e),
+function inertiaDiagonal(e, g, two) {
+  const m = 1 / invMass(e),
     h = g.h;
   const inertia = g.round
     ? [0.4 * m * g.r * g.r, 0.4 * m * g.r * g.r, 0.4 * m * g.r * g.r]
@@ -287,7 +286,14 @@ function inverseInertia(e, torque, two) {
         (m * (h[0] ** 2 + h[2] ** 2)) / 3,
         (m * (h[0] ** 2 + h[1] ** 2)) / 3,
       ];
-  if (two) return [0, 0, torque[2] / Math.max(EPS, g.round ? (m * g.r * g.r) / 2 : inertia[2])];
+  if (two && g.round) inertia[2] = (m * g.r * g.r) / 2;
+  return inertia;
+}
+function inverseInertia(e, torque, two) {
+  if (!invMass(e) || e.body.fixed_rotation || patches.has(e)) return [0, 0, 0];
+  const g = geometry(e, two),
+    inertia = inertiaDiagonal(e, g, two);
+  if (two) return [0, 0, torque[2] / Math.max(EPS, inertia[2])];
   return world(
     local(torque, g.ax).map((v, i) => v / Math.max(EPS, inertia[i])),
     g.ax,
@@ -446,6 +452,163 @@ function recordImpact(p, a, b, h, speed) {
     impactFlag(p, actor.name, w, true);
   }
 }
+// Scene anchors and hinge axes are in world space. Bind both frames once, before
+// gravity moves either body, and rebind if a named entity is replaced.
+function bindJoint(p, desc, a, b) {
+  const two = is2d(p),
+    distance = desc.kind === "distance",
+    pa = planar(p, desc.anchor_a ?? (distance ? position(a) : desc.anchor_b ?? position(invMass(b) ? a : b))),
+    pb = planar(p, distance ? desc.anchor_b ?? position(b) : pa),
+    z = [0, 0, 1],
+    axis = two ? z : unit(desc.axis ?? z, z),
+    ref = unit(cross(Math.abs(axis[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0], axis)),
+    target = desc.length ?? len(sub(pb, pa)),
+    min = Math.max(0, desc.min_length ?? desc.min_distance ?? target),
+    max = Math.max(min, desc.max_length ?? desc.max_distance ?? target);
+  function frame(e, anchor) {
+    const ax = axes(e, two);
+    return {
+      offset: local(planar(p, sub(anchor, position(e))), ax),
+      axis: local(axis, ax),
+      ref: local(ref, ax),
+    };
+  }
+  return {
+    a, b, two, distance, min, max,
+    fa: frame(a, pa),
+    fb: frame(b, pb),
+    limits: desc.kind === "fixed" ? [0, 0] : desc.limits_deg?.map((v) => v * RAD),
+  };
+}
+
+function sceneJoints(p, cache) {
+  if (!p.scene.joints?.length) return null;
+  const joints = [], connected = new Set(), members = new Set();
+  for (const desc of p.scene.joints) {
+    if (!["fixed", "revolute", "distance"].includes(desc.kind)) continue;
+    const a = p.entities.get(desc.entity_a), b = p.entities.get(desc.entity_b);
+    if (!a?.collider || !b?.collider || a === b || !(invMass(a) + invMass(b))) continue;
+    let joint = cache.get(desc);
+    if (joint?.a !== a || joint.b !== b) {
+      joint = bindJoint(p, desc, a, b);
+      cache.set(desc, joint);
+    }
+    joints.push(joint);
+    members.add(a);
+    members.add(b);
+    if (!desc.collide_connected) connected.add([a.name, b.name].sort().join("\0"));
+  }
+  return { joints, connected, members };
+}
+
+// Angular velocities are world-space vectors. Rotate the basis about that
+// vector, then convert back to the same XYZ Euler convention used by axes().
+function rotateBody(e, axis, angle, two) {
+  if (Math.abs(angle) < EPS) return;
+  const r = e.transform.rotation_deg ??= [0, 0, 0];
+  if (two || (Math.abs(axis[2]) === 1 && !axis[0] && !axis[1])) {
+    r[2] += axis[2] * angle / RAD;
+    return;
+  }
+  const c = Math.cos(angle), s = Math.sin(angle),
+    [x, y, z] = axes(e).map((v) =>
+      add(add(mul(v, c), mul(cross(axis, v), s)), mul(axis, dot(axis, v) * (1 - c))),
+    ),
+    horizontal = Math.hypot(x[0], x[1]);
+  r[0] = horizontal > EPS ? Math.atan2(y[2], z[2]) / RAD : 0;
+  r[1] = Math.atan2(-x[2], horizontal) / RAD;
+  r[2] = (horizontal > EPS ? Math.atan2(x[1], x[0]) : Math.atan2(-y[0], y[1])) / RAD;
+}
+
+// Correct drift separately from impulses so a positional error cannot add energy.
+function projectJoint(p, j) {
+  const { a, b, fa, fb, two, limits } = j,
+    ia = invMass(a), ib = invMass(b),
+    wa = a.body?.fixed_rotation ? 0 : ia, wb = b.body?.fixed_rotation ? 0 : ib;
+  let ax = axes(a, two), bx = axes(b, two);
+  function align(n, angle) {
+    if (Math.abs(angle) < EPS || !(wa + wb)) return;
+    rotateBody(a, n, angle * wa / (wa + wb), two);
+    rotateBody(b, n, -angle * wb / (wa + wb), two);
+    ax = axes(a, two);
+    bx = axes(b, two);
+  }
+  if (!j.distance) {
+    if (!two) {
+      const u = world(fa.axis, ax), v = world(fb.axis, bx), normal = cross(u, v);
+      align(unit(normal, world(fa.ref, ax)), Math.atan2(len(normal), dot(u, v)));
+    }
+    j.axis = world(fa.axis, ax);
+    if (limits) {
+      const u = world(fa.ref, ax), v = world(fb.ref, bx),
+        angle = Math.atan2(dot(j.axis, cross(u, v)), dot(u, v));
+      j.angle = clamp(angle, ...limits);
+      align(j.axis, angle - j.angle);
+    }
+  }
+  j.ra = world(fa.offset, ax);
+  j.rb = world(fb.offset, bx);
+  const delta = planar(p, sub(add(position(b), j.rb), add(position(a), j.ra)));
+  let correction = delta;
+  if (j.distance) {
+    j.normal = unit(delta, [1, 0, 0]);
+    const d = len(delta);
+    j.length = clamp(d, j.min, j.max);
+    correction = mul(j.normal, d - j.length);
+  }
+  if (ia) a.transform.position = add(position(a), mul(correction, ia / (ia + ib)));
+  if (ib) b.transform.position = sub(position(b), mul(correction, ib / (ia + ib)));
+}
+
+// Each row cancels relative speed along one constrained direction. Precompute
+// the angular response once per substep and iterate in scene order.
+function solveJointVelocities({ joints, members }, two) {
+  const rows = [], inverse = new Map();
+  for (const e of members) {
+    if (!invMass(e) || e.body.fixed_rotation) continue;
+    const g = geometry(e, two), inertia = inertiaDiagonal(e, g, two);
+    inverse.set(e, (t) => world(local(t, g.ax).map((v, i) =>
+      two && i !== 2 ? 0 : v / Math.max(EPS, inertia[i])), g.ax));
+  }
+  const zero = [0, 0, 0], basis = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  for (const { a, b, ra, rb, axis, angle, limits, distance, normal, length, min, max } of joints) {
+    const ia = invMass(a), ib = invMass(b);
+    function row(n, angular = false, side = 0) {
+      const dir = angular ? zero : n,
+        ta = angular ? n : cross(ra, n), tb = angular ? n : cross(rb, n),
+        da = inverse.get(a)?.(ta) ?? zero, db = inverse.get(b)?.(tb) ?? zero,
+        denom = (angular ? 0 : ia + ib) + dot(ta, da) + dot(tb, db);
+      if (denom < EPS) return;
+      rows.push(() => {
+        const speed = dot(dir, b.v) - dot(dir, a.v) + dot(tb, b.w) - dot(ta, a.w);
+        if (Math.abs(speed) < EPS || side * speed < 0) return;
+        const impulse = speed / denom;
+        for (let i = 0; i < 3; i++) {
+          a.v[i] += dir[i] * impulse * ia;
+          b.v[i] -= dir[i] * impulse * ib;
+          a.w[i] += da[i] * impulse;
+          b.w[i] -= db[i] * impulse;
+        }
+      });
+    }
+    if (distance && max > EPS) {
+      if (length <= min + EPS || length >= max - EPS)
+        row(normal, false, min === max ? 0 : length <= min + EPS ? -1 : 1);
+      continue;
+    }
+    for (let i = 0; i < (two ? 2 : 3); i++) row(basis[i]);
+    if (distance) continue;
+    if (!two) {
+      const tangent = unit(cross(axis, Math.abs(axis[1]) < 0.9 ? basis[1] : basis[0]));
+      row(tangent, true);
+      row(cross(axis, tangent), true);
+    }
+    if (limits && (angle <= limits[0] + EPS || angle >= limits[1] - EPS))
+      row(axis, true, limits[0] === limits[1] ? 0 : angle <= limits[0] + EPS ? -1 : 1);
+  }
+  for (let pass = 0; pass < 24; pass++) for (const solve of rows) solve();
+}
+
 /** Advance physics only. The host owns tick increments, scripts and animation. */
 export function stepPhysics(player, onCollision) {
   const s = engineState(player),
@@ -457,6 +620,7 @@ export function stepPhysics(player, onCollision) {
     }
   stepNavigation(player);
   const bodies = colliders(player),
+    constraints = sceneJoints(player, s.jointFrames),
     two = is2d(player),
     contacts = new Set(),
     events = new Map();
@@ -495,21 +659,27 @@ export function stepPhysics(player, onCollision) {
           ),
         );
       if (!controlled) e.transform.position = add(position(e), mul(planar(player, e.v), hdt));
-      if (!e.body.fixed_rotation)
-        e.transform.rotation_deg = add(
-          e.transform.rotation_deg ?? [0, 0, 0],
-          mul(two ? [0, 0, e.w[2]] : e.w, hdt / RAD),
-        );
+      if (!e.body.fixed_rotation) {
+        if (!two && constraints?.members.has(e))
+          rotateBody(e, unit(e.w), len(e.w) * hdt, two);
+        else
+          e.transform.rotation_deg = add(
+            e.transform.rotation_deg ?? [0, 0, 0],
+            mul(two ? [0, 0, e.w[2]] : e.w, hdt / RAD),
+          );
+      }
       e.v = mul(e.v, 1 / (1 + (e.body.linear_damping ?? 0) * hdt));
       e.w = mul(e.w, 1 / (1 + (e.body.angular_damping ?? 0) * hdt));
     }
-    for (let iteration = 0; iteration < 8; iteration++)
+    for (let iteration = 0; iteration < 8; iteration++) {
+      if (constraints) for (const j of constraints.joints) projectJoint(player, j);
       for (let i = 0; i < bodies.length; i++)
         for (let j = i + 1; j < bodies.length; j++) {
           const a = bodies[i],
             b = bodies[j];
           if (
             !matches(a, b) ||
+            constraints?.connected.has([a.name, b.name].sort().join("\0")) ||
             (!invMass(a) &&
               !invMass(b) &&
               a.body?.body_type !== "kinematic" &&
@@ -534,9 +704,14 @@ export function stepPhysics(player, onCollision) {
           }
           if (!sensor) resolve(player, a, b, hit);
         }
+    }
+    if (constraints) {
+      for (const j of constraints.joints) projectJoint(player, j);
+      solveJointVelocities(constraints, two);
+    }
   }
   for (const e of bodies)
-    if (e.flatSupport && (e.body?.friction ?? 0.5) > 0 && !e.body.fixed_rotation) {
+    if (e.flatSupport && !constraints?.members.has(e) && (e.body?.friction ?? 0.5) > 0 && !e.body.fixed_rotation) {
       const damping = Math.exp(-12 * (e.body.friction ?? 0.5) * dt);
       e.w = mul(e.w, damping);
       for (const axis of two ? [2] : [0, 2]) {

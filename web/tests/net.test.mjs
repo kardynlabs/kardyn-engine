@@ -4,7 +4,14 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { KardynNetClient, createWorldNetworkAdapter, parseKardynPacket } from "../net.mjs";
+import {
+  KardynNetClient,
+  SCRIPT_SESSION_PROTOCOL,
+  createScriptSessionClient,
+  createWorldNetworkAdapter,
+  parseKardynPacket,
+} from "../net.mjs";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   SparkshiftRace,
   Pilot,
@@ -675,3 +682,61 @@ test(
     );
   },
 );
+
+test("script sessions predict only local input and reject malformed snapshots", () => {
+  const c = createScriptSessionClient({
+    url: "ws://localhost:1234",
+    WebSocket: FakeSocket,
+    protocolId: 81,
+  });
+  const idle = { buttons: 0, axes: [0, 0] };
+  const input = { buttons: 3, axes: [-0.5, 1] };
+  c.step();
+  welcome(c);
+  c.step();
+  state(c, { game: { inputs: [idle, idle] } });
+  c.step(input);
+  assert.deepEqual(c.predicted().inputs, [input, idle]);
+  assert.deepEqual(c.latest.inputs, [idle, idle]);
+  for (const inputs of [null, [idle], [idle, { buttons: 1, axes: [2, 0] }]]) {
+    state(c, { tick: 12, game: { inputs } });
+    c.step();
+    assert.equal(c.serverTick, 10);
+    assert.deepEqual(c.socket.sent.at(-1)[2].Input.input, idle);
+  }
+  c.leave();
+});
+
+test("live script clients receive clamped controls and return to the lobby on leave", async (t) => {
+  const server = processLines([
+    "run", "--quiet", "--locked", "-p", "kardyn-cli", "--",
+    "host", "--ws", "127.0.0.1:0", "--udp", "127.0.0.1:0", "--players", "2", "--ticks", "600",
+  ]);
+  t.after(() => server.process.kill());
+  const ws = (await server.line(/^Kardyn host WebSocket listening on /)).split(" on ")[1];
+  const clients = [0, 1].map(() => createScriptSessionClient({ url: `ws://${ws}` }));
+  t.after(() => clients.forEach((client) => client.leave()));
+  assert.equal(clients[0].protocolId, SCRIPT_SESSION_PROTOCOL);
+  const adapters = clients.map(createWorldNetworkAdapter);
+  const input = { buttons: 0xffffffff, axes: [-2, 5] };
+  for (let tick = 0; tick < 180; tick++) {
+    // Bypass script validation to exercise native host sanitization.
+    for (const client of clients) client.step(input);
+    if (clients.every((c) => c.latest?.inputs.every((i) => i.buttons === input.buttons))) break;
+    await delay(16);
+  }
+  assert.deepEqual(adapters.map((a) => a.snapshot().localPlayerId).sort(), [0, 1]);
+  for (const api of adapters) {
+    assert.deepEqual(api.snapshot().players, [0, 1].map((playerId) => ({
+      playerId, input: { buttons: input.buttons, axes: [-1, 1] },
+    })));
+  }
+  clients[0].leave();
+  for (let tick = 0; tick < 120 && clients[1].status === "playing"; tick++) {
+    await delay(16);
+    clients[1].step();
+  }
+  assert.equal(clients[0].status, "disconnected");
+  assert.equal(clients[1].status, "waiting");
+  assert.ok(adapters[1].snapshot().players.every((p) => p.input.buttons === 0));
+});

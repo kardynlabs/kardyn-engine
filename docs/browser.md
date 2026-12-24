@@ -1,6 +1,6 @@
 # Browser player
 
-Use the v0.19.0 desktop archive to export games. For an existing game, read the [upgrade notes](v0.19.0.md). The CLI embeds the browser modules at build time. Rebuild it after editing files under `web/` in a source checkout.
+Use the v0.20.0 desktop archive to export games. For an existing game, read the [upgrade notes](v0.20.0.md). The CLI embeds the browser modules at build time. Rebuild it after editing files under `web/` in a source checkout.
 
 ## Export and play
 
@@ -29,12 +29,12 @@ Set `KARDYN` to the absolute path of the CLI as in the walkthrough. Without `--f
 ## What to test
 
 - **Animation.** The player samples glTF clips and performs skinning on the CPU. It exposes state machines, blends, layers, root motion, events and IK. Check deformation and bone attachments on each target rig. Native materials, lighting and post-processing can look different.
-- **Movement.** Use `platformer-2d` for controller and pickup checks, `stack-3d` for contacts and `fps-3d` for shots and momentum transfer. Browser physics runs in JavaScript. Mesh colliders use bounds, continuous collision detection uses bounded substeps, and contact points, trajectories and resting positions can differ from Box2D and Jolt. Keep authoritative simulation on one host.
+- **Movement.** Use `platformer-2d` for controller and pickup checks, `stack-3d` for contacts, `foundry-3d` for `revolute` and `fixed` pendulum joints and `fps-3d` for shots and momentum transfer. Browser physics runs in JavaScript with `revolute`, `fixed` and `distance` constraints. Mesh colliders use bounds, continuous collision detection uses bounded substeps, and contact points, trajectories and resting positions can differ from Box2D and Jolt. Keep authoritative simulation on one host.
 - **Gameplay.** Components, events, pools, inventory, abilities, melee, NPCs and navigation run through the scene's world API. Check the return value when configuring a subsystem. Configure navigation before enabling an NPC. Advanced native particle emitters and the native decal pass remain outside this player.
 - **Seeded replays.** The destination starts its random sequence from its own seed plus the carried tick. Native and browser `world.rand()` draws match when both consume the same number of samples in the same order. Differences in contacts or particle effects can change that order.
 - **Scene changes.** Declare destinations in `scene.scenes`. `preloadScene` fetches one exported JSON descriptor. Meshes, images, sounds and scripts load on activation. The new scene receives the tick, held keys, world state, named inventories and marked roots with their components before its initialization hooks run. A failed load keeps the old scene active. The player stages slot and preference writes during synchronous `onInit` hooks. Later hooks can read them. A failed hook discards the writes. If the browser rejects a write during commit, the player tries to restore the previous values. Storage across multiple keys is not atomic across crashes or concurrent tabs.
 - **Data.** Preferences and save slots use browser storage scoped by origin and export directory. Moving a site to a different path creates a separate namespace. Check save results and slot status. A browser can deny or clear storage. A host with no storage API has only an in-memory slot fallback.
-- **Menus and sound.** Export `examples/soundcheck-2d/profile.toml` for text input, localization and preferences. Navigate with Tab, arrows or a supported gamepad, use Enter or NumpadEnter to activate, or tap a control. Interact with the page to unlock audio. The mixer plays file-backed clips with Web Audio. The room effect differs from the native mixer. Native disk streaming and frequency-only cues are outside this path.
+- **Menus and sound.** Export `examples/soundcheck-2d/profile.toml` or `examples/signal-drift/scene.toml` for text input, localization, menus and preferences. Navigate with Tab, arrows or a supported gamepad, use Enter or NumpadEnter to activate, or tap a control. Interact with the page to unlock audio. The mixer plays both file-backed clips and synthesized `frequency_hz` cues through Web Audio. The room effect differs from the native mixer. Native disk streaming remains outside this path.
 
 ## Sparkshift Crystal Race
 
@@ -52,7 +52,17 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory web
 
 Open [the race client](http://127.0.0.1:8000/sparkshift.html?ws=ws://127.0.0.1:47718). Steer with WASD or the arrows, vote for a rematch with Enter and toggle network stats with F3. For a windowless server, replace the host arguments with `server 127.0.0.1:47717 --ws 127.0.0.1:47718` and join the other slot with a native client or bot.
 
-The native server owns the race state. UDP and WebSocket clients share player slots and reconnect reservations. The WebSocket listener is opt-in. Keep it on loopback or a trusted private network. The example provides no TLS, user accounts or public matchmaking. A normal scene export starts offline. Custom hosts can connect a `KardynNetClient` using `player.gameplay.attachNetwork(createWorldNetworkAdapter(client))` from `net.mjs` and advance the client once per simulation tick.
+The native server owns the race state. UDP and WebSocket clients share player slots and reconnect reservations. The WebSocket listener is opt-in. Keep it on loopback or a trusted private network. The example provides no TLS, user accounts or public matchmaking. A normal scene export starts offline.
+
+## Hosted script sessions
+
+Standard browser exports can also attach `world.network` directly to a native host over WebSocket:
+
+```sh
+kardyn host examples/signal-drift --ws 127.0.0.1:47718 --players 2
+```
+
+Open an exported scene with `?ws=ws://127.0.0.1:47718` (and optional `&players=2..8`) to automatically connect `KardynNetClient` and carry the live session across scene transitions. Without `?ws=...`, exported scenes stay offline with zero network connections. Custom hosts can still call `player.gameplay.attachNetwork(createWorldNetworkAdapter(client))` from `net.mjs` and advance the client once per simulation tick.
 
 ## Regression checks
 

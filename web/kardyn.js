@@ -1,6 +1,7 @@
 import { createPhysicsEngine } from "./physics.mjs";
 import { createAnimationSystem, parseGltfRig } from "./animation.mjs";
 import { createGameplayRuntime, SceneStorage } from "./gameplay.mjs";
+import { createScriptSessionClient, createWorldNetworkAdapter } from "./net.mjs";
 import { createUiAudioInput } from "./ui_audio_input.mjs";
 
 // Dependency-free scene player. Simulation uses a fixed clock independent of rendering.
@@ -1023,12 +1024,28 @@ function seedRng(seed) {
   return state;
 }
 
+function scriptSession(options) {
+  const query = new URLSearchParams(globalThis.location?.search);
+  const url = options.ws ?? query.get("ws");
+  if (!url) return null;
+  return createScriptSessionClient({
+    url,
+    capacity: Number(options.players ?? query.get("players") ?? 2),
+    WebSocket: options.WebSocket,
+  });
+}
+
+const offlineNetwork = {
+  snapshot: () => ({ online: false, tick: 0, localPlayerId: null, players: [] }),
+};
+
 export class Player {
   constructor(
     scene,
     canvas,
     base = new URL("./", import.meta.url),
     previous = null,
+    options = {},
   ) {
     this.scene = structuredClone(scene);
     this.canvas = canvas;
@@ -1127,6 +1144,13 @@ export class Player {
           this.world.components.set(name, key, components.get(name, key));
       }
     }
+    this.setNetworkClient(previous ? previous.netClient : scriptSession(options));
+  }
+  setNetworkClient(client) {
+    this.netClient = client;
+    this.gameplay.attachNetwork(
+      client ? createWorldNetworkAdapter(client) : offlineNetwork,
+    );
   }
   sceneUrl(path) {
     return new URL(path.replace(/\.toml$/, ".json"), this.assetBase);
@@ -1161,13 +1185,18 @@ export class Player {
       next.down = new Set(this.down);
       next.previousDown = new Set(next.down);
       next.mouse = { ...this.mouse };
+      // The destination borrows the session until its scripts initialize.
+      this.setNetworkClient(null);
       return next;
     } catch (error) {
+      next.setNetworkClient(null);
       next.dispose();
       throw error;
     }
   }
   dispose() {
+    this.netClient?.leave();
+    this.setNetworkClient(null);
     this.stopMusic();
     if (this.audio) void this.audio.close();
     this.meshRenderer?.dispose?.();
@@ -1502,6 +1531,8 @@ export class Player {
               await fetchOK(new URL(clip.path, this.assetBase))
             ).arrayBuffer(),
           });
+        else if (Number.isFinite(clip.frequency_hz) && clip.frequency_hz > 0)
+          this.clips.set(clip.name, { ...clip });
       }),
     );
     for (const s of this.scene.scripts) {
@@ -1652,6 +1683,8 @@ export class Player {
   }
   step() {
     this.tick++;
+    // Consume the previous submission and receive state before scripts run.
+    this.netClient?.step();
     this.hud = [];
     this.controls.step({
       width: this.canvas.width,

@@ -47,6 +47,8 @@ cat <<'GUIDE'
 
 ## Guides
 
+See the [v0.20.0 upgrade notes](docs/v0.20.0.md) for browser `frequency_hz` audio synthesis, physics joints, `kardyn host` WebSocket sessions and the [Signal Drift walkthrough](docs/signal-drift.md).
+
 See the [v0.19.0 upgrade notes](docs/v0.19.0.md) for the Relay Garden workflow, dependency provenance diagnostics and safe `--force` exports.
 
 See the [v0.18.0 upgrade notes](docs/v0.18.0.md) to re-export projects, check seeded replays and join a native Sparkshift host from the [browser player](docs/browser.md).

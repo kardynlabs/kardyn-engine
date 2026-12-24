@@ -1,0 +1,12 @@
+[scene]
+name = "signal-drift-summary"
+mode = "2d"
+seed = 202
+fixed_dt = 0.016666668
+gravity = [0, 0, 0]
+background = [0.009, 0.032, 0.055, 1]
+default_ticks = 420
+scenes = ["arena.toml", "scene.toml"]
+
+[[scripts]]
+path = "summary.ts"

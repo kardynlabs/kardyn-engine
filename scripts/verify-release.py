@@ -120,6 +120,13 @@ def verify_archive(directory, tag, target, public_key, require_signed):
                 read("web/sparkshift.html")
         if version >= (0, 19, 0):
             read("docs/v0.19.0.md")
+        if version >= (0, 20, 0):
+            read("docs/v0.20.0.md")
+            read("docs/signal-drift.md")
+            if target != "wasm32":
+                for file in ("README.md", "scene.toml", "arena.toml", "summary.toml",
+                             "title.ts", "arena.ts", "summary.ts", "shared.ts", "replay.json"):
+                    read(f"examples/signal-drift/{file}")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")

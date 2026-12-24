@@ -1088,7 +1088,25 @@ export function createAudioMixer(player = {}) {
     const clip = player.clips?.get?.(name);
     if (!clip) return null;
     try {
-      clip.buffer ??= ctx.decodeAudioData(clip.bytes.slice(0));
+      if (clip.bytes) clip.buffer ??= ctx.decodeAudioData(clip.bytes.slice(0));
+      else if (!clip.buffer) {
+        const { frequency_hz: frequency, duration_secs: seconds } = clip;
+        if (!Number.isFinite(frequency) || frequency <= 0 || typeof ctx.createBuffer !== "function")
+          return null;
+        const rate = ctx.sampleRate || 44100,
+          duration = Number.isFinite(seconds) && seconds > 0 ? clamp(seconds, 0.01, 10) : 0.2,
+          frames = Math.max(1, Math.round(rate * duration)),
+          tone = ctx.createBuffer(1, frames, rate),
+          samples = tone.getChannelData(0),
+          fadeIn = Math.min(rate * 0.005, frames * 0.1),
+          fadeOut = Math.min(rate * 0.01, frames * 0.2),
+          step = (2 * Math.PI * (frequency % rate)) / rate;
+        for (let i = 0; i < frames; i++) {
+          const envelope = Math.min(1, i / fadeIn, (frames - 1 - i) / fadeOut);
+          samples[i] = Math.sin(step * i) * envelope;
+        }
+        clip.buffer = tone;
+      }
       const buffer = await clip.buffer;
       if (music && generation !== token) return null;
       ensureGraph();

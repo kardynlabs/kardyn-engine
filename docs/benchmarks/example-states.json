@@ -64,6 +64,11 @@
     "replay_sha256": null,
     "final_snapshot_sha256": "f65c95800f6c565d56113e9d8b8b9181bd7d26380a65ce66f74b072583fd0dde"
   },
+  "signal-drift": {
+    "ticks_per_run": 420,
+    "replay_sha256": "ab82d7f964cea41d5259acf03e74f0967db0a2ffabc2c607de34a37b8101d8ee",
+    "final_snapshot_sha256": "005a0ff1ed422a7fb17ad6e83d47ef9a30089051657e4ce66f108d7abdd9f2cb"
+  },
   "soundcheck-2d": {
     "ticks_per_run": 120,
     "replay_sha256": "8ec00aff1f7e4dd13fa353bd79181149311cda61acc6744bf96e1fcebb4bcb99",
