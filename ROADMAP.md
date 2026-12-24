@@ -1,8 +1,8 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The latest stable release is [v0.18.0](docs/v0.18.0.md). Defer mobile stability work and further editor changes.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The latest stable release is [v0.19.0](docs/v0.19.0.md). Defer mobile stability work and further editor changes.
 
-Kardyn v0.18.0 expands [browser exports](docs/browser.md) with mesh rendering, animation, gameplay, scene transitions and a WebSocket client for Sparkshift. Hardware validation and broader cross-browser testing remain open.
+Kardyn v0.19.0 improves [project validation](docs/project-validation.md) provenance diagnostics, adds safe `--force` exports that preserve the last working build on failure and verifies [Relay Garden](docs/top-down-2d.md) end to end across desktop and browser exports. Physical GPU rendering was verified on AMD RDNA 2 and Apple M3 Pro (Chrome and Safari 26.6.2) alongside separate-machine Linux-to-macOS Sparkshift crossplay; audible listening, graphical Firefox hardware WebGL and mobile verification remain open.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
