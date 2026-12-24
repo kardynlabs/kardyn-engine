@@ -30,7 +30,11 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in [v0.18.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.18.0)** Export skeletal animation, menus and persistent scenes with the [browser player](docs/browser.md). Race a native Sparkshift host from a browser with the [WebSocket client](docs/browser.md#sparkshift-crystal-race).
+> **New in [v0.19.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.19.0)** Trace missing assets, prefabs and broken imports with [`kardyn validate`](docs/project-validation.md), replace builds safely with `--force` and walk [Relay Garden](docs/v0.19.0.md) from init to verified desktop and browser exports.
+
+### Browser player and crossplay in v0.18.0
+
+Export skeletal animation, menus and persistent scenes with the [browser player](docs/browser.md). Race a native Sparkshift host from a browser with the [WebSocket client](docs/browser.md#sparkshift-crystal-race). See the [v0.18.0 upgrade notes](docs/v0.18.0.md).
 
 ### Native gameplay systems in v0.12.0
 
@@ -72,7 +76,7 @@ The native preview supports two to eight players on trusted private networks. Th
 
 ## Install
 
-The installers download the prebuilt `kardyn` v0.18.0 CLI. For Sparkshift, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.18.0).
+The installers download the prebuilt `kardyn` v0.19.0 CLI. For Sparkshift, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.19.0).
 
 **Linux / macOS:**
 
