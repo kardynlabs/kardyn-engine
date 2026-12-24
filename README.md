@@ -68,7 +68,7 @@ From the extracted desktop archive, start a two-player Sparkshift Crystal Race a
 - Linux and macOS: `./examples/sparkshift/sparkshift host --bot`
 - Windows PowerShell: `.\examples\sparkshift\sparkshift.exe host --bot`
 
-The native preview supports two to eight players on trusted private networks. The [multiplayer guide](docs/multiplayer.md) covers LAN play, 2D and 3D replication, [hosted TypeScript](docs/network-scripting.md) and loopback tests. The browser game remains single-player. See the [v0.17.0 upgrade notes](docs/v0.17.0.md) for compatibility and limits.
+The native preview supports two to eight players on trusted private networks. The [multiplayer guide](docs/multiplayer.md) covers LAN play, 2D and 3D replication, [hosted TypeScript](docs/network-scripting.md) and loopback tests. The hosted maze remains single-player. A separate [browser race client](docs/browser.md#sparkshift-crystal-race) can join a v0.18.0 host. See the [v0.17.0 upgrade notes](docs/v0.17.0.md) for compatibility and limits.
 
 ## Install
 
@@ -270,7 +270,7 @@ kardyn package examples/sanctuary-3d/scene.toml --verify --out dist/sanctuary-3d
 
 ### Playable browser export
 
-The third-person course and duel require the native runtime. The standalone browser player supports the post-step callback but does not run the native character motor, animation graphs, combat, NPCs, inventory or abilities.
+The [v0.18.0 browser player](docs/browser.md) adds skeletal animation, gameplay systems, menus, persistent scene changes and a WebSocket client for Sparkshift Crystal Race. Re-export existing games with the new CLI and [check seeded replays](docs/v0.18.0.md).
 
 Export a scene as a static site with native browser ES modules, sprites, textured 3D meshes, fixed-step physics, keyboard/touch controls, and WebAudio. No npm install or bundler is needed.
 
@@ -283,7 +283,7 @@ python3 -m http.server -d site 8080
 
 Open `http://localhost:8080/flappy-2d/`, `/flappy-3d/`, or `/fps-3d/` (or play them live at [kardynlabs.github.io/kardyn-engine](https://kardynlabs.github.io/kardyn-engine/)). For Flappy demos, Space, click, or touch flaps and R restarts. For East Dock 07, click to lock mouse aim, move with WASD, fire with LMB, aim with RMB, reload with R, jump with Space, crouch with C, and restart with F8. Audio starts on the first interaction. The output directory must be empty. Each export includes a resolved `scene.json`, transitive assets under `assets/`, transpiled `.js` modules, and a SHA-256 `manifest.json`. If `./scripts/build-web.sh` has been run, the built WASM module is also copied; gameplay runs independently of it.
 
-The browser player uses Canvas for 2D sprites and HUD, WebGL for detailed static glTF/GLB meshes (including camera-space viewmodels), and a projected Canvas fallback. Browser collision response uses boxes, capsules, spheres, circles, and planes, with mesh hulls approximated by their bounds. It does not reproduce the native Box2D/Jolt solver or skeletal animations.
+Canvas draws sprites, tiles and the HUD. For 3D meshes the player tries WebGPU, WebGL and then Canvas. Browser physics uses a separate JavaScript solver and approximates mesh colliders by their bounds. Check gameplay on each target.
 
 The `Playable web demos` workflow exports Flappy 2D, Flappy 3D, and East Dock 07 and publishes a switchable landing page using free GitHub Pages. The selector also links to [Sparkshift](https://kardynlabs.github.io/website/demo/sparkshift/), a portrait maze chase hosted on the Kardyn website. Swipe or use WASD or the arrow keys to steer. Select **GitHub Actions** as the repository's Pages source, then run the workflow or push changes to `web/`, `examples/flappy-bird*`, or `examples/fps-3d` on `main`.
 
@@ -347,7 +347,7 @@ A pixel counts once if any red, green, blue or alpha channel changes by more tha
 | [`crates/kardyn-wasm`](crates/kardyn-wasm) | `wasm32-unknown-unknown` C-ABI crate exposing scene parsing/validation, deterministic RNG, tilemap collider merging, and stereo audio synthesis. |
 | [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) | Strict TypeScript type definitions for gameplay scripts. |
 | [`skills/`](skills/) | Reusable `SKILL.md` guides for coding agents building games, running MCP tests, and contributing PRs. |
-| [`web/`](web/) | Dependency-free Canvas/WebGL + WebAudio player, optional WASM module, and demo landing page. |
+| [`web/`](web/) | Dependency-free Canvas/WebGL/WebGPU + Web Audio player, optional WASM module, and demo landing page. |
 | [`keys/`](keys/) | Official Ed25519 public key (`kardyn-release.pub`) for verifying signed release binaries. |
 | [`scripts/`](scripts/) | `package-release.sh` (versioned signed release tarball + SHA-256), `sign-engine.sh`, and `build-web.sh` (WASM browser bundle). |
 

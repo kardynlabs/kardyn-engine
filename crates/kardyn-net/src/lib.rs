@@ -10,6 +10,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod ws;
+
 pub const TIMEOUT_TICKS: u64 = 180;
 const MAX_BYTES: usize = 1200;
 const MAX_READS: usize = 64;
@@ -162,8 +164,38 @@ fn check_capacity<const N: usize>() -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerAddr {
+    Udp(SocketAddr),
+    Ws(u64),
+}
+
+fn send_peer<G: Snapshot>(
+    socket: &UdpSocket,
+    ws: &mut Option<ws::Transport>,
+    addr: PeerAddr,
+    value: impl Serialize,
+) -> io::Result<()> {
+    match addr {
+        PeerAddr::Udp(addr) => send::<G>(socket, addr, value),
+        PeerAddr::Ws(id) => {
+            let bytes = serde_json::to_vec(&("KDN1", G::ID, value))?;
+            if bytes.len() > MAX_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "Kardyn message exceeds 1200 bytes",
+                ));
+            }
+            if let Some(ws) = ws {
+                ws.send(id, &bytes, false);
+            }
+            Ok(())
+        }
+    }
+}
+
 struct Peer<I> {
-    addr: SocketAddr,
+    addr: PeerAddr,
     nonce: Uuid,
     token: Uuid,
     last: u64,
@@ -181,6 +213,7 @@ pub struct Server<A: Authority<N>, const N: usize = 2> {
     round: u64,
     game: A,
     reconnect_window: u64,
+    ws: Option<ws::Transport>,
 }
 
 impl<G: Game<N>, const N: usize> Server<G, N> {
@@ -201,7 +234,25 @@ impl<A: Authority<N>, const N: usize> Server<A, N> {
             peers: std::array::from_fn(|_| None),
             game,
             reconnect_window: 0,
+            ws: None,
         })
+    }
+    /// Enable browser clients on a separate non-blocking WebSocket listener.
+    /// Native UDP and browser clients share the same player slots and protocol.
+    pub fn enable_websocket(&mut self, addr: SocketAddr) -> io::Result<SocketAddr> {
+        if self.ws.is_some() {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "WebSocket listener already enabled",
+            ));
+        }
+        let ws = ws::Transport::bind(addr)?;
+        let address = ws.address()?;
+        self.ws = Some(ws);
+        Ok(address)
+    }
+    pub fn ws_address(&self) -> Option<SocketAddr> {
+        self.ws.as_ref().and_then(|ws| ws.address().ok())
     }
     /// Reserve timed-out players for at most this many server ticks. Zero
     /// disables reconnection; explicit leave always resets the match. Set this
@@ -233,9 +284,46 @@ impl<A: Authority<N>, const N: usize> Server<A, N> {
     pub fn step(&mut self) -> io::Result<()> {
         self.tick += 1;
         let was_playing = self.playing();
+        let mut packets = Vec::new();
+        receive::<A::State, Request<<A::State as Snapshot>::Input>>(
+            &self.socket,
+            |addr, packet| {
+                packets.push((PeerAddr::Udp(addr), packet));
+                Ok(())
+            },
+        )?;
+        let mut closed = Vec::new();
+        if let Some(ws) = &mut self.ws {
+            let (messages, disconnected) = ws.poll(self.tick)?;
+            closed = disconnected;
+            for (id, bytes) in messages {
+                if let Ok(("KDN1", protocol, packet)) =
+                    serde_json::from_slice::<(&str, u32, Request<<A::State as Snapshot>::Input>)>(
+                        &bytes,
+                    )
+                    && protocol == A::State::ID
+                    // A close can share a read with the last message. An explicit
+                    // leave still cancels any reservation, but no other packet can
+                    // claim a slot for a socket that is already gone.
+                    && (!closed.contains(&id) || matches!(packet, Request::Leave(_)))
+                {
+                    packets.push((PeerAddr::Ws(id), packet));
+                }
+            }
+        }
         let peers = &mut self.peers;
         for slot in &mut *peers {
             if let Some(peer) = slot {
+                if matches!(peer.addr, PeerAddr::Ws(id) if closed.contains(&id)) {
+                    if was_playing && self.reconnect_window > 0 {
+                        peer.reserved_until
+                            .get_or_insert(self.tick.saturating_add(self.reconnect_window));
+                        peer.input = Default::default();
+                    } else {
+                        *slot = None;
+                        continue;
+                    }
+                }
                 if peer.reserved_until.is_some_and(|until| self.tick >= until) {
                     *slot = None;
                 } else if peer.reserved_until.is_none() && self.tick - peer.last >= TIMEOUT_TICKS {
@@ -248,89 +336,98 @@ impl<A: Authority<N>, const N: usize> Server<A, N> {
                 }
             }
         }
-        receive::<A::State, Request<<A::State as Snapshot>::Input>>(
-            &self.socket,
-            |addr, packet| {
-                let existing = peers
-                    .iter()
-                    .position(|p| p.as_ref().is_some_and(|p| p.addr == addr));
-                let join = match &packet {
-                    Request::Join(nonce) if N == 2 => Some(*nonce),
-                    Request::JoinSized { nonce, capacity } if *capacity == N && N != 2 => {
-                        Some(*nonce)
+        for (addr, packet) in packets {
+            let existing = peers
+                .iter()
+                .position(|p| p.as_ref().is_some_and(|p| p.addr == addr))
+                .or_else(|| match (&addr, &packet) {
+                    (PeerAddr::Ws(_), Request::Resume { token, .. }) => {
+                        peers.iter().position(|p| {
+                            p.as_ref().is_some_and(|p| {
+                                matches!(p.addr, PeerAddr::Ws(_))
+                                    && p.reserved_until.is_some()
+                                    && p.token == *token
+                            })
+                        })
                     }
                     _ => None,
-                };
-                if let Some(nonce) = join {
-                    let Some(slot) = existing.or_else(|| peers.iter().position(Option::is_none))
-                    else {
-                        return send::<A::State>(
-                            &self.socket,
-                            addr,
-                            Reply::<A::State>::Full(nonce),
-                        );
-                    };
-                    let peer = peers[slot].get_or_insert_with(|| Peer {
+                });
+            let join = match &packet {
+                Request::Join(nonce) if N == 2 => Some(*nonce),
+                Request::JoinSized { nonce, capacity } if *capacity == N && N != 2 => Some(*nonce),
+                _ => None,
+            };
+            if let Some(nonce) = join {
+                let Some(slot) = existing.or_else(|| peers.iter().position(Option::is_none)) else {
+                    send_peer::<A::State>(
+                        &self.socket,
+                        &mut self.ws,
                         addr,
-                        nonce,
-                        token: Uuid::new_v4(),
-                        last: self.tick,
-                        ack: 0,
-                        input: Default::default(),
-                        reserved_until: None,
-                    });
-                    if peer.nonce == nonce {
-                        send::<A::State>(
-                            &self.socket,
-                            addr,
-                            Reply::<A::State>::Welcome {
-                                nonce,
-                                slot,
-                                token: peer.token,
-                            },
-                        )?;
+                        Reply::<A::State>::Full(nonce),
+                    )?;
+                    continue;
+                };
+                let peer = peers[slot].get_or_insert_with(|| Peer {
+                    addr,
+                    nonce,
+                    token: Uuid::new_v4(),
+                    last: self.tick,
+                    ack: 0,
+                    input: Default::default(),
+                    reserved_until: None,
+                });
+                if peer.nonce == nonce {
+                    send_peer::<A::State>(
+                        &self.socket,
+                        &mut self.ws,
+                        addr,
+                        Reply::<A::State>::Welcome {
+                            nonce,
+                            slot,
+                            token: peer.token,
+                        },
+                    )?;
+                }
+            } else if let Some(slot) = existing
+                && let Some(peer) = &mut peers[slot]
+            {
+                match packet {
+                    Request::Input {
+                        token,
+                        seq,
+                        round,
+                        input,
+                    } if token == peer.token
+                        && seq > peer.ack
+                        && peer.reserved_until.is_none()
+                        && (round == self.round || peer.ack == 0) =>
+                    {
+                        peer.ack = seq;
+                        peer.last = self.tick;
+                        peer.input = if round == self.round {
+                            input
+                        } else {
+                            Default::default()
+                        };
                     }
-                } else if let Some(slot) = existing
-                    && let Some(peer) = &mut peers[slot]
-                {
-                    match packet {
-                        Request::Input {
-                            token,
-                            seq,
-                            round,
-                            input,
-                        } if token == peer.token
-                            && seq > peer.ack
-                            && peer.reserved_until.is_none()
-                            && (round == self.round || peer.ack == 0) =>
-                        {
-                            peer.ack = seq;
-                            peer.last = self.tick;
-                            peer.input = if round == self.round {
-                                input
-                            } else {
-                                Default::default()
-                            };
-                        }
-                        Request::Resume { token, seq, round }
-                            if token == peer.token && seq > peer.ack
+                    Request::Resume { token, seq, round }
+                        if token == peer.token && seq > peer.ack
                                 // A reserved client may have missed every snapshot
                                 // since the lobby became a match. Resume never moves it.
                                 && (round == self.round || (peer.reserved_until.is_some()
                                     && round.checked_add(1) == Some(self.round))) =>
-                        {
-                            peer.ack = seq;
-                            peer.last = self.tick;
-                            peer.input = Default::default();
-                            peer.reserved_until = None;
-                        }
-                        Request::Leave(token) if token == peer.token => peers[slot] = None,
-                        _ => {}
+                    {
+                        peer.addr = addr;
+                        peer.ack = seq;
+                        peer.last = self.tick;
+                        peer.input = Default::default();
+                        peer.reserved_until = None;
                     }
+                    Request::Leave(token) if token == peer.token => peers[slot] = None,
+                    _ => {}
                 }
-                Ok(())
-            },
-        )?;
+            }
+        }
         let playing = self.playing();
         if playing != was_playing {
             self.round += 1;
@@ -371,8 +468,9 @@ impl<A: Authority<N>, const N: usize> Server<A, N> {
                 .flatten()
                 .filter(|p| p.ack != 0 && p.reserved_until.is_none())
             {
-                send::<A::State>(
+                send_peer::<A::State>(
                     &self.socket,
+                    &mut self.ws,
                     peer.addr,
                     Reply::State {
                         token: peer.token,

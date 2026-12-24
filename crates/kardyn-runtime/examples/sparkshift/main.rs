@@ -35,6 +35,9 @@ enum Command {
     Server {
         #[arg(default_value = "127.0.0.1:47717")]
         bind: SocketAddr,
+        /// Accept browser players over WebSocket on this address.
+        #[arg(long)]
+        ws: Option<SocketAddr>,
     },
     /// Play locally and host a second player.
     Host {
@@ -43,6 +46,9 @@ enum Command {
         bot: bool,
         #[arg(default_value = "127.0.0.1:47717")]
         bind: SocketAddr,
+        /// Accept browser players over WebSocket on this address.
+        #[arg(long)]
+        ws: Option<SocketAddr>,
     },
     /// Join an existing host or dedicated server.
     Join {
@@ -82,7 +88,7 @@ fn report(client: &Client<Race>, race: &Race) {
         "{}",
         serde_json::json!({
             "player": client.player(), "scores": race.scores,
-            "match": race.number, "network": client.stats()
+            "match": race.number, "remaining": race.remaining, "network": client.stats()
         })
     );
 }
@@ -129,8 +135,14 @@ fn main() -> Result<()> {
     let (server, addr, bot, autoplay) = match Command::parse() {
         Command::Bot { server, once } => return run_bot(server, once),
         Command::Check { capture } => return check::run(capture.as_deref()),
-        Command::Server { bind } => {
+        Command::Server { bind, ws } => {
             let mut server = race_server(bind)?;
+            if let Some(ws) = ws {
+                println!(
+                    "Sparkshift WebSocket listening on {}",
+                    server.enable_websocket(ws)?
+                );
+            }
             println!("Sparkshift server listening on {}", server.address()?);
             let mut next = Instant::now();
             loop {
@@ -139,12 +151,18 @@ fn main() -> Result<()> {
             }
         }
         Command::Join { server, autoplay } => (None, server, None, autoplay),
-        Command::Host { bind, bot } => {
+        Command::Host { bind, bot, ws } => {
             anyhow::ensure!(
                 !bind.ip().is_unspecified(),
                 "Choose loopback or your LAN interface for host mode"
             );
-            let server = race_server(bind)?;
+            let mut server = race_server(bind)?;
+            if let Some(ws) = ws {
+                println!(
+                    "Sparkshift WebSocket listening on {}",
+                    server.enable_websocket(ws)?
+                );
+            }
             let addr = server.address()?;
             println!("Sparkshift host listening on {addr}");
             (

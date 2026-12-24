@@ -2,6 +2,8 @@
 
 Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The latest stable release is [v0.17.0](docs/v0.17.0.md), which includes the native multiplayer preview. Defer mobile stability work and further editor changes.
 
+[Kardyn v0.18.0](docs/v0.18.0.md) expands [browser exports](docs/browser.md) with mesh rendering, animation, gameplay, scene transitions and a WebSocket client for Sparkshift. Hardware validation and broader cross-browser testing remain open.
+
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
 3. Test clean installs, native launches and playable web exports. Check resource use with bounded runs and exercise regressions on Linux, macOS and Windows.

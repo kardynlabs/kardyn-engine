@@ -110,6 +110,12 @@ jobs:
           soundcheck=examples/soundcheck-2d
           "$bin" test --headless "$soundcheck/scene.toml" --replay "$soundcheck/replay.json"
           "$bin" test --headless "$soundcheck/profile.toml" --replay "$soundcheck/profile.json"
+          test -s docs/v0.18.0.md
+          test -s docs/browser.md
+          "$bin" export --web examples/animated-3d/scene.toml --out "$tmp/arm"
+          for file in scene.json manifest.json kardyn.js animation.mjs gameplay.mjs net.mjs physics.mjs ui_audio_input.mjs webgpu.mjs; do
+            test -s "$tmp/arm/$file"
+          done
           test -s docs/android.md
           test -s docs/ios.md
           test -s docs/game-systems.md

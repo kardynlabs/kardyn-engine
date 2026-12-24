@@ -59,4 +59,4 @@ Omit sight and attack for a friendly patrol or companion. A companion can defend
 
 Use `navigationStatus` to distinguish an intended chase from a blocked or unreachable path. The runtime retries failed routes and refreshes moving goals at six-tick intervals. It pauses behavior with the simulation. Use `combatState` for exact contact phases and damage events.
 
-Call `stopNpc(name)` to release control and cancel the route and swing. While controlled, direct destination changes and the third-person motor are unavailable. Configuring again replaces the behavior and sets a new home. Invalid settings return `false` and preserve the previous behavior. The standalone browser player returns `false` for changes and `null` for state.
+Call `stopNpc(name)` to release control and cancel the route and swing. While controlled, direct destination changes and the third-person motor are unavailable. Configuring again replaces the behavior and sets a new home. Invalid settings return `false` and preserve the previous behavior.

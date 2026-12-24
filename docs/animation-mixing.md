@@ -54,4 +54,4 @@ Changing the base clip or transitioning to another machine state clears the acti
 - `setAnimationBlendValue(name, value)` changes one finite value. A tree requires 2 to 16 strictly increasing finite thresholds and a base clip with positive duration.
 - `setAnimationLayerWeight(name, index, weight)` changes one layer by zero-based index. Weights must be between 0 and 1 inclusive. A mix accepts up to 8 layers and 1 to 64 named mask nodes per layer. Speeds must be finite and nonnegative. Offsets must be finite.
 - All clip and mask names must resolve uniquely. At least one channel of the layer clip must affect its mask. Invalid requests return false and preserve the current mix.
-- Rust hosts can call `Simulation::set_animation_mix`, `set_animation_blend_value` and `set_animation_layer_weight` using the types in `kardyn_core::mixing`. The standalone browser player returns false for these controls.
+- Rust hosts can call `Simulation::set_animation_mix`, `set_animation_blend_value` and `set_animation_layer_weight` using the types in `kardyn_core::mixing`.

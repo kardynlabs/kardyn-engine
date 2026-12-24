@@ -2175,6 +2175,12 @@ fn cli_web_export_flappy_demos_have_complete_verified_assets() {
         for file in [
             "index.html",
             "kardyn.js",
+            "webgpu.mjs",
+            "animation.mjs",
+            "physics.mjs",
+            "gameplay.mjs",
+            "ui_audio_input.mjs",
+            "net.mjs",
             "scene.json",
             "assets/script.js",
             "manifest.json",
@@ -2227,6 +2233,39 @@ fn cli_web_export_flappy_demos_have_complete_verified_assets() {
 }
 
 #[test]
+fn cli_web_export_rejects_colliding_generated_modules_before_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(
+        root.join("scene.toml"),
+        "[scene]\nname='entry'\nmode='2d'\nscenes=['other.toml']\n[[scripts]]\npath='shared.ts'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("other.toml"),
+        "[scene]\nname='other'\nmode='2d'\n[[scripts]]\npath='shared.mjs'\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("shared.ts"), "export const value: number = 1;").unwrap();
+    std::fs::write(root.join("shared.mjs"), "export const value = 2;").unwrap();
+    let out = root.join("site");
+    let result = test_cli()
+        .args(["export", "--web"])
+        .arg(root.join("scene.toml"))
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(
+        stderr.contains("JavaScript output path collision: shared.js"),
+        "{stderr}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
 fn cli_web_export_resolves_imports_and_linked_scenes() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
@@ -2244,7 +2283,7 @@ fn cli_web_export_resolves_imports_and_linked_scenes() {
     .unwrap();
     std::fs::write(
         root.join("next/scene.toml"),
-        "[scene]\nname='next'\nmode='2d'\n[[scripts]]\npath='helper.ts'\n",
+        "[scene]\nname='next'\nmode='2d'\nseed=9007199254740993\n[[scripts]]\npath='helper.ts'\n",
     )
     .unwrap();
     let out = temp.path().join("web");
@@ -2269,6 +2308,7 @@ fn cli_web_export_resolves_imports_and_linked_scenes() {
     let next: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out.join("assets/next/scene.json")).unwrap())
             .unwrap();
+    assert_eq!(next["seed_u64"], "9007199254740993");
     assert_eq!(next["asset_base"], "assets/next/");
 }
 

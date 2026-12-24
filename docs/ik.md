@@ -39,4 +39,4 @@ The target is the hit point plus `offset` along the surface normal. Set the offs
 
 The snapshot records the target and normal in mesh coordinates under `animation.ik[i].contact`. A missed ray clears that contact and restores the animated pose. The first contact arrives on the next simulation step. Rendering never reruns a query. The solver affects the skeleton and sockets only. It does not move the character body or adjust the hips to extend reach.
 
-Native Rust hosts can call `Simulation::set_ik` with `kardyn_core::ik::Chain` values. The standalone browser player and 2D runtime return `false` for this API.
+Native Rust hosts can call `Simulation::set_ik` with `kardyn_core::ik::Chain` values. Browser IK requires a loaded rig. The 2D runtime returns `false` for this API.

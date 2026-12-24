@@ -57,4 +57,4 @@ Each entity can hold 64 components, with 8192 total in a simulation. Up to 256 e
 
 Each component or event payload must fit in 4096 bytes of compact JSON with at most 16 nested arrays or objects. Top-level `null` is reserved for a missing component. Nested null values are valid. Use finite numbers and avoid cyclic objects. The script bridge accepts requests up to 16384 bytes including the entity name and request fields.
 
-Rust hosts can use `Simulation::set_component`, `component`, `remove_component`, `query_components`, `emit_event` and `events`. Full snapshots include component values, persistent entity names and both event queues. Render snapshots omit these fields. The standalone browser player returns false for mutations and presence checks, null for component reads and empty arrays for lists.
+Rust hosts can use `Simulation::set_component`, `component`, `remove_component`, `query_components`, `emit_event` and `events`. Full snapshots include component values, persistent entity names and both event queues. Render snapshots omit these fields.

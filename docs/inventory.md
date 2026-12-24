@@ -87,7 +87,7 @@ On v0.13.0 and earlier, defer saves and preferences until the first fixed update
 
 Named inventories survive scene changes and script reloads. Configuring an identical catalog again keeps the contents. A conflicting definition fails. Use 1 to 256 stacks per owner, up to 256 owners and 1 to 1024 item definitions per catalog. Each stack holds 1 to 65535 units. IDs are nonblank strings of up to 128 UTF-8 bytes without control characters. Each item can specify up to 32 integer modifiers from -1000000 to 1000000.
 
-The standalone browser player returns `false` for mutations, `null` for view and slot lookups, and zero for counts and bonuses. Check `configure` before enabling inventory controls.
+The [browser player](browser.md) carries named inventories across scenes and stores save slots in browser storage.
 
 ## Save directories and recordings
 

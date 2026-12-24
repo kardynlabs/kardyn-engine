@@ -61,4 +61,4 @@ Set `sync_phase = true` on a [machine transition](animation.md) between looping 
 
 In the example, switching at 0.25 seconds in `stride` starts `sprint` at 0.25 seconds, halfway between its two markers. Playback then advances by the current step. Earlier events in the incoming clip are skipped. If either clip has fewer than two markers or the surrounding pair does not match, the transition uses the normalized clip phase.
 
-The standalone browser player returns `false` for configuration, `[]` for events and `null` for root motion.
+Check [browser playback](browser.md) against the target rig and clip timing.

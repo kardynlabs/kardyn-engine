@@ -30,7 +30,7 @@ Native Box2D and Jolt scenes support solid bodies. Set a positive minimum speed 
 
 The engine records relative linear speed along the incoming contact normal immediately before the physics step. Angular velocity, acceleration during that step and the solver's impulse are excluded. Sensors, separating bodies and contacts below threshold do not trigger. The strongest contact wins within a tick, with ties broken by the other body's name. A later qualifying contact restarts recovery.
 
-`get` returns a detached record with the contact tick, other body name, closing speed, world-space point, unit normal pointing into the actor and remaining ticks including the current step. Outside the response it returns `null`. Pausing gameplay freezes recovery. Reactions are scene-local. Despawning a body removes its watch. Rust hosts can call `Simulation::watch_impacts`, `impact` and `stop_impacts`. The standalone browser player returns `false` or `null`.
+`get` returns a detached record with the contact tick, other body name, closing speed, world-space point, unit normal pointing into the actor and remaining ticks including the current step. Outside the response it returns `null`. Pausing gameplay freezes recovery. Reactions are scene-local. Despawning a body removes its watch. Rust hosts can call `Simulation::watch_impacts`, `impact` and `stop_impacts`.
 
 ## Checking continuous collision detection
 

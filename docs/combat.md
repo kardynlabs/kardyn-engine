@@ -71,4 +71,4 @@ For same-tick feedback, export `onAfterFixedUpdate(w, dt)`. It runs once after c
 
 `knockback` adds speed away from the attacker in XY for 2D and XZ for 3D. It defaults to zero and accepts values up to 10,000. Dynamic bodies get a velocity change. Kinematic bodies use decaying movement with collision sweeps. Teleporting clears that movement. Static bodies, sensors and parented entities stay in place.
 
-The standalone web player returns `null` for queries and damage, and `false` for attack and health changes. See the [SDK](../sdk/kardyn.d.ts) for the native interfaces.
+The [browser player](browser.md) supports combat queries, damage, attacks and health changes. See the [SDK](../sdk/kardyn.d.ts) for the native interfaces.

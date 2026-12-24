@@ -52,7 +52,9 @@ test("portrait framing keeps the horizontal view at the design aspect", () => {
     clearRect() {},
     fillRect() {},
     beginPath() {},
-    arc(x) { pixel = x; },
+    arc(x) {
+      pixel = x;
+    },
     fill() {},
   });
   const source = scene([], "3d");
@@ -65,7 +67,11 @@ test("portrait framing keeps the horizontal view at the design aspect", () => {
   };
   const player = new Player(source, canvas);
   player.particles.push({
-    p: [2, 0, 0], size: 0.1, color: [1, 1, 1, 1], life: 1, total: 1,
+    p: [2, 0, 0],
+    size: 0.1,
+    color: [1, 1, 1, 1],
+    life: 1,
+    total: 1,
   });
   const project = (width, height) => {
     Object.assign(canvas, { width, height });
@@ -253,48 +259,40 @@ test("FPS character sweep, raycast with ignore, spawn/despawn and look axes", ()
   assert.equal(p.world.input.axis("lookX"), 0.12);
   assert.equal(p.world.input.axis("lookY"), -0.04);
   assert.equal(p.world.moveThirdPerson("player", {}), null);
-  assert.equal(p.world.orbitCamera("player", {}), null);
-  assert.equal(p.world.interactionTarget("player", {range: 2}), null);
-  assert.equal(p.world.startMelee("player", {damage: 1, hitbox: {range: 2}}), false);
-  assert.equal(p.world.combatState("player"), null);
-  assert.equal(p.world.configureNpc("guard", {speed: 2, radius: 0.3}), false);
+  assert.deepEqual(p.world.orbitCamera("player", {}), {
+    yaw: 0,
+    pitch: 0.25,
+    locked: false,
+  });
+  assert.equal(
+    p.world.interactionTarget("player", { range: 2, tag: "missing" }),
+    null,
+  );
+  assert.equal(
+    p.world.startMelee("missing", { damage: 1, hitbox: { range: 2 } }),
+    false,
+  );
+  assert.equal(p.world.combatState("missing"), null);
+  assert.equal(p.world.configureNpc("guard", { speed: 2, radius: 0.3 }), false);
   assert.equal(p.world.npcState("guard"), null);
   assert.equal(p.world.isPaused(), false);
-  assert.equal(p.world.loadSlotStatus("kit"), "unavailable");
-  assert.equal(p.world.loadSlot("kit"), false);
-  assert.equal(p.world.saveSlot("kit"), false);
-  const skills = p.world.abilities;
-  assert.equal(skills.define("player", "bolt", {cooldownTicks: 1, damage: 1}), false);
-  assert.equal(skills.cast("player", "bolt"), null);
-  assert.equal(skills.cooldown("player", "bolt"), null);
-  assert.equal(skills.apply("player", {id: "ward", durationTicks: 2}), false);
-  assert.equal(skills.remove("player", "ward"), false);
-  assert.equal(skills.status("player", "ward"), null);
-  assert.equal(skills.modifier("player", "meleeArmor"), 0);
-  assert.equal(p.world.pools.create("bolts", {capacity: 4}), false);
-  assert.equal(p.world.pools.acquire("bolts"), null);
-  assert.equal(p.world.pools.releaseAll("bolts"), 0);
-  assert.deepEqual(p.world.pools.list(), []);
   assert.equal(p.world.preloadScene("next.toml"), false);
-  assert.equal(p.world.setPersistent("player", true), false);
-  assert.equal(p.world.impacts.watch("player", {minSpeed: 1, recoveryTicks: 3}), false);
+  assert.equal(p.world.setPersistent("player", true), true);
+  assert.equal(
+    p.world.impacts.watch("player", { minSpeed: 1, recoveryTicks: 3 }),
+    true,
+  );
   assert.equal(p.world.impacts.get("player"), null);
-  assert.equal(p.world.impacts.stop("player"), false);
-  assert.equal(p.world.components.set("player", "coins", 3), false);
-  assert.equal(p.world.components.get("player", "coins"), null);
-  assert.deepEqual(p.world.components.query("coins"), []);
-  assert.equal(p.world.events.emit("test"), false);
+  assert.equal(p.world.impacts.stop("player"), true);
+  assert.equal(p.world.components.set("player", "coins", 3), true);
+  assert.equal(p.world.components.get("player", "coins"), 3);
+  assert.deepEqual(p.world.components.query("coins"), ["player"]);
+  assert.equal(p.world.events.emit("test"), true);
   assert.deepEqual(p.world.events.read(), []);
-  const bag = p.world.inventory;
-  assert.equal(bag.configure("player", {capacity: 1, items: {kit: {}}}), false);
-  assert.equal(bag.add("player", "kit"), false);
-  assert.equal(bag.inspect("player"), null);
-  assert.equal(bag.count("player", "kit"), 0);
-  assert.equal(bag.equipped("player", "hand"), null);
-  assert.equal(bag.modifier("player", "damage"), 0);
   assert.equal(p.world.stopNpc("guard"), false);
-  assert.equal(p.world.setHealth("player", 10), false);
-  assert.equal(p.world.damage("player", 1), null);
+  assert.equal(p.world.setHealth("player", 10), true);
+  assert.equal(p.world.damage("player", 1), 1);
+  assert.equal(p.world.combatState("player").health, 9);
   assert.equal(p.world.animationState("player"), null);
   assert.equal(p.world.setAnimationMotion("player", null), false);
   assert.deepEqual(p.world.animationEvents("player"), []);
@@ -308,7 +306,9 @@ test("FPS character sweep, raycast with ignore, spawn/despawn and look axes", ()
   });
   assert.ok(m && m.grounded && m.capsuleHalfHeight < 0.4);
   const hit = p.world.raycast(0, 1.2, 5, 0, 0, -1, 20, "player");
-  assert.ok(hit && hit.entity === "unit0" && hit.distance > 4 && hit.distance < 5);
+  assert.ok(
+    hit && hit.entity === "unit0" && hit.distance > 4 && hit.distance < 5,
+  );
   assert.equal(p.world.despawnEntity("unit0"), true);
   assert.equal(p.world.getEntity("unit0"), null);
   assert.equal(
@@ -363,10 +363,24 @@ for (const dir of JSON.parse(process.env.KARDYN_WEB_EXPORTS || "[]"))
           x: Math.atan2(x - cx, cz - z),
           y: Math.atan2(cy - y - 0.15, Math.hypot(x - cx, cz - z)) - 0.035,
         };
+        const fire = game.world.fireRound;
+        let impact;
+        game.world.fireRound = (spec) => {
+          const hits = fire(spec);
+          impact = hits.find((hit) => hit.entity === name);
+          return hits;
+        };
         game.down.add("MouseLeft");
         game.step();
         game.down.clear();
         const spin = Math.hypot(...prop.w);
+        const speed = Math.hypot(prop.v[0], prop.v[2]);
+        const firstStep = Math.hypot(
+          prop.transform.position[0] - x,
+          prop.transform.position[2] - z,
+        );
+        assert.ok(impact && impact.impulse > 0, "shot must transfer momentum");
+        assert.ok(impact.exit && impact.energyOut > 0 && impact.impulse < 41);
         assert.ok(
           spin > 0.1 && Math.hypot(...prop.v) > 1,
           name + " must react",
@@ -379,7 +393,22 @@ for (const dir of JSON.parse(process.env.KARDYN_WEB_EXPORTS || "[]"))
           );
         }
         const [endX, , endZ] = prop.transform.position;
-        assert.ok(Math.hypot(endX - x, endZ - z) > 1, name + " must slide");
+        const distance = Math.hypot(endX - x, endZ - z);
+        if (name === "case0") {
+          // A through-shot leaves energy in the round. Use the horizontal
+          // stopping distance v²/(2µg), allowing two steps for integration.
+          const floor = game.entities.get("slab");
+          const friction = Math.sqrt(prop.body.friction * floor.body.friction);
+          const expected =
+            firstStep +
+            speed ** 2 / (2 * friction * Math.abs(desc.scene.gravity[1]));
+          assert.ok(
+            Math.abs(distance - expected) <= 2 * speed * game.dt,
+            `penetrated case slid ${distance}, expected ${expected}`,
+          );
+        } else {
+          assert.ok(distance > 1, name + " must slide");
+        }
         assert.ok(Math.hypot(...prop.w) < 0.01, name + " must settle");
         const [pitch, , roll] = prop.transform.rotation_deg;
         assert.ok(Math.hypot(pitch, roll) < 0.1, name + " must rest flat");
@@ -388,12 +417,12 @@ for (const dir of JSON.parse(process.env.KARDYN_WEB_EXPORTS || "[]"))
       // no native decal pass, but the impact must not stop the game.
       const floorGame = new Player(desc, fakeCanvas(), base);
       await floorGame.load("floor");
-      const raycast = floorGame.world.raycast;
+      const floorShot = floorGame.world.fireRound;
       let slabHits = 0;
-      floorGame.world.raycast = (...args) => {
-        const hit = raycast(...args);
-        if (hit?.entity === "slab") slabHits++;
-        return hit;
+      floorGame.world.fireRound = (spec) => {
+        const impacts = floorShot(spec);
+        if (impacts.some((hit) => hit.entity === "slab")) slabHits++;
+        return impacts;
       };
       floorGame.look.y = 1;
       floorGame.down.add("MouseLeft");
@@ -405,11 +434,13 @@ for (const dir of JSON.parse(process.env.KARDYN_WEB_EXPORTS || "[]"))
       await burst.load("burst");
       for (let i = 0; i < 30; i++) burst.step();
       const drum = burst.entities.get("drum0");
-      const impulse = burst.world.applyImpulse;
+      const shot = burst.world.fireRound;
       let hits = 0;
-      burst.world.applyImpulse = (name, ...args) => {
-        if (name === "drum0") hits++;
-        return impulse(name, ...args);
+      burst.world.fireRound = (spec) => {
+        const impacts = shot(spec);
+        if (impacts.some((hit) => hit.entity === "drum0" && hit.impulse > 0))
+          hits++;
+        return impacts;
       };
       for (let frame = 0; frame < 420; frame++) {
         if (frame < 120 && frame % 10 === 0) {
@@ -420,7 +451,8 @@ for (const dir of JSON.parse(process.env.KARDYN_WEB_EXPORTS || "[]"))
           );
           burst.look = {
             x: Math.atan2(x - cx, cz - z) - Math.atan2(dx, -dz),
-            y: Math.atan2(cy - y - 0.1, Math.hypot(x - cx, cz - z)) +
+            y:
+              Math.atan2(cy - y - 0.1, Math.hypot(x - cx, cz - z)) +
               Math.atan2(dy, Math.hypot(dx, dz)),
           };
           burst.down.add("MouseLeft");
@@ -528,7 +560,10 @@ test("settings survive a restart and keep the last value on storage failure", (t
     getItem: (k) => files.get(k),
     setItem: (k, v) => files.set(k, v),
   };
-  Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true });
+  Object.defineProperty(globalThis, "localStorage", {
+    value: storage,
+    configurable: true,
+  });
   const prefs = () => new Player(scene(), fakeCanvas()).world.settings;
   assert.equal(prefs().get("jump"), null);
   assert.ok(prefs().set("jump", "KeyJ"));
@@ -536,17 +571,25 @@ test("settings survive a restart and keep the last value on storage failure", (t
   const linked = scene();
   linked.scene.name = "level2";
   const next = new Player(linked, fakeCanvas()).world.settings;
-  const other = new Player(linked, fakeCanvas(), new URL("https://example.org/another-game/"));
+  const other = new Player(
+    linked,
+    fakeCanvas(),
+    new URL("https://example.org/another-game/"),
+  );
   assert.equal(other.world.settings.get("jump"), null);
   assert.equal(next.get("jump"), "KeyJ");
-  storage.setItem = () => { throw new Error("full"); };
+  storage.setItem = () => {
+    throw new Error("full");
+  };
   assert.equal(next.set("jump", "KeyK"), false);
   assert.equal(next.get("jump"), "KeyJ");
 });
 
 test("music ramps from the current gain and spatial sounds use the inner radius", async () => {
   const p = new Player(scene(), fakeCanvas());
-  const calls = [], gains = [], pans = [];
+  const calls = [],
+    gains = [],
+    pans = [];
   p.clips.set("song", { buffer: {}, gain: 1 });
   p.audio = {
     currentTime: 2,
@@ -565,7 +608,9 @@ test("music ramps from the current gain and spatial sounds use the inner radius"
       return { pan, connect() {} };
     },
     createBufferSource: () => ({
-      playbackRate: {}, connect() {}, start() {},
+      playbackRate: {},
+      connect() {},
+      start() {},
       stop: (t) => calls.push(["stop", t]),
     }),
   };
@@ -574,8 +619,12 @@ test("music ramps from the current gain and spatial sounds use the inner radius"
   p.audio.currentTime = 3;
   p.world.stopMusic(0.5);
   assert.deepEqual(calls, [
-    ["set", 0, 2], ["ramp", 1, 4], ["cancel", 3],
-    ["set", 0.5, 3], ["ramp", 0, 3.5], ["stop", 3.5],
+    ["set", 0, 2],
+    ["ramp", 1, 4],
+    ["cancel", 3],
+    ["set", 0.5, 3],
+    ["ramp", 0, 3.5],
+    ["stop", 3.5],
   ]);
   p.world.playMusic("song");
   p.world.stopMusic();
@@ -585,25 +634,173 @@ test("music ramps from the current gain and spatial sounds use the inner radius"
   p.world.playSoundAt("song", [2, 4, 10], 1, 1, 10, 2);
   p.world.playSoundAt("song", [-6, 4, 10], 1, 1, 10, 2);
   await Promise.resolve();
-  assert.deepEqual(gains.slice(1).map((g) => g.value), [1, 0.25]);
-  assert.deepEqual(pans.map((p) => p.value), [1, -1]);
+  assert.deepEqual(
+    gains.slice(1).map((g) => g.value),
+    [1, 0.25],
+  );
+  assert.deepEqual(
+    pans.map((p) => p.value),
+    [1, -1],
+  );
 });
 
 test("post-step feedback sees collisions on the current tick", () => {
-  const player = new Player(scene([
-    entity("a", [0, 0, 0], { shape: "sphere", radius: 1 }, "dynamic"),
-    entity("b", [0, 1, 0], { shape: "sphere", radius: 1 }),
-  ]), fakeCanvas());
+  const player = new Player(
+    scene([
+      entity("a", [0, 0, 0], { shape: "sphere", radius: 1 }, "dynamic"),
+      entity("b", [0, 1, 0], { shape: "sphere", radius: 1 }),
+    ]),
+    fakeCanvas(),
+  );
   const events = [];
-  player.hooks = [{
-    onFixedUpdate() { events.push("input"); },
-    onCollision() { events.push("collision"); },
-    onAfterFixedUpdate(world, dt) {
-      assert.equal(world.tick, 1);
-      assert.equal(dt, player.dt);
-      events.push("feedback");
+  player.hooks = [
+    {
+      onFixedUpdate() {
+        events.push("input");
+      },
+      onCollision() {
+        events.push("collision");
+      },
+      onAfterFixedUpdate(world, dt) {
+        assert.equal(world.tick, 1);
+        assert.equal(dt, player.dt);
+        events.push("feedback");
+      },
     },
-  }];
+  ];
   player.step();
   assert.deepEqual(events, ["input", "collision", "feedback"]);
+});
+
+test("gameplay APIs share one world across fixed updates and keep saves isolated", () => {
+  const p = new Player(
+    scene([entity("player", [0, 0, 0], { shape: "circle", radius: 1 })]),
+    fakeCanvas(),
+    new URL("https://example.invalid/game/"),
+  );
+  const w = p.world;
+  const bag = w.inventory;
+  assert.ok(bag.configure("player", { capacity: 1, items: { kit: {} } }));
+  assert.ok(bag.add("player", "kit"));
+  assert.equal(bag.add("player", "kit"), false);
+  assert.equal(bag.count("player", "kit"), 1);
+  assert.equal(bag.equipped("player", "hand"), null);
+  assert.equal(bag.modifier("player", "damage"), 0);
+  w.state.set("level", 3);
+  assert.ok(w.saveSlot("kit"));
+  assert.ok(bag.remove("player", "kit"));
+  w.state.set("level", 9);
+  assert.ok(w.loadSlot("kit"));
+  assert.equal(w.state.get("level"), 3);
+  assert.equal(bag.count("player", "kit"), 1);
+  assert.ok(w.pools.create("bolts", { capacity: 4 }));
+  const bolt = w.pools.acquire("bolts");
+  assert.ok(bolt && w.getEntity(bolt));
+  assert.ok(w.components.set(bolt, "owner", "player"));
+  assert.equal(w.pools.releaseAll("bolts"), 1);
+  assert.equal(w.getEntity(bolt), null);
+  assert.deepEqual(w.components.query("owner"), []);
+  assert.ok(
+    w.abilities.define("player", "bolt", { cooldownTicks: 2, damage: 1 }),
+  );
+  assert.ok(w.abilities.apply("player", { id: "ward", durationTicks: 2 }));
+  assert.equal(w.abilities.modifier("player", "meleeArmor"), 0);
+  assert.ok(w.events.emit("spawn", 42));
+  p.step();
+  assert.deepEqual(w.events.read("spawn"), [
+    { topic: "spawn", payload: 42, tick: 0 },
+  ]);
+  assert.ok(w.abilities.status("player", "ward"));
+  p.step();
+  assert.equal(w.abilities.status("player", "ward"), null);
+  assert.deepEqual(w.events.read(), []);
+});
+
+test("declared transitions reuse descriptor fetch and isolate persistent state", async (t) => {
+  const source = scene([entity("probe", [1, 2, 3], { shape: "box" })]);
+  source.scene.scenes = ["hangar/next.toml"];
+  const p = new Player(source, fakeCanvas());
+  const destination = scene();
+  destination.asset_base = "assets/hangar/";
+  const request = t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(url.href, new URL("hangar/next.json", p.assetBase).href);
+    return Response.json(destination);
+  });
+  const w = p.world;
+  p.tick = 42;
+  p.down.add("KeyW");
+  w.state.set("level", { count: 2 });
+  assert.ok(
+    w.inventory.configure("ship", {
+      capacity: 3,
+      items: { cell: { maxStack: 5 } },
+    }),
+  );
+  assert.ok(w.inventory.add("ship", "cell", 2));
+  w.setHealth("probe", 73);
+  w.setVelocity("probe", 1, 2, 3);
+  w.components.set("probe", "fuel", 40);
+  assert.equal(w.setPersistent("probe", true), true);
+  assert.equal(w.preloadScene("other.toml"), false);
+  assert.equal(w.loadScene("other.toml"), false);
+  assert.ok(w.preloadScene("hangar/next.toml"));
+  assert.ok(w.preloadScene("hangar/next.toml"));
+  assert.ok(w.loadScene("hangar/next.toml"));
+  const next = await p.transition(p.nextScene, "hangar");
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(next.tick, 42);
+  assert.equal(next.world.inventory.count("ship", "cell"), 2);
+  next.world.inventory.add("ship", "cell");
+  assert.equal(w.inventory.count("ship", "cell"), 2);
+  assert.ok(next.down.has("KeyW"));
+  assert.deepEqual(next.world.state.get("level"), { count: 2 });
+  assert.equal(next.world.combatState("probe").health, 73);
+  assert.equal(next.world.components.get("probe", "fuel"), 40);
+  assert.ok(next.persistentEntities.has("probe"));
+  assert.deepEqual(next.entities.get("probe").v, [1, 2, 3]);
+  next.world.setPosition("probe", 10, 10);
+  assert.equal(w.getEntity("probe").position.x, 1);
+});
+
+test("failed activation consumes preload and preserves the current game", async (t) => {
+  const source = scene([entity("probe", [1, 2, 3], { shape: "box" })]);
+  source.scene.scenes = ["next.toml"];
+  const p = new Player(source, fakeCanvas());
+  p.world.setPersistent("probe", true);
+  let destination = source;
+  t.mock.method(globalThis, "fetch", async () => Response.json(destination));
+  for (const invalid of [source, scene([], "3d")]) {
+    destination = invalid;
+    assert.ok(p.world.preloadScene("next.toml"));
+    assert.ok(p.world.loadScene("next.toml"));
+    await assert.rejects(p.transition(p.nextScene), /Cannot carry entity/);
+    assert.equal(p.world.getEntity("probe").position.x, 1);
+    assert.equal(p.preloadedScene, null);
+  }
+  destination = scene();
+  assert.ok((await p.transition(p.nextScene)).entities.has("probe"));
+});
+
+test("debug geometry renders before the HUD and expires after one fixed step", () => {
+  const canvas = fakeCanvas();
+  const strokes = [];
+  const context = canvas.getContext();
+  canvas.getContext = () =>
+    new Proxy(context, {
+      get(target, key) {
+        if (key === "stroke" || key === "fillText")
+          return () => strokes.push(key);
+        return target[key];
+      },
+    });
+  const player = new Player(scene(), canvas);
+  player.world.debug.line([0, 0, 0], [1, 1, 0]);
+  player.world.debug.box();
+  player.world.debug.sphere();
+  player.world.ui.text(0, 0, "HUD", 1, [1, 1, 1, 1]);
+  player.render();
+  assert.deepEqual(strokes, ["stroke", "stroke", "stroke", "fillText"]);
+  player.step();
+  player.render();
+  assert.equal(strokes.length, 4);
 });

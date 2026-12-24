@@ -311,7 +311,7 @@ function fire(w: WorldApi, eye: V, d: V, muzzle: V, angle: number, port: V) {
   w.setRotation(brass, 65, (-yaw * 180) / Math.PI, 21);
   w.setVelocity(brass, 1.94 * c - 0.32 * s, 1.49, 1.94 * s + 0.32 * c);
   w.setAngularVelocity(brass, 23, 31, -17);
-  // The standalone web player supports first-hit shots only.
+  // Older players only expose first-hit raycasts.
   const impacts = typeof w.fireRound === "function"
     ? w.fireRound({
         origin: eye,

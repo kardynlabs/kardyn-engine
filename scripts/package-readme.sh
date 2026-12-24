@@ -10,6 +10,8 @@ if [[ "$target" == wasm32 ]]; then
     cat <<'GUIDE'
 ## Browser runtime
 
+See the [browser guide](docs/browser.md) for renderer selection, browser limits and the [Sparkshift WebSocket client](web/sparkshift.html).
+
 The [JavaScript runtime](web/kardyn.js), [WebAssembly module](web/kardyn_wasm.wasm) and [page template](web/index.html) are for hosting exported projects. To build a playable site with scene data, download the matching desktop archive and run the following from its extracted directory.
 
 ```sh
@@ -45,7 +47,9 @@ cat <<'GUIDE'
 
 ## Guides
 
-See the [v0.17.0 upgrade notes](docs/v0.17.0.md) for [native multiplayer](docs/multiplayer.md), [hosted script input](docs/network-scripting.md) and trusted LAN requirements. The browser runtime remains single-player.
+See the [v0.18.0 upgrade notes](docs/v0.18.0.md) to re-export projects, check seeded replays and join a native Sparkshift host from the [browser player](docs/browser.md).
+
+See the [v0.17.0 upgrade notes](docs/v0.17.0.md) for [native multiplayer](docs/multiplayer.md), [hosted script input](docs/network-scripting.md) and trusted LAN requirements.
 
 See the [v0.16.0 upgrade notes](docs/v0.16.0.md) for changes to native input and audio, replay compatibility and platform limits.
 

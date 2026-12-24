@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sparkshift / Crystal Race</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font:
+          15px system-ui,
+          sans-serif;
+        background: #090d1c;
+        color: #dfefff;
+      }
+      body {
+        max-width: 600px;
+        margin: auto;
+        padding: 16px;
+        text-align: center;
+      }
+      h1 {
+        margin: 8px;
+        letter-spacing: 0.2em;
+        font-size: 27px;
+        color: #2bffc2;
+      }
+      p {
+        margin: 10px 0;
+      }
+      form {
+        display: flex;
+        gap: 8px;
+        margin: 16px 0;
+      }
+      input,
+      button {
+        border: 1px solid #3d5279;
+        border-radius: 6px;
+        padding: 10px;
+        font: inherit;
+        background: #141e37;
+        color: inherit;
+      }
+      input {
+        flex: 1;
+        min-width: 0;
+      }
+      button {
+        cursor: pointer;
+      }
+      button:focus-visible,
+      input:focus-visible {
+        outline: 2px solid #2bffc2;
+      }
+      canvas {
+        width: 100%;
+        max-width: 560px;
+        display: block;
+        margin: auto;
+        border-radius: 12px;
+      }
+      #scores {
+        font-variant-numeric: tabular-nums;
+        font-weight: bold;
+      }
+      #diagnostics {
+        position: fixed;
+        top: 0;
+        left: 10px;
+        padding: 12px;
+        background: #080e22ee;
+        text-align: left;
+        border: 1px solid #2bffc2;
+      }
+      .hint {
+        color: #a6b6d5;
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>SPARKSHIFT</h1>
+    <p>Crystal Race / native + browser multiplayer</p>
+    <form>
+      <label for="endpoint" hidden>WebSocket server</label
+      ><input
+        id="endpoint"
+        aria-label="WebSocket server"
+        spellcheck="false"
+      /><button>Connect</button>
+    </form>
+    <p id="status" role="status">Connect to a native Sparkshift host</p>
+    <p id="scores">JET 000 / DRONE 000</p>
+    <canvas
+      width="560"
+      height="700"
+      aria-label="Seven by nine crystal race circuit"
+    ></canvas>
+    <p class="hint">
+      WASD or arrow keys to steer / Enter to rematch / F3 for network stats
+    </p>
+    <p class="hint">Regular crystals: 2 points / Gold cells: 10 points</p>
+    <pre id="diagnostics" hidden></pre>
+    <script type="module" src="./sparkshift.mjs"></script>
+  </body>
+</html>
