@@ -1,0 +1,26 @@
+{
+  "scene": "signal-drift",
+  "seed": 200,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    {"tick": 1, "keys_down": ["Enter"]},
+    {"tick": 2, "keys_down": []},
+    {"tick": 10, "keys_down": ["KeyD", "Space"]},
+    {"tick": 11, "keys_down": ["KeyD"]},
+    {"tick": 70, "keys_down": ["KeyP"]},
+    {"tick": 71, "keys_down": []},
+    {"tick": 73, "keys_down": ["Tab"]},
+    {"tick": 74, "keys_down": []},
+    {"tick": 75, "keys_down": ["ArrowLeft"]},
+    {"tick": 76, "keys_down": []},
+    {"tick": 83, "keys_down": ["KeyP"]},
+    {"tick": 84, "keys_down": ["KeyD"]},
+    {"tick": 136, "keys_down": ["ArrowUp"]},
+    {"tick": 208, "keys_down": ["KeyA", "Space"]},
+    {"tick": 209, "keys_down": ["KeyA"]},
+    {"tick": 320, "keys_down": ["KeyS"]},
+    {"tick": 356, "keys_down": ["ArrowRight", "Space"]},
+    {"tick": 357, "keys_down": ["ArrowRight"]},
+    {"tick": 404, "keys_down": []}
+  ]
+}

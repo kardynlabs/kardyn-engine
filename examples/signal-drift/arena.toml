@@ -1,0 +1,135 @@
+[scene]
+name = "signal-drift-arena"
+mode = "2d"
+seed = 201
+fixed_dt = 0.016666668
+gravity = [0, 0, 0]
+background = [0.009, 0.022, 0.055, 1]
+default_ticks = 420
+scenes = ["scene.toml", "summary.toml"]
+
+[camera]
+position = [0, 0, 10]
+target = [0, 0, 0]
+ortho_height = 11
+
+[[scripts]]
+path = "arena.ts"
+
+[[audio]]
+name = "pickup"
+frequency_hz = 784
+duration_secs = 0.1
+gain = 0.26
+
+[[audio]]
+name = "dash"
+frequency_hz = 523.25
+duration_secs = 0.06
+gain = 0.19
+
+[[audio]]
+name = "alert"
+frequency_hz = 220
+duration_secs = 0.18
+gain = 0.34
+
+[[audio]]
+name = "clear"
+frequency_hz = 1046.5
+duration_secs = 0.16
+gain = 0.25
+
+# The bright rails bound the flight area. Dim rails trace the two patrols.
+[[entities]]
+name = "wall_north"
+transform = { position = [0, 4.06, 0] }
+render = { primitive = "box", size = [6.92, 0.06, 0.1], color = [0.1, 0.6, 0.72, 1] }
+
+[[entities]]
+name = "wall_south"
+transform = { position = [0, -4.06, 0] }
+render = { primitive = "box", size = [6.92, 0.06, 0.1], color = [0.1, 0.6, 0.72, 1] }
+
+[[entities]]
+name = "wall_west"
+transform = { position = [-6.86, 0, 0] }
+render = { primitive = "box", size = [0.06, 4, 0.1], color = [0.1, 0.6, 0.72, 1] }
+
+[[entities]]
+name = "wall_east"
+transform = { position = [6.86, 0, 0] }
+render = { primitive = "box", size = [0.06, 4, 0.1], color = [0.1, 0.6, 0.72, 1] }
+
+[[entities]]
+name = "lane_a"
+transform = { position = [-2.4, 0, 0] }
+render = { primitive = "box", size = [0.018, 3.5, 0.1], color = [0.3, 0.065, 0.15, 1] }
+
+[[entities]]
+name = "lane_b"
+transform = { position = [2.4, 0, 0] }
+render = { primitive = "box", size = [0.018, 3.5, 0.1], color = [0.3, 0.065, 0.15, 1] }
+
+[[entities]]
+name = "equator"
+render = { primitive = "box", size = [6.8, 0.014, 0.1], color = [0.04, 0.13, 0.22, 1] }
+
+[[entities]]
+name = "upper_track"
+transform = { position = [0, 2.7, 0] }
+render = { primitive = "box", size = [6.8, 0.014, 0.1], color = [0.04, 0.13, 0.22, 1] }
+
+[[entities]]
+name = "lower_track"
+transform = { position = [0, -2.7, 0] }
+render = { primitive = "box", size = [6.8, 0.014, 0.1], color = [0.04, 0.13, 0.22, 1] }
+
+[[entities]]
+name = "core_glow"
+render = { primitive = "circle", size = [0.57, 0.57, 0.1], color = [0.35, 0.18, 0.03, 1] }
+
+[[entities]]
+name = "core"
+tags = ["collectible"]
+transform = { rotation_deg = [0, 0, 45] }
+render = { primitive = "box", size = [0.26, 0.26, 0.1], color = [1, 0.78, 0.18, 1] }
+
+[[entities]]
+name = "drone_a_glow"
+render = { primitive = "circle", size = [0.55, 0.55, 0.1], color = [0.36, 0.035, 0.11, 1] }
+
+[[entities]]
+name = "drone_b_glow"
+render = { primitive = "circle", size = [0.55, 0.55, 0.1], color = [0.36, 0.035, 0.11, 1] }
+
+[[entities]]
+name = "drone_a"
+tags = ["hazard"]
+render = { primitive = "circle", size = [0.37, 0.37, 0.1], color = [1, 0.14, 0.25, 1] }
+
+[[entities]]
+name = "drone_b"
+tags = ["hazard"]
+render = { primitive = "circle", size = [0.37, 0.37, 0.1], color = [1, 0.14, 0.25, 1] }
+
+[[entities]]
+name = "drone_a_visor"
+render = { primitive = "box", size = [0.23, 0.07, 0.1], color = [0.12, 0.01, 0.05, 1] }
+
+[[entities]]
+name = "drone_b_visor"
+render = { primitive = "box", size = [0.23, 0.07, 0.1], color = [0.12, 0.01, 0.05, 1] }
+
+[[entities]]
+name = "player_glow"
+render = { primitive = "circle", size = [0.48, 0.48, 0.1], color = [0.025, 0.25, 0.29, 1] }
+
+[[entities]]
+name = "player"
+tags = ["player"]
+render = { primitive = "box", size = [0.25, 0.25, 0.1], color = [0.16, 1, 0.86, 1] }
+
+[[entities]]
+name = "cockpit"
+render = { primitive = "circle", size = [0.116, 0.116, 0.1], color = [0.008, 0.09, 0.18, 1] }

@@ -395,6 +395,17 @@ function audioMock() {
     createChannelMerger: () => node("merger"),
     createChannelSplitter: () => node("splitter"),
     createStereoPanner: () => node("pan", { pan: param(0) }),
+    sampleRate: 48000,
+    createBuffer(channels, length, sampleRate) {
+      const data = Array.from({ length: channels }, () => new Float32Array(length));
+      return {
+        numberOfChannels: channels,
+        length,
+        sampleRate,
+        duration: length / sampleRate,
+        getChannelData: (channel) => data[channel],
+      };
+    },
     createBufferSource: () =>
       node("source", {
         playbackRate: param(1),
@@ -547,6 +558,85 @@ test("declared clips route to selected bus and spatial full-volume radius contro
   await audio.playSound("missing");
   await audio.playSound("chime", 1, 1, "master");
   assert.equal(nodes.filter((n) => n.kind === "source").length, count);
+});
+
+test("frequency cues cache mono sine samples with linear fades and use the normal voice graph", async () => {
+  const { p, ctx, calls } = audioMock(),
+    audio = createAudioMixer(p),
+    clip = { name: "ping", frequency_hz: 1000, duration_secs: 0.1, gain: 0.5 };
+  p.clips.set(clip.name, clip);
+  const { source, gain } = await audio.playSoundOnBus("ping", "ui", 0.5, 1.25),
+    pcm = source.buffer.getChannelData(0);
+  assert.equal(source.buffer, clip.buffer);
+  assert.equal(source.buffer.numberOfChannels, 1);
+  assert.equal(source.buffer.sampleRate, 48000);
+  assert.equal(pcm.length, 4800);
+  assert.ok(pcm.every(Number.isFinite));
+  assert.ok(pcm[0] === 0 && pcm.at(-1) === 0);
+  assert.ok(Math.abs(pcm[12] - 12 / 240) < 1e-6);
+  assert.equal(pcm[252], 1);
+  assert.equal(pcm[276], -1);
+  assert.ok(Math.abs(pcm.at(-12) + 11 / 480) < 1e-6);
+  assert.deepEqual(source.started, [ctx.currentTime, 0]);
+  assert.equal(source.playbackRate.value, 1.25);
+  assert.equal(source.connections[0][0], gain);
+  assert.equal(gain.gain.value, 0.25);
+  assert.equal(gain.connections[0][0], p.busNodes.ui);
+
+  const spatial = await audio.playSoundAt("ping", [-6, 0, 0], 0.5, 2, 10, 2, "ambience"),
+    pan = spatial.gain.connections[0][0];
+  assert.equal(spatial.source.buffer, source.buffer);
+  assert.equal(spatial.source.playbackRate.value, 2);
+  assert.equal(spatial.gain.gain.value, 0.0625);
+  assert.equal(pan.pan.value, -1);
+  assert.equal(pan.connections[0][0], p.busNodes.ambience);
+  const music = await audio.playMusic("ping", 1, true, 0.75);
+  assert.equal(music.source.buffer, source.buffer);
+  assert.equal(music.source.loop, true);
+  assert.equal(music.source.playbackRate.value, 0.75);
+  assert.equal(music.gain.connections[0][0], p.busNodes.music);
+  assert.equal(p.music, music.source);
+  audio.stopMusic();
+  assert.equal(p.music, null);
+  assert.deepEqual(calls.filter(([op]) => op === "stop"), [["stop", undefined]]);
+  assert.equal(music.stopped, true);
+  assert.equal(spatial.stopped, false);
+});
+
+test("frequency cues default and bound their duration, while file bytes take precedence", async () => {
+  const { p, ctx } = audioMock(),
+    audio = createAudioMixer(p);
+  delete ctx.sampleRate;
+  for (const [duration_secs, frames] of [[undefined, 8820], [NaN, 8820], [0.001, 441], [20, 441000]]) {
+    p.clips.set("cue", { frequency_hz: 440, duration_secs });
+    const { source } = await audio.playSound("cue");
+    assert.equal(source.buffer.sampleRate, 44100);
+    assert.equal(source.buffer.length, frames);
+  }
+  const bytes = new ArrayBuffer(8);
+  let decoded;
+  ctx.decodeAudioData = async (data) => {
+    decoded = data;
+    return { duration: 3 };
+  };
+  p.clips.set("file", { bytes, frequency_hz: 440 });
+  assert.equal((await audio.playSound("file")).source.buffer.duration, 3);
+  assert.notEqual(decoded, bytes);
+  assert.deepEqual(decoded, bytes);
+});
+
+test("invalid frequencies and unsupported synthesis skip playback without audio errors", async () => {
+  const { p, ctx, nodes } = audioMock(),
+    audio = createAudioMixer(p);
+  p.onAudioError = (error) => assert.fail(error);
+  for (const frequency_hz of [0, -1, NaN, Infinity, undefined]) {
+    p.clips.set("bad", { frequency_hz });
+    assert.equal(await audio.playSound("bad"), null);
+  }
+  delete ctx.createBuffer;
+  p.clips.set("tone", { frequency_hz: 440 });
+  assert.equal(await audio.playSound("tone"), null);
+  assert.equal(nodes.some((n) => n.kind === "source"), false);
 });
 
 test("music transitions validate atomically and support all modes, curves and time continuity", async () => {

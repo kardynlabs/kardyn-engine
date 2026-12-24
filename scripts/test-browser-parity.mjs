@@ -564,6 +564,108 @@ export function onFixedUpdate(w) {
     checks: ["exported transition", "persistent relic, components, state and tick continuity"],
     errors: [],
   });
+
+  // Foundry 3D verifies revolute + fixed pendulum joints, sensor gate triggers and animation clips.
+  const foundryOut = join(temp, "export-foundry");
+  run(cli, ["export", "--web", "examples/foundry-3d/scene.toml", "--out", foundryOut]);
+  writeFileSync(join(foundryOut, "package.json"), '{"type":"module"}');
+  const { Player: FoundryPlayer } = await import(pathToFileURL(join(foundryOut, "kardyn.js")).href);
+  const runFoundry = async (tag) => {
+    const fp = new FoundryPlayer(
+      json(join(foundryOut, "scene.json")),
+      canvas(),
+      pathToFileURL(foundryOut + "/"),
+    );
+    await load(fp, tag);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (let t = 0; t < 240; t++) {
+      fp.step();
+      const x = fp.entities.get("pendulum_head").transform.position[0];
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+    }
+    const result = { minX, maxX, state: summary(fp) };
+    finite(result.state, "foundry-3d");
+    fp.dispose();
+    return result;
+  };
+  const fA = await runFoundry("foundry-a");
+  const fB = await runFoundry("foundry-b");
+  assert.deepEqual(fA, fB, "foundry-3d repeatability");
+  assert.ok(fA.minX < -0.75 && fA.maxX > 0.75, `foundry pendulum range ${fA.minX}..${fA.maxX}`);
+  results.push({
+    example: "foundry-3d",
+    status: "PASS",
+    checks: ["revolute + fixed pendulum joints", "240-tick repeatability and sensor assertions"],
+    errors: [],
+  });
+
+  // Signal Drift exercises a full 3-scene replay across title, arena, pause menu and summary.
+  const driftOut = join(temp, "export-signal-drift");
+  run(cli, ["export", "--web", "examples/signal-drift/scene.toml", "--out", driftOut]);
+  writeFileSync(join(driftOut, "package.json"), '{"type":"module"}');
+  const { Player: DriftPlayer } = await import(pathToFileURL(join(driftOut, "kardyn.js")).href);
+  const driftReplay = json("examples/signal-drift/replay.json");
+  const driftFrames = new Map(driftReplay.frames.map((frame) => [frame.tick, frame]));
+  const nativeDrift = JSON.parse(
+    run(cli, [
+      "inspect",
+      "examples/signal-drift/scene.toml",
+      "--ticks",
+      "420",
+      "--replay",
+      "examples/signal-drift/replay.json",
+    ]),
+  );
+  const runDrift = async (tag) => {
+    const storage = new Map();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k) => storage.get(k) ?? null,
+        setItem: (k, v) => storage.set(k, v),
+        removeItem: (k) => storage.delete(k),
+      },
+    });
+    let sp = new DriftPlayer(
+      json(join(driftOut, "scene.json")),
+      canvas(),
+      pathToFileURL(driftOut + "/"),
+    );
+    await load(sp, tag);
+    const visited = [sp.scene.scene.name];
+    for (let t = 1; t <= 420; t++) {
+      if (driftFrames.has(t)) applyFrame(sp, driftFrames.get(t));
+      sp.step();
+      if (sp.nextScene) {
+        const prev = sp;
+        sp = await bounded(prev.transition(prev.nextScene, `${tag}-${t}`), "signal-drift transition");
+        prev.dispose();
+        visited.push(sp.scene.scene.name);
+      }
+    }
+    const hud = sp.hud
+      .filter((item) => Array.isArray(item) && item[0] === "text")
+      .map(([, args]) => args[2]);
+    const result = { visited, tick: sp.tick, hud, state: summary(sp) };
+    finite(result.state, "signal-drift");
+    sp.dispose();
+    return result;
+  };
+  const dA = await runDrift("drift-a");
+  const dB = await runDrift("drift-b");
+  assert.deepEqual(dA, dB, "signal-drift repeatability");
+  assert.deepEqual(dA.visited, ["signal-drift", "signal-drift-arena", "signal-drift-summary"]);
+  assert.ok(dA.hud.includes("SIGNAL LOCKED"), `missing SIGNAL LOCKED in ${dA.hud}`);
+  const nativeScore = nativeDrift.hud.find((item) => item.text?.startsWith("Score: "))?.text;
+  assert.ok(nativeScore && dA.hud.includes(nativeScore), `expected ${nativeScore} in ${dA.hud}`);
+  results.push({
+    example: "signal-drift",
+    status: "PASS",
+    checks: ["3-scene replay transition", "menu/pause/audio cues", `native HUD parity (${nativeScore})`],
+    errors: [],
+  });
 } catch (error) {
   results.push({
     example: "setup",

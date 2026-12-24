@@ -1,0 +1,49 @@
+[scene]
+name = "signal-drift"
+mode = "2d"
+seed = 200
+fixed_dt = 0.016666668
+gravity = [0, 0, 0]
+background = [0.009, 0.022, 0.055, 1]
+default_ticks = 420
+scenes = ["arena.toml"]
+
+[camera]
+position = [0, 0, 10]
+target = [0, 0, 0]
+ortho_height = 12
+
+[[scripts]]
+path = "title.ts"
+
+[[audio]]
+name = "chime"
+frequency_hz = 660
+duration_secs = 0.14
+gain = 0.25
+
+[[audio]]
+name = "start"
+frequency_hz = 880
+duration_secs = 0.1
+gain = 0.28
+
+[[entities]]
+name = "west_field"
+transform = { position = [-5.5, 0, 0], rotation_deg = [0, 0, 45] }
+render = { primitive = "box", size = [0.88, 0.88, 0.1], color = [0.025, 0.24, 0.32, 1] }
+
+[[entities]]
+name = "east_field"
+transform = { position = [5.5, 0, 0], rotation_deg = [0, 0, 45] }
+render = { primitive = "box", size = [0.88, 0.88, 0.1], color = [0.36, 0.19, 0.04, 1] }
+
+[[entities]]
+name = "west_beacon"
+transform = { position = [-5.5, 0, 0], rotation_deg = [0, 0, 45] }
+render = { primitive = "box", size = [0.42, 0.42, 0.1], color = [0.17, 1, 0.92, 1] }
+
+[[entities]]
+name = "east_beacon"
+transform = { position = [5.5, 0, 0], rotation_deg = [0, 0, 45] }
+render = { primitive = "box", size = [0.42, 0.42, 0.1], color = [1, 0.77, 0.16, 1] }

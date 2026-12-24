@@ -9,6 +9,7 @@ mod export_mobile;
 mod export_native;
 mod export_web;
 mod fingerprint;
+mod host;
 mod import;
 mod init;
 mod mcp;
@@ -63,6 +64,8 @@ enum Command {
     Export(export_native::ExportOptions),
     /// Validate a scene and all its declared dependencies without running gameplay.
     Validate(project::Options),
+    /// Host a 60 Hz script input session over WebSocket and UDP on a trusted network.
+    Host(host::Options),
     /// Check a packaged game's files and compare its packaging executable.
     Verify(fingerprint::Verify),
     /// Add a persistent UUID to an existing project, or print its current ID.
@@ -289,6 +292,7 @@ fn execute(command: Command) -> Result<()> {
             }
         }
         Command::Validate(opts) => project::validate(opts)?,
+        Command::Host(opts) => host::run(opts)?,
         Command::Verify(opts) => opts.check()?,
         Command::ProjectId { dir } => println!("{}", fingerprint::initialize(&dir)?),
         Command::Telemetry { action } => telemetry::manage(action)?,

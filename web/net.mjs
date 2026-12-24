@@ -1,4 +1,5 @@
 /** Fixed-tick KDN1 client. Call step once per simulation tick (normally 60 Hz). */
+export const SCRIPT_SESSION_PROTOCOL = 0x4b444e01;
 const MAX_BYTES = 1200;
 const HISTORY = 32;
 const TIMEOUT = 180;
@@ -344,6 +345,30 @@ export class KardynNetClient {
       round: this.round,
     };
   }
+}
+
+/** Script input snapshots shared by the browser player and kardyn host. */
+export function createScriptSessionClient({
+  url,
+  capacity = 2,
+  protocolId = SCRIPT_SESSION_PROTOCOL,
+  WebSocket,
+}) {
+  return new KardynNetClient({
+    url,
+    capacity,
+    protocolId,
+    WebSocket,
+    defaultInput: { buttons: 0, axes: [0, 0] },
+    valid: (game) =>
+      Array.isArray(game?.inputs) &&
+      game.inputs.length === capacity &&
+      game.inputs.every(networkInput),
+    predict(game, player, input) {
+      if (game?.inputs && player < game.inputs.length)
+        game.inputs[player] = structuredClone(input);
+    },
+  });
 }
 
 function networkInput(input) {

@@ -735,3 +735,109 @@ test("2D raycasts follow Box2D by ignoring the shape containing the ray origin",
   );
   assert.equal(raycast(p, [0, -0.44, 0], [0, -1, 0], 0.14).entity, "ground");
 });
+
+test("3D revolute and fixed joints swing a pendulum through a sensor deterministically", () => {
+  const runPendulum = () => {
+    const pivot = box("gantry_pivot", [0, 4.35, 0], "static", [0.15, 0.15, 0.15]);
+    const arm = box("pendulum_arm", [0.95, 4.35, 0], "dynamic", [0.85, 0.06, 0.06]);
+    arm.body.mass = 1.2;
+    const head = sphere("pendulum_head", [1.95, 4.35, 0], "dynamic", 0.28);
+    head.body.mass = 3.5;
+    const gate = entity(
+      "sensor_gate",
+      [0, 2.4, 0],
+      { shape: "box", half_extents: [0.16, 0.45, 0.4], is_sensor: true },
+      "static",
+    );
+    const p = player([pivot, arm, head, gate], "3d", [0, -9.81, 0]);
+    p.scene.joints = [
+      {
+        name: "pendulum_hinge",
+        kind: "revolute",
+        entity_a: "gantry_pivot",
+        entity_b: "pendulum_arm",
+        anchor_a: [0, 4.35, 0],
+        axis: [0, 0, 1],
+      },
+      {
+        name: "pendulum_weld",
+        kind: "fixed",
+        entity_a: "pendulum_arm",
+        entity_b: "pendulum_head",
+        anchor_a: [1.8, 4.35, 0],
+      },
+    ];
+    p.physics = createPhysicsEngine(p);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let triggers = 0;
+    for (let i = 0; i < 240; i++) {
+      p.tick++;
+      stepPhysics(p, (e) => {
+        if (
+          (e.entityA === "pendulum_head" && e.entityB === "sensor_gate") ||
+          (e.entityB === "pendulum_head" && e.entityA === "sensor_gate")
+        )
+          triggers++;
+      });
+      const [hx, hy, hz] = head.transform.position;
+      assert.ok(Number.isFinite(hx) && Number.isFinite(hy) && Number.isFinite(hz));
+      const radius = Math.hypot(hx, hy - 4.35, hz);
+      assert.ok(Math.abs(radius - 1.95) < 0.08, `pendulum radius drifted: ${radius}`);
+      minX = Math.min(minX, hx);
+      maxX = Math.max(maxX, hx);
+    }
+    return { minX, maxX, triggers, end: [...head.transform.position] };
+  };
+  const a = runPendulum();
+  const b = runPendulum();
+  assert.ok(a.minX < -0.75, `expected swing past -0.75, got ${a.minX}`);
+  assert.ok(a.maxX > 0.75, `expected swing past 0.75, got ${a.maxX}`);
+  assert.ok(a.triggers >= 1, `expected sensor_gate triggers, got ${a.triggers}`);
+  assert.deepEqual(a, b);
+});
+
+test("3D and 2D distance joints keep dynamic bodies within configured bounds", () => {
+  const anchor = box("anchor", [0, 4, 0], "static", [0.2, 0.2, 0.2]);
+  const weight = sphere("weight", [0, 2, 0], "dynamic", 0.25);
+  const p = player([anchor, weight], "3d", [0, -9.81, 0]);
+  p.scene.joints = [
+    {
+      name: "tether",
+      kind: "distance",
+      entity_a: "anchor",
+      entity_b: "weight",
+      anchor_a: [0, 4, 0],
+      anchor_b: [0, 2, 0],
+      min_distance: 1.5,
+      max_distance: 2.2,
+    },
+  ];
+  p.physics = createPhysicsEngine(p);
+  advance(p, 120);
+  const dist3d = Math.hypot(
+    weight.transform.position[0],
+    weight.transform.position[1] - 4,
+    weight.transform.position[2],
+  );
+  assert.ok(dist3d >= 1.45 && dist3d <= 2.3, `3D distance out of range: ${dist3d}`);
+
+  const a2 = box("a2", [0, 3, 0], "static", [0.2, 0.2, 0.2]);
+  const b2 = sphere("b2", [1.5, 3, 0], "dynamic", 0.25);
+  const q = player([a2, b2], "2d", [0, -9.81, 0]);
+  q.scene.joints = [
+    {
+      name: "hinge2d",
+      kind: "revolute",
+      entity_a: "a2",
+      entity_b: "b2",
+      anchor_a: [0, 3, 0],
+      axis: [0, 0, 1],
+    },
+  ];
+  q.physics = createPhysicsEngine(q);
+  advance(q, 120);
+  assert.equal(b2.transform.position[2], 0);
+  const dist2d = Math.hypot(b2.transform.position[0], b2.transform.position[1] - 3);
+  assert.ok(Math.abs(dist2d - 1.5) < 0.08, `2D revolute radius drifted: ${dist2d}`);
+});
