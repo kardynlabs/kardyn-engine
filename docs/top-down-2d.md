@@ -25,7 +25,7 @@ kardyn inspect scene.toml --ticks 120
 tsc --project tsconfig.json
 ```
 
-The headless test checks the boundary assertion and repeats the simulation to verify determinism. Without a replay, no movement keys are held and the score stays at zero. To exercise movement and collection through the command line, save this as `replay.json` in a project created with the command above:
+The headless test checks the boundary assertion and repeats the simulation to verify determinism. Without a replay, no movement keys are held and the score stays at zero. The [v0.19.0 development checkout](v0.19.0.md) writes `replay.json` automatically. With the published v0.18.0 CLI, save the following as `replay.json` in the project created above.
 
 ```json
 {

@@ -2865,14 +2865,29 @@ impl Simulation {
         for ent in &scene.entities {
             let id = allocator.spawn();
             let body_type = if let (Some(body), Some(collider)) = (&ent.body, &ent.collider) {
-                physics.add_entity_with_root(
-                    id,
-                    ent.name.clone(),
-                    &ent.transform,
-                    body,
-                    collider,
-                    Some(base_dir),
-                )?;
+                physics
+                    .add_entity_with_root(
+                        id,
+                        ent.name.clone(),
+                        &ent.transform,
+                        body,
+                        collider,
+                        Some(base_dir),
+                    )
+                    .with_context(|| {
+                        let origin = ent
+                            .prefab
+                            .as_deref()
+                            .map(|p| format!(" (prefab '{p}')"))
+                            .unwrap_or_default();
+                        match &collider.shape {
+                            ColliderShape::ConvexHull { mesh }
+                            | ColliderShape::TriMesh { mesh } => {
+                                format!("entity '{}' collider.mesh '{mesh}'{origin}", ent.name)
+                            }
+                            _ => format!("entity '{}' collider{origin}", ent.name),
+                        }
+                    })?;
                 Some(body.body_type)
             } else {
                 None
@@ -3204,10 +3219,13 @@ impl Simulation {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let scene = Scene::from_file(&canonical)
             .with_context(|| format!("failed to load scene {}", canonical.display()))?;
-        let base_dir = canonical
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let base_dir = canonical.parent().unwrap_or_else(|| Path::new("."));
+        let scripts = Self::inspect_scripts_for_packaging(&scene, base_dir)?;
+        Ok((scene, scripts))
+    }
+
+    /// Inspect a previously resolved scene without re-reading the scene or running its hooks.
+    pub fn inspect_scripts_for_packaging(scene: &Scene, base_dir: &Path) -> Result<ScriptSnapshot> {
         let script_paths: Vec<PathBuf> = scene
             .scripts
             .iter()
@@ -3218,7 +3236,7 @@ impl Simulation {
                 scripts: Vec::new(),
                 ..scene.clone()
             },
-            &base_dir,
+            base_dir,
             SimulationConfig::default(),
             SaveStorage::Memory,
         )?;
@@ -3228,7 +3246,7 @@ impl Simulation {
                 .load_file(sp)
                 .with_context(|| format!("failed to load script {}", sp.display()))?;
         }
-        Ok((scene, dummy_sim.scripts.loaded_snapshot()))
+        Ok(dummy_sim.scripts.loaded_snapshot())
     }
 
     /// Reload scripts strictly from an in-memory [`ScriptSnapshot`] without touching disk.

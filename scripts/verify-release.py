@@ -118,6 +118,8 @@ def verify_archive(directory, tag, target, public_key, require_signed):
                                "webgpu", "net", "sparkshift"):
                     read(f"web/{module}.mjs")
                 read("web/sparkshift.html")
+        if version >= (0, 19, 0):
+            read("docs/v0.19.0.md")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")

@@ -10,6 +10,51 @@ fn parent(out: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+pub fn check_directory(out: &Path) -> Result<()> {
+    // Strip trailing separators and "." before lstat so a directory symlink stays visible.
+    let leaf: PathBuf = out.components().collect();
+    ensure!(!leaf.is_symlink(), "output must not be a symlink");
+    ensure!(
+        !out.try_exists()? || out.is_dir(),
+        "output path '{}' exists and is not a directory",
+        out.display()
+    );
+    Ok(())
+}
+
+/// Check the destination before staging and reject source trees even with --force.
+pub fn check_output(out: &Path, entry: &Path, force: bool) -> Result<()> {
+    check_directory(out)?;
+    recover(out)?;
+    if out.try_exists()? {
+        ensure!(
+            !entry.starts_with(out.canonicalize()?),
+            "--out directory '{}' cannot be the source scene directory or one of its ancestors",
+            out.display()
+        );
+        ensure!(
+            force || fs::read_dir(out)?.next().is_none(),
+            "output directory '{}' is not empty (pass --force to overwrite)",
+            out.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn protect_sources<'a>(
+    out: &Path,
+    mut sources: impl Iterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    if out.try_exists()? {
+        let out = out.canonicalize()?;
+        ensure!(
+            !sources.any(|source| source.starts_with(&out)),
+            "output contains a source asset or replay"
+        );
+    }
+    Ok(())
+}
+
 pub fn staging_for(out: &Path) -> Result<tempfile::TempDir> {
     fs::create_dir_all(parent(out))?;
     let staging = tempfile::Builder::new()
@@ -46,6 +91,7 @@ pub fn publish(staging: tempfile::TempDir, out: &Path, force: bool) -> Result<()
         !recovery_path(out)?.try_exists()?,
         "output has a pending replacement"
     );
+    check_directory(out)?;
     if !out.try_exists()? {
         fs::rename(ready, out).context("cannot publish bundle")?;
         return sync_dir(parent(out));
@@ -65,7 +111,21 @@ pub fn publish(staging: tempfile::TempDir, out: &Path, force: bool) -> Result<()
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         use rustix::io::Errno;
         match renameat_with(CWD, &ready, CWD, out, RenameFlags::EXCHANGE) {
-            Ok(()) => return sync_dir(parent(out)),
+            Ok(()) => {
+                if let Err(error) = sync_dir(parent(out)) {
+                    if let Err(restore) =
+                        renameat_with(CWD, &ready, CWD, out, RenameFlags::EXCHANGE)
+                    {
+                        let saved = staging.keep().join("ready");
+                        bail!(
+                            "cannot sync publication: {error}. Restore failed: {restore}. Previous bundle preserved at {}",
+                            saved.display()
+                        );
+                    }
+                    return Err(error);
+                }
+                return Ok(());
+            }
             Err(e)
                 if [Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => {}
             Err(e) => return Err(e).context("cannot exchange package directories"),
@@ -168,7 +228,12 @@ fn publish_portable(staging: &tempfile::TempDir, out: &Path) -> Result<()> {
     let publish = || -> Result<()> {
         sync_dir(&dir)?;
         sync_dir(parent(out))?;
-        fs::rename(staging.path().join("ready"), out)?;
+        let ready = staging.path().join("ready");
+        fs::rename(&ready, out)?;
+        if let Err(error) = sync_dir(parent(out)) {
+            fs::rename(out, ready).context("cannot move unsynced publication aside")?;
+            return Err(error);
+        }
         Ok(())
     };
     if let Err(error) = publish() {
@@ -181,9 +246,17 @@ fn publish_portable(staging: &tempfile::TempDir, out: &Path) -> Result<()> {
         finish(&dir, lock)?;
         return Err(error).context("cannot publish bundle");
     }
-    sync_dir(parent(out))?;
-    fs::rename(previous, staging.path().join("obsolete"))?;
-    finish(&dir, lock)
+    // The new output is durable. A cleanup error cannot undo that publication.
+    let cleanup = fs::rename(previous, staging.path().join("obsolete"))
+        .map_err(anyhow::Error::from)
+        .and_then(|()| finish(&dir, lock));
+    if let Err(error) = cleanup {
+        eprintln!(
+            "Published output, but could not clean up {}: {error}",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

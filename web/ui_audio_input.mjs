@@ -550,6 +550,7 @@ export function createMenuSystem(player = {}) {
           GamepadDPadLeft: "ArrowLeft",
           GamepadDPadRight: "ArrowRight",
           GamepadSouth: "Enter",
+          NumpadEnter: "Enter",
           " ": "Space",
         }[key] ?? key;
       const list = controls(),
@@ -724,6 +725,7 @@ export function createMenuSystem(player = {}) {
         "ArrowLeft",
         "ArrowRight",
         "Enter",
+        "NumpadEnter",
         "Space",
         "Home",
         "End",

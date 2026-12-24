@@ -914,7 +914,8 @@ fn resolve_virtual_ts_or_js_path(
     None
 }
 
-fn resolve_ts_or_js_path(base: &Path) -> Option<PathBuf> {
+/// Resolve a file, inferred extension or index before canonicalizing local aliases.
+pub fn resolve_ts_or_js_path(base: &Path) -> Option<PathBuf> {
     if base.is_file() {
         return Some(base.to_path_buf());
     }

@@ -103,13 +103,15 @@ jobs:
           test "$("$bin" --version)" = "kardyn ${GITHUB_REF_NAME#v}"
           "$bin" init "$tmp/relay-garden" --template top-down-2d
           cmp sdk/kardyn.d.ts "$tmp/relay-garden/sdk/kardyn.d.ts"
-          "$bin" test --headless "$tmp/relay-garden/scene.toml"
+          "$bin" validate "$tmp/relay-garden"
+          "$bin" test --headless "$tmp/relay-garden/scene.toml" --replay "$tmp/relay-garden/replay.json"
           race=./examples/sparkshift/sparkshift
           if [[ "${{ matrix.target }}" == *windows* ]]; then race="$race.exe"; fi
           "$race" check
           soundcheck=examples/soundcheck-2d
           "$bin" test --headless "$soundcheck/scene.toml" --replay "$soundcheck/replay.json"
           "$bin" test --headless "$soundcheck/profile.toml" --replay "$soundcheck/profile.json"
+          test -s docs/v0.19.0.md
           test -s docs/v0.18.0.md
           test -s docs/browser.md
           "$bin" export --web examples/animated-3d/scene.toml --out "$tmp/arm"

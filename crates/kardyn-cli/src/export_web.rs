@@ -1,137 +1,31 @@
 //! Standalone playable browser exports.
 use anyhow::{Context, Result, ensure};
-use kardyn_core::ColliderShape;
-use kardyn_render::assets::gltf_external_dependencies;
-use kardyn_runtime::Simulation;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> {
-    crate::publication::recover(out)?;
-    let canonical_scene = source.canonicalize().context("scene file not found")?;
-    let base_dir = canonical_scene
-        .parent()
-        .context("scene has no parent")?
-        .to_path_buf();
-    let entry = kardyn_core::load_scene_from_path(&canonical_scene)?;
-    ensure!(
-        !out.exists() || (out.is_dir() && std::fs::read_dir(out)?.next().is_none()),
-        "output directory must be empty"
-    );
-    let (_, script_snap) = Simulation::inspect_scene_for_packaging(&canonical_scene)?;
-    // Map destination relative path (inside out_dir) to canonical source path.
-    let mut staged: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    let add_under_root = |staged: &mut BTreeMap<PathBuf, PathBuf>, raw_path: &Path| -> Result<()> {
-        let canon = std::fs::canonicalize(raw_path)
-            .with_context(|| format!("missing referenced asset '{}'", raw_path.display()))?;
-        let rel = canon.strip_prefix(&base_dir).map_err(|_| {
-            anyhow::anyhow!(
-                "referenced asset '{}' escapes scene project root '{}'",
-                canon.display(),
-                base_dir.display()
-            )
-        })?;
-        staged.insert(rel.to_path_buf(), canon);
-        Ok(())
-    };
-
+pub fn export_web(source: &Path, out: &Path, title: Option<&str>, force: bool) -> Result<()> {
+    let canonical_scene = crate::project::entry_path(source)?;
+    crate::publication::check_output(out, &canonical_scene, force)?;
+    let base_dir = canonical_scene.parent().context("scene has no parent")?;
+    let mut graph = crate::project::Graph::discover(&canonical_scene, Some(out), true)?;
+    let entry_name = graph.scenes[&canonical_scene].0.scene.name.clone();
     let mut descriptors = BTreeMap::new();
     let mut snapshots = Vec::new();
-    // Recursively gather entry scene and any linked transition scenes declared in `scene.scenes`.
-    let mut pending_scenes = vec![canonical_scene.clone()];
-    let mut visited_scenes = std::collections::BTreeSet::new();
-    while let Some(cur_scene_path) = pending_scenes.pop() {
-        let canon_cur = std::fs::canonicalize(&cur_scene_path)
-            .with_context(|| format!("missing linked scene '{}'", cur_scene_path.display()))?;
-        if !visited_scenes.insert(canon_cur.clone()) {
-            continue;
-        }
-        add_under_root(&mut staged, &canon_cur)?;
-        let cur_base = canon_cur
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| base_dir.clone());
-        let (cur_scene, cur_snap) = if canon_cur == canonical_scene {
-            (entry.clone(), script_snap.clone())
-        } else {
-            Simulation::inspect_scene_for_packaging(&canon_cur)?
-        };
-
-        let descriptor = canon_cur.strip_prefix(&base_dir)?.with_extension("json");
+    for (path, (scene, scripts)) in std::mem::take(&mut graph.scenes) {
+        let source = path.strip_prefix(base_dir)?;
+        let descriptor = source.with_extension("json");
         ensure!(
             descriptors
-                .insert(descriptor.clone(), cur_scene.clone())
+                .insert(descriptor.clone(), (source.to_owned(), scene))
                 .is_none(),
             "scene output path collision: {}",
             descriptor.display()
         );
-        snapshots.push(cur_snap.clone());
-        for linked in &cur_scene.scene.scenes {
-            pending_scenes.push(cur_base.join(linked));
-        }
-
-        for prefab in cur_scene.referenced_prefabs(&cur_base) {
-            add_under_root(&mut staged, &prefab)?;
-        }
-
-        for s in &cur_scene.scripts {
-            add_under_root(&mut staged, &cur_base.join(&s.path))?;
-        }
-        for src_path in cur_snap.sources.keys() {
-            add_under_root(&mut staged, src_path)?;
-        }
-
-        for ent in &cur_scene.entities {
-            if let Some(collider) = &ent.collider
-                && let ColliderShape::ConvexHull { mesh: mesh_rel }
-                | ColliderShape::TriMesh { mesh: mesh_rel } = &collider.shape
-            {
-                let mesh_path = cur_base.join(mesh_rel);
-                add_under_root(&mut staged, &mesh_path)?;
-                for dep in gltf_external_dependencies(&mesh_path)? {
-                    add_under_root(&mut staged, &dep)?;
-                }
-            }
-            if let Some(render) = &ent.render {
-                if let Some(mesh_rel) = &render.mesh {
-                    let mesh_path = cur_base.join(mesh_rel);
-                    add_under_root(&mut staged, &mesh_path)?;
-                    for dep in gltf_external_dependencies(&mesh_path)? {
-                        add_under_root(&mut staged, &dep)?;
-                    }
-                }
-                for tex_rel in [
-                    &render.texture,
-                    &render.normal_texture,
-                    &render.metallic_roughness_texture,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    add_under_root(&mut staged, &cur_base.join(tex_rel))?;
-                }
-            }
-        }
-
-        for tm in &cur_scene.tilemaps {
-            if let Some(tex_rel) = &tm.texture {
-                add_under_root(&mut staged, &cur_base.join(tex_rel))?;
-            }
-        }
-
-        if let Some(lighting) = &cur_scene.lighting
-            && let Some(skybox_rel) = &lighting.skybox
-        {
-            add_under_root(&mut staged, &cur_base.join(skybox_rel))?;
-        }
-
-        for clip in &cur_scene.audio {
-            if let Some(audio_rel) = &clip.path {
-                add_under_root(&mut staged, &cur_base.join(audio_rel))?;
-            }
-        }
+        snapshots.push(scripts);
     }
+    let staged = graph.into_sources();
+    crate::publication::protect_sources(out, staged.values())?;
 
     // Prepare every file before touching the destination.
     let mut files: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
@@ -141,7 +35,7 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
     let mut generated_scripts = BTreeMap::new();
     for snapshot in snapshots {
         for (src, source) in &snapshot.sources {
-            let rel = src.strip_prefix(&base_dir)?.with_extension("js");
+            let rel = src.strip_prefix(base_dir)?.with_extension("js");
             // Shared dependencies may appear in several scene snapshots.
             // Different modules with one output path would shadow each other.
             if let Some(previous) = generated_scripts.insert(rel.clone(), src.clone()) {
@@ -188,9 +82,9 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
             files.insert(Path::new("assets").join(rel), js.into_bytes());
         }
     }
-    for (rel, mut scene) in descriptors {
+    for (rel, (source, mut scene)) in descriptors {
         ensure!(
-            !staged.contains_key(&rel),
+            rel == source || !staged.contains_key(&rel),
             "scene output path collision: {}",
             rel.display()
         );
@@ -210,7 +104,7 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
         let data = serde_json::to_vec_pretty(&value)?;
         if rel
             == canonical_scene
-                .strip_prefix(&base_dir)?
+                .strip_prefix(base_dir)?
                 .with_extension("json")
         {
             files.insert(PathBuf::from("scene.json"), data.clone());
@@ -236,7 +130,7 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
         "net.mjs",
     );
     let title = title
-        .unwrap_or(&entry.scene.name)
+        .unwrap_or(&entry_name)
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -272,7 +166,7 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
         std::fs::create_dir_all(dest.parent().context("invalid destination")?)?;
         crate::publication::write_new(&dest, &data)?;
     }
-    crate::publication::publish(staging, out, false)?;
-    println!("Exported {} to {}", entry.scene.name, out.display());
+    crate::publication::publish(staging, out, force)?;
+    println!("Exported {} to {}", entry_name, out.display());
     Ok(())
 }

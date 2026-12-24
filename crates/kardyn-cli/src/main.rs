@@ -221,6 +221,7 @@ enum Command {
     },
     /// Bundle a scene and all its transitive scripts, prefabs, meshes, textures, and audio into a standalone directory.
     Package {
+        /// Entry scene (.toml or .json) or directory containing scene.toml.
         scene: PathBuf,
         /// Output directory for the standalone game bundle.
         #[arg(long)]
@@ -280,9 +281,9 @@ fn execute(command: Command) -> Result<()> {
     match command {
         Command::Export(opts) => {
             if opts.target.android || opts.target.ios {
-                export_mobile::export(&opts.scene, &opts.out, opts.target.android)?;
+                export_mobile::export(&opts.scene, &opts.out, opts.target.android, opts.force)?;
             } else if opts.target.web {
-                export_web::export_web(&opts.scene, &opts.out, opts.title.as_deref())?;
+                export_web::export_web(&opts.scene, &opts.out, opts.title.as_deref(), opts.force)?;
             } else {
                 export_native::export(opts)?;
             }

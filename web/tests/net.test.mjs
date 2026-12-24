@@ -490,6 +490,11 @@ test("Sparkshift page respects control focus and stops all work across page tear
   dispatch(window, "keydown", { code: "KeyW" });
   step();
   assert.equal(lastInput(), "Up");
+  dispatch(window, "keyup", { code: "KeyW" });
+  assert.equal(dispatch(window, "keydown", { code: "NumpadEnter" }).defaultPrevented, true);
+  step();
+  assert.equal(lastInput(), "Rematch");
+  dispatch(window, "keyup", { code: "NumpadEnter" });
   document.hidden = true;
   dispatch(document, "visibilitychange");
   step();

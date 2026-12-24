@@ -1077,6 +1077,14 @@ fn default_roughness() -> f32 {
 
 impl Scene {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, SceneError> {
+        Self::from_file_observing_prefabs(path, |_, _| {})
+    }
+
+    /// Inspect each prefab instance by index before merging its scene overrides.
+    pub fn from_file_observing_prefabs(
+        path: impl AsRef<Path>,
+        observe: impl FnMut(usize, &serde_json::Value),
+    ) -> Result<Self, SceneError> {
         let path = path.as_ref();
         let raw = std::fs::read_to_string(path).map_err(|source| SceneError::Io {
             path: path.display().to_string(),
@@ -1095,7 +1103,7 @@ impl Scene {
             }
         };
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        merge_prefab_values(&mut root_val, base_dir)?;
+        merge_prefab_values(&mut root_val, base_dir, observe)?;
         let scene: Self = serde_json::from_value(root_val)?;
         scene.validate()?;
         Ok(scene)
@@ -1632,6 +1640,7 @@ impl Scene {
 
         let mut seen_names = HashSet::new();
         for (idx, entity) in self.entities.iter().enumerate() {
+            let first_issue = issues.len();
             if entity
                 .emitter
                 .as_ref()
@@ -2009,6 +2018,14 @@ impl Scene {
                     });
                 }
             }
+            if let Some(prefab) = &entity.prefab {
+                for issue in &mut issues[first_issue..] {
+                    issue.message.push_str(&format!(
+                        " (entity '{}' uses prefab '{prefab}')",
+                        entity.name
+                    ));
+                }
+            }
         }
 
         let entity_has_body: HashMap<&str, bool> = self
@@ -2330,12 +2347,16 @@ impl TilemapDesc {
     }
 }
 
-fn merge_prefab_values(root: &mut serde_json::Value, base_dir: &Path) -> Result<(), SceneError> {
+fn merge_prefab_values(
+    root: &mut serde_json::Value,
+    base_dir: &Path,
+    mut observe: impl FnMut(usize, &serde_json::Value),
+) -> Result<(), SceneError> {
     let Some(entities) = root.get_mut("entities").and_then(|v| v.as_array_mut()) else {
         return Ok(());
     };
     let mut cache: HashMap<String, serde_json::Value> = HashMap::new();
-    for entity in entities.iter_mut() {
+    for (index, entity) in entities.iter_mut().enumerate() {
         let Some(prefab_rel) = entity
             .get("prefab")
             .and_then(|v| v.as_str())
@@ -2343,62 +2364,51 @@ fn merge_prefab_values(root: &mut serde_json::Value, base_dir: &Path) -> Result<
         else {
             continue;
         };
-        if prefab_rel.trim().is_empty() {
-            return Err(SceneError::Prefab {
-                path: prefab_rel,
-                message: "prefab path must not be empty".into(),
-            });
-        }
-        let tmpl_val = if let Some(cached) = cache.get(&prefab_rel) {
+        observe(index, entity);
+        let mut merged = if let Some(cached) = cache.get(&prefab_rel) {
             cached.clone()
         } else {
-            let full_path = base_dir.join(&prefab_rel);
-            let raw = std::fs::read_to_string(&full_path).map_err(|e| SceneError::Prefab {
-                path: full_path.display().to_string(),
-                message: e.to_string(),
+            let path = base_dir.join(&prefab_rel);
+            let template = read_prefab(&path, &prefab_rel).map_err(|error| {
+                let name = entity
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unnamed>");
+                SceneError::Prefab {
+                    path: path.display().to_string(),
+                    message: format!("used by entity '{name}': {error}"),
+                }
             })?;
-            let parsed_val: serde_json::Value = match full_path.extension().and_then(|e| e.to_str())
-            {
-                Some("toml") => {
-                    let tv: toml::Value = toml::from_str(&raw).map_err(|e| SceneError::Prefab {
-                        path: full_path.display().to_string(),
-                        message: e.to_string(),
-                    })?;
-                    serde_json::to_value(tv)?
-                }
-                Some("json") => serde_json::from_str(&raw).map_err(|e| SceneError::Prefab {
-                    path: full_path.display().to_string(),
-                    message: e.to_string(),
-                })?,
-                other => {
-                    return Err(SceneError::Prefab {
-                        path: full_path.display().to_string(),
-                        message: format!(
-                            "unsupported prefab extension: {}",
-                            other.unwrap_or("<none>")
-                        ),
-                    });
-                }
-            };
-            // Validate prefab structure against PrefabFile schema.
-            let _: PrefabFile =
-                serde_json::from_value(parsed_val.clone()).map_err(|e| SceneError::Prefab {
-                    path: full_path.display().to_string(),
-                    message: e.to_string(),
-                })?;
-            let ent_val = parsed_val
-                .get("entity")
-                .cloned()
-                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
-            cache.insert(prefab_rel, ent_val.clone());
-            ent_val
+            cache.insert(prefab_rel, template.clone());
+            template
         };
-
-        let mut merged = tmpl_val;
         deep_merge_entity(&mut merged, entity.clone());
         *entity = merged;
     }
     Ok(())
+}
+
+fn read_prefab(path: &Path, relative: &str) -> Result<serde_json::Value, String> {
+    if relative.trim().is_empty() {
+        return Err("prefab path must not be empty".into());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut value: serde_json::Value = match path.extension().and_then(|e| e.to_str()) {
+        Some("toml") => {
+            let tv: toml::Value = toml::from_str(&raw).map_err(|e| e.to_string())?;
+            serde_json::to_value(tv).map_err(|e| e.to_string())?
+        }
+        Some("json") => serde_json::from_str(&raw).map_err(|e| e.to_string())?,
+        other => {
+            return Err(format!(
+                "unsupported prefab extension: {}",
+                other.unwrap_or("<none>")
+            ));
+        }
+    };
+    // Validate before merging so an override cannot hide a malformed template.
+    let _: PrefabFile = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    Ok(value["entity"].take())
 }
 
 /// Deep-merge `override_val` into `base`, preserving inherited sibling fields (e.g. prefab rotation/scale when overriding position)

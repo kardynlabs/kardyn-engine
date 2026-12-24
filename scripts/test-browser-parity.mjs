@@ -168,6 +168,8 @@ try {
         "debug",
         process.platform === "win32" ? "kardyn.exe" : "kardyn",
       );
+  const garden = join(temp, "relay-garden");
+  run(cli, ["init", garden, "--template", "top-down-2d"]);
   const project = join(temp, "top-down-2d");
   run(cli, ["init", project, "--template", "top-down-2d"]);
   // Probe the public API in the temporary starter, keeping the original movement
@@ -210,19 +212,6 @@ export function onFixedUpdate(w) {
     starterScene,
     readFileSync(starterScene, "utf8") + '\n[[scripts]]\npath = "parity-probe.ts"\n',
   );
-  writeFileSync(
-    join(project, "replay.json"),
-    JSON.stringify({
-      scene: "top-down-2d",
-      seed: 1,
-      fixed_dt: 0.016666668,
-      frames: [
-        { tick: 1, keys_down: ["KeyD"] },
-        { tick: 31, keys_down: ["ArrowUp"] },
-        { tick: 61, keys_down: [] },
-      ],
-    }),
-  );
   const examples = [
     "bounce-2d",
     "platformer-2d",
@@ -231,12 +220,14 @@ export function onFixedUpdate(w) {
     "animated-3d",
     "soundcheck-2d",
     "top-down-2d",
+    "relay-garden",
   ];
   for (const name of examples) {
     const row = { example: name, status: "FAIL", checks: [], errors: [] };
     results.push(row);
     try {
-      const dir = name === "top-down-2d" ? project : join(root, "examples", name);
+      const dir =
+        name === "top-down-2d" ? project : name === "relay-garden" ? garden : join(root, "examples", name);
       const scenePath = join(dir, "scene.toml");
       const replayPath = join(dir, "replay.json");
       let replay;
@@ -244,6 +235,12 @@ export function onFixedUpdate(w) {
         replay = json(replayPath);
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
+      }
+      if (name === "relay-garden") {
+        assert.deepEqual(
+          replay.frames.map(({ tick, keys_down }) => [tick, keys_down]),
+          [[1, ["KeyD"]], [31, ["ArrowUp"]], [61, []]],
+        );
       }
       const replayArgs = replay ? ["--replay", replayPath] : [];
       const sampleTicks = checkpoints(name);
@@ -438,6 +435,10 @@ export function onFixedUpdate(w) {
           .filter(([kind]) => kind === "text")
           .map(([, args]) => String(args[2]));
         assert.deepEqual(browserText, nativeText, `tick ${tick} HUD text differs`);
+        if (name === "relay-garden") {
+          assert.ok(browserText.includes("Score: 2"), "Relay Garden must collect two sparks");
+          row.checks.push("fresh starter replay, KeyD and ArrowUp, Score: 2");
+        }
         // Native snapshots expose each state value as encoded JSON; the public
         // browser API already decodes it. Compare the values, including strings.
         const nativeState = Object.fromEntries(

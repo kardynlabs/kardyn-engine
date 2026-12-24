@@ -333,10 +333,10 @@ export function mountSparkshiftPage({ document = globalThis.document, window = g
       event.preventDefault();
       if (!event.repeat) debug = !debug;
     }
-    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Space"].includes(event.code))
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "NumpadEnter", "Space"].includes(event.code))
       event.preventDefault();
     if (
-      ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyW", "KeyS", "KeyA", "KeyD", "Enter"].includes(event.code)
+      ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyW", "KeyS", "KeyA", "KeyD", "Enter", "NumpadEnter"].includes(event.code)
     )
       keys.add(event.code);
   });
@@ -374,7 +374,7 @@ export function mountSparkshiftPage({ document = globalThis.document, window = g
     restoreConnection = false;
   });
   const input = () =>
-    keys.has("Enter")
+    keys.has("Enter") || keys.has("NumpadEnter")
       ? "Rematch"
       : ([
           ["ArrowUp", "KeyW", "Up"],
