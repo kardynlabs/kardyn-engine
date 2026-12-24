@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = "kardynlabs/kardyn-engine"
-$DefaultVersion = "v0.17.0"
+$DefaultVersion = "v0.18.0"
 $Version = if ($env:KARDYN_VERSION) { $env:KARDYN_VERSION } else { $DefaultVersion }
 $InstallDir = if ($env:KARDYN_INSTALL_DIR) { $env:KARDYN_INSTALL_DIR } else { Join-Path $HOME ".kardyn\bin" }
 
