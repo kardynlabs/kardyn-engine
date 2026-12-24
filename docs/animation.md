@@ -1,6 +1,6 @@
 # Animation state machines
 
-Use a state machine when gameplay decides which clip should play. The native runtime evaluates rules once per fixed tick. Both skeletal and node animation use the same glTF clip sampler. The standalone browser player does not evaluate these machines.
+Use a state machine when gameplay decides which clip should play. The native runtime evaluates rules once per fixed tick. Both skeletal and node animation use the same glTF clip sampler. The [browser player](browser.md) also evaluates clip transitions for loaded rigs.
 
 ## Try the courier
 

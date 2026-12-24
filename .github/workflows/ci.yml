@@ -103,7 +103,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Test web contacts and East Dock gameplay
+      - name: Test web exports, native comparisons and multiplayer
         if: runner.os == 'Linux'
         env:
           KARDYN_TELEMETRY: "0"
@@ -113,7 +113,9 @@ jobs:
           out="$(mktemp -d "$RUNNER_TEMP/kardyn-web.XXXXXX")"
           cargo run --locked -p kardyn-cli --bin kardyn -- export --web examples/fps-3d/scene.toml --out "$out"
           exports="$(node -p 'JSON.stringify([process.argv[1]])' "$out")"
-          KARDYN_WEB_EXPORTS="$exports" node --test web/tests/runtime.test.mjs
+          cargo build --locked -p kardyn-runtime --example sparkshift
+          KARDYN_WEB_EXPORTS="$exports" node --test web/tests/*.test.mjs
+          node scripts/test-browser-parity.mjs
 
       - name: Run workspace tests (Windows)
         if: runner.os == 'Windows'

@@ -58,9 +58,13 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
             Simulation::inspect_scene_for_packaging(&canon_cur)?
         };
 
-        descriptors.insert(
-            canon_cur.strip_prefix(&base_dir)?.with_extension("json"),
-            cur_scene.clone(),
+        let descriptor = canon_cur.strip_prefix(&base_dir)?.with_extension("json");
+        ensure!(
+            descriptors
+                .insert(descriptor.clone(), cur_scene.clone())
+                .is_none(),
+            "scene output path collision: {}",
+            descriptor.display()
         );
         snapshots.push(cur_snap.clone());
         for linked in &cur_scene.scene.scenes {
@@ -134,8 +138,20 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
     for (rel, src) in &staged {
         files.insert(Path::new("assets").join(rel), std::fs::read(src)?);
     }
+    let mut generated_scripts = BTreeMap::new();
     for snapshot in snapshots {
         for (src, source) in &snapshot.sources {
+            let rel = src.strip_prefix(&base_dir)?.with_extension("js");
+            // Shared dependencies may appear in several scene snapshots.
+            // Different modules with one output path would shadow each other.
+            if let Some(previous) = generated_scripts.insert(rel.clone(), src.clone()) {
+                ensure!(
+                    previous == *src,
+                    "JavaScript output path collision: {}",
+                    rel.display()
+                );
+                continue;
+            }
             let mut js = kardyn_script::transpile_typescript(&src.to_string_lossy(), source)?;
             for ((importer, specifier), target) in &snapshot.resolved_imports {
                 if Path::new(importer) != src {
@@ -164,7 +180,6 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
                     );
                 }
             }
-            let rel = src.strip_prefix(&base_dir)?.with_extension("js");
             ensure!(
                 !staged.contains_key(&rel) || staged.get(&rel) == Some(src),
                 "JavaScript output path collision: {}",
@@ -174,6 +189,11 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
         }
     }
     for (rel, mut scene) in descriptors {
+        ensure!(
+            !staged.contains_key(&rel),
+            "scene output path collision: {}",
+            rel.display()
+        );
         for script in &mut scene.scripts {
             script.path = Path::new(&script.path)
                 .with_extension("js")
@@ -182,8 +202,11 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
         }
         let mut value = serde_json::to_value(&scene)?;
         let parent = rel.parent().unwrap_or(Path::new(""));
-        value["asset_base"] =
-            json!(format!("assets/{}/", parent.to_string_lossy()).replace("//", "/"));
+        // Preserve the full seed even when a JSON reader uses 53-bit integers.
+        value["seed_u64"] = json!(scene.scene.seed.to_string());
+        value["asset_base"] = json!(
+            format!("assets/{}/", parent.to_string_lossy().replace('\\', "/")).replace("//", "/")
+        );
         let data = serde_json::to_vec_pretty(&value)?;
         if rel
             == canonical_scene
@@ -194,9 +217,23 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>) -> Result<()> 
         }
         files.insert(Path::new("assets").join(rel), data);
     }
-    files.insert(
-        PathBuf::from("kardyn.js"),
-        include_bytes!("../../../web/kardyn.js").to_vec(),
+    // Embed browser modules in the CLI so exports also work outside the source tree.
+    macro_rules! embed_web {
+        ($($file:literal),+ $(,)?) => {
+            $(files.insert(
+                PathBuf::from($file),
+                include_bytes!(concat!("../../../web/", $file)).to_vec(),
+            );)+
+        };
+    }
+    embed_web!(
+        "kardyn.js",
+        "webgpu.mjs",
+        "animation.mjs",
+        "physics.mjs",
+        "gameplay.mjs",
+        "ui_audio_input.mjs",
+        "net.mjs",
     );
     let title = title
         .unwrap_or(&entry.scene.name)

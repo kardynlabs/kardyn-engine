@@ -2,7 +2,7 @@
 
 Run `kardyn run examples/soundcheck-2d/profile.toml --window` in the desktop archive to change languages and save a display name.
 
-`world.i18n` uses Rust catalogs in the native scripting runtime. The standalone web player does not yet expose this API. Catalogs contain plain Unicode strings and do not depend on scene schema, filesystem access, or external packages.
+`world.i18n` uses Rust catalogs in the native scripting runtime. The [browser player](browser.md) exposes the same catalog API. Catalogs contain plain Unicode strings and do not depend on scene schema, filesystem access, or external packages.
 
 ```ts
 import type { WorldApi } from "./sdk/kardyn";

@@ -6,7 +6,7 @@ For a prebuilt game, follow the [desktop archive instructions](v0.17.0.md).
 The commands below use the engine source checkout. In a desktop archive,
 replace `cargo run --locked -p kardyn-runtime --example sparkshift --` with
 `./examples/sparkshift/sparkshift` or `.\examples\sparkshift\sparkshift.exe`.
-The browser game remains single-player.
+For native and browser clients in the same match, see [Sparkshift Crystal Race](browser.md#sparkshift-crystal-race). The hosted maze demo remains single-player.
 
 ## Play
 

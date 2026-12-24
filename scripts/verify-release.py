@@ -110,6 +110,14 @@ def verify_archive(directory, tag, target, public_key, require_signed):
                     read(f"examples/sparkshift/assets/{sprite}.png")
                 require(b"readonly network: NetworkApi" in read("sdk/kardyn.d.ts"),
                         f"Missing network declarations for {target}")
+        if version >= (0, 18, 0):
+            read("docs/v0.18.0.md")
+            read("docs/browser.md")
+            if target == "wasm32":
+                for module in ("animation", "gameplay", "physics", "ui_audio_input",
+                               "webgpu", "net", "sparkshift"):
+                    read(f"web/{module}.mjs")
+                read("web/sparkshift.html")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")

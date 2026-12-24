@@ -91,4 +91,4 @@ After a scene has emitted audio or mixer settings, a successful scene change rec
 - Audio sources mix down to mono before stereo panning. Multi-voice summation can round differently from earlier exports. Compare audio levels and timing when upgrading.
 - Video windows recover settled mixer settings from events before the start tick. A window does not reconstruct earlier voices, partial ramps or effect tails.
 - For long 8-bit or 16-bit PCM WAV tracks, add `stream = true` to the clip in `[[audio]]`. [Native WAV streaming](audio-streaming.md) uses bounded buffers during live playback. Offline WAV and video exports still decode the full clip. Leave streaming off for OGG Vorbis and short effects.
-- Browser exports lack the new buses, filters, effects and transitions. Mobile device verification remains deferred.
+- Browser exports use Web Audio for buses, filters, effects and transitions on file-backed clips. Mobile device verification remains deferred.

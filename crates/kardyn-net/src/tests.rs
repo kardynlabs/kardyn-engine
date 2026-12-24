@@ -569,3 +569,485 @@ fn missing_start_and_first_resume_reply_preserves_match() {
     assert!(a.latest().unwrap().1.0[1] > progress);
     assert_eq!(s.state().0[0], 0);
 }
+
+struct RawWs {
+    socket: std::net::TcpStream,
+    bytes: Vec<u8>,
+    handshake: Option<String>,
+}
+impl RawWs {
+    fn connect(addr: SocketAddr) -> Self {
+        use std::io::Write;
+        let mut socket = std::net::TcpStream::connect(addr).unwrap();
+        socket.set_nodelay(true).unwrap();
+        socket.write_all(b"GET /race HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Self {
+            socket,
+            bytes: Vec::new(),
+            handshake: None,
+        }
+    }
+    fn frame(&mut self, opcode: u8, fin: bool, bytes: &[u8]) {
+        use std::io::Write;
+        let mut frame = vec![if fin { 128 | opcode } else { opcode }];
+        if bytes.len() < 126 {
+            frame.push(128 | bytes.len() as u8);
+        } else {
+            frame.push(128 | 126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        }
+        let mask = [11, 22, 33, 44];
+        frame.extend_from_slice(&mask);
+        frame.extend(bytes.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        self.socket.write_all(&frame).unwrap();
+    }
+    fn send<G: Snapshot>(&mut self, packet: impl Serialize) {
+        self.frame(
+            1,
+            true,
+            &serde_json::to_vec(&("KDN1", G::ID, packet)).unwrap(),
+        );
+    }
+    fn read(&mut self) -> Vec<(u8, Vec<u8>)> {
+        use std::io::Read;
+        let mut buf = [0; 8192];
+        loop {
+            match self.socket.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => self.bytes.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("WebSocket read failed: {e}"),
+            }
+        }
+        if self.handshake.is_none() {
+            let Some(end) = self.bytes.windows(4).position(|b| b == b"\r\n\r\n") else {
+                return Vec::new();
+            };
+            self.handshake =
+                Some(String::from_utf8(self.bytes.drain(..end + 4).collect()).unwrap());
+        }
+        let mut frames = Vec::new();
+        while self.bytes.len() >= 2 {
+            assert_eq!(self.bytes[1] & 128, 0, "server frames must be unmasked");
+            let (offset, len) = if self.bytes[1] == 126 {
+                if self.bytes.len() < 4 {
+                    break;
+                }
+                (
+                    4,
+                    u16::from_be_bytes([self.bytes[2], self.bytes[3]]) as usize,
+                )
+            } else {
+                (2, self.bytes[1] as usize)
+            };
+            if self.bytes.len() < offset + len {
+                break;
+            }
+            frames.push((
+                self.bytes[0] & 15,
+                self.bytes[offset..offset + len].to_vec(),
+            ));
+            self.bytes.drain(..offset + len);
+        }
+        frames
+    }
+}
+
+struct Browser<G: Snapshot, const N: usize = 2> {
+    wire: RawWs,
+    nonce: Uuid,
+    token: Option<Uuid>,
+    slot: Option<usize>,
+    seq: u64,
+    round: u64,
+    latest: Option<G>,
+}
+impl<G: Snapshot, const N: usize> Browser<G, N> {
+    fn connect(addr: SocketAddr) -> Self {
+        Self {
+            wire: RawWs::connect(addr),
+            nonce: Uuid::new_v4(),
+            token: None,
+            slot: None,
+            seq: 0,
+            round: 0,
+            latest: None,
+        }
+    }
+    fn step(&mut self, input: G::Input) {
+        self.seq += 1;
+        for (opcode, bytes) in self.wire.read() {
+            assert_eq!(opcode, 1);
+            let (magic, id, reply): (String, u32, Reply<G>) =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!((magic.as_str(), id), ("KDN1", G::ID));
+            match reply {
+                Reply::Welcome { nonce, token, slot } => {
+                    assert_eq!(nonce, self.nonce);
+                    self.token = Some(token);
+                    self.slot = Some(slot);
+                }
+                Reply::State {
+                    token, game, round, ..
+                } => {
+                    assert_eq!(Some(token), self.token);
+                    self.latest = Some(game);
+                    self.round = round;
+                }
+                Reply::Full(_) => panic!("unexpected full session"),
+            }
+        }
+        if let Some(token) = self.token {
+            self.wire.send::<G>(Request::Input {
+                token,
+                seq: self.seq,
+                round: self.round,
+                input,
+            });
+        } else {
+            self.wire.send::<G>(if N == 2 {
+                Request::<G::Input>::Join(self.nonce)
+            } else {
+                Request::JoinSized {
+                    nonce: self.nonce,
+                    capacity: N,
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn websocket_rfc_handshake_masking_fragmentation_ping_close_and_size_limit() {
+    let mut transport = ws::Transport::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut client = RawWs::connect(transport.address().unwrap());
+    transport.poll(1).unwrap();
+    client.read();
+    assert!(
+        client
+            .handshake
+            .as_ref()
+            .unwrap()
+            .starts_with("HTTP/1.1 101")
+    );
+    assert!(
+        client
+            .handshake
+            .as_ref()
+            .unwrap()
+            .contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    );
+    client.frame(1, false, b"hello ");
+    client.frame(9, true, b"pulse");
+    client.frame(0, true, b"world");
+    client.frame(2, true, &[42; MAX_BYTES]);
+    let (messages, closed) = transport.poll(2).unwrap();
+    assert!(closed.is_empty());
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].1, b"hello world");
+    assert_eq!(messages[1].1, vec![42; MAX_BYTES]);
+    assert_eq!(client.read(), vec![(10, b"pulse".to_vec())]);
+    transport.send(messages[0].0, &[b'a'; MAX_BYTES], false);
+    assert_eq!(client.read(), vec![(1, vec![b'a'; MAX_BYTES])]);
+    transport.send(messages[0].0, b"binary", true);
+    assert_eq!(client.read(), vec![(2, b"binary".to_vec())]);
+    client.frame(8, true, &1000u16.to_be_bytes());
+    let (_, closed) = transport.poll(3).unwrap();
+    assert_eq!(closed, vec![messages[0].0]);
+    assert_eq!(client.read(), vec![(8, 1000u16.to_be_bytes().to_vec())]);
+    for fragmented in [false, true] {
+        let mut client = RawWs::connect(transport.address().unwrap());
+        transport.poll(4).unwrap();
+        client.read();
+        if fragmented {
+            client.frame(1, false, &[b'x'; 700]);
+            client.frame(0, true, &[b'x'; 600]);
+        } else {
+            client.frame(2, true, &[0; MAX_BYTES + 1]);
+        }
+        let (messages, closed) = transport.poll(5).unwrap();
+        assert!(messages.is_empty());
+        assert_eq!(closed.len(), 1);
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+struct Match {
+    tick: u32,
+    scores: [i32; 2],
+    done: bool,
+}
+impl Snapshot for Match {
+    type Input = i8;
+    const ID: u32 = 106;
+}
+impl Game for Match {
+    fn advance(&mut self, inputs: [i8; 2]) {
+        if self.done {
+            return;
+        }
+        self.tick += 1;
+        for (score, input) in self.scores.iter_mut().zip(inputs) {
+            *score += i32::from(input);
+        }
+        self.done = self.tick == 60;
+    }
+}
+#[test]
+fn native_udp_and_websocket_complete_one_authoritative_match() {
+    let mut s = Server::<Match>::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    assert_eq!(s.ws_address(), None);
+    let addr = s.enable_websocket("127.0.0.1:0".parse().unwrap()).unwrap();
+    assert_eq!(s.ws_address(), Some(addr));
+    assert_eq!(
+        s.enable_websocket(addr).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    let mut a = Client::<Match>::connect(s.address().unwrap()).unwrap();
+    // Establish native Player 1 before the browser joins.
+    for _ in 0..8 {
+        a.step(0).unwrap();
+        s.step().unwrap();
+    }
+    let mut b = Browser::<Match>::connect(addr);
+    for _ in 0..100 {
+        a.step(1).unwrap();
+        b.step(-1);
+        s.step().unwrap();
+    }
+    for _ in 0..10 {
+        a.step(0).unwrap();
+        b.step(0);
+        s.step().unwrap();
+    }
+    assert_eq!((a.player(), b.slot), (Some(0), Some(1)));
+    assert!(s.state().done);
+    assert!(s.state().scores[0] > 0 && s.state().scores[1] < 0);
+    assert_eq!(a.latest().unwrap().1, s.state());
+    assert_eq!(b.latest.as_ref(), Some(s.state()));
+}
+
+#[test]
+fn four_players_share_slots_across_udp_and_websocket() {
+    let mut s = Server::<Multi, 4>::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = s.enable_websocket("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut udp: Vec<_> = (0..2)
+        .map(|_| Client::<Multi, 4>::connect(s.address().unwrap()).unwrap())
+        .collect();
+    let mut web: Vec<_> = (0..2).map(|_| Browser::<Multi, 4>::connect(addr)).collect();
+    for _ in 0..50 {
+        for c in &mut udp {
+            c.step(1).unwrap();
+        }
+        for c in &mut web {
+            c.step(-1);
+        }
+        s.step().unwrap();
+    }
+    // Receive the last broadcast without advancing the authority.
+    for c in &mut udp {
+        c.step(1).unwrap();
+    }
+    for c in &mut web {
+        c.step(-1);
+    }
+    assert!(s.playing());
+    assert_eq!(s.state().controls, vec![1, 1, -1, -1]);
+    for c in &udp {
+        assert_eq!(c.latest().unwrap().1.ticks, s.state().ticks);
+    }
+    for c in &web {
+        assert_eq!(c.latest.as_ref().unwrap().ticks, s.state().ticks);
+        assert_eq!(c.latest.as_ref().unwrap().controls, s.state().controls);
+    }
+}
+
+#[test]
+fn websocket_reconnects_on_new_connection_only_with_reserved_token_sequence_and_round() {
+    let mut s = server();
+    s.set_reconnect_window(60).unwrap();
+    let addr = s.enable_websocket("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut a = Client::<Track>::connect(s.address().unwrap()).unwrap();
+    for _ in 0..8 {
+        a.step(0).unwrap();
+        s.step().unwrap();
+    }
+    let mut b = Browser::<Track>::connect(addr);
+    for _ in 0..24 {
+        a.step(0).unwrap();
+        b.step(1);
+        s.step().unwrap();
+    }
+    let before = s.state().clone();
+    let slot = b.slot.unwrap();
+    let token = b.token.unwrap();
+    assert!(before.0[slot] > 0);
+    // A new connection cannot take over a live slot, even with its token.
+    let mut stranger = RawWs::connect(addr);
+    s.step().unwrap();
+    stranger.read();
+    stranger.send::<Track>(Request::<i8>::Resume {
+        token,
+        seq: 999,
+        round: s.round,
+    });
+    s.step().unwrap();
+    assert!(matches!(
+        s.peers[slot].as_ref().unwrap().addr,
+        PeerAddr::Ws(1)
+    ));
+    b.wire.socket.shutdown(std::net::Shutdown::Both).unwrap();
+    s.step().unwrap();
+    assert!(s.peers[slot].as_ref().unwrap().reserved_until.is_some());
+    let reserved = s.state().clone();
+    b.wire = RawWs::connect(addr);
+    s.step().unwrap();
+    b.wire.read();
+    for (token, seq, round) in [
+        (Uuid::new_v4(), 999, s.round),
+        (token, 0, s.round),
+        (token, 999, s.round + 1),
+    ] {
+        b.wire
+            .send::<Track>(Request::<i8>::Resume { token, seq, round });
+        s.step().unwrap();
+        assert!(s.peers[slot].as_ref().unwrap().reserved_until.is_some());
+    }
+    b.seq += 1;
+    b.wire.send::<Track>(Request::<i8>::Resume {
+        token,
+        seq: b.seq,
+        round: b.round,
+    });
+    s.step().unwrap();
+    assert!(s.peers[slot].as_ref().unwrap().reserved_until.is_none());
+    assert_eq!(s.state(), &reserved);
+    for _ in 0..8 {
+        a.step(0).unwrap();
+        b.step(0);
+        s.step().unwrap();
+    }
+    assert_eq!(b.latest.as_ref(), Some(&reserved));
+    assert!(s.playing());
+    b.step(1);
+    s.step().unwrap();
+    assert_eq!(s.state().0[slot], reserved.0[slot] + 1);
+}
+
+#[test]
+fn websocket_partial_upgrade_and_frames_wait_without_blocking() {
+    use std::io::Write;
+    let mut transport = ws::Transport::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut stream = std::net::TcpStream::connect(transport.address().unwrap()).unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: web")
+        .unwrap();
+    assert!(transport.poll(1).unwrap().0.is_empty());
+    stream.write_all(b"socket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
+    transport.poll(2).unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let mut client = RawWs {
+        socket: stream,
+        bytes: Vec::new(),
+        handshake: None,
+    };
+    client.read();
+    assert!(client.handshake.is_some());
+    // Masked FIN/text header, then partial mask/payload, then the tail.
+    client.socket.write_all(&[0x81, 0x82, 1]).unwrap();
+    assert!(transport.poll(3).unwrap().0.is_empty());
+    client
+        .socket
+        .write_all(&[2, 3, 4, b'o' ^ 1, b'k' ^ 2])
+        .unwrap();
+    assert_eq!(transport.poll(4).unwrap().0[0].1, b"ok");
+    // A queued data frame must still be delivered when TCP EOF follows it.
+    client.frame(2, true, b"final");
+    client.socket.shutdown(std::net::Shutdown::Write).unwrap();
+    let (messages, closed) = transport.poll(5).unwrap();
+    assert_eq!(messages[0].1, b"final");
+    assert_eq!(closed.len(), 1);
+}
+
+#[test]
+fn websocket_rejects_invalid_upgrades_unmasked_frames_utf8_and_control_frames() {
+    use std::io::Write;
+    let mut transport = ws::Transport::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    for header in [
+        "POST / HTTP/1.1\r\n",
+        "GET / HTTP/1.1\r\nSec-WebSocket-Key: invalid\r\n",
+        "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 12\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+    ] {
+        let mut stream = std::net::TcpStream::connect(transport.address().unwrap()).unwrap();
+        stream
+            .write_all(format!("{header}\r\n").as_bytes())
+            .unwrap();
+        let (messages, closed) = transport.poll(1).unwrap();
+        assert!(messages.is_empty());
+        assert_eq!(closed.len(), 1);
+    }
+    for kind in 0..6 {
+        let mut client = RawWs::connect(transport.address().unwrap());
+        transport.poll(1).unwrap();
+        client.read();
+        match kind {
+            0 => client.socket.write_all(&[0x81, 1, b'x']).unwrap(), // Unmasked.
+            1 => client.frame(1, true, &[255]),                      // Invalid UTF-8.
+            2 => client.frame(9, false, b"fragmented ping"),
+            3 => client.frame(9, true, &[0; 126]),
+            4 => client.frame(0, true, b"unsolicited continuation"),
+            _ => client.frame(8, true, &1005u16.to_be_bytes()),
+        }
+        let (messages, closed) = transport.poll(2).unwrap();
+        assert!(messages.is_empty());
+        assert_eq!(closed.len(), 1);
+    }
+    // Upgraded clients that never join must also release their transport slot.
+    let _idle = RawWs::connect(transport.address().unwrap());
+    let _slow = std::net::TcpStream::connect(transport.address().unwrap()).unwrap();
+    transport.poll(10).unwrap();
+    assert_eq!(transport.poll(10 + TIMEOUT_TICKS).unwrap().1.len(), 2);
+}
+
+#[test]
+fn websocket_leave_closes_the_shared_match_without_reserving_a_slot() {
+    let mut s = server();
+    s.set_reconnect_window(60).unwrap();
+    let addr = s.enable_websocket("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut a = Client::<Track>::connect(s.address().unwrap()).unwrap();
+    let mut b = Browser::<Track>::connect(addr);
+    for _ in 0..20 {
+        a.step(1).unwrap();
+        b.step(1);
+        s.step().unwrap();
+    }
+    assert!(s.playing());
+    b.wire.send::<Track>(Request::<i8>::Leave(b.token.unwrap()));
+    b.wire.frame(8, true, &1000u16.to_be_bytes());
+    b.wire.socket.shutdown(std::net::Shutdown::Write).unwrap();
+    s.step().unwrap();
+    assert!(!s.playing());
+    assert_eq!(*s.state(), Track::default());
+    assert!(s.peers.iter().flatten().all(|p| p.reserved_until.is_none()));
+}
+
+#[test]
+fn websocket_join_followed_by_close_cannot_hold_a_lobby_slot() {
+    let mut s = server();
+    let addr = s.enable_websocket("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut abandoned = RawWs::connect(addr);
+    s.step().unwrap();
+    abandoned.read();
+    abandoned.send::<Track>(Request::<i8>::Join(Uuid::new_v4()));
+    abandoned.frame(8, true, &1000u16.to_be_bytes());
+    abandoned
+        .socket
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    for _ in 0..4 {
+        s.step().unwrap();
+    }
+    assert!(s.peers.iter().all(Option::is_none));
+}

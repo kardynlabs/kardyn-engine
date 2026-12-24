@@ -60,4 +60,4 @@ Full snapshots include definitions, cooldowns, stacks and pulse timing. The Rust
 
 Each entity can learn 64 abilities and carry 64 simultaneous effects. Repeating an identical definition keeps the timer. A conflicting definition fails. Each ability needs damage or an effect. Cooldowns range from 0 to 65535 ticks. Durations range from 1 to 65535 ticks. Pulse intervals must be positive and fit within the duration. Damage uses unsigned 32-bit points. Stacks default to one and cap at 255. Each effect accepts up to 32 integer modifiers from -100000 to 100000. IDs are nonblank strings of at most 128 UTF-8 bytes without control characters.
 
-The standalone browser player returns false for definition, application and removal, null for casts, cooldowns and status, and zero for modifiers. See the [Beacon 03 example](../examples/third-person-3d/abilities.ts) for native controls, particles and cooldown bars.
+The [browser player](browser.md) also supports abilities, cooldowns and status effects. See the [Beacon 03 example](../examples/third-person-3d/abilities.ts) for native controls, particles and cooldown bars.

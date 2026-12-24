@@ -1,4 +1,14 @@
+import { createPhysicsEngine } from "./physics.mjs";
+import { createAnimationSystem, parseGltfRig } from "./animation.mjs";
+import { createGameplayRuntime, SceneStorage } from "./gameplay.mjs";
+import { createUiAudioInput } from "./ui_audio_input.mjs";
+
 // Dependency-free scene player. Simulation uses a fixed clock independent of rendering.
+function finiteTuple(value, length) {
+  if (!Array.isArray(value) || value.length !== length) return false;
+  for (let i = 0; i < length; i++) if (!Number.isFinite(value[i])) return false;
+  return true;
+}
 const vec = (a = [0, 0, 0]) => ({ x: a[0], y: a[1], z: a[2] });
 const add = (a, b) => a.map((v, i) => v + b[i]);
 const sub = (a, b) => a.map((v, i) => v - b[i]);
@@ -15,14 +25,6 @@ const cross = (a, b) => [
   a[0] * b[1] - a[1] * b[0],
 ];
 const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
-// The browser uses axis-aligned boxes. Ease a tumbling box back onto the
-// nearer of its two horizontal faces with a critically damped correction.
-function settleTilt(degrees, rate, friction, dt) {
-  const tilt = degrees - 180 * Math.round(degrees / 180);
-  return (
-    rate * (1 - friction) - (((tilt * Math.PI) / 180) * friction ** 2) / dt
-  );
-}
 const css = (c = [1, 1, 1, 1]) =>
   `rgba(${c
     .slice(0, 3)
@@ -64,7 +66,7 @@ const imageAt = (url) =>
   });
 
 // Load static glTF/GLB geometry, node transforms, base colors and embedded/external textures.
-async function loadMesh(url) {
+async function loadMesh(url, animation, path) {
   const bytes = await (await fetchOK(url)).arrayBuffer();
   let gltf, binary;
   if (new DataView(bytes).getUint32(0, true) === 0x46546c67) {
@@ -130,6 +132,11 @@ async function loadMesh(url) {
       }
     }),
   );
+  if (gltf.skins?.length || gltf.animations?.length) {
+    const rig = await parseGltfRig(gltf, (_, i) => buffers[i]);
+    rig.textures = (gltf.textures || []).map((t) => images[t.source]);
+    animation.registerRig(path, rig);
+  }
   const triangles = [];
   const transform = (p, node) => {
     if (node.matrix) {
@@ -182,11 +189,269 @@ async function loadMesh(url) {
   return triangles;
 }
 
-// WebGL batches keep detailed exported meshes interactive; Canvas supplies the HUD.
-class MeshRenderer {
-  constructor() {
-    this.canvas = document.createElement("canvas");
-    const gl = this.canvas.getContext("webgl", {
+const RENDERER_PREFERENCES = new Set(["auto", "webgpu", "webgl", "canvas"]);
+const MESH_VERTEX_FLOATS = 12;
+
+function selectRendererPreference(
+  scene,
+  explicit = null,
+  search = globalThis.location?.search ?? "",
+) {
+  const norm = (value) => {
+    if (typeof value !== "string") return null;
+    const lowered = value.trim().toLowerCase();
+    return RENDERER_PREFERENCES.has(lowered) ? lowered : null;
+  };
+  const fromExplicit = norm(explicit);
+  if (fromExplicit) return fromExplicit;
+  if (typeof search === "string" && search.length > 0) {
+    try {
+      const fromQuery = norm(new URLSearchParams(search).get("renderer"));
+      if (fromQuery) return fromQuery;
+    } catch {
+      // Ignore malformed query strings.
+    }
+  }
+  return norm(scene?.scene?.renderer) || "auto";
+}
+
+function resolveMeshInput(player, entity) {
+  const r = entity?.render;
+  if (!r) return null;
+  if (typeof player.resolveEntityMesh === "function") {
+    const resolved = player.resolveEntityMesh(entity);
+    if (resolved) {
+      if (Array.isArray(resolved)) {
+        return {
+          cacheKey: `entity:${entity.name}:${r.mesh || ""}`,
+          triangles: resolved,
+          vertices: null,
+          normals: null,
+          version: resolved.version ?? entity.skinVersion ?? r.meshVersion,
+          dynamic: !!resolved.dynamic,
+          dirty: !!resolved.dirty,
+          markClean: () => {
+            if (resolved.dirty) resolved.dirty = false;
+          },
+        };
+      }
+      const triangles = resolved.triangles || player.meshes.get(r.mesh) || null;
+      if (triangles) {
+        return {
+          cacheKey: resolved.key ?? `entity:${entity.name}:${r.mesh || ""}`,
+          triangles,
+          vertices: resolved.positions || resolved.vertices || null,
+          normals: resolved.normals || null,
+          version:
+            resolved.version ??
+            entity.skinVersion ??
+            r.meshVersion ??
+            triangles.version,
+          dynamic: !!resolved.dynamic || !!triangles.dynamic,
+          dirty: !!resolved.dirty || !!triangles.dirty,
+          markClean: () => {
+            if (resolved.dirty) resolved.dirty = false;
+            if (triangles.dirty) triangles.dirty = false;
+          },
+        };
+      }
+    }
+  }
+  const skinnedTriangles =
+    entity.skinnedTriangles ||
+    r.skinnedTriangles ||
+    player.skinnedMeshes?.get?.(entity.name) ||
+    null;
+  if (skinnedTriangles) {
+    return {
+      cacheKey: `entity:${entity.name}:${r.mesh || ""}`,
+      triangles: skinnedTriangles,
+      vertices: null,
+      normals: null,
+      version: entity.skinVersion ?? r.meshVersion ?? skinnedTriangles.version,
+      dynamic: !!skinnedTriangles.dynamic,
+      dirty: !!skinnedTriangles.dirty,
+      markClean: () => {
+        if (skinnedTriangles.dirty) skinnedTriangles.dirty = false;
+      },
+    };
+  }
+  const baseMesh = r.mesh ? player.meshes.get(r.mesh) : null;
+  const skinnedVertices =
+    entity.skinnedVertices ||
+    r.skinnedVertices ||
+    player.skinnedVertices?.get?.(entity.name) ||
+    null;
+  if (baseMesh && skinnedVertices) {
+    const positions =
+      ArrayBuffer.isView(skinnedVertices) || Array.isArray(skinnedVertices)
+        ? skinnedVertices
+        : skinnedVertices.positions || skinnedVertices.vertices;
+    if (positions) {
+      const version =
+        skinnedVertices.version ??
+        entity.skinVersion ??
+        r.meshVersion ??
+        baseMesh.version;
+      return {
+        cacheKey: `entity:${entity.name}:${r.mesh}`,
+        triangles: baseMesh,
+        vertices: positions,
+        normals: skinnedVertices.normals || null,
+        version,
+        dynamic:
+          skinnedVertices.dynamic !== undefined
+            ? !!skinnedVertices.dynamic
+            : version === undefined && skinnedVertices.dirty === undefined,
+        dirty: !!skinnedVertices.dirty,
+        markClean: () => {
+          if (skinnedVertices.dirty) skinnedVertices.dirty = false;
+        },
+      };
+    }
+  }
+  if (!baseMesh) return null;
+  return {
+    cacheKey: r.mesh,
+    triangles: baseMesh,
+    vertices: null,
+    normals: null,
+    version: baseMesh.version ?? r.meshVersion,
+    dynamic: !!baseMesh.dynamic,
+    dirty: !!baseMesh.dirty,
+    markClean: () => {
+      if (baseMesh.dirty) baseMesh.dirty = false;
+    },
+  };
+}
+
+function writeMeshTriangle(data, baseFloat, t) {
+  const pts = t.points;
+  const computed =
+    !t.normals && !t.normal
+      ? unit(cross(sub(pts[1], pts[0]), sub(pts[2], pts[0])))
+      : null;
+  const color = t.color || [0.8, 0.85, 0.9, 1];
+  for (let i = 0; i < 3; i++) {
+    const o = baseFloat + i * MESH_VERTEX_FLOATS;
+    const p = pts[i];
+    const n = t.normals?.[i] || t.normal || computed;
+    const uv = t.uv?.[i];
+    data[o + 0] = p[0];
+    data[o + 1] = p[1];
+    data[o + 2] = p[2];
+    data[o + 3] = n[0];
+    data[o + 4] = n[1];
+    data[o + 5] = n[2];
+    data[o + 6] = color[0];
+    data[o + 7] = color[1];
+    data[o + 8] = color[2];
+    data[o + 9] = color[3] ?? 1;
+    data[o + 10] = uv ? uv[0] : 0;
+    data[o + 11] = uv ? uv[1] : 0;
+  }
+}
+
+function repackMeshBatch(batch, source, normals, totalTriangles) {
+  if (!source) return false;
+  if (
+    Array.isArray(source) &&
+    (source.length === 0 || typeof source[0] === "object")
+  ) {
+    if (totalTriangles > 0 && source.length !== totalTriangles) return false;
+    for (let k = 0; k < batch.triangleIndices.length; k++) {
+      const t = source[batch.triangleIndices[k]];
+      if (!t || (t.texture || null) !== batch.image) return false;
+      writeMeshTriangle(batch.data, k * 3 * MESH_VERTEX_FLOATS, t);
+    }
+    return true;
+  }
+  const positions =
+    ArrayBuffer.isView(source) || typeof source[0] === "number"
+      ? source
+      : source.positions || source.vertices;
+  const normalSource = normals || source.normals || null;
+  if (!positions || typeof positions.length !== "number") return false;
+  const expandedFloats = (totalTriangles || batch.triangleIndices.length) * 9;
+  const hasVertexIndices =
+    batch.vertexIndices !== null && batch.maxVertexIndex >= 0;
+  const indexedFloats = hasVertexIndices ? (batch.maxVertexIndex + 1) * 3 : 0;
+  const useVertexIndices =
+    hasVertexIndices &&
+    source?.indexed !== false &&
+    (source?.indexed === true ||
+      positions.length < expandedFloats ||
+      positions.length === indexedFloats) &&
+    positions.length >= indexedFloats;
+  if (!useVertexIndices && positions.length < expandedFloats) return false;
+  const hasNormals =
+    normalSource &&
+    typeof normalSource.length === "number" &&
+    normalSource.length >= (useVertexIndices ? indexedFloats : expandedFloats);
+  const data = batch.data;
+  const triIndices = batch.triangleIndices;
+  const vIndices = batch.vertexIndices;
+  const p0 = [0, 0, 0],
+    p1 = [0, 0, 0],
+    p2 = [0, 0, 0];
+  for (let k = 0; k < triIndices.length; k++) {
+    const ti = triIndices[k];
+    const base = k * 3 * MESH_VERTEX_FLOATS;
+    const i0 = (useVertexIndices ? vIndices[k * 3] : ti * 3) * 3;
+    const i1 = (useVertexIndices ? vIndices[k * 3 + 1] : ti * 3 + 1) * 3;
+    const i2 = (useVertexIndices ? vIndices[k * 3 + 2] : ti * 3 + 2) * 3;
+    p0[0] = positions[i0];
+    p0[1] = positions[i0 + 1];
+    p0[2] = positions[i0 + 2];
+    p1[0] = positions[i1];
+    p1[1] = positions[i1 + 1];
+    p1[2] = positions[i1 + 2];
+    p2[0] = positions[i2];
+    p2[1] = positions[i2 + 1];
+    p2[2] = positions[i2 + 2];
+    data[base + 0] = p0[0];
+    data[base + 1] = p0[1];
+    data[base + 2] = p0[2];
+    data[base + MESH_VERTEX_FLOATS + 0] = p1[0];
+    data[base + MESH_VERTEX_FLOATS + 1] = p1[1];
+    data[base + MESH_VERTEX_FLOATS + 2] = p1[2];
+    data[base + MESH_VERTEX_FLOATS * 2 + 0] = p2[0];
+    data[base + MESH_VERTEX_FLOATS * 2 + 1] = p2[1];
+    data[base + MESH_VERTEX_FLOATS * 2 + 2] = p2[2];
+    if (hasNormals) {
+      data[base + 3] = normalSource[i0];
+      data[base + 4] = normalSource[i0 + 1];
+      data[base + 5] = normalSource[i0 + 2];
+      data[base + MESH_VERTEX_FLOATS + 3] = normalSource[i1];
+      data[base + MESH_VERTEX_FLOATS + 4] = normalSource[i1 + 1];
+      data[base + MESH_VERTEX_FLOATS + 5] = normalSource[i1 + 2];
+      data[base + MESH_VERTEX_FLOATS * 2 + 3] = normalSource[i2];
+      data[base + MESH_VERTEX_FLOATS * 2 + 4] = normalSource[i2 + 1];
+      data[base + MESH_VERTEX_FLOATS * 2 + 5] = normalSource[i2 + 2];
+    } else {
+      const n = unit(cross(sub(p1, p0), sub(p2, p0)));
+      for (let c = 0; c < 3; c++) {
+        const o = base + c * MESH_VERTEX_FLOATS;
+        data[o + 3] = n[0];
+        data[o + 4] = n[1];
+        data[o + 5] = n[2];
+      }
+    }
+  }
+  return true;
+}
+
+// WebGL fallback renderer for 3D meshes when WebGPU is unavailable; Canvas supplies the HUD.
+export class MeshRenderer {
+  constructor(options = {}) {
+    this.backend = "webgl";
+    this.canvas =
+      options.webglCanvas ||
+      options.canvas ||
+      (typeof options.createCanvas === "function"
+        ? options.createCanvas()
+        : document.createElement("canvas"));
+    const gl = this.canvas?.getContext?.("webgl", {
       alpha: true,
       antialias: true,
       premultipliedAlpha: false,
@@ -195,6 +460,7 @@ class MeshRenderer {
     this.gl = gl;
     this.cache = new Map();
     this.textures = new Map();
+    this.disposed = false;
     const shader = (type, source) => {
       const s = gl.createShader(type);
       gl.shaderSource(s, source);
@@ -249,40 +515,225 @@ class MeshRenderer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
-  batches(triangles) {
-    if (this.cache.has(triangles)) return this.cache.get(triangles);
+  handlesEntity(player, entity) {
+    return resolveMeshInput(player, entity) !== null;
+  }
+  uploadBatch(batch, dynamic = false) {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, batch.buffer);
+    if (
+      dynamic &&
+      batch.capacityBytes >= batch.data.byteLength &&
+      typeof gl.bufferSubData === "function"
+    ) {
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, batch.data);
+    } else {
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        batch.data,
+        dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW,
+      );
+      batch.capacityBytes = batch.data.byteLength;
+    }
+  }
+  buildEntry(triangles, meta = {}) {
     const groups = new Map(),
       gl = this.gl;
-    for (const t of triangles) {
+    for (let ti = 0; ti < triangles.length; ti++) {
+      const t = triangles[ti];
       const key = t.texture || null;
-      if (!groups.has(key)) groups.set(key, []);
-      const data = groups.get(key),
-        normal = unit(
-          cross(sub(t.points[1], t.points[0]), sub(t.points[2], t.points[0])),
-        );
-      t.points.forEach((p, i) =>
-        data.push(...p, ...normal, ...t.color, ...(t.uv?.[i] || [0, 0])),
-      );
+      let group = groups.get(key);
+      if (!group) {
+        group = { triangles: [], triangleIndices: [], hasVertexIndices: true };
+        groups.set(key, group);
+      }
+      group.triangles.push(t);
+      group.triangleIndices.push(ti);
+      if (!Array.isArray(t.vertexIndices) || t.vertexIndices.length < 3)
+        group.hasVertexIndices = false;
     }
-    const batches = [...groups].map(([image, data]) => {
+    const batches = [];
+    for (const [image, group] of groups) {
+      const triCount = group.triangles.length;
+      if (!triCount) continue;
+      const count = triCount * 3;
+      const data = new Float32Array(count * MESH_VERTEX_FLOATS);
+      const triangleIndices = Uint32Array.from(group.triangleIndices);
+      const vertexIndices = group.hasVertexIndices
+        ? new Uint32Array(count)
+        : null;
+      let maxVertexIndex = -1;
+      for (let k = 0; k < triCount; k++) {
+        const t = group.triangles[k];
+        writeMeshTriangle(data, k * 3 * MESH_VERTEX_FLOATS, t);
+        if (vertexIndices) {
+          for (let c = 0; c < 3; c++) {
+            const vi = t.vertexIndices[c] >>> 0;
+            vertexIndices[k * 3 + c] = vi;
+            if (vi > maxVertexIndex) maxVertexIndex = vi;
+          }
+        }
+      }
       const buffer = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
-      return { buffer, image, count: data.length / 12 };
-    });
-    this.cache.set(triangles, batches);
-    return batches;
+      const batch = {
+        buffer,
+        image,
+        count,
+        data,
+        capacityBytes: 0,
+        triangleIndices,
+        vertexIndices,
+        maxVertexIndex,
+      };
+      if (meta.vertices) {
+        repackMeshBatch(
+          batch,
+          meta.vertices,
+          meta.normals || null,
+          triangles.length,
+        );
+      }
+      this.uploadBatch(batch, !!meta.dynamic);
+      batches.push(batch);
+    }
+    return {
+      batches,
+      triangleCount: triangles.length,
+      baseTriangles: triangles,
+      lastTriangles: triangles,
+      lastVertices: meta.vertices ?? null,
+      lastNormals: meta.normals ?? null,
+      version: meta.version,
+    };
+  }
+  destroyEntry(entry) {
+    if (!entry) return;
+    for (const batch of entry.batches) {
+      this.gl.deleteBuffer?.(batch.buffer);
+    }
+  }
+  batches(triangles, key = triangles) {
+    const existing = this.cache.get(key);
+    if (existing) return existing.batches;
+    const entry = this.buildEntry(triangles);
+    this.cache.set(key, entry);
+    return entry.batches;
+  }
+  updateMeshVertices(key, source, normals = null) {
+    const entry = this.cache.get(key);
+    if (!entry) return false;
+    for (const batch of entry.batches) {
+      if (!repackMeshBatch(batch, source, normals, entry.triangleCount)) {
+        if (
+          Array.isArray(source) &&
+          (source.length === 0 || typeof source[0] === "object")
+        ) {
+          this.destroyEntry(entry);
+          this.cache.set(key, this.buildEntry(source, { dynamic: true }));
+          return true;
+        }
+        return false;
+      }
+      this.uploadBatch(batch, true);
+    }
+    return true;
+  }
+  invalidateMesh(key) {
+    const entry = this.cache.get(key);
+    if (!entry) return false;
+    this.destroyEntry(entry);
+    this.cache.delete(key);
+    return true;
+  }
+  resolveBatches(player, entity) {
+    const input = resolveMeshInput(player, entity);
+    if (!input) return null;
+    let entry = this.cache.get(input.cacheKey);
+    if (!entry) {
+      entry = this.buildEntry(input.triangles, {
+        vertices: input.vertices,
+        normals: input.normals,
+        version: input.version,
+        dynamic: input.dynamic || input.vertices !== null,
+      });
+      this.cache.set(input.cacheKey, entry);
+      input.markClean();
+      return entry.batches;
+    }
+    const baseChanged =
+      entry.baseTriangles !== input.triangles && input.vertices !== null;
+    const trianglesChanged =
+      entry.lastTriangles !== input.triangles && input.vertices === null;
+    const verticesChanged =
+      input.vertices !== null &&
+      (entry.lastVertices !== input.vertices ||
+        entry.lastNormals !== input.normals);
+    const versionChanged =
+      input.version !== undefined && input.version !== entry.version;
+    if (
+      baseChanged ||
+      trianglesChanged ||
+      verticesChanged ||
+      versionChanged ||
+      input.dirty ||
+      input.dynamic
+    ) {
+      if (baseChanged) {
+        this.destroyEntry(entry);
+        entry = this.buildEntry(input.triangles, {
+          vertices: input.vertices,
+          normals: input.normals,
+          version: input.version,
+          dynamic: true,
+        });
+        this.cache.set(input.cacheKey, entry);
+      } else {
+        const source = input.vertices || input.triangles;
+        let inPlaceOk = true;
+        for (const batch of entry.batches) {
+          if (
+            !repackMeshBatch(batch, source, input.normals, entry.triangleCount)
+          ) {
+            inPlaceOk = false;
+            break;
+          }
+        }
+        if (inPlaceOk) {
+          for (const batch of entry.batches) this.uploadBatch(batch, true);
+          entry.lastTriangles = input.triangles;
+          entry.lastVertices = input.vertices;
+          entry.lastNormals = input.normals;
+          entry.version = input.version;
+        } else {
+          this.destroyEntry(entry);
+          entry = this.buildEntry(input.triangles, {
+            vertices: input.vertices,
+            normals: input.normals,
+            version: input.version,
+            dynamic: true,
+          });
+          this.cache.set(input.cacheKey, entry);
+        }
+      }
+      input.markClean();
+    }
+    return entry.batches;
   }
   draw(player, width, height) {
+    if (this.disposed) throw new Error("WebGL renderer disposed");
+    if (this.gl.isContextLost?.()) throw new Error("WebGL context lost");
+    const w = Math.floor(width),
+      h = Math.floor(height);
+    if (!(w > 0) || !(h > 0)) return this.canvas;
     const gl = this.gl,
       u = this.uniform;
-    if (this.canvas.width !== width) this.canvas.width = width;
-    if (this.canvas.height !== height) this.canvas.height = height;
-    gl.viewport(0, 0, width, height);
+    if (this.canvas.width !== w) this.canvas.width = w;
+    if (this.canvas.height !== h) this.canvas.height = h;
+    gl.viewport(0, 0, w, h);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.useProgram(this.program);
-    const camera = player.camera,
+    const camera = player.renderCamera ?? player.camera,
       forward = unit(sub(camera.target, camera.position)),
       right = unit(cross(forward, [0, 1, 0])),
       up = cross(right, forward);
@@ -296,9 +747,9 @@ class MeshRenderer {
       ),
     }))
       u(n, "uniform3fv", v);
-    u("focal", "uniform1f", focalScale(camera, width / height));
-    u("aspect", "uniform1f", width / height);
-    const lights = player.scene.lights.slice(0, 4);
+    u("focal", "uniform1f", focalScale(camera, w / h));
+    u("aspect", "uniform1f", w / h);
+    const lights = (player.scene.lights || []).slice(0, 4);
     u(
       "lightPosition[0]",
       "uniform3fv",
@@ -331,11 +782,14 @@ class MeshRenderer {
         ),
       );
     const drawEntity = (e, camSpace) => {
-      const r = e.render,
-        mesh = player.meshes.get(r?.mesh);
-      if (!mesh || r.hidden || (r.color?.[3] ?? 1) === 0) return;
+      const r = e.render;
+      if (!r || r.hidden || (r.color?.[3] ?? 1) === 0) return;
+      const batches = this.resolveBatches(player, e);
+      if (!batches || !batches.length) return;
       const xform = (pt) =>
-        camSpace ? camToWorld(player.transform(e, pt)) : player.transform(e, pt);
+        camSpace
+          ? camToWorld(player.transform(e, pt))
+          : player.transform(e, pt);
       const origin = xform([0, 0, 0]),
         basis = [
           [1, 0, 0],
@@ -347,7 +801,7 @@ class MeshRenderer {
       u("emissive", "uniform3fv", r.emissive || [0, 0, 0]);
       u("overrideColor", "uniform4fv", e.tint || [1, 1, 1, 1]);
       u("overrideEnabled", "uniform1f", e.tint ? 1 : 0);
-      for (const batch of this.batches(mesh)) {
+      for (const batch of batches) {
         gl.bindBuffer(gl.ARRAY_BUFFER, batch.buffer);
         for (const [name, size, offset] of [
           ["position", 3, 0],
@@ -399,10 +853,183 @@ class MeshRenderer {
     }
     return this.canvas;
   }
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const entry of this.cache.values()) this.destroyEntry(entry);
+    this.cache.clear();
+    for (const tex of this.textures.values()) this.gl.deleteTexture?.(tex);
+    this.textures.clear();
+    this.gl.deleteProgram?.(this.program);
+  }
+  destroy() {
+    this.dispose();
+  }
+}
+
+function fallbackMeshRenderer(player, error, options = {}) {
+  const previous = player.meshRenderer;
+  const previousBackend =
+    previous?.backend || player.rendererBackend || "canvas";
+  player.meshRenderer = null;
+  try {
+    previous?.dispose?.();
+  } catch {
+    // Ignore cleanup errors from a lost renderer.
+  }
+  if (error?.message) {
+    console.warn(`${previousBackend} renderer fallback: ${error.message}`);
+  }
+  const preference = selectRendererPreference(
+    player.scene,
+    options.renderer ?? player.rendererPreference,
+    options.search,
+  );
+  if (previousBackend === "webgpu" && preference !== "canvas") {
+    try {
+      const webglOptions = { ...options };
+      if (!webglOptions.webglCanvas && webglOptions.canvas) {
+        delete webglOptions.canvas;
+      }
+      const webgl = new MeshRenderer(webglOptions);
+      player.meshRenderer = webgl;
+      player.rendererBackend = webgl.backend || "webgl";
+      if (player.canvas?.dataset) {
+        player.canvas.dataset.renderer = player.rendererBackend;
+      }
+      return webgl;
+    } catch (glError) {
+      if (glError?.message) console.warn(glError.message);
+    }
+  }
+  player.rendererBackend = "canvas";
+  if (player.canvas?.dataset) player.canvas.dataset.renderer = "canvas";
+  return null;
+}
+
+export async function initMeshRenderer(player, options = {}) {
+  player.meshRenderer?.dispose?.();
+  player.meshRenderer = null;
+  player._rendererOptions = options;
+  const hasSurface =
+    typeof document !== "undefined" ||
+    typeof options.createCanvas === "function" ||
+    !!options.canvas ||
+    !!options.webgpuCanvas ||
+    !!options.webglCanvas;
+  if (
+    player.scene.scene.mode !== "3d" ||
+    !hasSurface ||
+    (!player.meshes.size && !options.force)
+  ) {
+    player.rendererBackend = "canvas";
+    return null;
+  }
+  const preference = selectRendererPreference(
+    player.scene,
+    options.renderer ?? player.rendererPreference,
+    options.search,
+  );
+  if (preference === "canvas") {
+    player.rendererBackend = "canvas";
+    return null;
+  }
+  let webgpuClaimedCanvas = false;
+  if (preference === "auto" || preference === "webgpu") {
+    try {
+      const mod = options.webgpuModule || (await import("./webgpu.mjs"));
+      webgpuClaimedCanvas = !!options.canvas && !options.webgpuCanvas;
+      const renderer = await mod.createWebGPUMeshRenderer({
+        gpu: options.gpu,
+        canvas: options.webgpuCanvas || options.canvas,
+        createCanvas: options.createCanvas,
+        powerPreference: options.powerPreference,
+        sampleCount: options.sampleCount,
+        onDeviceLost: (info) => {
+          if (player.meshRenderer === renderer) {
+            fallbackMeshRenderer(
+              player,
+              new Error(info?.message || info?.reason || "WebGPU device lost"),
+              options,
+            );
+          }
+        },
+      });
+      player.meshRenderer = renderer;
+      player.rendererBackend = renderer.backend || "webgpu";
+      return renderer;
+    } catch (error) {
+      if (error?.message) {
+        console.warn(`WebGPU mesh renderer fallback: ${error.message}`);
+      }
+    }
+  }
+  try {
+    const webglOptions = { ...options };
+    if (
+      webgpuClaimedCanvas &&
+      !webglOptions.webglCanvas &&
+      (typeof document !== "undefined" ||
+        typeof options.createCanvas === "function")
+    ) {
+      delete webglOptions.canvas;
+    }
+    const renderer = new MeshRenderer(webglOptions);
+    player.meshRenderer = renderer;
+    player.rendererBackend = renderer.backend || "webgl";
+    return renderer;
+  } catch (error) {
+    if (error?.message) console.warn(error.message);
+  }
+  player.meshRenderer = null;
+  player.rendererBackend = "canvas";
+  return null;
+}
+
+function drawMeshRendererFrame(player, width, height) {
+  if (!player.meshRenderer) return null;
+  try {
+    return player.meshRenderer.draw(player, width, height);
+  } catch (error) {
+    const fallback = fallbackMeshRenderer(
+      player,
+      error,
+      player._rendererOptions,
+    );
+    if (fallback) {
+      try {
+        return fallback.draw(player, width, height);
+      } catch (fallbackError) {
+        fallbackMeshRenderer(player, fallbackError, player._rendererOptions);
+      }
+    }
+    return null;
+  }
+}
+
+// Match kardyn-core's SplitMix64 seeding and Xoshiro256** stream.
+// BigUint64Array stores wrap on assignment. Intermediate products need
+// explicit wrapping before a right shift can move high bits back into range.
+const u64 = (n) => BigInt.asUintN(64, n);
+const rotateLeft = (n, bits) => u64((n << bits) | (n >> (64n - bits)));
+function seedRng(seed) {
+  const state = new BigUint64Array(4);
+  for (let i = 0; i < state.length; i++) {
+    seed = u64(seed + 0x9e3779b97f4a7c15n);
+    let z = u64((seed ^ (seed >> 30n)) * 0xbf58476d1ce4e5b9n);
+    z = u64((z ^ (z >> 27n)) * 0x94d049bb133111ebn);
+    state[i] = z ^ (z >> 31n);
+  }
+  return state;
 }
 
 export class Player {
-  constructor(scene, canvas, base = new URL("./", import.meta.url)) {
+  constructor(
+    scene,
+    canvas,
+    base = new URL("./", import.meta.url),
+    previous = null,
+  ) {
     this.scene = structuredClone(scene);
     this.canvas = canvas;
     this.base = base;
@@ -425,9 +1052,17 @@ export class Player {
         ortho_height: 12,
       },
     );
+    this.followOffset = sub(this.camera.position, this.camera.target);
     this.dt = scene.scene.fixed_dt;
-    this.tick = 0;
-    this.seed = scene.scene.seed >>> 0;
+    if (!Number.isFinite(this.dt) || this.dt <= 0 || this.dt > 0.5)
+      throw new Error("Invalid scene fixed_dt");
+    this.tick = previous?.tick ?? 0;
+    this.accumulator = 0;
+    const seed = u64(
+      BigInt(scene.seed_u64 ?? scene.scene.seed ?? 0) + BigInt(this.tick),
+    );
+    this.seed = String(seed);
+    this.rng = seedRng(seed);
     this.hooks = [];
     this.hud = [];
     this.particles = [];
@@ -448,15 +1083,106 @@ export class Player {
     this.busNodes = {};
     this.music = null;
     this.musicGeneration = 0;
-    this.shake = [0, 0];
+    this.shake = { intensity: 0, remaining: 0, duration: 0, offset: null };
     this.data = new Map();
+    if (previous) {
+      this.data = structuredClone(previous.data);
+      this.down = new Set(previous.down);
+      this.previousDown = new Set(this.down);
+      this.mouse = { ...previous.mouse };
+      this.pixelRatio = previous.pixelRatio;
+      this.persistentEntities = new Set(previous.persistentEntities);
+      for (const name of this.persistentEntities) {
+        if (
+          previous.scene.scene.mode !== scene.scene.mode ||
+          this.entities.has(name)
+        )
+          throw new Error(
+            "Cannot carry entity into destination scene: " + name,
+          );
+        const { skinnedTriangles, ...source } = previous.entities.get(name);
+        const actor = structuredClone(source);
+        for (const part of [actor.render, actor.collider]) {
+          for (const key of ["texture", "mesh"]) {
+            if (part?.[key])
+              part[key] = new URL(part[key], previous.assetBase).href;
+          }
+        }
+        this.entities.set(name, actor);
+      }
+    }
+    this.physics = createPhysicsEngine(this);
+    this.animation = createAnimationSystem(this);
+    this.storage = new SceneStorage();
+    this.gameplay = createGameplayRuntime(
+      this,
+      previous?.gameplay.copyInventory(),
+    );
+    this.controls = createUiAudioInput(this);
     this.world = this.makeWorld();
+    if (previous) {
+      for (const name of this.persistentEntities) {
+        const components = previous.world.components;
+        for (const key of components.keys(name))
+          this.world.components.set(name, key, components.get(name, key));
+      }
+    }
+  }
+  sceneUrl(path) {
+    return new URL(path.replace(/\.toml$/, ".json"), this.assetBase);
+  }
+  preloadSceneAssets(path) {
+    const url = this.sceneUrl(path);
+    if (this.preload?.href === url.href) return;
+    const request = fetchOK(url).then((response) => response.json());
+    this.preload = { href: url.href, request };
+    // Observe an early rejection even if the game never activates this scene.
+    request.catch(() => {
+      if (this.preload?.request === request) {
+        this.preload = null;
+        this.preloadedScene = null;
+      }
+    });
+  }
+  async transition(url, cacheBust) {
+    const pending = this.preload;
+    this.preload = null;
+    this.preloadedScene = null;
+    const scene =
+      pending?.href === url.href
+        ? await pending.request
+        : await (await fetchOK(url)).json();
+    const next = new Player(scene, this.canvas, this.base, this);
+    next.world.isTest = this.world.isTest;
+    next.world.hasReplay = this.world.hasReplay;
+    try {
+      await next.load(cacheBust);
+      // Input events still go to the source while destination assets load.
+      next.down = new Set(this.down);
+      next.previousDown = new Set(next.down);
+      next.mouse = { ...this.mouse };
+      return next;
+    } catch (error) {
+      next.dispose();
+      throw error;
+    }
+  }
+  dispose() {
+    this.stopMusic();
+    if (this.audio) void this.audio.close();
+    this.meshRenderer?.dispose?.();
   }
   rand() {
-    let t = (this.seed = (this.seed + 0x6d2b79f5) >>> 0);
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    const s = this.rng;
+    const result = u64(rotateLeft(u64(s[1] * 5n), 7n) * 9n);
+    const t = s[1] << 17n;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = rotateLeft(s[3], 45n);
+    return Number(result >> 40n) / 16777216;
   }
   view(e) {
     return e
@@ -482,7 +1208,10 @@ export class Player {
     const { eye, forward, right, up } = this.cameraFrame();
     return add(
       eye,
-      add(mul(right, local[0]), add(mul(up, local[1]), mul(forward, -local[2]))),
+      add(
+        mul(right, local[0]),
+        add(mul(up, local[1]), mul(forward, -local[2])),
+      ),
     );
   }
   cameraDirToWorld(local) {
@@ -499,28 +1228,41 @@ export class Player {
     return true;
   }
   makeWorld() {
-    const bindings = new Map();
-    const active = (name, keys) => bindings.get(name)?.some((k) => keys.has(k)) ?? false;
     // Linked scenes in one export share a base URL and the same preferences.
     const settingsKey = "kardyn.settings:" + this.base.pathname;
     const bytes = (str) => new TextEncoder().encode(str).length;
     let settings = Object.create(null);
+    let readable = false;
+    const validSetting = (key, value) =>
+      typeof key === "string" &&
+      key.length > 0 &&
+      bytes(key) <= 128 &&
+      typeof value === "string" &&
+      bytes(value) <= 4096;
     try {
       const raw = globalThis.localStorage?.getItem(settingsKey);
-      if (raw && bytes(raw) <= 65536) {
+      if (raw == null) readable = true;
+      else if (bytes(raw) <= 65536) {
         const data = JSON.parse(raw);
-        if (data && typeof data === "object" && !Array.isArray(data) &&
-            Object.values(data).every((v) => typeof v === "string")) {
+        if (
+          data &&
+          typeof data === "object" &&
+          !Array.isArray(data) &&
+          Object.entries(data).every(([k, v]) => validSetting(k, v))
+        ) {
           Object.assign(settings, data);
+          readable = true;
         }
       }
-    } catch { /* Some hosts disable browser storage. */ }
-    const p = this,
-      mouse = (b) =>
-        ({ left: "MouseLeft", right: "MouseRight", middle: "MouseMiddle" })[
-          b
-        ] || b;
+    } catch {
+      // Leave unreadable preferences intact for recovery.
+    }
+    const p = this;
     return {
+      ...this.physics.apiMethods,
+      ...this.animation.api,
+      ...this.gameplay.api,
+      ...this.controls.audio,
       get tick() {
         return p.tick;
       },
@@ -537,65 +1279,31 @@ export class Player {
           return typeof settings[key] === "string" ? settings[key] : null;
         },
         set(key, value) {
-          if (typeof key !== "string" || typeof value !== "string" ||
-              !key || bytes(key) > 128 || bytes(value) > 4096) return false;
+          if (!readable || !validSetting(key, value)) return false;
           if (settings[key] === value) return true;
-          const next = Object.assign(Object.create(null), settings, { [key]: value });
+          const next = Object.assign(Object.create(null), settings, {
+            [key]: value,
+          });
           const data = JSON.stringify(next);
           if (bytes(data) > 65536) return false;
           try {
             if (!globalThis.localStorage) return false;
-            globalThis.localStorage.setItem(settingsKey, data);
+            p.storage.write(settingsKey, data, globalThis.localStorage);
             settings = next;
             return true;
-          } catch { return false; }
-        },
-      },
-      input: {
-        bindAction(name, keys) {
-          if (!name || bytes(name) > 64 || keys.length > 16 ||
-              keys.some((k) => !k || bytes(k) > 64)) return false;
-          if (!keys.length) bindings.delete(name);
-          else {
-            if (bindings.size >= 256 && !bindings.has(name)) return false;
-            bindings.set(name, [...keys]);
+          } catch {
+            return false;
           }
-          return true;
         },
-        isActionDown: (name) => active(name, p.down),
-        wasActionPressed: (name) => active(name, p.down) && !active(name, p.previousDown),
-        wasActionReleased: (name) => !active(name, p.down) && active(name, p.previousDown),
-        rumble() {},
-        isKeyDown: (k) => p.down.has(k),
-        wasKeyPressed: (k) => p.pressed.has(k),
-        wasKeyReleased: (k) => p.released.has(k),
-        axis: (n) => {
-          if (n === "lookX") return p.look.x;
-          if (n === "lookY") return p.look.y;
-          if (n === "horizontal")
-            return (
-              Number(p.down.has("KeyD") || p.down.has("ArrowRight")) -
-              Number(p.down.has("KeyA") || p.down.has("ArrowLeft"))
-            );
-          if (n === "vertical")
-            return (
-              Number(p.down.has("KeyW") || p.down.has("ArrowUp")) -
-              Number(p.down.has("KeyS") || p.down.has("ArrowDown"))
-            );
-          return 0;
-        },
-        isMouseDown: (b) => p.down.has(mouse(b)),
-        wasMousePressed: (b) => p.pressed.has(mouse(b)),
-        wasMouseReleased: (b) => p.released.has(mouse(b)),
-        mousePosition: () => ({ ...p.mouse }),
-        mouseDelta: () => ({ ...p.delta }),
-        scrollDelta: () => ({ ...p.scroll }),
       },
-      isPaused: () => false,
+      input: this.controls.input,
+      isPaused: this.controls.menu.isPaused,
       ui: Object.fromEntries(
         ["rect", "panel", "bar", "text"]
           .map((k) => [k, (...args) => p.hud.push([k, args])])
           .concat([
+            ["setMenu", this.controls.menu.setMenu],
+            ["menuAction", this.controls.menu.menuAction],
             [
               "clear",
               () => {
@@ -650,52 +1358,15 @@ export class Player {
           (e) => (e.w = add(e.w, mul([x, y, z], 1 / (e.body?.mass || 1)))),
         ),
       spawnEntity: (spec) => p.spawnEntity(spec),
-      despawnEntity: (n) => p.entities.delete(n),
-      // Native third-person controls require the Jolt runtime.
-      moveThirdPerson: () => null,
-      interactionTarget: () => null,
-      startMelee: () => false,
-      configureNpc: () => false,
-      stopNpc: () => false,
-      npcState: () => null,
-      abilities: {
-        define: () => false,
-        cast: () => null,
-        cooldown: () => null,
-        apply: () => false,
-        remove: () => false,
-        status: () => null,
-        modifier: () => 0,
+      despawnEntity: (n) => {
+        if (!p.entities.delete(n)) return false;
+        p.gameplay.onDespawn(n);
+        p.animation.onDespawn?.(n);
+        p.skinnedMeshes.delete(n);
+        p.meshRenderer?.invalidateMesh?.(n);
+        return true;
       },
-      inventory: {
-        configure: () => false,
-        add: () => false,
-        remove: () => false,
-        transfer: () => false,
-        equip: () => false,
-        unequip: () => false,
-        inspect: () => null,
-        count: () => 0,
-        equipped: () => null,
-        modifier: () => 0,
-      },
-      combatState: () => null,
-      setHealth: () => false,
-      damage: () => null,
-      animationState: () => null,
-      setAnimationMotion: () => false,
-      animationEvents: () => [],
-      rootMotion: () => null,
-      setIK: () => false,
-      setAnimationParameter: () => false,
-      setAnimationMix: () => false,
-      setAnimationBlendValue: () => false,
-      setAnimationLayerWeight: () => false,
-      orbitCamera: () => null,
-      moveCharacter: (n, dx, dy, dz = 0, options = {}) =>
-        p.moveCharacter(n, [dx, dy, dz], options),
-      raycast: (ox, oy, oz, dx, dy, dz, maxDist, ignoreEntity = null) =>
-        p.raycast([ox, oy, oz], [dx, dy, dz], maxDist, ignoreEntity),
+      cameraRay: (x, y, aspect) => p.cameraRay(x, y, aspect),
       setCamera: (position, target, orthoHeight) =>
         Object.assign(p.camera, {
           position,
@@ -703,7 +1374,12 @@ export class Player {
           ...(orthoHeight === undefined ? {} : { ortho_height: orthoHeight }),
         }),
       shakeCamera: (i, d) => {
-        p.shake = [i, d];
+        if (!Number.isFinite(i) || !Number.isFinite(d) || i <= 0 || d <= 0)
+          return;
+        const shake = p.shake;
+        shake.intensity = Math.max(shake.intensity, Math.min(i, 5));
+        shake.duration = Math.fround(Math.min(d, 10));
+        shake.remaining = Math.max(shake.remaining, shake.duration);
       },
       setLight: (n, s) => {
         const light = p.scene.lights.find((l) => l.name === n);
@@ -712,65 +1388,67 @@ export class Player {
         return true;
       },
       spawnParticles: (s) => {
-        const count = Math.min(s.count ?? 12, 1000);
+        s ??= {};
+        if (typeof s !== "object") return false;
+        const requested = s.count ?? 12,
+          spread = s.spread ?? 1.5,
+          lifetime = s.lifetime ?? 0.6,
+          size = s.size ?? 0.16,
+          gravity = s.gravityScale ?? 0.4,
+          streakSeconds = s.streakSeconds ?? 0;
+        if (
+          !Number.isFinite(requested) ||
+          requested < 0 ||
+          requested > 0xffffffff ||
+          !Number.isFinite(size) ||
+          size <= 0 ||
+          !Number.isFinite(gravity) ||
+          !Number.isFinite(streakSeconds) ||
+          streakSeconds < 0 ||
+          (s.position !== undefined && !finiteTuple(s.position, 3)) ||
+          (s.velocity !== undefined && !finiteTuple(s.velocity, 3)) ||
+          (s.tailOffset !== undefined && !finiteTuple(s.tailOffset, 3)) ||
+          (s.color !== undefined && !finiteTuple(s.color, 4)) ||
+          !Number.isFinite(spread) ||
+          spread < 0 ||
+          !Number.isFinite(lifetime) ||
+          lifetime <= 0
+        )
+          return false;
+        const count = Math.max(1, Math.min(Math.trunc(requested), 128));
+        const excess = p.particles.length + count - 1024;
+        if (excess > 0) p.particles.splice(0, excess);
         for (let i = 0; i < count; i++) {
+          const direction = [
+            p.rand() * 2 - 1,
+            p.rand() * 2 - 1,
+            p.scene.scene.mode === "2d" ? 0 : p.rand() * 2 - 1,
+          ];
+          if (!direction.some(Boolean)) direction[1] = 1;
           const basePos = s.position || [0, 0, 0],
-            jitter = [0, 1, 2].map(() => (p.rand() - 0.5) * (s.spread ?? 1.5)),
+            jitter = mul(unit(direction), p.rand() * spread),
+            life = lifetime * (0.75 + p.rand() * 0.5),
             rawVel = add(s.velocity || [0, 0, 0], jitter),
             pos = s.cameraSpace ? p.cameraToWorld(basePos) : [...basePos],
             vel = s.cameraSpace ? p.cameraDirToWorld(rawVel) : rawVel;
           p.particles.push({
             p: pos,
             v: vel,
-            life: s.lifetime ?? 0.6,
-            total: s.lifetime ?? 0.6,
-            color: s.color || [1, 0.72, 0.25, 1],
-            size: s.size ?? 0.16,
-            gravity: s.gravityScale ?? 0.4,
+            life,
+            total: life,
+            color: s.color ? [...s.color] : [1, 0.72, 0.25, 1],
+            size,
+            gravity,
             tailOffset: s.tailOffset ? [...s.tailOffset] : null,
-            streakSeconds: s.streakSeconds ?? 0,
+            streakSeconds,
           });
         }
         return true;
       },
-      playSound: (n, v = 1, r = 1) => {
-        void p.sound(n, v, r, false);
-      },
-      playSoundAt: (n, pos, v = 1, r = 1, d = 20, radius = 0) => {
-        void p.sound(n, v, r, false, pos, d, false, 0, radius);
-      },
-      playMusic: (n, v = 1, loop = true, r = 1, fade = 0) => {
-        p.stopMusic();
-        void p.sound(n, v, r, true, null, 20, loop, fade);
-      },
-      stopMusic: (fade = 0) => p.stopMusic(fade),
-      setAudioBusVolume: (b, v) => {
-        if (!(b in p.buses)) return false;
-        p.buses[b] = clamp(v, 0, 4);
-        if (p.busNodes[b]) p.busNodes[b].gain.value = p.buses[b];
-        return true;
-      },
-      getAudioBusVolume: (b) => p.buses[b] ?? 1,
-      saveSlot: () => false,
-      loadSlot: () => false,
-      loadSlotStatus: () => "unavailable",
-      pools: {
-        create: () => false, acquire: () => null, release: () => false,
-        releaseAll: () => 0, destroy: () => false, isActive: () => false,
-        poolOf: () => null, stats: () => null, list: () => [],
-      },
-      preloadScene: () => false,
-      setPersistent: () => false,
-      impacts: { watch: () => false, stop: () => false, get: () => null },
-      components: {
-        set: () => false, get: () => null, has: () => false, remove: () => false,
-        keys: () => [], query: () => [],
-      },
-      events: { emit: () => false, read: () => [] },
       loadScene: (path) => {
-        const target = new URL(path.replace(/\.toml$/, ".json"), p.assetBase);
-        if (!p.scene.scene.scenes.includes(path)) return false;
-        p.nextScene = target;
+        if (typeof path !== "string" || !p.scene.scene.scenes?.includes(path))
+          return false;
+        p.nextScene = p.sceneUrl(path);
         return true;
       },
       rand: () => p.rand(),
@@ -788,6 +1466,8 @@ export class Player {
       if (e.render?.mesh) meshPaths.add(e.render.mesh);
       if (e.collider?.mesh) meshPaths.add(e.collider.mesh);
     }
+    for (const map of this.scene.tilemaps || [])
+      if (map.texture) imagePaths.add(map.texture);
     if (this.scene.lighting?.skybox) imagePaths.add(this.scene.lighting.skybox);
     await Promise.all(
       [...imagePaths].map(async (path) =>
@@ -796,20 +1476,13 @@ export class Player {
     );
     await Promise.all(
       [...meshPaths].map(async (path) =>
-        this.meshes.set(path, await loadMesh(new URL(path, this.assetBase))),
+        this.meshes.set(
+          path,
+          await loadMesh(new URL(path, this.assetBase), this.animation, path),
+        ),
       ),
     );
-    if (
-      this.scene.scene.mode === "3d" &&
-      typeof document !== "undefined" &&
-      this.meshes.size
-    ) {
-      try {
-        this.meshRenderer = new MeshRenderer();
-      } catch (error) {
-        console.warn(error.message);
-      }
-    }
+    await initMeshRenderer(this, this._rendererOptions);
     // Mesh bounds also supply collision extents for convex hull approximations.
     for (const e of this.entities.values())
       if (e.collider?.mesh) {
@@ -836,7 +1509,10 @@ export class Player {
       if (cacheBust) modUrl.searchParams.set("run", cacheBust);
       this.hooks.push(await import(modUrl.href));
     }
-    this.hooks.forEach((h) => h.onInit?.(this.world));
+    this.storage.initialize(() => {
+      this.hooks.forEach((h) => h.onInit?.(this.world));
+      this.followCamera();
+    });
   }
   spawnEntity(spec) {
     if (!spec?.name || this.entities.has(spec.name)) return false;
@@ -864,7 +1540,7 @@ export class Player {
           half_extents: spec.halfExtents,
           radius: spec.radius,
           half_height: spec.halfHeight,
-          is_sensor: false,
+          is_sensor: !!spec.isSensor,
           layer: spec.layer ?? 1,
           mask: spec.mask ?? 0xffffffff,
         }
@@ -875,9 +1551,10 @@ export class Player {
           mass: spec.mass ?? 1,
           friction: spec.friction ?? 0.5,
           restitution: spec.restitution ?? 0.2,
-          linear_damping: 0.02,
-          angular_damping: 0.02,
-          gravity_scale: 1,
+          linear_damping: spec.linearDamping ?? 0.02,
+          angular_damping: spec.angularDamping ?? 0.02,
+          gravity_scale: spec.gravityScale ?? 1,
+          ccd: !!spec.ccd,
           fixed_rotation: !!spec.fixedRotation,
         }
       : null;
@@ -885,318 +1562,49 @@ export class Player {
       name: spec.name,
       tags: [...(spec.tags || [])],
       parent: spec.parent || null,
+      parent_bone: spec.parentBone ?? null,
+      health: spec.health ?? null,
       transform: {
         position: [...(spec.position || [0, 0, 0])],
         rotation_deg: [...(spec.rotationDeg || [0, 0, 0])],
-        scale: [1, 1, 1],
+        scale: [...(spec.scale || [1, 1, 1])],
       },
       body,
       collider,
       render,
       v: [...(spec.linearVelocity || [0, 0, 0])],
-      w: [0, 0, 0],
+      w: [...(spec.angularVelocity || [0, 0, 0])],
     });
     return true;
   }
   moveCharacter(name, delta, options = {}) {
-    const e = this.entities.get(name);
-    if (!e || !e.collider) return null;
-    const c = e.collider,
-      skin = options.skinWidth ?? 0.015,
-      stepHeight = options.stepHeight ?? 0.21;
-    let hh = c.half_height ?? 0.54;
-    const radius = c.radius ?? 0.29,
-      reqHh = options.capsuleHalfHeight ?? hh;
-    const pos = [...e.transform.position];
-    const solids = [...this.entities.values()].filter(
-      (b) =>
-        b !== e &&
-        b.collider &&
-        !b.collider.is_sensor &&
-        b.body?.body_type === "static" &&
-        (c.layer & b.collider.mask) &&
-        (b.collider.layer & c.mask),
-    );
-    const overlapsBox = (p, halfY, b) => {
-      const bp = b.transform.position,
-        bh = this.half(b);
-      return (
-        Math.abs(p[0] - bp[0]) < radius + bh[0] - 1e-4 &&
-        Math.abs(p[1] - bp[1]) < halfY + bh[1] - 1e-4 &&
-        Math.abs(p[2] - bp[2]) < radius + bh[2] - 1e-4
-      );
-    };
-    const clearAt = (p, halfY) => !solids.some((b) => overlapsBox(p, halfY, b));
-    if (c.shape === "capsule" && Math.abs(reqHh - hh) > 1e-4) {
-      const nextHalfY = reqHh + radius;
-      const candidate = [pos[0], pos[1] + (reqHh - hh), pos[2]];
-      if (reqHh < hh || clearAt(candidate, nextHalfY)) {
-        pos[1] = candidate[1];
-        hh = reqHh;
-        c.half_height = hh;
-      }
-    }
-    const halfY = c.shape === "capsule" ? hh + radius : this.half(e)[1];
-    let grounded = false,
-      hitWall = false,
-      hitCeiling = false,
-      groundNormal = [0, 1, 0];
-    // Horizontal sweep with wall slide and low-ledge step-up.
-    for (const axis of [0, 2]) {
-      const move = delta[axis];
-      if (!move) continue;
-      const next = [...pos];
-      next[axis] += move;
-      let blocked = false;
-      for (const b of solids) {
-        if (!overlapsBox(next, halfY, b)) continue;
-        const bp = b.transform.position,
-          bh = this.half(b),
-          top = bp[1] + bh[1],
-          feet = pos[1] - halfY;
-        if (top - feet > 0 && top - feet <= stepHeight + 0.02) {
-          const stepped = [next[0], top + halfY + 0.001, next[2]];
-          if (clearAt(stepped, halfY)) {
-            pos[0] = stepped[0];
-            pos[1] = stepped[1];
-            pos[2] = stepped[2];
-            grounded = true;
-            blocked = false;
-            break;
-          }
-        }
-        blocked = true;
-        hitWall = true;
-        next[axis] =
-          move > 0
-            ? bp[axis] - bh[axis] - radius - skin
-            : bp[axis] + bh[axis] + radius + skin;
-      }
-      if (!blocked || clearAt(next, halfY)) pos[axis] = next[axis];
-    }
-    // Vertical sweep for floor grounding and ceiling stops.
-    if (delta[1]) {
-      const next = [pos[0], pos[1] + delta[1], pos[2]];
-      for (const b of solids) {
-        if (!overlapsBox(next, halfY, b)) continue;
-        const bp = b.transform.position,
-          bh = this.half(b);
-        if (delta[1] <= 0) {
-          next[1] = bp[1] + bh[1] + halfY;
-          grounded = true;
-          groundNormal = [0, 1, 0];
-        } else {
-          next[1] = bp[1] - bh[1] - halfY - skin;
-          hitCeiling = true;
-        }
-      }
-      pos[1] = next[1];
-    }
-    // Check if resting directly on a supporting floor surface.
-    if (!grounded) {
-      const probe = [pos[0], pos[1] - 0.025, pos[2]];
-      if (!clearAt(probe, halfY)) {
-        grounded = true;
-        groundNormal = [0, 1, 0];
-      }
-    }
-    e.transform.position = pos;
-    return {
-      position: vec(pos),
-      grounded,
-      hitWall,
-      hitCeiling,
-      groundNormal: vec(groundNormal),
-      capsuleHalfHeight: c.shape === "capsule" ? hh : undefined,
-    };
+    return this.world.moveCharacter(name, ...delta, options);
   }
   raycast(origin, dir, maxDistance, ignoreEntity = null) {
-    const len = Math.hypot(...dir);
-    if (len < 1e-8 || !(maxDistance > 0)) return null;
-    const d = mul(dir, 1 / len);
-    let best = null;
-    for (const e of this.entities.values()) {
-      if (!e.collider || e.collider.is_sensor || e.name === ignoreEntity)
-        continue;
-      const c = e.collider,
-        p = e.transform.position,
-        h = this.half(e);
-      if (c.shape === "plane") {
-        const n = c.normal || [0, 1, 0],
-          denom = dot(n, d);
-        if (Math.abs(denom) < 1e-6) continue;
-        const t = dot(sub(p, origin), n) / denom;
-        if (t >= 0 && t <= maxDistance && (!best || t < best.t))
-          best = {
-            name: e.name,
-            t,
-            normal: denom < 0 ? n : mul(n, -1),
-          };
-        continue;
-      }
-      if (c.shape === "sphere" || c.shape === "circle") {
-        const r = h[0],
-          oc = sub(origin, p),
-          b = dot(oc, d),
-          cc = dot(oc, oc) - r * r,
-          disc = b * b - cc;
-        if (disc < 0) continue;
-        const t = -b - Math.sqrt(disc);
-        if (t >= 0 && t <= maxDistance && (!best || t < best.t)) {
-          const hitPt = add(origin, mul(d, t));
-          best = { name: e.name, t, normal: unit(sub(hitPt, p)) };
-        }
-        continue;
-      }
-      // Oriented box / capsule AABB slab test.
-      const invRot = mul(e.transform.rotation_deg || [0, 0, 0], -1),
-        lo = rotate(sub(origin, p), invRot),
-        ld = rotate(d, invRot);
-      let tmin = 0,
-        tmax = maxDistance,
-        hitAxis = -1,
-        hitSign = 1;
-      for (let i = 0; i < 3; i++) {
-        if (Math.abs(ld[i]) < 1e-8) {
-          if (lo[i] < -h[i] || lo[i] > h[i]) {
-            tmin = Infinity;
-            break;
-          }
-          continue;
-        }
-        let t1 = (-h[i] - lo[i]) / ld[i],
-          t2 = (h[i] - lo[i]) / ld[i],
-          sign = -1;
-        if (t1 > t2) {
-          [t1, t2] = [t2, t1];
-          sign = 1;
-        }
-        if (t1 > tmin) {
-          tmin = t1;
-          hitAxis = i;
-          hitSign = sign;
-        }
-        tmax = Math.min(tmax, t2);
-        if (tmin > tmax) break;
-      }
-      if (tmin <= tmax && tmin >= 0 && tmin <= maxDistance && (!best || tmin < best.t)) {
-        const ln = [0, 0, 0];
-        if (hitAxis >= 0) ln[hitAxis] = hitSign;
-        else ln[1] = 1;
-        best = {
-          name: e.name,
-          t: tmin,
-          normal: unit(rotate(ln, e.transform.rotation_deg || [0, 0, 0])),
-        };
-      }
+    return this.world.raycast(...origin, ...dir, maxDistance, ignoreEntity);
+  }
+  cameraRay(x, y, aspect) {
+    const ratio = Number.isFinite(aspect) && aspect > 1e-4 ? aspect : 4 / 3;
+    const nx = Number.isFinite(x) ? 2 * clamp(x) - 1 : 0;
+    const ny = Number.isFinite(y) ? 1 - 2 * clamp(y) : 0;
+    if (this.scene.scene.mode === "2d") {
+      const [cx, cy] = this.camera.target,
+        h = this.camera.ortho_height * 0.5;
+      return {
+        origin: vec([cx + nx * ratio * h, cy + ny * h, 0]),
+        direction: vec([0, 0, -1]),
+      };
     }
-    if (!best) return null;
-    const pt = add(origin, mul(d, best.t));
-    return {
-      entity: best.name,
-      point: vec(pt),
-      normal: vec(best.normal),
-      distance: best.t,
-    };
+    const { eye, forward, right, up } = this.cameraFrame();
+    const spread = 1 / focalScale(this.camera, ratio);
+    const offset = add(mul(right, nx * ratio * spread), mul(up, ny * spread));
+    return { origin: vec(eye), direction: vec(unit(add(forward, offset))) };
   }
   unlockAudio() {
-    if (!this.audio) {
-      const C = globalThis.AudioContext || globalThis.webkitAudioContext;
-      if (!C) return;
-      this.audio = new C();
-      for (const b of ["master", "sfx", "music"]) {
-        const n = this.audio.createGain();
-        n.gain.value = this.buses[b];
-        this.busNodes[b] = n;
-      }
-      this.busNodes.master.connect(this.audio.destination);
-      this.busNodes.sfx.connect(this.busNodes.master);
-      this.busNodes.music.connect(this.busNodes.master);
-    }
-    void this.audio.resume();
-    if (this.pendingMusic) {
-      const args = this.pendingMusic;
-      this.pendingMusic = null;
-      void this.sound(...args);
-    }
+    this.controls.audio.unlockAudio();
   }
   stopMusic(fade = 0) {
-    this.musicGeneration++;
-    this.pendingMusic = null;
-    if (!this.music) return;
-    if (Number.isFinite(fade) && fade > 0) {
-      const now = this.audio.currentTime;
-      const { gain, start, end, from, to } = this.musicRamp;
-      const value = end <= now ? to : from + (to - from) * clamp((now - start) / (end - start));
-      gain.cancelScheduledValues(now);
-      gain.setValueAtTime(value, now);
-      gain.linearRampToValueAtTime(0, now + fade);
-      this.musicRamp = { gain, start: now, end: now + fade, from: value, to: 0 };
-      this.music.stop(now + fade);
-    } else {
-      this.music.stop();
-      this.music = this.musicRamp = null;
-    }
-  }
-  async sound(
-    name,
-    volume,
-    pitch,
-    music,
-    pos = null,
-    distance = 20,
-    loop = true,
-    fade = 0,
-    radius = 0,
-  ) {
-    if (!this.audio) {
-      if (music)
-        this.pendingMusic = [name, volume, pitch, music, pos, distance, loop, fade, radius];
-      return;
-    }
-    const clip = this.clips.get(name);
-    if (!clip) return;
-    const generation = this.musicGeneration;
-    try {
-      clip.buffer ??= this.audio.decodeAudioData(clip.bytes.slice(0));
-      const buffer = await clip.buffer;
-      if (music && generation !== this.musicGeneration) return;
-      const s = this.audio.createBufferSource(),
-        g = this.audio.createGain();
-      s.buffer = buffer;
-      s.playbackRate.value = pitch;
-      s.loop = music && loop;
-      const range = Number.isFinite(distance) && distance > 0 ? Math.max(0.1, distance) : 20;
-      const near = radius >= 0 && radius < range ? radius : 0;
-      const delta = pos && sub(pos, this.camera.position);
-      const falloff = pos ? clamp((Math.hypot(...delta) - near) / (range - near)) : 0;
-      const volumeGain = volume * (clip.gain ?? 1) * (1 - falloff) ** 2;
-      g.gain.value = volumeGain;
-      s.connect(g);
-      if (pos && this.audio.createStereoPanner) {
-        const pan = this.audio.createStereoPanner();
-        const right = unit(cross(sub(this.camera.target, this.camera.position), this.camera.up ?? [0, 1, 0]));
-        pan.pan.value = clamp(dot(unit(delta), right), -1, 1);
-        g.connect(pan);
-        pan.connect(this.busNodes.sfx);
-      } else g.connect(this.busNodes[music ? "music" : "sfx"]);
-      if (music) {
-        const now = this.audio.currentTime;
-        const duration = Number.isFinite(fade) && fade > 0 ? fade : 0;
-        if (duration) {
-          g.gain.setValueAtTime(0, now);
-          g.gain.linearRampToValueAtTime(volumeGain, now + duration);
-        }
-        this.music = s;
-        this.musicRamp = { gain: g.gain, start: now, end: now + duration, from: 0, to: volumeGain };
-        s.onended = () => {
-          if (this.music === s) this.music = this.musicRamp = null;
-        };
-      }
-      s.start();
-    } catch (error) {
-      console.warn(`Audio ${name}: ${error.message}`);
-    }
+    this.controls.audio.stopMusic(fade);
   }
   transform(e, p = [0, 0, 0], seen = new Set()) {
     if (seen.has(e.name)) return p;
@@ -1208,168 +1616,205 @@ export class Player {
       ),
       e.transform.position,
     );
+    if (e.parent && e.parent_bone) {
+      const bone = this.animation.getBoneWorldTransform(
+        e.parent,
+        e.parent_bone,
+      );
+      if (bone) {
+        const m = bone.matrix;
+        return [0, 1, 2].map(
+          (i) => m[i] * p[0] + m[i + 4] * p[1] + m[i + 8] * p[2] + m[i + 12],
+        );
+      }
+    }
     return e.parent && this.entities.has(e.parent)
       ? this.transform(this.entities.get(e.parent), p, seen)
       : p;
   }
-  half(e) {
-    const c = e.collider;
-    if (c.shape === "capsule") {
-      const r = c.radius || 0.35,
-        hh = c.half_height ?? 0.5;
-      return [r, hh + r, r].map((v, i) => v * Math.abs(e.transform.scale[i]));
-    }
-    return (
-      c.half_extents || [c.radius || 0.5, c.radius || 0.5, c.radius || 0.5]
-    ).map((v, i) => v * Math.abs(e.transform.scale[i]));
-  }
   contact(a, b) {
-    const c = a.collider,
-      d = b.collider,
-      pa = a.transform.position,
-      pb = b.transform.position,
-      dim = this.scene.scene.mode === "2d" ? 2 : 3,
-      ha = this.half(a),
-      hb = this.half(b);
-    if (d.shape === "plane") {
-      const n = d.normal,
-        depth =
-          dot(sub(pa, pb), n) -
-          ha.reduce((s, v, i) => s + Math.abs(n[i]) * v, 0);
-      return depth < 0 ? { n, depth: -depth } : null;
+    return this.physics.contact(a, b);
+  }
+  // Match the native simulation clock's catch-up limit after a suspended tab.
+  advanceFrame(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0 || this.nextScene) return 0;
+    const limit = 8;
+    this.accumulator += Math.min(seconds, this.dt * limit);
+    let steps = 0;
+    while (!this.nextScene && this.accumulator >= this.dt && steps < limit) {
+      this.step();
+      this.accumulator -= this.dt;
+      steps++;
     }
-    const round = (s) => ["sphere", "circle"].includes(s);
-    if (round(c.shape)) {
-      const diff = sub(pa, pb);
-      let near;
-      if (round(d.shape)) {
-        const length = Math.hypot(...diff.slice(0, dim)),
-          depth = ha[0] + hb[0] - length;
-        return depth > 0
-          ? { n: length ? mul(diff, 1 / length) : [0, 1, 0], depth }
-          : null;
-      }
-      near = diff.map((v, i) => (i < dim ? clamp(v, -hb[i], hb[i]) : v));
-      const delta = sub(diff, near),
-        length = Math.hypot(...delta.slice(0, dim));
-      if (length > 0)
-        return length < ha[0]
-          ? { n: mul(delta, 1 / length), depth: ha[0] - length }
-          : null;
-    }
-    const overlaps = ha.map((v, i) => v + hb[i] - Math.abs(pa[i] - pb[i]));
-    if (overlaps.slice(0, dim).some((v) => v <= 0)) return null;
-    const axis = overlaps.indexOf(Math.min(...overlaps.slice(0, dim))),
-      n = [0, 0, 0];
-    n[axis] = pa[axis] >= pb[axis] ? 1 : -1;
-    return { n, depth: overlaps[axis] };
+    if (this.nextScene) this.accumulator = 0;
+    else if (this.accumulator >= this.dt) this.accumulator %= this.dt;
+    return steps;
   }
   step() {
     this.tick++;
     this.hud = [];
+    this.controls.step({
+      width: this.canvas.width,
+      height: this.canvas.height,
+      devicePixelRatio: this.pixelRatio ?? 1,
+      safeArea: this.safeArea ?? {},
+    });
     this.hooks.forEach((h) => h.onFixedUpdate?.(this.world, this.dt));
-    const bodies = [...this.entities.values()].filter(
-        (e) => e.body && e.collider,
-      ),
-      contacts = new Set();
-    for (const a of bodies) {
-      if (a.body.body_type === "static") continue;
-      if (a.body.body_type === "dynamic")
-        a.v = add(
-          a.v,
-          mul(this.scene.scene.gravity, this.dt * (a.body.gravity_scale ?? 1)),
-        );
-      a.transform.position = add(a.transform.position, mul(a.v, this.dt));
-      if (!a.body.fixed_rotation) {
-        if (
-          (a.w[0] || a.w[2]) &&
-          a.collider.shape === "box" &&
-          this.scene.scene.mode === "3d"
-        )
-          a.restAngles ??= a.transform.rotation_deg;
-        a.transform.rotation_deg = add(
-          a.transform.rotation_deg,
-          mul(a.w, (this.dt * 180) / Math.PI),
-        );
+    const paused = this.world.isPaused();
+    this.gameplay.step(this.dt, paused);
+    if (!paused) {
+      this.animation.step(this.dt);
+      const collisions = [];
+      this.physics.step((event) => collisions.push(event));
+      for (const p of this.particles) {
+        p.life -= this.dt;
+        p.v = add(p.v, mul(this.scene.scene.gravity, this.dt * p.gravity));
+        p.p = add(p.p, mul(p.v, this.dt));
       }
-      a.v = mul(a.v, 1 / (1 + (a.body.linear_damping || 0) * this.dt));
-      a.w = mul(a.w, 1 / (1 + (a.body.angular_damping || 0) * this.dt));
+      this.particles = this.particles.filter((p) => p.life > 0);
+      this.advanceShake();
+      for (const event of collisions)
+        this.hooks.forEach((h) => h.onCollision?.(this.world, event));
     }
-    for (const a of bodies.filter((e) => e.body.body_type === "dynamic"))
-      for (const b of bodies) {
-        if (
-          a === b ||
-          !(a.collider.layer & b.collider.mask) ||
-          !(b.collider.layer & a.collider.mask)
-        )
-          continue;
-        const hit = this.contact(a, b);
-        if (!hit) continue;
-        const key = [a.name, b.name].sort().join("\0");
-        contacts.add(key);
-        const sensor = a.collider.is_sensor || b.collider.is_sensor;
-        if (!sensor) {
-          a.transform.position = add(
-            a.transform.position,
-            mul(hit.n, hit.depth + 0.0001),
-          );
-          const rel = sub(a.v, b.v),
-            speed = dot(rel, hit.n);
-          if (speed < 0) {
-            a.v = sub(
-              a.v,
-              mul(
-                hit.n,
-                speed *
-                  (1 +
-                    Math.max(a.body.restitution || 0, b.body.restitution || 0)),
-              ),
-            );
-            const tangent = sub(rel, mul(hit.n, speed)),
-              friction = clamp((a.body.friction ?? 0.5) * this.dt * 9, 0, 0.18);
-            a.v = sub(a.v, mul(tangent, friction));
-            if (!a.body.fixed_rotation && friction > 0) {
-              // A flat support resists spin. Only round shapes roll toward
-              // the surface speed. Never add the full slide speed every tick.
-              a.w = mul(a.w, 1 - friction);
-              if (["circle", "sphere"].includes(a.collider.shape)) {
-                const radius = Math.max(this.half(a)[0], 1e-6);
-                a.w = add(a.w, mul(cross(hit.n, tangent), friction / radius));
-              } else if (a.restAngles && hit.n[1] > 0.999) {
-                const tilt = sub(a.transform.rotation_deg, a.restAngles);
-                a.w[0] = settleTilt(tilt[0], a.w[0], friction, this.dt);
-                a.w[2] = settleTilt(tilt[2], a.w[2], friction, this.dt);
-              }
-            }
-          }
-        }
-        if (!this.activeContacts.has(key)) {
-          const event = {
-            tick: this.tick,
-            entityA: a.name,
-            entityB: b.name,
-            normal: vec(hit.n),
-            point: vec(a.transform.position),
-            isSensor: !!sensor,
-          };
-          this.hooks.forEach((h) => h.onCollision?.(this.world, event));
-        }
-      }
-    this.activeContacts = contacts;
-    for (const p of this.particles) {
-      p.life -= this.dt;
-      p.v = add(p.v, mul(this.scene.scene.gravity, this.dt * p.gravity));
-      p.p = add(p.p, mul(p.v, this.dt));
-    }
-    this.particles = this.particles.filter((p) => p.life > 0);
-    this.shake[1] -= this.dt;
     this.hooks.forEach((h) => h.onAfterFixedUpdate?.(this.world, this.dt));
+    this.followCamera();
     this.previousDown = new Set(this.down);
     this.pressed.clear();
     this.released.clear();
     this.delta = { x: 0, y: 0 };
     this.look = { x: 0, y: 0 };
     this.scroll = { x: 0, y: 0 };
+  }
+  advanceShake() {
+    const shake = this.shake;
+    if (shake.remaining <= 0) return;
+    const amp =
+      shake.intensity * Math.min(1, shake.remaining / shake.duration) ** 2;
+    const sample = () => (this.rand() * 2 - 1) * amp;
+    shake.offset = [
+      sample(),
+      sample(),
+      this.scene.scene.mode === "3d" ? sample() * 0.5 : 0,
+    ];
+    shake.remaining = Math.max(
+      0,
+      Math.fround(shake.remaining - Math.fround(this.dt)),
+    );
+    if (!shake.remaining) {
+      shake.intensity = 0;
+      shake.offset = null;
+    }
+  }
+  get renderCamera() {
+    const { offset } = this.shake;
+    if (!offset) return this.camera;
+    return {
+      ...this.camera,
+      position: add(this.camera.position, offset),
+      target: add(this.camera.target, mul(offset, 0.5)),
+    };
+  }
+  followCamera() {
+    const { follow, follow_offset } = this.camera;
+    const target = follow && this.entities.get(follow);
+    if (!target) return;
+    const position = this.transform(target);
+    if (this.scene.scene.mode === "2d") {
+      const [x, y] = add(position, follow_offset ?? [0, 0, 0]);
+      this.camera.target = [x, y, 0];
+      this.camera.position = [x, y, this.camera.position[2]];
+    } else {
+      this.camera.target = position;
+      this.camera.position = add(position, follow_offset ?? this.followOffset);
+    }
+  }
+  drawTiles(ctx, project, width, height) {
+    for (const map of this.scene.tilemaps || []) {
+      // Tile IDs are one-based. Row zero is at the top, the origin at bottom left.
+      const [x, bottom, scale] = project([...map.origin, 0]);
+      const size = scale * map.tile_size,
+        y = bottom - size * map.height;
+      const image = this.images.get(map.texture);
+      const cols = map.atlas_cols || 1,
+        rows = map.atlas_rows || 1;
+      const endRow = Math.min(map.height, Math.ceil((height - y) / size));
+      const endCol = Math.min(map.width, Math.ceil((width - x) / size));
+      const startCol = Math.max(0, Math.floor(-x / size));
+      ctx.save();
+      for (let row = Math.max(0, Math.floor(-y / size)); row < endRow; row++) {
+        const top = Math.round(y + row * size),
+          h = Math.round(y + (row + 1) * size) - top;
+        for (let col = startCol; col < endCol; col++) {
+          const id = map.tiles[row * map.width + col];
+          if (!id) continue;
+          const left = Math.round(x + col * size),
+            w = Math.round(x + (col + 1) * size) - left;
+          const color = map.palette?.[id] ?? [0.45, 0.52, 0.62, 1];
+          if (image) {
+            const frame = map.atlas_cols ? id - 1 : 0;
+            const sw = image.width / cols,
+              sh = image.height / rows;
+            ctx.globalAlpha = color[3];
+            ctx.drawImage(
+              image,
+              (frame % cols) * sw,
+              Math.floor(frame / cols) * sh,
+              sw,
+              sh,
+              left,
+              top,
+              w,
+              h,
+            );
+          } else {
+            ctx.fillStyle = css(color);
+            ctx.fillRect(left, top, w, h);
+          }
+        }
+      }
+      ctx.restore();
+    }
+  }
+  drawDebug(ctx, project) {
+    const primitives = this.gameplay.getDebugPrimitives();
+    if (!primitives.length) return;
+    ctx.save();
+    ctx.lineWidth = this.pixelRatio || 1;
+    const segment = (a, b) => {
+      if (!a || !b) return;
+      ctx.moveTo(a[0], a[1]);
+      ctx.lineTo(b[0], b[1]);
+    };
+    for (const shape of primitives) {
+      ctx.strokeStyle = css(shape.color);
+      ctx.beginPath();
+      if (shape.kind === "line") {
+        segment(project(shape.from), project(shape.to));
+      } else if (shape.kind === "sphere") {
+        const center = project(shape.center);
+        if (center)
+          ctx.arc(
+            center[0],
+            center[1],
+            shape.radius * center[2],
+            0,
+            2 * Math.PI,
+          );
+      } else {
+        const corners = Array.from({ length: 8 }, (_, i) =>
+          project(
+            shape.center.map(
+              (v, k) => v + (i & (1 << k) ? 1 : -1) * shape.halfExtents[k],
+            ),
+          ),
+        );
+        for (let i = 0; i < 8; i++)
+          for (const axis of [1, 2, 4])
+            if (!(i & axis)) segment(corners[i], corners[i | axis]);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
   }
   render() {
     const canvas = this.canvas,
@@ -1395,20 +1840,16 @@ export class Player {
     }
     const skybox = this.images.get(this.scene.lighting?.skybox);
     if (skybox) ctx.drawImage(skybox, 0, 0, width, height);
-    const camera = this.camera,
+    const camera = this.renderCamera,
       forward = unit(sub(camera.target, camera.position)),
       right = unit(cross(forward, [0, 1, 0])),
       up = cross(right, forward),
       focal = (height / 2) * focalScale(camera, width / height);
-    const offset =
-      this.shake[1] > 0
-        ? Math.sin(this.tick * 17) * this.shake[0] * height * 0.015
-        : 0;
     const project = (p) => {
       if (mode === "2d") {
         const s = height / camera.ortho_height;
         return [
-          width / 2 + (p[0] - camera.target[0]) * s + offset,
+          width / 2 + (p[0] - camera.target[0]) * s,
           height / 2 - (p[1] - camera.target[1]) * s,
           s,
           p[2],
@@ -1418,14 +1859,17 @@ export class Player {
         z = dot(d, forward);
       if (z < 0.1) return null;
       return [
-        width / 2 + (dot(d, right) * focal) / z + offset,
+        width / 2 + (dot(d, right) * focal) / z,
         height / 2 - (dot(d, up) * focal) / z,
         focal / z,
         z,
       ];
     };
-    if (this.meshRenderer)
-      ctx.drawImage(this.meshRenderer.draw(this, width, height), offset, 0);
+    if (this.meshRenderer) {
+      const meshCanvas = drawMeshRendererFrame(this, width, height);
+      if (meshCanvas) ctx.drawImage(meshCanvas, 0, 0);
+    }
+    if (mode === "2d") this.drawTiles(ctx, project, width, height);
     const faces = [];
     for (const e of this.entities.values()) {
       const r = e.render;
@@ -1453,9 +1897,9 @@ export class Player {
         if (im) {
           const a = r.atlas;
           if (a) {
-            const columns = a.columns || 1,
+            const columns = a.cols ?? a.columns ?? 1,
               rows = a.rows || 1,
-              frame = a.frame || 0,
+              frame = a.index ?? a.frame ?? 0,
               sw = im.width / columns,
               sh = im.height / rows;
             ctx.drawImage(
@@ -1481,8 +1925,16 @@ export class Player {
         ctx.restore();
         continue;
       }
-      if (this.meshRenderer && this.meshes.has(r.mesh)) continue;
-      let triangles = this.meshes.get(r.mesh);
+      if (
+        this.meshRenderer &&
+        (this.meshes.has(r.mesh) || this.meshRenderer.handlesEntity?.(this, e))
+      )
+        continue;
+      let triangles =
+        e.skinnedTriangles ||
+        r.skinnedTriangles ||
+        this.skinnedMeshes?.get?.(e.name) ||
+        this.meshes.get(r.mesh);
       if (!triangles) {
         const size = r.size || e.collider?.half_extents || [0.5, 0.5, 0.5];
         if (["sphere", "circle", "capsule"].includes(r.primitive)) {
@@ -1630,6 +2082,7 @@ export class Player {
       ctx.arc(p[0], p[1], Math.max(0.5, particle.size * p[2]), 0, Math.PI * 2);
       ctx.fill();
     }
+    this.drawDebug(ctx, project);
     for (const [kind, a] of this.hud) {
       const [x, y, w, h] = a;
       if (kind === "text") {
@@ -1657,6 +2110,13 @@ export class Player {
         );
       }
     }
+    this.controls.renderMenu(
+      ctx,
+      width,
+      height,
+      this.safeArea ?? {},
+      this.pixelRatio ?? 1,
+    );
   }
 }
 
@@ -1666,18 +2126,44 @@ async function boot() {
     restartBtn = document.getElementById("restart"),
     hint = document.querySelector("footer span");
   let player,
-    accumulator = 0,
-    last = 0,
+    last = null,
     runCount = 0;
-  async function start(
-    url = new URL("scene.json", import.meta.url),
-    freshModule = false,
-  ) {
-    player?.stopMusic();
-    if (player?.audio) void player.audio.close();
-    const scene = await (await fetchOK(url)).json();
-    player = new Player(scene, canvas, new URL("./", import.meta.url));
-    await player.load(freshModule ? String(++runCount) : "");
+  let loading = false;
+  function resize() {
+    if (!player) return;
+    const ratio = Math.min(2, window.devicePixelRatio || 1);
+    const { width, height } = canvas.getBoundingClientRect();
+    player.pixelRatio = ratio;
+    canvas.width = Math.max(1, Math.round(width * ratio));
+    canvas.height = Math.max(1, Math.round(height * ratio));
+  }
+  async function start(url) {
+    if (loading) return;
+    loading = true;
+    const run = String(++runCount);
+    let next;
+    try {
+      if (url) {
+        next = await player.transition(url, run);
+      } else {
+        const entry = await fetchOK(new URL("scene.json", import.meta.url));
+        next = new Player(await entry.json(), canvas);
+        await next.load(run);
+      }
+    } catch (error) {
+      next?.dispose();
+      throw error;
+    } finally {
+      loading = false;
+    }
+    const resumeAudio = player?.audio?.state === "running";
+    player?.dispose();
+    player = next;
+    if (resumeAudio) player.unlockAudio();
+    const scene = player.scene;
+    resize();
+    if (canvas?.dataset)
+      canvas.dataset.renderer = player.rendererBackend || "canvas";
     const isFps = !!scene.camera?.pointer_lock;
     status.textContent = scene.scene.name;
     if (restartBtn)
@@ -1685,10 +2171,15 @@ async function boot() {
     if (hint)
       hint.textContent = isFps
         ? "Click to lock mouse. WASD move, LMB shoot, RMB aim, R reload, Space jump, C crouch, F8 restart."
-        : "Space / click / touch to flap. R to restart.";
+        : /flappy/i.test(scene.scene.name)
+          ? "Space / click / touch to flap. R to restart."
+          : "Use the scene controls. F8 to restart.";
+    canvas.setAttribute(
+      "aria-label",
+      scene.scene.name + ". " + (hint?.textContent ?? ""),
+    );
     canvas.focus();
-    accumulator = 0;
-    last = 0;
+    last = null;
   }
   const key = (k, down) => {
     if (!player) return;
@@ -1700,34 +2191,75 @@ async function boot() {
       player.released.add(k);
     }
   };
+  canvas.addEventListener("compositionend", (e) => {
+    if (player?.controls.menu.isEditing())
+      player.controls.applyTextInput(e.data);
+  });
   window.addEventListener("keydown", (e) => {
+    if (!player || e.isComposing) return;
+    const menu = player.controls.menu;
     if (
-      ["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "F8"].includes(
-        e.code,
-      )
+      menu.isEditing() &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      [...e.key].length === 1
+    ) {
+      e.preventDefault();
+      player.controls.applyTextInput(e.key);
+      return;
+    }
+    if (menu.isOpen() && ["Tab", "Home", "End", "Backspace"].includes(e.code))
+      e.preventDefault();
+    if (
+      [
+        "Space",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+        "F8",
+      ].includes(e.code)
     )
       e.preventDefault();
     player?.unlockAudio();
     key(e.code, true);
     if (e.code === "F8" && !e.repeat) {
-      void start(undefined, true).catch(fail);
+      void start().catch(fail);
       return;
     }
-    if (e.code === "KeyR" && !e.repeat && !player?.scene?.camera?.pointer_lock) {
-      player?.hooks.forEach((h) => h.onInit?.(player.world));
-      player?.pressed.clear();
+    if (
+      e.code === "KeyR" &&
+      !menu.isOpen() &&
+      !e.repeat &&
+      !player?.scene?.camera?.pointer_lock
+    ) {
+      void start().catch(fail);
     }
   });
   window.addEventListener("keyup", (e) => key(e.code, false));
   const button = (e) =>
     ["MouseLeft", "MouseMiddle", "MouseRight"][e.button] || "MouseLeft";
+  function updatePointer(e) {
+    if (e.pointerType === "touch") player?.controls.input.setTouch(true);
+    if (!player) return;
+    const r = canvas.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const next = {
+      x: (e.clientX - r.left) / r.width,
+      y: (e.clientY - r.top) / r.height,
+    };
+    player.delta = { x: next.x - player.mouse.x, y: next.y - player.mouse.y };
+    player.mouse = next;
+  }
   canvas.addEventListener("pointerdown", (e) => {
+    updatePointer(e);
     e.preventDefault();
     canvas.focus();
     const isFps = !!player?.scene?.camera?.pointer_lock;
     if (isFps && document.pointerLockElement !== canvas) {
       try {
-        canvas.requestPointerLock?.();
+        canvas.requestPointerLock?.()?.catch(() => {});
       } catch {
         // Fallback drag look remains active if pointer lock is unavailable.
       }
@@ -1737,7 +2269,10 @@ async function boot() {
     player?.unlockAudio();
     key(button(e), true);
   });
-  canvas.addEventListener("pointerup", (e) => key(button(e), false));
+  canvas.addEventListener("pointerup", (e) => {
+    updatePointer(e);
+    key(button(e), false);
+  });
   canvas.addEventListener("pointercancel", (e) => key(button(e), false));
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   document.addEventListener("mousemove", (e) => {
@@ -1747,13 +2282,7 @@ async function boot() {
   });
   canvas.addEventListener("pointermove", (e) => {
     if (!player) return;
-    const r = canvas.getBoundingClientRect(),
-      next = {
-        x: (e.clientX - r.left) / r.width,
-        y: (e.clientY - r.top) / r.height,
-      };
-    player.delta = { x: next.x - player.mouse.x, y: next.y - player.mouse.y };
-    player.mouse = next;
+    updatePointer(e);
     if (
       player.scene?.camera?.pointer_lock &&
       document.pointerLockElement !== canvas &&
@@ -1766,41 +2295,48 @@ async function boot() {
   canvas.addEventListener(
     "wheel",
     (e) => {
-      if (player) player.scroll = { x: e.deltaX, y: e.deltaY };
+      if (!player) return;
+      updatePointer(e);
+      const menu = player.controls.menu.isOpen();
+      if (menu) e.preventDefault();
+      const scale =
+        e.deltaMode === 0 ? 1 : e.deltaMode === 1 ? 16 : canvas.clientHeight;
+      player.scroll.x += e.deltaX * scale;
+      player.scroll.y += e.deltaY * scale;
     },
-    { passive: true },
+    { passive: false },
   );
   window.addEventListener("blur", () => {
     player?.down.clear();
     player?.pressed.clear();
-    last = 0;
-    accumulator = 0;
+    last = null;
+    if (player) player.accumulator = 0;
   });
   restartBtn.onclick = () => {
-    player?.unlockAudio();
-    if (player?.scene?.camera?.pointer_lock) {
-      void start(undefined, true).catch(fail);
-    } else {
-      player?.hooks.forEach((h) => h.onInit?.(player.world));
-      canvas.focus();
-    }
+    void start().catch(fail);
   };
   await start();
+  new ResizeObserver(resize).observe(canvas);
+  window.addEventListener("resize", resize);
   function frame(now) {
     try {
-      accumulator += last ? Math.min(0.1, (now - last) / 1000) : 0;
-      last = now;
-      while (accumulator >= player.dt) {
-        player.step();
-        accumulator -= player.dt;
+      if (loading) {
+        last = null;
+        requestAnimationFrame(frame);
+        return;
       }
+      if (last !== null) player.advanceFrame((now - last) / 1000);
+      last = now;
       player.render();
       if (player.nextScene) {
         const url = player.nextScene;
         player.nextScene = null;
         void start(url)
-          .then(() => requestAnimationFrame(frame))
-          .catch(fail);
+          .catch(fail)
+          .finally(() => {
+            last = null;
+            requestAnimationFrame(frame);
+          });
         return;
       }
       requestAnimationFrame(frame);
