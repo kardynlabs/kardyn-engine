@@ -178,6 +178,9 @@ test("menu actions are exact unions, readable throughout tick, and state is reta
   assert.deepEqual(menu.menuAction(), { kind: "select", id: "tone", value: "bass" });
   menu.handleKey("ArrowLeft");
   assert.equal(menu.menuAction().value, "chime");
+  menu.focus("apply");
+  menu.handleKey("NumpadEnter");
+  assert.deepEqual(menu.menuAction(), { kind: "press", id: "apply" });
   for (const id of ["apply", "reset", "cancel"]) {
     click(menu, id);
     assert.deepEqual(menu.menuAction(), { kind: "press", id });

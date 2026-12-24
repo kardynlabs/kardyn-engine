@@ -16,7 +16,11 @@ const FOOTER_LEN: u64 = 56;
 pub(crate) struct ExportOptions {
     #[command(flatten)]
     pub(crate) target: ExportTarget,
+    /// Entry scene (.toml or .json) or directory containing scene.toml.
     pub(crate) scene: PathBuf,
+    /// Replace the existing executable or non-empty export directory after a successful build.
+    #[arg(long)]
+    pub(crate) force: bool,
     #[arg(long)]
     pub(crate) out: PathBuf,
     #[arg(long, default_value = "game")]
@@ -222,8 +226,36 @@ pub(crate) fn export(opts: ExportOptions) -> Result<()> {
         opts.width > 0 && opts.height > 0,
         "window dimensions must be positive"
     );
-    let scene = fs::canonicalize(&opts.scene).context("entry scene not found")?;
-    let (sources, loaded) = crate::package::collect_dependencies(&scene, None)?;
+    let scene = crate::project::entry_path(&opts.scene)?;
+    let name = if cfg!(windows) && !opts.name.ends_with(".exe") {
+        format!("{}.exe", opts.name)
+    } else {
+        opts.name
+    };
+    let destination = opts.out.join(name);
+    crate::publication::check_directory(&opts.out)?;
+    ensure!(
+        !destination.is_symlink(),
+        "output executable must not be a symlink"
+    );
+    if destination.try_exists()? {
+        ensure!(
+            opts.force,
+            "executable '{}' already exists (pass --force to overwrite)",
+            destination.display()
+        );
+        ensure!(destination.is_file(), "expected a regular executable file");
+    }
+    let (sources, loaded) = crate::package::collect_dependencies(&scene, None, None)?;
+    if destination.try_exists()? {
+        let target = destination.canonicalize()?;
+        ensure!(
+            !sources.values().any(|file| *file == target)
+                && target != scene.with_file_name("kardyn.project")
+                && target != std::env::current_exe()?.canonicalize()?,
+            "output executable would overwrite a project file or the running CLI"
+        );
+    }
     let mut data = Vec::new();
     let mut files = Vec::new();
     for (path, source) in sources {
@@ -260,12 +292,6 @@ pub(crate) fn export(opts: ExportOptions) -> Result<()> {
     let payload = bundle.encode()?;
     Bundle::decode(&payload)?;
     fs::create_dir_all(&opts.out)?;
-    let name = if cfg!(windows) && !opts.name.ends_with(".exe") {
-        format!("{}.exe", opts.name)
-    } else {
-        opts.name
-    };
-    let destination = opts.out.join(name);
     let mut output = tempfile::NamedTempFile::new_in(&opts.out)?;
     executable.rewind()?;
     std::io::copy(&mut executable, &mut output)?;
@@ -278,9 +304,15 @@ pub(crate) fn export(opts: ExportOptions) -> Result<()> {
             .set_permissions(fs::Permissions::from_mode(0o755))?;
     }
     output.as_file().sync_all()?;
-    output
-        .persist_noclobber(&destination)
-        .context("cannot write exported executable (destination must not exist)")?;
+    if opts.force {
+        output
+            .persist(&destination)
+            .context("cannot replace exported executable")?;
+    } else {
+        output
+            .persist_noclobber(&destination)
+            .context("cannot write exported executable (destination must not exist)")?;
+    }
     println!("Exported native game to {}", destination.display());
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Standalone deterministic scene bundler (`kardyn package`).
 
 use crate::fingerprint;
-use crate::publication::{publish, recover, staging_for, write_new};
+use crate::publication::{check_output, protect_sources, publish, staging_for, write_new};
 use anyhow::{Context, Result, bail, ensure};
 use kardyn_core::{InputLog, PhysicsMode};
 use kardyn_runtime::Simulation;
@@ -46,46 +46,24 @@ struct BundleManifest {
 }
 
 pub fn package_scene(opts: PackageOptions) -> Result<()> {
-    recover(&opts.out_dir)?;
-    let canonical_scene = std::fs::canonicalize(&opts.scene)
-        .with_context(|| format!("scene file not found: {}", opts.scene.display()))?;
+    let canonical_scene = crate::project::entry_path(&opts.scene)?;
+    check_output(&opts.out_dir, &canonical_scene, opts.force)?;
     let base_dir = canonical_scene
         .parent()
         .context("scene file has no parent directory")?
         .to_path_buf();
 
-    if opts.out_dir.try_exists()? {
-        ensure!(!opts.out_dir.is_symlink(), "output must not be a symlink");
-        if !opts.out_dir.is_dir() {
-            bail!(
-                "output path '{}' exists and is not a directory",
-                opts.out_dir.display()
-            );
-        }
-        if base_dir.starts_with(opts.out_dir.canonicalize()?) {
-            bail!(
-                "--out directory '{}' cannot be the source scene directory or one of its ancestors",
-                opts.out_dir.display()
-            );
-        }
-        let non_empty = std::fs::read_dir(&opts.out_dir)?.next().is_some();
-        if non_empty && !opts.force {
-            bail!(
-                "output directory '{}' is not empty (pass --force to overwrite)",
-                opts.out_dir.display()
-            );
-        }
-    }
-
     let replay_log = opts.replay.as_ref().map(InputLog::from_file).transpose()?;
 
+    let (mut staged, scene) =
+        collect_dependencies(&canonical_scene, replay_log.clone(), Some(&opts.out_dir))?;
     if opts.verify {
-        let probe =
-            Simulation::from_scene_file_with_options(&canonical_scene, true, replay_log.clone())?;
-        let ticks = probe.default_ticks();
-        drop(probe);
-        let (_, _, report) =
-            Simulation::verify_determinism(&canonical_scene, ticks, replay_log.clone(), true)?;
+        let (_, _, report) = Simulation::verify_determinism(
+            &canonical_scene,
+            scene.scene.default_ticks,
+            replay_log,
+            true,
+        )?;
         if !report.deterministic {
             let diff = report.first_diff.unwrap();
             bail!(
@@ -97,8 +75,7 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
         }
     }
 
-    let (mut staged, scene) = collect_dependencies(&canonical_scene, replay_log)?;
-    // 6. Optional replay file (preserve relative path if under project root, else place at bundle root).
+    // Optional replay file (preserve relative path if under project root, else place at bundle root).
     let mut replay_entry: Option<String> = None;
     if let Some(rp) = &opts.replay {
         let canon_rp = std::fs::canonicalize(rp)
@@ -123,13 +100,7 @@ pub fn package_scene(opts: PackageOptions) -> Result<()> {
 
     let project_id = fingerprint::project(&base_dir)?;
     let packager_sha256 = fingerprint::hash_file(&std::env::current_exe()?)?;
-    if opts.out_dir.try_exists()? {
-        let out = opts.out_dir.canonicalize()?;
-        ensure!(
-            !staged.values().any(|source| source.starts_with(&out)),
-            "output contains a source asset or replay"
-        );
-    }
+    protect_sources(&opts.out_dir, staged.values())?;
     // Build on the destination filesystem. Keep the last good bundle available through all writes.
     let staging = staging_for(&opts.out_dir)?;
     let ready = staging.path().join("ready");
@@ -263,11 +234,24 @@ pub fn verify_content(dir: &Path) -> Result<(String, String)> {
 pub(crate) fn collect_dependencies(
     canonical_scene: &Path,
     replay: Option<InputLog>,
+    output: Option<&Path>,
 ) -> Result<(BTreeMap<PathBuf, PathBuf>, kardyn_core::Scene)> {
-    let sim = super::load_sim(canonical_scene, false, replay)?;
-    let scene = sim.scene_clone();
-    let graph =
-        crate::project::Graph::discover(canonical_scene, &scene, &sim.script_snapshot(), false)?;
+    let mut graph = crate::project::Graph::discover(canonical_scene, output, true)?;
+    let (scene, scripts) = graph
+        .scenes
+        .remove(canonical_scene)
+        .context("missing entry scene")?;
+    // Preserve the entry startup and replay checks with the inspected script generation.
+    Simulation::from_scene_with_storage(
+        scene.clone(),
+        canonical_scene.parent().context("missing project root")?,
+        kardyn_runtime::SimulationConfig {
+            replay,
+            script_snapshot: Some(scripts),
+            ..Default::default()
+        },
+        kardyn_runtime::SaveStorage::Memory,
+    )?;
     Ok((graph.into_sources(), scene))
 }
 

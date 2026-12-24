@@ -1,22 +1,30 @@
 //! Export a standalone, version-matched engine and the transitive game files.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{fs, path::Path};
 
 const SOURCES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/mobile.rs"));
 
-pub(crate) fn export(scene: &Path, out: &Path, android: bool) -> Result<()> {
-    write_project(scene, out, android)?;
+pub(crate) fn export(scene: &Path, out: &Path, android: bool, force: bool) -> Result<()> {
+    let staging = stage_project(scene, out, android, force)?;
+    #[cfg(target_os = "macos")]
     if !android {
-        #[cfg(target_os = "macos")]
-        ensure!(
+        anyhow::ensure!(
             std::process::Command::new("bash")
-                .current_dir(out)
+                .current_dir(staging.path().join("ready"))
                 .arg("build-ios.sh")
                 .status()?
                 .success(),
-            "XCFramework build failed. Check Xcode, CMake and Rust targets, then rerun build-ios.sh in the export."
+            "XCFramework build failed. Check Xcode, CMake and Rust targets, then retry the export."
         );
-        #[cfg(not(target_os = "macos"))]
+    }
+    crate::publication::publish(staging, out, force)?;
+    println!(
+        "Exported {} to {}",
+        if android { "android" } else { "ios" },
+        out.display()
+    );
+    #[cfg(not(target_os = "macos"))]
+    if !android {
         println!(
             "Build the XCFramework on macOS with bash build-ios.sh inside the exported project."
         );
@@ -24,18 +32,20 @@ pub(crate) fn export(scene: &Path, out: &Path, android: bool) -> Result<()> {
     Ok(())
 }
 
-fn write_project(scene: &Path, out: &Path, android: bool) -> Result<()> {
-    crate::publication::recover(out)?;
-    ensure!(
-        !out.exists() || (out.is_dir() && fs::read_dir(out)?.next().is_none()),
-        "output directory must be empty"
-    );
-    let scene = scene.canonicalize()?;
+fn stage_project(
+    scene: &Path,
+    out: &Path,
+    android: bool,
+    force: bool,
+) -> Result<tempfile::TempDir> {
+    let scene = crate::project::entry_path(scene)?;
+    crate::publication::check_output(out, &scene, force)?;
     let entry = scene
         .file_name()
         .and_then(|n| n.to_str())
         .context("invalid scene name")?;
-    let (files, _) = crate::package::collect_dependencies(&scene, None)?;
+    let (files, _) = crate::package::collect_dependencies(&scene, None, Some(out))?;
+    crate::publication::protect_sources(out, files.values())?;
     let staging = crate::publication::staging_for(out)?;
     let ready = staging.path().join("ready");
     let write = |name: &Path, bytes: &[u8]| -> Result<()> {
@@ -80,18 +90,50 @@ fn write_project(scene: &Path, out: &Path, android: bool) -> Result<()> {
     for (rel, source) in files {
         write(&assets.join("game").join(rel), &fs::read(source)?)?;
     }
-    crate::publication::publish(staging, out, false)?;
-    println!(
-        "Exported {} to {}",
-        prefix.trim_end_matches('/'),
-        out.display()
-    );
-    Ok(())
+    Ok(staging)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_project(scene: &Path, out: &Path, android: bool) -> Result<()> {
+        let staging = stage_project(scene, out, android, false)?;
+        crate::publication::publish(staging, out, false)
+    }
+
+    #[test]
+    fn mobile_replacement_stages_checks_before_replacing_either_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("game");
+        fs::create_dir(&project).unwrap();
+        let entry = project.join("scene.toml");
+        let valid = "[scene]\nname='game'\nmode='2d'\n";
+        for android in [true, false] {
+            let out = temp.path().join(if android { "android" } else { "ios" });
+            fs::create_dir(&out).unwrap();
+            fs::write(out.join("keep"), "previous").unwrap();
+            fs::write(&entry, format!("{valid}font='missing.ttf'")).unwrap();
+            assert!(stage_project(&project, &out, android, true).is_err());
+            assert_eq!(fs::read_to_string(out.join("keep")).unwrap(), "previous");
+            fs::write(&entry, valid).unwrap();
+            assert!(stage_project(&project, &project, android, true).is_err());
+            assert!(stage_project(&project, &out, android, false).is_err());
+            let staging = stage_project(&project, &out, android, true).unwrap();
+            assert!(out.join("keep").is_file());
+            crate::publication::publish(staging, &out, true).unwrap();
+            assert!(!out.join("keep").exists());
+            let assets = if android {
+                "app/src/main/assets"
+            } else {
+                "GameData"
+            };
+            assert_eq!(
+                fs::read_to_string(out.join(assets).join("game/scene.toml")).unwrap(),
+                valid
+            );
+        }
+    }
 
     #[test]
     fn both_hosts_include_identical_platformer_files_and_locked_runtime() {

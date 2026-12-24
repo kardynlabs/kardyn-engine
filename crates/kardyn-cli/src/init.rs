@@ -123,7 +123,7 @@ pub fn scaffold_project(
         })
         .unwrap_or_else(|| "kardyn-game".to_string());
 
-    let targets = [
+    let mut targets = vec![
         dir.join("scene.toml"),
         dir.join("script.ts"),
         dir.join("tsconfig.json"),
@@ -133,6 +133,9 @@ pub fn scaffold_project(
         dir.join(".agents/skills/kardyn-game-dev/SKILL.md"),
         dir.join(".agents/skills/kardyn-mcp-testing/SKILL.md"),
     ];
+    if template.is_some() {
+        targets.push(dir.join("replay.json"));
+    }
     if !force {
         let existing: Vec<String> = targets
             .iter()
@@ -168,6 +171,15 @@ pub fn scaffold_project(
     )?;
 
     let (scene_toml, script_ts) = if let Some(ProjectTemplate::TopDown2D) = template {
+        let replay = serde_json::json!({
+            "scene": project_name, "seed": 1, "fixed_dt": 0.016666668,
+            "frames": [
+                {"tick": 1, "keys_down": ["KeyD"]},
+                {"tick": 31, "keys_down": ["ArrowUp"]},
+                {"tick": 61, "keys_down": []}
+            ]
+        });
+        std::fs::write(dir.join("replay.json"), serde_json::to_vec_pretty(&replay)?)?;
         (
             include_str!("../templates/top-down-2d/scene.toml")
                 .replace("__PROJECT_NAME__", &serde_json::to_string(&project_name)?),

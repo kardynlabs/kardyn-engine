@@ -35,3 +35,30 @@ The file keys and dependency lists are sorted, use forward slashes and exclude t
 - If present, `kardyn.project` must contain a nonzero UUID. It is project metadata and is excluded from the dependency files. A packaged directory can be validated by passing its entry scene. Its manifest and any bundled replay are outside the scene graph.
 
 Only declared links and modules resolved at load time can be discovered. Use `kardyn test --headless` to exercise gameplay and `kardyn package --verify` to check determinism when building a bundle. Use `kardyn verify` on the completed bundle to check the manifest.
+
+## Trace a broken dependency (v0.19.0 in development)
+
+Use the CLI built from this checkout for these checks. A failed `validate --json` leaves standard output empty. Read standard error from the scene down to the file that failed. For example, a missing texture inherited by a crate produces a chain like this on Linux.
+
+```text
+Error: checking dependencies of /game/scene.toml
+
+Caused by:
+    0: entity 'crate' render.texture inherited from prefab '/game/prefabs/box.toml'
+    1: missing referenced asset '/game/box.png' (Texture), used by /game/scene.toml
+    2: No such file or directory (os error 2)
+```
+
+- For a missing or malformed prefab, check the named instance and its `prefab` path. Inherited asset paths resolve from the scene directory. An explicit override replaces just that field. For example, changing the crate's color still inherits the texture.
+- For a corrupt asset, look for `invalid asset` and the decoder error. Mesh diagnostics include the referring `render.mesh` or `collider.mesh`, the glTF file and the missing resource, truncated buffer or unreadable external image. Other locations include `scene.font`, `lighting.skybox`, named tilemaps and audio clips.
+- A missing entry module identifies its `[[scripts]]` path. For a broken import, open the importing module and check the quoted specifier. Use `./` or `../`, stay inside the project and reference the real file. Extensionless paths and directory indexes work.
+
+The report still uses schema version 1. For the example above, after fixing the texture, `kardyn validate . --affected-by box.png` lists both `prefabs/box.toml` and `scene.toml`. A scene that overrides the texture can still depend on the prefab without consuming that texture.
+
+## Rebuild safely (v0.19.0 in development)
+
+`package` and `export` accept the same project directory or exact entry file as `validate`. They run the shared dependency checks before publishing. Use a dedicated directory for each bundle, web site, Android project or iOS project. A non-empty output requires `--force`. A successful replacement removes old files, including unrelated files in that output. Keep the project, source assets and replay outside the destination. Symlink destinations are rejected.
+
+Native export checks the named executable and leaves other files in its directory alone. With `--force`, it finishes and syncs a temporary executable before replacing the previous one. Directory builds stage the complete replacement on the destination filesystem. A validation, verification or staging failure leaves the previous build intact.
+
+Follow the [Relay Garden walkthrough](v0.19.0.md#verify-relay-garden) to validate, replay, package, verify and run both exports.

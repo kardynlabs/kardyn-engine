@@ -57,23 +57,35 @@ fn normalized(path: &Path) -> PathBuf {
     result
 }
 
+pub(crate) fn entry_path(source: &Path) -> Result<PathBuf> {
+    let path = if source.is_dir() {
+        source.join("scene.toml")
+    } else {
+        source.to_owned()
+    };
+    path.canonicalize()
+        .with_context(|| format!("scene file not found: {}", path.display()))
+}
+
 /// Canonical paths are the identities used by the scene loader and module resolver.
 pub(crate) struct Graph<'a> {
     root: &'a Path,
     nodes: BTreeMap<PathBuf, Node>,
+    pub(crate) scenes: BTreeMap<PathBuf, (Scene, ScriptSnapshot)>,
+    output: Option<PathBuf>,
     strict: bool,
 }
 
 impl<'a> Graph<'a> {
-    pub(crate) fn discover(
-        entry: &'a Path,
-        scene: &Scene,
-        scripts: &ScriptSnapshot,
-        strict: bool,
-    ) -> Result<Self> {
+    pub(crate) fn discover(entry: &'a Path, output: Option<&Path>, strict: bool) -> Result<Self> {
         let mut graph = Graph {
             root: entry.parent().context("scene has no parent")?,
             nodes: BTreeMap::new(),
+            scenes: BTreeMap::new(),
+            output: output
+                .filter(|path| path.exists())
+                .map(Path::canonicalize)
+                .transpose()?,
             strict,
         };
         graph
@@ -83,22 +95,29 @@ impl<'a> Graph<'a> {
             .kinds
             .insert(Kind::Scene);
         let mut pending = vec![entry.to_owned()];
-        let mut visited = BTreeSet::new();
         while let Some(path) = pending.pop() {
             // A level can transition back to its parent. Keep the edge, visit each scene once.
-            if !visited.insert(path.clone()) {
+            if graph.scenes.contains_key(&path) {
                 continue;
             }
-            let linked;
-            let (current, snapshot) = if path == entry {
-                (scene, scripts)
-            } else {
-                linked = Simulation::inspect_scene_for_packaging(&path)?;
-                (&linked.0, &linked.1)
-            };
-            graph
-                .visit(&path, current, snapshot, &mut pending)
+            let resolved = graph
+                .visit(&path, &mut pending)
                 .with_context(|| format!("checking dependencies of {}", path.display()))?;
+            graph.scenes.insert(path, resolved);
+        }
+        let mut portable_paths = BTreeMap::new();
+        for path in graph.nodes.keys() {
+            let name = graph.relative(path)?;
+            ensure!(
+                !name.eq_ignore_ascii_case("kardyn-bundle.json"),
+                "project file '{name}' conflicts with the package manifest"
+            );
+            if let Some(previous) = portable_paths.insert(name.to_ascii_lowercase(), path) {
+                anyhow::bail!(
+                    "'{name}' and '{}' collide on case-insensitive filesystems",
+                    graph.relative(previous)?
+                );
+            }
         }
         Ok(graph)
     }
@@ -122,6 +141,13 @@ impl<'a> Graph<'a> {
             target.display(),
             self.root.display()
         );
+        if let Some(out) = &self.output {
+            ensure!(
+                !target.starts_with(out),
+                "output contains a source asset '{}'",
+                target.display()
+            );
+        }
         if self.strict {
             // A bundle contains only canonical files, not local symlink aliases.
             ensure!(
@@ -136,29 +162,90 @@ impl<'a> Graph<'a> {
             .context("unknown dependency owner")?
             .dependencies
             .insert(target.clone());
-        let first_mesh = self
-            .nodes
-            .entry(target.clone())
-            .or_default()
-            .kinds
-            .insert(kind)
-            && matches!(kind, Kind::Mesh | Kind::Collider);
-        if first_mesh {
-            for resource in assets::gltf_external_dependencies(raw)? {
-                self.link(&target, &resource, Kind::MeshResource)?;
-            }
+        let node = self.nodes.entry(target.clone()).or_default();
+        if node.kinds.insert(kind) {
+            self.check_asset(&target, kind)
+                .with_context(|| format!("invalid asset '{}'", target.display()))?;
         }
         Ok(target)
+    }
+
+    fn check_asset(&mut self, path: &Path, kind: Kind) -> Result<()> {
+        match kind {
+            Kind::Texture => {
+                assets::decode_png_file(path)?;
+            }
+            Kind::Mesh | Kind::Collider => {
+                let doc = gltf::Gltf::open(path)?;
+                let base = path.parent().context("missing mesh directory")?;
+                for buffer in doc.buffers() {
+                    if let gltf::buffer::Source::Uri(uri) = buffer.source()
+                        && !uri.starts_with("data:")
+                    {
+                        let file = self.mesh_resource(path, base, uri)?;
+                        ensure!(
+                            file.metadata()?.len() >= buffer.length() as u64,
+                            "truncated glTF buffer '{}' (expected {} bytes)",
+                            file.display(),
+                            buffer.length()
+                        );
+                    }
+                }
+                for image in doc.images() {
+                    if let gltf::image::Source::Uri { uri, .. } = image.source()
+                        && !uri.starts_with("data:")
+                    {
+                        let file = self.mesh_resource(path, base, uri)?;
+                        gltf::image::Data::from_source(image.source(), Some(base), &[])
+                            .with_context(|| format!("invalid glTF image '{}'", file.display()))?;
+                    }
+                }
+                if kind == Kind::Mesh {
+                    assets::decode_gltf_file(path).with_context(|| {
+                        let resources = self.nodes[path]
+                            .dependencies
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>();
+                        if resources.is_empty() {
+                            "decoding glTF".to_owned()
+                        } else {
+                            format!(
+                                "decoding glTF with external resources {}",
+                                resources.join(", ")
+                            )
+                        }
+                    })?;
+                }
+            }
+            Kind::Font => {
+                FontAtlas::from_ttf_bytes(&std::fs::read(path)?).map_err(anyhow::Error::msg)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn mesh_resource(&mut self, mesh: &Path, base: &Path, uri: &str) -> Result<PathBuf> {
+        let decoded =
+            urlencoding::decode(uri).with_context(|| format!("invalid glTF URI '{uri}'"))?;
+        ensure!(
+            !self.strict || !Path::new(decoded.as_ref()).is_absolute(),
+            "use a relative glTF URI for '{uri}'"
+        );
+        self.link(mesh, &base.join(decoded.as_ref()), Kind::MeshResource)
     }
 
     fn visit(
         &mut self,
         owner: &Path,
-        scene: &Scene,
-        scripts: &ScriptSnapshot,
         pending: &mut Vec<PathBuf>,
-    ) -> Result<()> {
+    ) -> Result<(Scene, ScriptSnapshot)> {
         let base = owner.parent().context("scene has no parent")?;
+        let mut overrides = BTreeMap::new();
+        let scene = Scene::from_file_observing_prefabs(owner, |index, raw| {
+            overrides.insert(index, raw.clone());
+        })?;
         let mut add = |name: &str, kind| {
             ensure!(
                 !self.strict || !Path::new(name).is_absolute(),
@@ -167,43 +254,19 @@ impl<'a> Graph<'a> {
             self.link(owner, &base.join(name), kind)
         };
         for name in &scene.scene.scenes {
-            pending.push(add(name, Kind::Scene)?);
+            pending.push(add(name, Kind::Scene).context("scene.scenes")?);
         }
         if let Some(font) = &scene.scene.font {
-            add(font, Kind::Font)?;
+            add(font, Kind::Font).context("scene.font")?;
         }
         for script in &scene.scripts {
-            add(&script.path, Kind::Script)?;
-        }
-        for entity in &scene.entities {
-            if let Some(prefab) = &entity.prefab {
-                add(prefab, Kind::Prefab)?;
-            }
-            if let Some(collider) = &entity.collider
-                && let ColliderShape::ConvexHull { mesh } | ColliderShape::TriMesh { mesh } =
-                    &collider.shape
-            {
-                add(mesh, Kind::Collider)?;
-            }
-            if let Some(render) = &entity.render {
-                if let Some(mesh) = &render.mesh {
-                    add(mesh, Kind::Mesh)?;
-                }
-                for texture in [
-                    &render.texture,
-                    &render.normal_texture,
-                    &render.metallic_roughness_texture,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    add(texture, Kind::Texture)?;
-                }
-            }
+            add(&script.path, Kind::Script)
+                .with_context(|| format!("[[scripts]] path '{}'", script.path))?;
         }
         for map in &scene.tilemaps {
             if let Some(texture) = &map.texture {
-                add(texture, Kind::Texture)?;
+                add(texture, Kind::Texture)
+                    .with_context(|| format!("tilemap '{}' texture", map.name))?;
             }
         }
         if let Some(skybox) = scene
@@ -211,45 +274,109 @@ impl<'a> Graph<'a> {
             .as_ref()
             .and_then(|light| light.skybox.as_ref())
         {
-            add(skybox, Kind::Texture)?;
+            add(skybox, Kind::Texture).context("lighting.skybox")?;
         }
-        drop(add);
-        for clip in &scene.audio {
-            if let Some(path) = &clip.path {
-                ensure!(
-                    !self.strict || !Path::new(path).is_absolute(),
-                    "use a scene-relative path for '{path}'"
-                );
-                let file = self.link(owner, &base.join(path), Kind::Audio)?;
-                if clip.stream {
-                    // Generic audio decoding also accepts Vorbis under a WAV filename.
-                    // Check the same container and sample formats as the live worker.
-                    let already_checked = self
-                        .nodes
-                        .get(&file)
-                        .is_some_and(|node| node.streamed_audio);
-                    if !already_checked {
-                        kardyn_core::audio::inspect_wav_header(&file)
-                            .with_context(|| format!("invalid streamed audio '{path}'"))?;
+        let mut prefab_edges = Vec::new();
+        for (index, entity) in scene.entities.iter().enumerate() {
+            let prefab = entity
+                .prefab
+                .as_deref()
+                .map(|name| {
+                    add(name, Kind::Prefab)
+                        .with_context(|| format!("entity '{}' prefab '{name}'", entity.name))
+                })
+                .transpose()?;
+            let mut field = |section: &str, key: &str, name: &str, kind| -> Result<()> {
+                let inherited = prefab.as_ref().filter(|_| {
+                    overrides
+                        .get(&index)
+                        .and_then(|raw| raw[section].get(key))
+                        .is_none()
+                });
+                let file = add(name, kind).with_context(|| {
+                    let origin = inherited
+                        .map(|path| format!(" inherited from prefab '{}'", path.display()))
+                        .unwrap_or_default();
+                    format!("entity '{}' {section}.{key}{origin}", entity.name)
+                })?;
+                if let Some(path) = inherited {
+                    prefab_edges.push((path.clone(), file));
+                }
+                Ok(())
+            };
+            if let Some(collider) = &entity.collider
+                && let ColliderShape::ConvexHull { mesh } | ColliderShape::TriMesh { mesh } =
+                    &collider.shape
+            {
+                field("collider", "mesh", mesh, Kind::Collider)?;
+            }
+            if let Some(render) = &entity.render {
+                if let Some(mesh) = &render.mesh {
+                    field("render", "mesh", mesh, Kind::Mesh)?;
+                }
+                for (key, texture) in [
+                    ("texture", &render.texture),
+                    ("normal_texture", &render.normal_texture),
+                    (
+                        "metallic_roughness_texture",
+                        &render.metallic_roughness_texture,
+                    ),
+                ] {
+                    if let Some(texture) = texture {
+                        field("render", key, texture, Kind::Texture)?;
                     }
-                    if let Some(node) = self.nodes.get_mut(&file) {
-                        node.streamed_audio = true;
-                    }
-                } else if let Some(node) = self.nodes.get_mut(&file) {
-                    node.eager_audio = true;
                 }
             }
         }
+        for (prefab, file) in prefab_edges {
+            self.nodes
+                .entry(prefab)
+                .or_default()
+                .dependencies
+                .insert(file);
+        }
+        for clip in &scene.audio {
+            if let Some(path) = &clip.path {
+                self.audio(owner, path, clip.stream)
+                    .with_context(|| format!("audio '{}' path '{path}'", clip.name))?;
+            }
+        }
 
+        // Check files before runtime construction, which also loads collider meshes and audio.
+        let scripts = Simulation::inspect_scripts_for_packaging(&scene, base)?;
+        self.imports(&scripts)?;
+        Ok((scene, scripts))
+    }
+
+    fn audio(&mut self, owner: &Path, path: &str, stream: bool) -> Result<()> {
+        ensure!(
+            !self.strict || !Path::new(path).is_absolute(),
+            "use a scene-relative path for '{path}'"
+        );
+        let file = self.link(
+            owner,
+            &owner
+                .parent()
+                .context("missing scene directory")?
+                .join(path),
+            Kind::Audio,
+        )?;
+        let node = self.nodes.get_mut(&file).context("missing audio node")?;
+        if stream && !node.streamed_audio {
+            kardyn_core::audio::inspect_wav_header(&file)
+                .with_context(|| format!("invalid streamed audio '{path}'"))?;
+            node.streamed_audio = true;
+        } else if !stream && !node.eager_audio {
+            kardyn_core::decode_audio_file(&file)?;
+            node.eager_audio = true;
+        }
+        Ok(())
+    }
+
+    fn imports(&mut self, scripts: &ScriptSnapshot) -> Result<()> {
         // Record the resolver's actual module relationships, including extensionless
         // imports and cycles. Type-only imports are absent after transpilation.
         for path in scripts.sources.keys() {
-            ensure!(
-                path.starts_with(self.root),
-                "script '{}' escapes scene project root '{}'",
-                path.display(),
-                self.root.display()
-            );
             self.nodes
                 .entry(path.clone())
                 .or_default()
@@ -259,26 +386,28 @@ impl<'a> Graph<'a> {
         for ((from, specifier), to) in &scripts.resolved_imports {
             if self.strict {
                 ensure!(
-                    specifier.starts_with('.'),
+                    specifier.starts_with("./") || specifier.starts_with("../"),
                     "use a relative import for '{specifier}' in {from}"
                 );
                 let dir = Path::new(from)
                     .parent()
                     .context("missing script directory")?;
                 let requested = normalized(&dir.join(specifier));
+                ensure!(
+                    requested.starts_with(self.root) && to.starts_with(self.root),
+                    "import '{specifier}' in {from} escapes scene project root '{}'",
+                    self.root.display()
+                );
                 // The module resolver can infer an extension or a directory index.
                 // A local symlink to a differently named source disappears on export.
                 ensure!(
-                    requested == *to
-                        || ["ts", "js", "mjs"].iter().any(|ext| {
-                            requested.with_extension(ext) == *to
-                                || requested.join("index").with_extension(ext) == *to
-                        }),
+                    kardyn_script::resolve_ts_or_js_path(&requested).as_ref() == Some(to),
                     "import '{specifier}' in {from} uses an alias for '{}'",
                     to.display()
                 );
             }
-            self.link(Path::new(from), to, Kind::Script)?;
+            self.link(Path::new(from), to, Kind::Script)
+                .with_context(|| format!("import '{specifier}' in {from}"))?;
         }
         Ok(())
     }
@@ -326,6 +455,11 @@ impl<'a> Graph<'a> {
                 if path != changed {
                     result.push(self.relative(path)?);
                 }
+                // A shared prefab may be overridden in other scenes. Effective asset
+                // edges already point to exactly the scenes that inherited this field.
+                if path != changed && self.nodes[path].kinds.contains(&Kind::Prefab) {
+                    continue;
+                }
                 if let Some(users) = consumers.get(path) {
                     pending.extend(users);
                 }
@@ -355,33 +489,9 @@ struct Report {
     affected: Option<Vec<String>>,
 }
 
-fn check_asset(path: &Path, node: &Node) -> Result<()> {
-    if node.kinds.contains(&Kind::Texture) {
-        assets::decode_png_file(path)?;
-    }
-    if node.kinds.contains(&Kind::Mesh) {
-        assets::decode_gltf_file(path)?;
-    }
-    if node.kinds.contains(&Kind::Audio) && (node.eager_audio || !node.streamed_audio) {
-        kardyn_core::decode_audio_file(path)?;
-    }
-    if node.kinds.contains(&Kind::Font) {
-        FontAtlas::from_ttf_bytes(&std::fs::read(path)?).map_err(anyhow::Error::msg)?;
-    }
-    Ok(())
-}
-
 pub fn validate(opts: Options) -> Result<()> {
-    let path = if opts.scene.is_dir() {
-        opts.scene.join("scene.toml")
-    } else {
-        opts.scene
-    };
-    let entry = path
-        .canonicalize()
-        .with_context(|| format!("scene file not found: {}", path.display()))?;
-    let (scene, scripts) = Simulation::inspect_scene_for_packaging(&entry)?;
-    let graph = Graph::discover(&entry, &scene, &scripts, true)?;
+    let entry = entry_path(&opts.scene)?;
+    let graph = Graph::discover(&entry, None, true)?;
     let mut report = Report {
         schema_version: 1,
         entry_scene: graph.relative(&entry)?,
@@ -394,20 +504,8 @@ pub fn validate(opts: Options) -> Result<()> {
             .map(|p| graph.affected(p))
             .transpose()?,
     };
-    let mut portable_paths = BTreeMap::new();
     for (path, node) in &graph.nodes {
         let name = graph.relative(path)?;
-        ensure!(
-            !name.eq_ignore_ascii_case("kardyn-bundle.json"),
-            "project file '{name}' conflicts with the package manifest"
-        );
-        if let Some(previous) = portable_paths.insert(name.to_ascii_lowercase(), path) {
-            anyhow::bail!(
-                "'{name}' and '{}' collide on case-insensitive filesystems",
-                graph.relative(previous)?
-            );
-        }
-        check_asset(path, node).with_context(|| format!("invalid asset '{name}'"))?;
         let bytes = path.metadata()?.len();
         report.total_bytes += bytes;
         report.files.insert(

@@ -69,18 +69,8 @@ fn template_selection_scene_parsing_and_headless_command() {
     assert!(output.contains("PASS"));
     assert!(output.contains("deterministic=true"));
     let replay = dir.join("replay.json");
-    std::fs::write(
-        &replay,
-        r#"{
-      "scene": "garden", "seed": 1, "fixed_dt": 0.016666668,
-      "frames": [
-        {"tick": 1, "keys_down": ["KeyD"]},
-        {"tick": 31, "keys_down": ["ArrowUp"]},
-        {"tick": 61, "keys_down": []}
-      ]
-    }"#,
-    )
-    .unwrap();
+    let log = kardyn_core::InputLog::from_file(&replay).unwrap();
+    assert_eq!(log.scene, "garden");
     let replay_pass = success(cli(&[
         "test",
         "--headless",
@@ -222,4 +212,28 @@ fn diagonal_speed_opposite_keys_and_all_arena_boundaries() {
         hold(&mut sim, &[], 30);
         assert_eq!(position(&sim, "player"), expected);
     }
+}
+
+#[test]
+fn starter_protects_an_existing_replay_and_respects_custom_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_str().unwrap();
+    let replay = temp.path().join("replay.json");
+    std::fs::write(&replay, "saved input").unwrap();
+    let args = [
+        "init",
+        dir,
+        "--template",
+        "top-down-2d",
+        "--name",
+        "garden test",
+    ];
+    assert!(!cli(&args).status.success());
+    assert_eq!(std::fs::read_to_string(&replay).unwrap(), "saved input");
+    assert!(!temp.path().join("scene.toml").exists());
+    success(cli(&[&args[..], &["--force"]].concat()));
+    assert_eq!(
+        kardyn_core::InputLog::from_file(&replay).unwrap().scene,
+        "garden test"
+    );
 }
