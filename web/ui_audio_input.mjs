@@ -1,4 +1,5 @@
 // Browser menu, input profiles and mixing of declared scene audio clips.
+import { createStreamStats, startWavStreamVoice } from "./audio_stream.mjs";
 const clamp = (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
 const within = (v, lo, hi) => Number.isFinite(v) && v >= lo && v <= hi;
 const bytes = (v) => new TextEncoder().encode(v).length;
@@ -888,7 +889,7 @@ function auxSpec(spec) {
 }
 
 /** Plays only existing player.clips entries. No oscillators or new audio material. */
-export function createAudioMixer(player = {}) {
+export function createAudioMixer(player = {}, mixerOptions = {}) {
   player.buses ??= {};
   for (const bus of BUSES) player.buses[bus] ??= 1;
   player.busNodes ??= {};
@@ -901,7 +902,8 @@ export function createAudioMixer(player = {}) {
     current = null,
     pending = null;
   const voices = new Set(),
-    ramps = new WeakMap();
+    ramps = new WeakMap(),
+    streamStats = createStreamStats();
   let transition = null;
   function valueAt(param, time) {
     const r = ramps.get(param);
@@ -1058,12 +1060,40 @@ export function createAudioMixer(player = {}) {
     if (!voice || voice.stopped) return;
     if (seconds > 0) {
       ramp(voice.gain.gain, 0, seconds, start, curve);
-      voice.source.stop(start + seconds);
+      if (voice.stream) voice.stream.stop(seconds, start, curve);
+      else voice.source.stop(start + seconds);
     } else {
-      voice.source.stop();
       voice.stopped = true;
       voices.delete(voice);
+      if (voice.stream) voice.stream.stop(0, start, curve);
+      else voice.source.stop();
     }
+  }
+  function spatialParams(position, maxDistance, fullVolumeRadius) {
+    if (!position) return { attenuation: 1, panValue: 0 };
+    const eye = player.camera?.position ?? [0, 0, 0],
+      target = player.camera?.target ?? [0, 0, -1];
+    const delta = position.map((v, i) => v - eye[i]),
+      distance = Math.hypot(...delta);
+    const range =
+      Number.isFinite(maxDistance) && maxDistance > 0 ? Math.max(0.1, maxDistance) : 20;
+    const near =
+      within(fullVolumeRadius, 0, range) && fullVolumeRadius < range ? fullVolumeRadius : 0;
+    const attenuation = (1 - clamp((distance - near) / (range - near))) ** 2;
+    const f = target.map((v, i) => v - eye[i]),
+      up = player.camera?.up ?? [0, 1, 0];
+    const right = [
+      f[1] * up[2] - f[2] * up[1],
+      f[2] * up[0] - f[0] * up[2],
+      f[0] * up[1] - f[1] * up[0],
+    ];
+    const panValue = clamp(
+      delta.reduce((sum, v, i) => sum + v * right[i], 0) /
+        (distance * Math.hypot(...right) || 1),
+      -1,
+      1,
+    );
+    return { attenuation, panValue };
   }
   async function startClip(
     name,
@@ -1088,6 +1118,91 @@ export function createAudioMixer(player = {}) {
     const clip = player.clips?.get?.(name);
     if (!clip) return null;
     try {
+      if (clip.stream === true) {
+        if (!clip.url || (music && generation !== token)) return null;
+        ensureGraph();
+        const gain = ctx.createGain();
+        const { attenuation, panValue } = spatialParams(position, maxDistance, fullVolumeRadius);
+        const targetGain = volume * (clip.gain ?? 1) * attenuation;
+        gain.gain.value = targetGain;
+        let pan = null;
+        if (position && ctx.createStereoPanner) {
+          pan = ctx.createStereoPanner();
+          pan.pan.value = panValue;
+          gain.connect(pan);
+          pan.connect(player.busNodes[bus]);
+        } else gain.connect(player.busNodes[bus]);
+        const start = ctx.currentTime + startDelay;
+        const streamCfg = { ...(player.streamOptions || {}), ...(mixerOptions.stream || {}) };
+        const cachedHeader = clip._streamHeaderUrl === clip.url ? clip.header : null;
+        const voice = {
+          source: null,
+          stream: null,
+          gain,
+          pan,
+          start,
+          offset,
+          pitch,
+          name,
+          targetGain,
+          music,
+          stopped: false,
+        };
+        const streamHandle = startWavStreamVoice(ctx, clip.url, gain, {
+          header: cachedHeader,
+          pitch,
+          looping,
+          startTime: start,
+          offsetSeconds: offset,
+          chunkFrames: streamCfg.chunkFrames,
+          lookaheadChunks: streamCfg.lookaheadChunks,
+          probeBytes: streamCfg.probeBytes,
+          fetchImpl: streamCfg.fetch ?? globalThis.fetch,
+          stats: streamStats,
+          onHeader(header) {
+            clip.header = header;
+            clip._streamHeaderUrl = clip.url;
+            if (Number.isFinite(header.duration) && header.duration > 0) {
+              voice.offset = looping
+                ? offset % header.duration
+                : Math.min(offset, Math.max(0, header.duration - 1e-6));
+            } else {
+              voice.offset = 0;
+            }
+          },
+          onEnded() {
+            voice.stopped = true;
+            voices.delete(voice);
+            gain.disconnect?.();
+            pan?.disconnect?.();
+            if (current === voice) {
+              current = null;
+              player.music = player.musicRamp = null;
+            }
+          },
+          onError(error) {
+            player.onAudioError?.(error, name);
+          },
+        });
+        voice.source = streamHandle;
+        voice.stream = streamHandle;
+        voices.add(voice);
+        if (music) {
+          envelope(gain.gain, fadeSeconds ? 0 : targetGain, targetGain, start, fadeSeconds, curve);
+          current = voice;
+          player.music = streamHandle;
+          player.musicRamp = {
+            gain: gain.gain,
+            start,
+            end: start + fadeSeconds,
+            from: fadeSeconds ? 0 : targetGain,
+            to: targetGain,
+          };
+        }
+        const ok = await streamHandle.ready;
+        if (!ok) return null;
+        return voice;
+      }
       if (clip.bytes) clip.buffer ??= ctx.decodeAudioData(clip.bytes.slice(0));
       else if (!clip.buffer) {
         const { frequency_hz: frequency, duration_secs: seconds } = clip;
@@ -1115,32 +1230,7 @@ export function createAudioMixer(player = {}) {
       source.buffer = buffer;
       source.playbackRate.value = pitch;
       source.loop = looping;
-      let attenuation = 1,
-        panValue = 0;
-      if (position) {
-        const eye = player.camera?.position ?? [0, 0, 0],
-          target = player.camera?.target ?? [0, 0, -1];
-        const delta = position.map((v, i) => v - eye[i]),
-          distance = Math.hypot(...delta);
-        const range =
-          Number.isFinite(maxDistance) && maxDistance > 0 ? Math.max(0.1, maxDistance) : 20;
-        const near =
-          within(fullVolumeRadius, 0, range) && fullVolumeRadius < range ? fullVolumeRadius : 0;
-        attenuation = (1 - clamp((distance - near) / (range - near))) ** 2;
-        const f = target.map((v, i) => v - eye[i]),
-          up = player.camera?.up ?? [0, 1, 0];
-        const right = [
-          f[1] * up[2] - f[2] * up[1],
-          f[2] * up[0] - f[0] * up[2],
-          f[0] * up[1] - f[1] * up[0],
-        ];
-        panValue = clamp(
-          delta.reduce((sum, v, i) => sum + v * right[i], 0) /
-            (distance * Math.hypot(...right) || 1),
-          -1,
-          1,
-        );
-      }
+      const { attenuation, panValue } = spatialParams(position, maxDistance, fullVolumeRadius);
       const targetGain = volume * (clip.gain ?? 1) * attenuation;
       gain.gain.value = targetGain;
       source.connect(gain);
@@ -1289,7 +1379,7 @@ export function createAudioMixer(player = {}) {
       transition = null;
       const seconds = Number.isFinite(fadeOutSeconds) && fadeOutSeconds > 0 ? fadeOutSeconds : 0;
       // Include outgoing crossfade voices so a second transition cannot leave a track playing.
-      for (const voice of voices) if (voice.music || voice === current) stopVoice(voice, seconds);
+      for (const voice of [...voices]) if (voice.music || voice === current) stopVoice(voice, seconds);
       if (current) {
         const r = ramps.get(current.gain.gain);
         if (seconds && r)
@@ -1301,6 +1391,17 @@ export function createAudioMixer(player = {}) {
             to: 0,
           };
       }
+      if (!seconds) {
+        current = null;
+        player.music = player.musicRamp = null;
+      }
+    },
+    stopAllSounds(fadeOutSeconds = 0) {
+      generation++;
+      pending = null;
+      transition = null;
+      const seconds = Number.isFinite(fadeOutSeconds) && fadeOutSeconds > 0 ? fadeOutSeconds : 0;
+      for (const voice of [...voices]) stopVoice(voice, seconds);
       if (!seconds) {
         current = null;
         player.music = player.musicRamp = null;
@@ -1338,7 +1439,7 @@ export function createAudioMixer(player = {}) {
         !within(next.pitch, 0.125, 8) ||
         !fadeValid(next.fadeSeconds) ||
         typeof next.looping !== "boolean" ||
-        !["crossfade", "fadeOutIn", "replace"].includes(next.mode) ||
+        !["crossfade", "fadeOutIn", "replace", "immediate"].includes(next.mode) ||
         !["linear", "equalPower"].includes(next.curve) ||
         !["restart", "syncTime"].includes(next.continuity)
       )
@@ -1358,9 +1459,9 @@ export function createAudioMixer(player = {}) {
       generation++;
       pending = null;
       transition = { ...next };
-      const duration = next.mode === "replace" ? 0 : next.fadeSeconds;
+      const duration = next.mode === "replace" || next.mode === "immediate" ? 0 : next.fadeSeconds;
       const outDuration = next.mode === "fadeOutIn" ? duration / 2 : duration;
-      for (const voice of voices)
+      for (const voice of [...voices])
         if (voice.music || voice === outgoing) stopVoice(voice, outDuration, now, next.curve);
       const options = {
         volume: next.volume,
@@ -1379,6 +1480,10 @@ export function createAudioMixer(player = {}) {
       return true;
     },
     getMusicTransition: () => (transition ? { ...transition } : null),
+    getStreamStats: () => ({ ...streamStats }),
+    dispose() {
+      api.stopAllSounds(0);
+    },
     unlockAudio() {
       if (!player.audio) {
         const Constructor = globalThis.AudioContext ?? globalThis.webkitAudioContext;

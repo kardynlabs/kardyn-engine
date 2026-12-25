@@ -1198,6 +1198,7 @@ export class Player {
     this.netClient?.leave();
     this.setNetworkClient(null);
     this.stopMusic();
+    this.controls.audio.dispose();
     if (this.audio) void this.audio.close();
     this.meshRenderer?.dispose?.();
   }
@@ -1524,7 +1525,15 @@ export class Player {
       }
     await Promise.all(
       (this.scene.audio || []).map(async (clip) => {
-        if (clip.path)
+        if (clip.path && clip.stream === true)
+          this.clips.set(clip.name, {
+            ...clip,
+            url: new URL(clip.path, this.assetBase).href,
+            stream: true,
+            gain: clip.gain ?? 1,
+            path: clip.path,
+          });
+        else if (clip.path)
           this.clips.set(clip.name, {
             ...clip,
             bytes: await (

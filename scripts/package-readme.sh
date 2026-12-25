@@ -47,6 +47,8 @@ cat <<'GUIDE'
 
 ## Guides
 
+See the [v0.21.0 upgrade notes](docs/v0.21.0.md) for the native macOS IOKit HID gamepad backend, browser `stream = true` PCM WAV audio streaming and the four-player [Relay Arena walkthrough](docs/relay-arena.md).
+
 See the [v0.20.0 upgrade notes](docs/v0.20.0.md) for browser `frequency_hz` audio synthesis, physics joints, `kardyn host` WebSocket sessions and the [Signal Drift walkthrough](docs/signal-drift.md).
 
 See the [v0.19.0 upgrade notes](docs/v0.19.0.md) for the Relay Garden workflow, dependency provenance diagnostics and safe `--force` exports.

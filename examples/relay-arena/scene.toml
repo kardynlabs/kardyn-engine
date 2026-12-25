@@ -1,0 +1,169 @@
+[scene]
+name = "relay-arena"
+mode = "2d"
+seed = 405
+fixed_dt = 0.016666668
+gravity = [0, 0, 0]
+background = [0.009, 0.022, 0.055, 1]
+default_ticks = 240
+
+[camera]
+position = [0, 0, 10]
+target = [0, 0, 0]
+ortho_height = 11
+
+[[scripts]]
+path = "script.ts"
+
+[[audio]]
+name = "capture"
+frequency_hz = 880
+duration_secs = 0.11
+gain = 0.26
+
+[[audio]]
+name = "dash"
+frequency_hz = 523.25
+duration_secs = 0.07
+gain = 0.2
+
+[[audio]]
+name = "round_end"
+frequency_hz = 1046.5
+duration_secs = 0.22
+gain = 0.28
+
+# Perimeter walls and subtle arena floor lines.
+[[entities]]
+name = "wall_north"
+transform = { position = [0, 4.1, 0] }
+render = { primitive = "box", size = [7.1, 0.06, 0.1], color = [0.12, 0.56, 0.74, 1] }
+
+[[entities]]
+name = "wall_south"
+transform = { position = [0, -4.1, 0] }
+render = { primitive = "box", size = [7.1, 0.06, 0.1], color = [0.12, 0.56, 0.74, 1] }
+
+[[entities]]
+name = "wall_west"
+transform = { position = [-7.04, 0, 0] }
+render = { primitive = "box", size = [0.06, 4.1, 0.1], color = [0.12, 0.56, 0.74, 1] }
+
+[[entities]]
+name = "wall_east"
+transform = { position = [7.04, 0, 0] }
+render = { primitive = "box", size = [0.06, 4.1, 0.1], color = [0.12, 0.56, 0.74, 1] }
+
+[[entities]]
+name = "grid_h"
+transform = { position = [0, 0, 0] }
+render = { primitive = "box", size = [6.96, 0.014, 0.1], color = [0.04, 0.13, 0.24, 1] }
+
+[[entities]]
+name = "grid_v"
+transform = { position = [0, 0, 0] }
+render = { primitive = "box", size = [0.014, 3.98, 0.1], color = [0.04, 0.13, 0.24, 1] }
+
+[[entities]]
+name = "center_ring"
+transform = { position = [0, 0, 0] }
+render = { primitive = "circle", size = [0.95, 0.95, 0.1], color = [0.03, 0.09, 0.18, 1] }
+
+# Three active relay energy beacons.
+[[entities]]
+name = "beacon_0_glow"
+transform = { position = [-2.6, 2.2, 0] }
+render = { primitive = "circle", size = [0.56, 0.56, 0.1], color = [0.34, 0.24, 0.05, 1] }
+
+[[entities]]
+name = "beacon_0"
+tags = ["beacon"]
+transform = { position = [-2.6, 2.2, 0], rotation_deg = [0, 0, 45] }
+render = { primitive = "box", size = [0.25, 0.25, 0.1], color = [1, 0.84, 0.22, 1] }
+
+[[entities]]
+name = "beacon_1_glow"
+transform = { position = [2.6, -2.2, 0] }
+render = { primitive = "circle", size = [0.56, 0.56, 0.1], color = [0.06, 0.28, 0.34, 1] }
+
+[[entities]]
+name = "beacon_1"
+tags = ["beacon"]
+transform = { position = [2.6, -2.2, 0], rotation_deg = [0, 0, 45] }
+render = { primitive = "box", size = [0.25, 0.25, 0.1], color = [0.32, 0.96, 1, 1] }
+
+[[entities]]
+name = "beacon_2_glow"
+transform = { position = [0, 0, 0] }
+render = { primitive = "circle", size = [0.56, 0.56, 0.1], color = [0.34, 0.14, 0.08, 1] }
+
+[[entities]]
+name = "beacon_2"
+tags = ["beacon"]
+transform = { position = [0, 0, 0], rotation_deg = [0, 0, 45] }
+render = { primitive = "box", size = [0.25, 0.25, 0.1], color = [1, 0.54, 0.32, 1] }
+
+# Four player rovers: P0 cyan, P1 amber, P2 magenta, P3 lime.
+[[entities]]
+name = "rover_0_glow"
+transform = { position = [-4.4, 2.2, 0] }
+render = { primitive = "circle", size = [0.46, 0.46, 0.1], color = [0.03, 0.24, 0.26, 1] }
+
+[[entities]]
+name = "rover_0"
+tags = ["rover", "player"]
+transform = { position = [-4.4, 2.2, 0] }
+render = { primitive = "box", size = [0.26, 0.26, 0.1], color = [0.16, 0.96, 0.92, 1] }
+
+[[entities]]
+name = "rover_0_core"
+transform = { position = [-4.29, 2.2, 0] }
+render = { primitive = "circle", size = [0.11, 0.11, 0.1], color = [0.01, 0.08, 0.16, 1] }
+
+[[entities]]
+name = "rover_1_glow"
+transform = { position = [4.4, 2.2, 0] }
+render = { primitive = "circle", size = [0.46, 0.46, 0.1], color = [0.3, 0.18, 0.04, 1] }
+
+[[entities]]
+name = "rover_1"
+tags = ["rover", "player"]
+transform = { position = [4.4, 2.2, 0] }
+render = { primitive = "box", size = [0.26, 0.26, 0.1], color = [1, 0.72, 0.18, 1] }
+
+[[entities]]
+name = "rover_1_core"
+transform = { position = [4.29, 2.2, 0] }
+render = { primitive = "circle", size = [0.11, 0.11, 0.1], color = [0.16, 0.08, 0.01, 1] }
+
+[[entities]]
+name = "rover_2_glow"
+transform = { position = [-4.4, -2.2, 0] }
+render = { primitive = "circle", size = [0.46, 0.46, 0.1], color = [0.28, 0.06, 0.22, 1] }
+
+[[entities]]
+name = "rover_2"
+tags = ["rover", "player"]
+transform = { position = [-4.4, -2.2, 0] }
+render = { primitive = "box", size = [0.26, 0.26, 0.1], color = [0.96, 0.28, 0.78, 1] }
+
+[[entities]]
+name = "rover_2_core"
+transform = { position = [-4.29, -2.2, 0] }
+render = { primitive = "circle", size = [0.11, 0.11, 0.1], color = [0.16, 0.02, 0.1, 1] }
+
+[[entities]]
+name = "rover_3_glow"
+transform = { position = [4.4, -2.2, 0] }
+render = { primitive = "circle", size = [0.46, 0.46, 0.1], color = [0.1, 0.28, 0.06, 1] }
+
+[[entities]]
+name = "rover_3"
+tags = ["rover", "player"]
+transform = { position = [4.4, -2.2, 0] }
+render = { primitive = "box", size = [0.26, 0.26, 0.1], color = [0.48, 0.98, 0.28, 1] }
+
+[[entities]]
+name = "rover_3_core"
+transform = { position = [4.29, -2.2, 0] }
+render = { primitive = "circle", size = [0.11, 0.11, 0.1], color = [0.04, 0.14, 0.02, 1] }

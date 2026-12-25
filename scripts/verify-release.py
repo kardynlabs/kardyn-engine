@@ -127,6 +127,14 @@ def verify_archive(directory, tag, target, public_key, require_signed):
                 for file in ("README.md", "scene.toml", "arena.toml", "summary.toml",
                              "title.ts", "arena.ts", "summary.ts", "shared.ts", "replay.json"):
                     read(f"examples/signal-drift/{file}")
+        if version >= (0, 21, 0):
+            read("docs/v0.21.0.md")
+            read("docs/relay-arena.md")
+            if target == "wasm32":
+                read("web/audio_stream.mjs")
+            else:
+                for file in ("README.md", "scene.toml", "script.ts", "replay.json"):
+                    read(f"examples/relay-arena/{file}")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")

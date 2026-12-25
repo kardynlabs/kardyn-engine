@@ -54,6 +54,11 @@
     "replay_sha256": "47def19660f53f6ad7c50240a7cb2b456e44151c46c5f351ff2f8cd8e436bdde",
     "final_snapshot_sha256": "38a4f3fae851b4708ec03e87cb66d289c4cdb4b9db01e845a191da43b3e381b4"
   },
+  "relay-arena": {
+    "ticks_per_run": 240,
+    "replay_sha256": "0f7614c2d975678b8230145b5f529f03c63826f3728112ef52c609078062aa8e",
+    "final_snapshot_sha256": "9671addf4363b0f3ef499c10489d925d52dcbf85ffda57547adcce2a477a1d6d"
+  },
   "sanctuary-3d": {
     "ticks_per_run": 120,
     "replay_sha256": null,

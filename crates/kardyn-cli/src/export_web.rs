@@ -127,6 +127,7 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>, force: bool) -
         "physics.mjs",
         "gameplay.mjs",
         "ui_audio_input.mjs",
+        "audio_stream.mjs",
         "net.mjs",
     );
     let title = title

@@ -108,7 +108,7 @@ During six alternating reloads of the two WAV files, a separate thread sampled `
 - Active streamed voices are bounded by `max_active_streams` (default 6, clamped to 1 through 16). Triggering more simultaneous streamed voices than available slots steals a stopping music stream first, then the oldest non-music stream, then the oldest active stream.
 - `syncTime` transitions that seek past frame 0 bypass the frame-0 priming prefix and rely on the worker opening and decoding the target offset. A live crossfade without `wait_for_stream_prefill` can underrun briefly until the first chunk arrives.
 - Offline exports (`mix_events_pcm`, `mix_events_stereo_pcm`) keep synchronous eager decoding for deterministic output.
-- Disk streaming is native-only. WebAssembly and browser builds reject `stream = true` clips. Audio device tests on mobile, macOS and Windows remain pending.
+- Browser web exports support `stream = true` uncompressed 8-bit and 16-bit mono/stereo PCM RIFF WAV clips via `web/audio_stream.mjs`, using bounded HTTP `206 Partial Content` Range requests with sequential `200 OK` fallback when a server ignores Range headers. The standalone `kardyn-wasm` crate does not perform disk streaming. Audio device tests on mobile, macOS and Windows remain pending.
 
 ## Verification
 
