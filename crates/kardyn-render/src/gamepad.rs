@@ -1,8 +1,12 @@
 //! Native non-blocking gamepad poller for interactive windows.
 //!
 //! On Linux, reads standard 8-byte joystick events from `/dev/input/js*` using `O_NONBLOCK`.
-//! On Windows, polls one XInput controller. Other platforms degrade to a no-op.
+//! On Windows, polls one XInput controller.
+//! On macOS, polls one IOKit HID joystick or gamepad (rumble remains a no-op).
+//! Other platforms degrade to a no-op.
 
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod rumble;
 #[cfg(any(target_os = "windows", test))]
@@ -67,7 +71,7 @@ pub struct GamepadPoller {
     file: Option<std::fs::File>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     feedback: Option<rumble::Worker>,
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     last_probe: Option<std::time::Instant>,
     #[cfg(target_os = "linux")]
     event: [u8; 8],
@@ -75,6 +79,10 @@ pub struct GamepadPoller {
     event_len: usize,
     #[cfg(target_os = "windows")]
     controller: xinput::Controller,
+    #[cfg(target_os = "macos")]
+    controller: macos::Controller,
+    #[cfg(target_os = "macos")]
+    hid: Option<macos::HidBackend>,
 }
 
 impl GamepadPoller {
@@ -84,6 +92,10 @@ impl GamepadPoller {
         poller
     }
 
+    /// Trigger controller rumble when supported by the active platform backend.
+    ///
+    /// Supported on Linux and Windows. On macOS, IOKit HID input is supported
+    /// while haptics and rumble remain a no-op.
     pub fn rumble(&self, strength: f32, seconds: f32) {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(worker) = &self.feedback {
@@ -139,10 +151,15 @@ impl GamepadPoller {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     fn try_connect(&mut self) {}
 
     #[cfg(target_os = "windows")]
+    fn try_connect(&mut self) {
+        self.poll();
+    }
+
+    #[cfg(target_os = "macos")]
     fn try_connect(&mut self) {
         self.poll();
     }
@@ -206,7 +223,34 @@ impl GamepadPoller {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    pub fn poll(&mut self) {
+        if self.controller.device_id().is_none() {
+            if self
+                .last_probe
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+            {
+                return;
+            }
+            self.last_probe = Some(std::time::Instant::now());
+            self.hid = macos::HidBackend::open();
+        }
+        let previous = self.controller.device_id();
+        let hid = &self.hid;
+        self.controller
+            .poll(&mut self.buttons_down, &mut self.axes, |expected_id| {
+                hid.as_ref()?.read(expected_id)
+            });
+        let current = self.controller.device_id();
+        if current.is_none() {
+            self.hid = None;
+        }
+        if current != previous {
+            self.last_probe = Some(std::time::Instant::now());
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     pub fn poll(&mut self) {}
 }
 
@@ -425,5 +469,14 @@ mod tests {
         assert!(buttons.contains("GamepadDPadLeft"));
         apply_axis(&mut buttons, &mut axes, 6, 0);
         assert!(!buttons.contains("GamepadDPadLeft"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_poller_new_poll_and_rumble_do_not_crash() {
+        let mut pad = GamepadPoller::new();
+        pad.poll();
+        pad.rumble(0.5, 0.25);
+        pad.poll();
     }
 }

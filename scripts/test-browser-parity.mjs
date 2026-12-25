@@ -20,7 +20,13 @@ const ticks = 120;
 // That explicit override tests the binary's exports, which may differ from web/.
 const existingCli = process.env.KARDYN_PARITY_CLI;
 const checkpoints = (name) =>
-  name === "platformer-2d" ? [120, 210] : name === "animated-3d" ? [120, 180] : [120];
+  name === "platformer-2d"
+    ? [120, 210]
+    : name === "animated-3d"
+      ? [120, 180]
+      : name === "relay-arena"
+        ? [120, 240]
+        : [120];
 const precision = 1e-4; // Float32 native snapshots versus JS doubles, in world units.
 // Fixed contact-solver budgets, measured at the checkpoints above. These are
 // deliberately separate from the precision budget for scripted/static actors.
@@ -219,6 +225,7 @@ export function onFixedUpdate(w) {
     "stack-3d",
     "animated-3d",
     "soundcheck-2d",
+    "relay-arena",
     "top-down-2d",
     "relay-garden",
   ];
@@ -375,6 +382,18 @@ export function onFixedUpdate(w) {
               1,
               "flappy replay must start flight exactly once at tick 85",
             );
+          if (name === "relay-arena") {
+            assert.equal(p.world.state.get("complete"), true, "relay-arena round must complete");
+            assert.ok(
+              p.world.state.get("total_score") > 0,
+              "relay-arena replay must produce nonzero total_score",
+            );
+            const scores = p.world.state.get("scores");
+            assert.ok(
+              Array.isArray(scores) && scores.length === 4 && scores[0] > 0,
+              "relay-arena rover_0 must capture at least one beacon",
+            );
+          }
           if (name === "soundcheck-2d") {
             assert.equal(p.world.isPaused(), false, "Apply must close paused menu");
             assert.deepEqual(
@@ -438,6 +457,13 @@ export function onFixedUpdate(w) {
         if (name === "relay-garden") {
           assert.ok(browserText.includes("Score: 2"), "Relay Garden must collect two sparks");
           row.checks.push("fresh starter replay, KeyD and ArrowUp, Score: 2");
+        }
+        if (name === "relay-arena" && tick === 240) {
+          assert.ok(
+            browserText.includes("ARENA COMPLETE"),
+            "Relay Arena must reach ARENA COMPLETE at tick 240",
+          );
+          row.checks.push("240-tick offline arena replay and ARENA COMPLETE HUD");
         }
         // Native snapshots expose each state value as encoded JSON; the public
         // browser API already decodes it. Compare the values, including strings.

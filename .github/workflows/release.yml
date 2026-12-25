@@ -119,9 +119,13 @@ jobs:
           test -s docs/v0.18.0.md
           test -s docs/browser.md
           "$bin" export --web examples/animated-3d/scene.toml --out "$tmp/arm"
-          for file in scene.json manifest.json kardyn.js animation.mjs gameplay.mjs net.mjs physics.mjs ui_audio_input.mjs webgpu.mjs; do
+          for file in scene.json manifest.json kardyn.js animation.mjs audio_stream.mjs gameplay.mjs net.mjs physics.mjs ui_audio_input.mjs webgpu.mjs; do
             test -s "$tmp/arm/$file"
           done
+          test -s docs/v0.21.0.md
+          test -s docs/relay-arena.md
+          "$bin" validate examples/relay-arena
+          "$bin" test --headless examples/relay-arena/scene.toml --replay examples/relay-arena/replay.json
           test -s docs/android.md
           test -s docs/ios.md
           test -s docs/game-systems.md

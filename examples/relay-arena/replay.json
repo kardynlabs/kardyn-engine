@@ -1,0 +1,17 @@
+{
+  "scene": "relay-arena",
+  "seed": 405,
+  "fixed_dt": 0.016666668,
+  "frames": [
+    {"tick": 1, "keys_down": ["KeyD", "Space"]},
+    {"tick": 3, "keys_down": ["KeyD"]},
+    {"tick": 64, "keys_down": ["KeyS", "Space"]},
+    {"tick": 66, "keys_down": ["KeyS"]},
+    {"tick": 110, "keys_down": ["KeyA", "Space"]},
+    {"tick": 112, "keys_down": ["KeyA"]},
+    {"tick": 168, "keys_down": ["ArrowUp", "Space"]},
+    {"tick": 170, "keys_down": ["ArrowUp"]},
+    {"tick": 210, "keys_down": ["ArrowRight"]},
+    {"tick": 236, "keys_down": []}
+  ]
+}

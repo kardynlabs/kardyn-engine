@@ -955,3 +955,196 @@ test("combined frame step drives Soundcheck menu with player keyboard, pointer a
   assert.deepEqual(menu.menuAction(), { kind: "press", id: "apply" });
   assert.equal(input.isMouseDown("left"), true);
 });
+
+function buildPcmWav(frames = 65536, channels = 2, sampleRate = 44100, bitsPerSample = 16) {
+  const blockAlign = channels * (bitsPerSample / 8);
+  const dataSize = frames * blockAlign;
+  const out = new Uint8Array(44 + dataSize);
+  const dv = new DataView(out.buffer);
+  const put = (o, s) => {
+    for (let i = 0; i < s.length; i++) out[o + i] = s.charCodeAt(i);
+  };
+  put(0, "RIFF");
+  dv.setUint32(4, 36 + dataSize, true);
+  put(8, "WAVE");
+  put(12, "fmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true);
+  dv.setUint16(22, channels, true);
+  dv.setUint32(24, sampleRate, true);
+  dv.setUint32(28, sampleRate * blockAlign, true);
+  dv.setUint16(32, blockAlign, true);
+  dv.setUint16(34, bitsPerSample, true);
+  put(36, "data");
+  dv.setUint32(40, dataSize, true);
+  for (let i = 0; i < frames; i++) {
+    const sample = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 16000);
+    for (let c = 0; c < channels; c++) {
+      if (bitsPerSample === 16) dv.setInt16(44 + (i * channels + c) * 2, sample, true);
+      else out[44 + i * channels + c] = 128 + (sample >> 8);
+    }
+  }
+  return out;
+}
+
+function makeRangeServer(map) {
+  const requests = [];
+  const fetchImpl = async (url, init = {}) => {
+    const key = String(url);
+    const range = init.headers?.Range ?? init.headers?.range ?? null;
+    requests.push({ url: key, range, signal: init.signal });
+    const bytes = map.get(key);
+    if (!bytes) return new Response(null, { status: 404 });
+    const m = range && /^bytes=(\d+)-(\d+)$/.exec(range);
+    if (m) {
+      const start = Number(m[1]);
+      const end = Math.min(bytes.byteLength - 1, Number(m[2]));
+      const slice = bytes.slice(start, end + 1);
+      return new Response(slice, {
+        status: 206,
+        headers: { "Content-Range": `bytes ${start}-${end}/${bytes.byteLength}` },
+      });
+    }
+    return new Response(bytes.slice(), { status: 200 });
+  };
+  return { fetchImpl, requests };
+}
+
+test("streamed WAV clips route through full mixer buses, spatial panning, transitions, stopAllSounds and dispose", async () => {
+  const { p, ctx, nodes, calls } = audioMock();
+  let decodeCalls = 0;
+  ctx.decodeAudioData = async () => {
+    decodeCalls++;
+    return { duration: 10 };
+  };
+  const exploreWav = buildPcmWav(131072, 2, 44100, 16); // 512 KB
+  const combatWav = buildPcmWav(131072, 2, 44100, 16);
+  const windWav = buildPcmWav(32768, 1, 22050, 16);
+  const { fetchImpl, requests } = makeRangeServer(
+    new Map([
+      ["https://example.test/explore.wav", exploreWav],
+      ["https://example.test/combat.wav", combatWav],
+      ["https://example.test/wind.wav", windWav],
+    ]),
+  );
+  p.clips.set("explore", {
+    url: "https://example.test/explore.wav",
+    stream: true,
+    gain: 0.5,
+    path: "explore.wav",
+  });
+  p.clips.set("combat", {
+    url: "https://example.test/combat.wav",
+    stream: true,
+    gain: 0.75,
+    path: "combat.wav",
+  });
+  p.clips.set("wind", {
+    url: "https://example.test/wind.wav",
+    stream: true,
+    gain: 0.4,
+    path: "wind.wav",
+  });
+
+  const audio = createAudioMixer(p, {
+    stream: { fetch: fetchImpl, chunkFrames: 2048, lookaheadChunks: 2 },
+  });
+  audio.getGraph();
+  assert.ok(audio.setAudioBusVolume("music", 0.8));
+  assert.ok(audio.setAudioBusFilter("music", { mode: "lowPass", cutoffHz: 900, mix: 0.6 }));
+  assert.ok(audio.setAudioBusSend("ambience", 0.5));
+
+  // Play streamed music on music bus.
+  const musicVoice = await audio.playMusic("explore", 1, true, 1);
+  assert.ok(musicVoice);
+  assert.equal(decodeCalls, 0);
+  assert.equal(musicVoice.gain.connections[0][0], p.busNodes.music);
+  assert.equal(p.music, musicVoice.source);
+  const statsAfterMusic = audio.getStreamStats();
+  assert.equal(statsAfterMusic.activeStreams, 1);
+  assert.equal(statsAfterMusic.chunksScheduled, 2);
+  assert.ok(statsAfterMusic.bytesFetched < exploreWav.byteLength / 10);
+
+  // Play spatial streamed ambience on ambience bus.
+  const spatialVoice = await audio.playSoundAt("wind", [2, 0, 0], 1, 1, 10, 2, "ambience");
+  assert.ok(spatialVoice);
+  assert.equal(spatialVoice.gain.gain.value, 0.4);
+  assert.equal(spatialVoice.pan.pan.value, 1);
+  assert.equal(spatialVoice.pan.connections[0][0], p.busNodes.ambience);
+  assert.equal(audio.getStreamStats().activeStreams, 2);
+
+  // Crossfade with equalPower + syncTime into streamed combat track at t = 4 (elapsed = 2s).
+  ctx.currentTime = 4;
+  assert.ok(
+    audio.transitionMusic({
+      clip: "combat",
+      volume: 0.8,
+      fadeSeconds: 1.5,
+      mode: "crossfade",
+      curve: "equalPower",
+      continuity: "syncTime",
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(calls.some((c) => c[0] === "curve"));
+  // Incoming combat track must seek to 2s -> frame 88200 -> byte 44 + 88200 * 4 = 352844.
+  const combatDataReq = requests.find(
+    (r) => r.url === "https://example.test/combat.wav" && r.range !== "bytes=0-4095",
+  );
+  assert.ok(combatDataReq);
+  assert.equal(combatDataReq.range, `bytes=${44 + 88200 * 4}-${44 + 88200 * 4 + 2048 * 4 - 1}`);
+
+  // fadeOutIn transition schedules incoming stream at currentTime + fadeSeconds / 2.
+  ctx.currentTime = 6;
+  const sourcesBeforeFadeOutIn = nodes.filter((n) => n.kind === "source").length;
+  assert.ok(
+    audio.transitionMusic({
+      clip: "explore",
+      mode: "fadeOutIn",
+      curve: "linear",
+      fadeSeconds: 2,
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  const fadeOutInSources = nodes.filter((n) => n.kind === "source").slice(sourcesBeforeFadeOutIn);
+  assert.equal(fadeOutInSources.length, 2);
+  assert.equal(fadeOutInSources[0].started[0], 7);
+  assert.ok(Math.abs(fadeOutInSources[1].started[0] - (7 + 2048 / 44100)) < 1e-9);
+
+  // immediate transition cuts outgoing music immediately.
+  assert.ok(audio.transitionMusic({ clip: "combat", mode: "immediate" }));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(audio.getStreamStats().activeStreams, 2); // combat + wind
+
+  // stopMusic stops only music, leaving spatial wind playing.
+  audio.stopMusic();
+  assert.equal(p.music, null);
+  assert.equal(audio.getStreamStats().activeStreams, 1);
+
+  // stopAllSounds stops remaining streamed voices.
+  audio.stopAllSounds();
+  assert.equal(audio.getStreamStats().activeStreams, 0);
+
+  // Invalid streamed clip reports error via onAudioError and leaves no active streams.
+  const audioErrors = [];
+  p.onAudioError = (err, name) => audioErrors.push([name, err]);
+  p.clips.set("missing_stream", {
+    url: "https://example.test/missing.wav",
+    stream: true,
+    gain: 1,
+    path: "missing.wav",
+  });
+  assert.equal(await audio.playSound("missing_stream"), null);
+  assert.equal(audioErrors.length, 1);
+  assert.equal(audioErrors[0][0], "missing_stream");
+  assert.equal(audio.getStreamStats().activeStreams, 0);
+  assert.ok(audio.getStreamStats().ioErrors >= 1);
+
+  // dispose cleans up everything.
+  await audio.playMusic("explore", 1, true, 1);
+  assert.equal(audio.getStreamStats().activeStreams, 1);
+  audio.dispose();
+  assert.equal(audio.getStreamStats().activeStreams, 0);
+  assert.equal(p.music, null);
+  assert.equal(decodeCalls, 0);
+});

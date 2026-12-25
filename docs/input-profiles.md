@@ -102,6 +102,8 @@ Windows uses the system XInput 9.1.0 backend, available on Windows Vista and lat
 
 Windows stick axes use the Linux normalized convention: X is positive right, Y is positive up, values are clamped to [-1, 1], and magnitudes below 0.15 become zero. Triggers are independent [0, 1] axes. Rumble uses both motors at the requested strength, replaces an active pulse, and stops on expiry, explicit zero strength/duration, disconnect, or poller teardown. As on Linux, nonfinite/negative requests are ignored, strength is capped at 1, and duration at five seconds. Rumble runs on a worker so its deadline does not depend on further window polling; device/driver support still determines whether it is felt.
 
+macOS uses the native `IOKit` HID and `CoreFoundation` frameworks with no extra dependencies. It discovers GamePad and Joystick devices, polls standard HID buttons, Consumer Home/Back buttons, 8-way and 4-way hat switches, explicit D-pad usages, normalized sticks (with the same 0.15 deadzone and upward-positive Y convention as Linux and Windows), and analog triggers in `[0, 1]`. Disconnection clears all buttons and axes and retries discovery every two seconds. Force-feedback rumble on macOS remains a safe no-op.
+
 Other desktop platforms currently have a no-op controller backend. Hardware-independent keyboard and mouse profiles still work there.
 
 Profiles cover digital actions. Existing analog axes (`gamepad_lx/ly/rx/ry/lt/rt`, virtual `horizontal`/`vertical`, and host-specific axes) retain their existing behavior and are not rebound by a profile.

@@ -1,6 +1,6 @@
 # Browser player
 
-Use the v0.20.0 desktop archive to export games. For an existing game, read the [upgrade notes](v0.20.0.md). The CLI embeds the browser modules at build time. Rebuild it after editing files under `web/` in a source checkout.
+Use the v0.21.0 desktop archive to export games. For an existing game, read the [upgrade notes](v0.21.0.md). The CLI embeds the browser modules at build time. Rebuild it after editing files under `web/` in a source checkout.
 
 ## Export and play
 
@@ -34,7 +34,7 @@ Set `KARDYN` to the absolute path of the CLI as in the walkthrough. Without `--f
 - **Seeded replays.** The destination starts its random sequence from its own seed plus the carried tick. Native and browser `world.rand()` draws match when both consume the same number of samples in the same order. Differences in contacts or particle effects can change that order.
 - **Scene changes.** Declare destinations in `scene.scenes`. `preloadScene` fetches one exported JSON descriptor. Meshes, images, sounds and scripts load on activation. The new scene receives the tick, held keys, world state, named inventories and marked roots with their components before its initialization hooks run. A failed load keeps the old scene active. The player stages slot and preference writes during synchronous `onInit` hooks. Later hooks can read them. A failed hook discards the writes. If the browser rejects a write during commit, the player tries to restore the previous values. Storage across multiple keys is not atomic across crashes or concurrent tabs.
 - **Data.** Preferences and save slots use browser storage scoped by origin and export directory. Moving a site to a different path creates a separate namespace. Check save results and slot status. A browser can deny or clear storage. A host with no storage API has only an in-memory slot fallback.
-- **Menus and sound.** Export `examples/soundcheck-2d/profile.toml` or `examples/signal-drift/scene.toml` for text input, localization, menus and preferences. Navigate with Tab, arrows or a supported gamepad, use Enter or NumpadEnter to activate, or tap a control. Interact with the page to unlock audio. The mixer plays both file-backed clips and synthesized `frequency_hz` cues through Web Audio. The room effect differs from the native mixer. Native disk streaming remains outside this path.
+- **Menus and sound.** Export `examples/soundcheck-2d/profile.toml` or `examples/signal-drift/scene.toml` for text input, localization, menus and preferences. Navigate with Tab, arrows or a supported gamepad, use Enter or NumpadEnter to activate, or tap a control. Interact with the page to unlock audio. The mixer plays file-backed clips, synthesized `frequency_hz` cues and opt-in `stream = true` PCM WAV tracks (over bounded HTTP Range requests via `audio_stream.mjs`) through Web Audio. The room effect differs from the native mixer.
 
 ## Sparkshift Crystal Race
 
@@ -60,7 +60,10 @@ Standard browser exports can also attach `world.network` directly to a native ho
 
 ```sh
 kardyn host examples/signal-drift --ws 127.0.0.1:47718 --players 2
+kardyn host examples/relay-arena --ws 127.0.0.1:47718 --players 4
 ```
+
+See the [Relay Arena walkthrough](relay-arena.md) for a four-player scripted arena with offline bots and live `kardyn host` synchronization.
 
 Open an exported scene with `?ws=ws://127.0.0.1:47718` (and optional `&players=2..8`) to automatically connect `KardynNetClient` and carry the live session across scene transitions. Without `?ws=...`, exported scenes stay offline with zero network connections. Custom hosts can still call `player.gameplay.attachNetwork(createWorldNetworkAdapter(client))` from `net.mjs` and advance the client once per simulation tick.
 
