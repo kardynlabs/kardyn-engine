@@ -135,6 +135,8 @@ def verify_archive(directory, tag, target, public_key, require_signed):
             else:
                 for file in ("README.md", "scene.toml", "script.ts", "replay.json"):
                     read(f"examples/relay-arena/{file}")
+        if version >= (0, 22, 0):
+            read("docs/v0.22.0.md")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")

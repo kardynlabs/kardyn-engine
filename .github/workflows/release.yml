@@ -122,6 +122,14 @@ jobs:
           for file in scene.json manifest.json kardyn.js animation.mjs audio_stream.mjs gameplay.mjs net.mjs physics.mjs ui_audio_input.mjs webgpu.mjs; do
             test -s "$tmp/arm/$file"
           done
+          test -s docs/v0.22.0.md
+          "$bin" init "$tmp/signal-drift-starter" --template signal-drift
+          cmp sdk/kardyn.d.ts "$tmp/signal-drift-starter/sdk/kardyn.d.ts"
+          "$bin" validate "$tmp/signal-drift-starter"
+          "$bin" test --headless "$tmp/signal-drift-starter/scene.toml" --replay "$tmp/signal-drift-starter/replay.json"
+          "$bin" export --web "$tmp/signal-drift-starter/scene.toml" --out "$tmp/signal-drift-web"
+          test -s "$tmp/signal-drift-web/index.html"
+          test -s "$tmp/signal-drift-web/manifest.json"
           test -s docs/v0.21.0.md
           test -s docs/relay-arena.md
           "$bin" validate examples/relay-arena

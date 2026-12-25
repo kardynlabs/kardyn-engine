@@ -11,7 +11,7 @@ guides=(
     abilities animation combat inventory npcs components entity-pools project-validation scene-transitions
     animation-mixing animation-motion ik impacts
     environment terrain particles profiling streaming shader-cache quality
-    v0.21.0 relay-arena v0.20.0 signal-drift v0.19.0 v0.18.0 browser v0.17.0 multiplayer network-scripting
+    v0.22.0 v0.21.0 relay-arena v0.20.0 signal-drift v0.19.0 v0.18.0 browser v0.17.0 multiplayer network-scripting
     v0.16.0 menu-controls input-profiles top-down-2d audio-mixing audio-streaming text-input localization
 )
 for guide in "${guides[@]}"; do

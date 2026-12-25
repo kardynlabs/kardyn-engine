@@ -8,11 +8,30 @@ use std::path::Path;
 pub enum ProjectTemplate {
     #[value(name = "top-down-2d")]
     TopDown2D,
+    #[value(name = "signal-drift")]
+    SignalDrift,
+}
+
+impl ProjectTemplate {
+    fn cli_name(self) -> &'static str {
+        match self {
+            Self::TopDown2D => "top-down-2d",
+            Self::SignalDrift => "signal-drift",
+        }
+    }
 }
 
 const SDK_DTS: &str = include_str!("../../../sdk/kardyn.d.ts");
 const SKILL_GAME_DEV: &str = include_str!("../../../skills/kardyn-game-dev/SKILL.md");
 const SKILL_MCP_TESTING: &str = include_str!("../../../skills/kardyn-mcp-testing/SKILL.md");
+const SIGNAL_DRIFT_SCENE: &str = include_str!("../../../examples/signal-drift/scene.toml");
+const SIGNAL_DRIFT_ARENA: &str = include_str!("../../../examples/signal-drift/arena.toml");
+const SIGNAL_DRIFT_SUMMARY: &str = include_str!("../../../examples/signal-drift/summary.toml");
+const SIGNAL_DRIFT_TITLE_TS: &str = include_str!("../../../examples/signal-drift/title.ts");
+const SIGNAL_DRIFT_ARENA_TS: &str = include_str!("../../../examples/signal-drift/arena.ts");
+const SIGNAL_DRIFT_SUMMARY_TS: &str = include_str!("../../../examples/signal-drift/summary.ts");
+const SIGNAL_DRIFT_SHARED_TS: &str = include_str!("../../../examples/signal-drift/shared.ts");
+const SIGNAL_DRIFT_REPLAY: &str = include_str!("../../../examples/signal-drift/replay.json");
 
 const MCP_JSON: &str = r#"{
   "mcpServers": {
@@ -104,6 +123,62 @@ pub fn install_agent_skills(dir: &Path, project_name: Option<&str>, force: bool)
     Ok(())
 }
 
+fn signal_drift_readme(project_name: &str) -> String {
+    format!(
+        r#"# {project_name}
+
+Starter multi-scene 2D arcade game built on Kardyn (`scene.toml`, `arena.toml`, `summary.toml`).
+
+## 15-Minute Workflow
+
+1. Run the game interactively with live hot reload:
+
+```sh
+kardyn run scene.toml --window
+```
+
+2. Make three starter edits that keep the bundled 420-tick victory replay passing:
+   - In `title.ts`, change the heading passed to `backdrop` to `"NEON RELAY"`.
+   - In `shared.ts`, tune the RGBA color palette (`ice`, `mint`, `gold`, `coral`).
+   - In `arena.ts`, shorten `dashCooldown` from `72` to `54`.
+
+3. Check every scene and script impacted by your `shared.ts` edit:
+
+```sh
+kardyn validate . --affected-by shared.ts --json
+```
+
+4. Run the deterministic 420-tick headless replay and inspect the summary HUD (`SIGNAL LOCKED`, `Score: 878`):
+
+```sh
+kardyn test --headless scene.toml --replay replay.json
+kardyn inspect scene.toml --ticks 420 --replay replay.json
+```
+
+5. Export a standalone browser build:
+
+```sh
+kardyn export --web . --out dist --force
+```
+
+6. Optional physics and layout tuning: after your first export works, adjust `step`, `dashDuration`, the dash multiplier, drone patrols in `arena.ts`, or `stations` in `shared.ts`. Record a separate `custom-replay.json` with `kardyn run scene.toml --window --record custom-replay.json` so `replay.json` stays intact, then verify both with a `--ticks` value long enough to reach the summary screen (for example `--ticks 900`):
+
+```sh
+kardyn test --headless scene.toml --ticks 900 --replay custom-replay.json
+kardyn inspect scene.toml --ticks 900 --replay custom-replay.json
+```
+
+## Project Files
+
+- `scene.toml` and `title.ts`: Title and settings screen.
+- `arena.toml` and `arena.ts`: Bounded 2D arena with WASD/arrow movement, `Space` dash, `P` pause menu, five collectibles, and two patrolling drones.
+- `summary.toml` and `summary.ts`: Run summary screen with score, tick count, hit count, and persistent best score.
+- `shared.ts`: Shared stations, colors, settings helpers, and HUD utilities.
+- `replay.json`: Deterministic 420-tick input log exercising the full title, arena, pause, and summary loop.
+"#
+    )
+}
+
 pub fn scaffold_project(
     dir: &Path,
     mode: PhysicsMode,
@@ -111,8 +186,13 @@ pub fn scaffold_project(
     name: Option<&str>,
     force: bool,
 ) -> Result<()> {
-    if template.is_some() && mode != PhysicsMode::Mode2D {
-        bail!("--template top-down-2d requires --mode 2d (or omit --mode)");
+    if let Some(tpl) = template
+        && mode != PhysicsMode::Mode2D
+    {
+        bail!(
+            "--template {} requires --mode 2d (or omit --mode)",
+            tpl.cli_name()
+        );
     }
     let project_name = name
         .map(ToOwned::to_owned)
@@ -125,7 +205,6 @@ pub fn scaffold_project(
 
     let mut targets = vec![
         dir.join("scene.toml"),
-        dir.join("script.ts"),
         dir.join("tsconfig.json"),
         dir.join("sdk/kardyn.d.ts"),
         dir.join("AGENTS.md"),
@@ -133,8 +212,26 @@ pub fn scaffold_project(
         dir.join(".agents/skills/kardyn-game-dev/SKILL.md"),
         dir.join(".agents/skills/kardyn-mcp-testing/SKILL.md"),
     ];
-    if template.is_some() {
-        targets.push(dir.join("replay.json"));
+    match template {
+        Some(ProjectTemplate::SignalDrift) => {
+            targets.extend([
+                dir.join("arena.toml"),
+                dir.join("summary.toml"),
+                dir.join("title.ts"),
+                dir.join("arena.ts"),
+                dir.join("summary.ts"),
+                dir.join("shared.ts"),
+                dir.join("replay.json"),
+                dir.join("README.md"),
+            ]);
+        }
+        Some(ProjectTemplate::TopDown2D) => {
+            targets.push(dir.join("script.ts"));
+            targets.push(dir.join("replay.json"));
+        }
+        None => {
+            targets.push(dir.join("script.ts"));
+        }
     }
     if !force {
         let existing: Vec<String> = targets
@@ -169,6 +266,33 @@ pub fn scaffold_project(
 }
 "#,
     )?;
+
+    if let Some(ProjectTemplate::SignalDrift) = template {
+        let quoted_name = serde_json::to_string(&project_name)?;
+        let rewrite_sdk =
+            |src: &str| src.replace("from \"../../sdk/kardyn\"", "from \"./sdk/kardyn\"");
+        let scene_toml = SIGNAL_DRIFT_SCENE.replacen(
+            "name = \"signal-drift\"",
+            &format!("name = {quoted_name}"),
+            1,
+        );
+        let replay_json = SIGNAL_DRIFT_REPLAY.replacen(
+            "\"scene\": \"signal-drift\"",
+            &format!("\"scene\": {quoted_name}"),
+            1,
+        );
+        std::fs::write(dir.join("scene.toml"), scene_toml)?;
+        std::fs::write(dir.join("arena.toml"), SIGNAL_DRIFT_ARENA)?;
+        std::fs::write(dir.join("summary.toml"), SIGNAL_DRIFT_SUMMARY)?;
+        std::fs::write(dir.join("title.ts"), rewrite_sdk(SIGNAL_DRIFT_TITLE_TS))?;
+        std::fs::write(dir.join("arena.ts"), rewrite_sdk(SIGNAL_DRIFT_ARENA_TS))?;
+        std::fs::write(dir.join("summary.ts"), rewrite_sdk(SIGNAL_DRIFT_SUMMARY_TS))?;
+        std::fs::write(dir.join("shared.ts"), rewrite_sdk(SIGNAL_DRIFT_SHARED_TS))?;
+        std::fs::write(dir.join("replay.json"), replay_json)?;
+        std::fs::write(dir.join("README.md"), signal_drift_readme(&project_name))?;
+        install_agent_skills(dir, Some(&project_name), force)?;
+        return Ok(());
+    }
 
     let (scene_toml, script_ts) = if let Some(ProjectTemplate::TopDown2D) = template {
         let replay = serde_json::json!({
