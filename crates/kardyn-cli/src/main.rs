@@ -213,7 +213,7 @@ enum Command {
         dir: PathBuf,
         #[arg(long, value_enum, default_value_t = InitMode::Mode2D)]
         mode: InitMode,
-        /// Playable starter template (top-down-2d requires --mode 2d).
+        /// Playable starter template (top-down-2d and signal-drift require --mode 2d).
         #[arg(long, value_enum)]
         template: Option<init::ProjectTemplate>,
         #[arg(long)]

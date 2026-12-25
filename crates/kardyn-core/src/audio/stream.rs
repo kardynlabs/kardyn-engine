@@ -1599,12 +1599,10 @@ fn stream_worker_main(shared: Arc<StreamShared>) {
 
         let mut did_work = false;
 
-        for idx in 0..slot_count {
+        for (slot, local) in shared.slots.iter().zip(states.iter_mut()).take(slot_count) {
             if shared.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let slot = &shared.slots[idx];
-            let local = &mut states[idx];
             let cmd = slot.read_command();
 
             if cmd.generation != local.generation {

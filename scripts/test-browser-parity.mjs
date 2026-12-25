@@ -628,70 +628,91 @@ export function onFixedUpdate(w) {
   });
 
   // Signal Drift exercises a full 3-scene replay across title, arena, pause menu and summary.
-  const driftOut = join(temp, "export-signal-drift");
-  run(cli, ["export", "--web", "examples/signal-drift/scene.toml", "--out", driftOut]);
-  writeFileSync(join(driftOut, "package.json"), '{"type":"module"}');
-  const { Player: DriftPlayer } = await import(pathToFileURL(join(driftOut, "kardyn.js")).href);
-  const driftReplay = json("examples/signal-drift/replay.json");
-  const driftFrames = new Map(driftReplay.frames.map((frame) => [frame.tick, frame]));
-  const nativeDrift = JSON.parse(
-    run(cli, [
-      "inspect",
-      "examples/signal-drift/scene.toml",
-      "--ticks",
-      "420",
-      "--replay",
-      "examples/signal-drift/replay.json",
-    ]),
-  );
-  const runDrift = async (tag) => {
-    const storage = new Map();
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (k) => storage.get(k) ?? null,
-        setItem: (k, v) => storage.set(k, v),
-        removeItem: (k) => storage.delete(k),
-      },
-    });
-    let sp = new DriftPlayer(
-      json(join(driftOut, "scene.json")),
-      canvas(),
-      pathToFileURL(driftOut + "/"),
+  const verifySignalDrift = async (label, projectDir, expectedEntryScene) => {
+    const sceneFile = join(projectDir, "scene.toml");
+    const replayFile = join(projectDir, "replay.json");
+    const driftOut = join(temp, `export-${label}`);
+    run(cli, ["export", "--web", sceneFile, "--out", driftOut]);
+    writeFileSync(join(driftOut, "package.json"), '{"type":"module"}');
+    const { Player: DriftPlayer } = await import(pathToFileURL(join(driftOut, "kardyn.js")).href);
+    const driftReplay = json(replayFile);
+    const driftFrames = new Map(driftReplay.frames.map((frame) => [frame.tick, frame]));
+    const nativeDrift = JSON.parse(
+      run(cli, [
+        "inspect",
+        sceneFile,
+        "--ticks",
+        "420",
+        "--replay",
+        replayFile,
+      ]),
     );
-    await load(sp, tag);
-    const visited = [sp.scene.scene.name];
-    for (let t = 1; t <= 420; t++) {
-      if (driftFrames.has(t)) applyFrame(sp, driftFrames.get(t));
-      sp.step();
-      if (sp.nextScene) {
-        const prev = sp;
-        sp = await bounded(prev.transition(prev.nextScene, `${tag}-${t}`), "signal-drift transition");
-        prev.dispose();
-        visited.push(sp.scene.scene.name);
+    const runDrift = async (tag) => {
+      const storage = new Map();
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: (k) => storage.get(k) ?? null,
+          setItem: (k, v) => storage.set(k, v),
+          removeItem: (k) => storage.delete(k),
+        },
+      });
+      let sp = new DriftPlayer(
+        json(join(driftOut, "scene.json")),
+        canvas(),
+        pathToFileURL(driftOut + "/"),
+      );
+      await load(sp, tag);
+      const visited = [sp.scene.scene.name];
+      for (let t = 1; t <= 420; t++) {
+        if (driftFrames.has(t)) applyFrame(sp, driftFrames.get(t));
+        sp.step();
+        if (sp.nextScene) {
+          const prev = sp;
+          sp = await bounded(
+            prev.transition(prev.nextScene, `${tag}-${t}`),
+            `${label} transition`,
+          );
+          prev.dispose();
+          visited.push(sp.scene.scene.name);
+        }
       }
-    }
-    const hud = sp.hud
-      .filter((item) => Array.isArray(item) && item[0] === "text")
-      .map(([, args]) => args[2]);
-    const result = { visited, tick: sp.tick, hud, state: summary(sp) };
-    finite(result.state, "signal-drift");
-    sp.dispose();
-    return result;
+      const hud = sp.hud
+        .filter((item) => Array.isArray(item) && item[0] === "text")
+        .map(([, args]) => args[2]);
+      const result = { visited, tick: sp.tick, hud, state: summary(sp) };
+      finite(result.state, label);
+      sp.dispose();
+      return result;
+    };
+    const dA = await runDrift(`${label}-a`);
+    const dB = await runDrift(`${label}-b`);
+    assert.deepEqual(dA, dB, `${label} repeatability`);
+    assert.deepEqual(dA.visited, [
+      expectedEntryScene,
+      "signal-drift-arena",
+      "signal-drift-summary",
+    ]);
+    assert.ok(dA.hud.includes("SIGNAL LOCKED"), `missing SIGNAL LOCKED in ${dA.hud}`);
+    assert.ok(dA.hud.includes("Score: 878"), `missing Score: 878 in ${dA.hud}`);
+    const nativeScore = nativeDrift.hud.find((item) => item.text?.startsWith("Score: "))?.text;
+    assert.equal(nativeScore, "Score: 878", `expected native Score: 878, got ${nativeScore}`);
+    assert.ok(dA.hud.includes(nativeScore), `expected ${nativeScore} in ${dA.hud}`);
+    results.push({
+      example: label,
+      status: "PASS",
+      checks: [
+        "3-scene replay transition",
+        "menu/pause/audio cues",
+        `native HUD parity (${nativeScore})`,
+      ],
+      errors: [],
+    });
   };
-  const dA = await runDrift("drift-a");
-  const dB = await runDrift("drift-b");
-  assert.deepEqual(dA, dB, "signal-drift repeatability");
-  assert.deepEqual(dA.visited, ["signal-drift", "signal-drift-arena", "signal-drift-summary"]);
-  assert.ok(dA.hud.includes("SIGNAL LOCKED"), `missing SIGNAL LOCKED in ${dA.hud}`);
-  const nativeScore = nativeDrift.hud.find((item) => item.text?.startsWith("Score: "))?.text;
-  assert.ok(nativeScore && dA.hud.includes(nativeScore), `expected ${nativeScore} in ${dA.hud}`);
-  results.push({
-    example: "signal-drift",
-    status: "PASS",
-    checks: ["3-scene replay transition", "menu/pause/audio cues", `native HUD parity (${nativeScore})`],
-    errors: [],
-  });
+  await verifySignalDrift("signal-drift", join(root, "examples", "signal-drift"), "signal-drift");
+  const driftStarter = join(temp, "signal-drift-starter");
+  run(cli, ["init", driftStarter, "--template", "signal-drift"]);
+  await verifySignalDrift("signal-drift-starter", driftStarter, "signal-drift-starter");
 } catch (error) {
   results.push({
     example: "setup",

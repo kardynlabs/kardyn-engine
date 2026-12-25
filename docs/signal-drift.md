@@ -2,6 +2,21 @@
 
 Signal Drift (`examples/signal-drift/`) exercises a complete multi-scene Kardyn project across desktop and browser exports using built-in primitives and plain TypeScript modules.
 
+## Starting a standalone project
+
+Scaffold a standalone copy with local `./sdk/kardyn` types, `tsconfig.json`, `replay.json`, `README.md`, and bundled agent skills:
+
+```sh
+kardyn init my-game --template signal-drift
+cd my-game
+kardyn run scene.toml --window
+kardyn validate . --affected-by shared.ts
+kardyn test --headless scene.toml --replay replay.json
+kardyn export --web . --out dist --force
+```
+
+`--template signal-drift` defaults to 2D mode and rejects `--mode 3d`. Existing files are protected unless `--force` is passed.
+
 ## Project structure
 
 - `scene.toml` and `title.ts`: Title and settings screen with declarative menu controls (`Start Run`, `Audio Volume` slider, `Test Audio` cue and `High Contrast` toggle) plus persistent best score display.

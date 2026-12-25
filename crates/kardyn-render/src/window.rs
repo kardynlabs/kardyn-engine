@@ -654,7 +654,7 @@ impl NativeTextInput {
     }
 
     fn accepts_key_press(&self, text_focused: bool) -> bool {
-        !self.composing && !(text_focused && self.shortcut_active())
+        !(self.composing || text_focused && self.shortcut_active())
     }
 
     fn key_text(
