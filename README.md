@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in [v0.21.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.21.0)** Poll controllers natively on macOS via IOKit HID ([input profiles](docs/input-profiles.md#native-controller-support)), stream `stream = true` PCM WAV tracks in browser exports over HTTP Range requests ([audio streaming](docs/audio-streaming.md)), and run the four-player [Relay Arena](docs/relay-arena.md) over `kardyn host --players 4` ([release notes](docs/v0.21.0.md)).
+> **New in [v0.22.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.22.0)** Scaffold a standalone three-scene 2D arcade game with `kardyn init my-game --template signal-drift` and go from install to customized web export in under 15 minutes ([Signal Drift walkthrough](docs/signal-drift.md), [release notes](docs/v0.22.0.md)). Also includes Rust 1.94 workspace Clippy cleanup and a Track 4 roadmap refresh.
 
 ### Browser player and crossplay in v0.18.0
 
@@ -76,7 +76,7 @@ The native preview supports two to eight players on trusted private networks. Th
 
 ## Install
 
-The installers download the prebuilt `kardyn` v0.21.0 CLI. For Sparkshift, Signal Drift, Relay Arena, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.21.0).
+The installers download the prebuilt `kardyn` v0.22.0 CLI. For Sparkshift, Signal Drift, Relay Arena, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.22.0).
 
 **Linux / macOS:**
 
