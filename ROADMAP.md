@@ -1,8 +1,8 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The latest stable release is [v0.20.0](docs/v0.20.0.md). Defer mobile stability work and further editor changes.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The latest stable release is [v0.21.0](docs/v0.21.0.md). Defer mobile stability work and further editor changes.
 
-Kardyn v0.20.0 adds Web Audio `frequency_hz` tone synthesis and `revolute`, `fixed` and `distance` physics joints to the [browser player](docs/browser.md), introduces `kardyn host` plus automatic `?ws=` script multiplayer transport, and ships [Signal Drift](docs/signal-drift.md), a 3-scene playable vertical slice verified across native and browser exports. Earlier in v0.19.0, physical GPU rendering was verified on AMD RDNA 2 and Apple M3 Pro (Chrome and Safari 26.6.2) alongside separate-machine Linux-to-macOS Sparkshift crossplay; audible listening, graphical Firefox hardware WebGL and mobile verification remain open.
+Kardyn v0.21.0 adds native macOS IOKit HID controller polling ([input profiles](docs/input-profiles.md#native-controller-support)), opt-in `stream = true` PCM WAV streaming in web exports ([audio streaming](docs/audio-streaming.md)), and [Relay Arena](docs/relay-arena.md), a four-player scripted arena verified across offline bots and live `kardyn host --players 4` WebSocket sync. Earlier in v0.20.0, Signal Drift, browser audio synthesis, browser physics joints, and `kardyn host` Tailscale crossplay were verified on AMD RDNA 2 Chrome and Apple M3 Pro Safari 26.6.2; audible listening, graphical Firefox hardware WebGL and mobile verification remain open.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
