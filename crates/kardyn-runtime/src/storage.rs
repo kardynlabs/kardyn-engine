@@ -367,6 +367,8 @@ fn recover_locked(root: &Path) -> Result<()> {
     // A crash during cleanup leaves an undecided directory that can be removed.
     remove_file(&decision_path)?;
     sync_dir(&journal)?;
+    #[cfg(test)]
+    tests::interrupt_at("retired_decision");
     remove_file(&journal.join(PLAN))?;
     remove_file(&journal.join(SCRATCH))?;
     fs::remove_dir(&journal)?;

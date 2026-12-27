@@ -329,7 +329,7 @@ pub(super) fn interrupt_at(point: &str) {
 #[test]
 fn interrupted_process_recovers_slots_at_each_commit_boundary() {
     const MARKER: &str = "KARDYN_TEST_INTERRUPTED_INIT";
-    let points = ["prepared", "committed", "published_one"];
+    let points = ["prepared", "committed", "published_one", "retired_decision"];
     if let Ok(point) = std::env::var(MARKER) {
         let root = std::env::current_dir().unwrap();
         let mut writes = PendingWrites::default();
@@ -343,6 +343,13 @@ fn interrupted_process_recovers_slots_at_each_commit_boundary() {
                 )
                 .unwrap();
         }
+        writes
+            .stage_preferences(
+                &root.join("settings"),
+                NEW_PREFS.into(),
+                Some(OLD_PREFS.into()),
+            )
+            .unwrap();
         STOP.set(Some(points.into_iter().find(|p| *p == point).unwrap()));
         writes.commit(|_| Ok(())).unwrap();
         panic!("did not stop during commit");
@@ -354,6 +361,10 @@ fn interrupted_process_recovers_slots_at_each_commit_boundary() {
         let second = root.join("second.json");
         fs::write(&first, OLD_SLOT).unwrap();
         fs::write(&second, OLD_SLOT).unwrap();
+        let other = root.join("settings");
+        fs::create_dir_all(other.join("preferences")).unwrap();
+        let prefs = Target::Preferences.path(&other).unwrap();
+        fs::write(&prefs, OLD_PREFS).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -366,12 +377,31 @@ fn interrupted_process_recovers_slots_at_each_commit_boundary() {
         assert_eq!(status.code(), Some(79), "{point}");
         assert_eq!(
             fs::read_to_string(&first).unwrap() != OLD_SLOT,
-            point == "published_one"
+            matches!(point, "published_one" | "retired_decision")
         );
-        assert_eq!(fs::read_to_string(&second).unwrap(), OLD_SLOT);
-        recover(root).unwrap();
-        recover(root).unwrap();
-        assert!(!root.join(JOURNAL).exists());
+        assert_eq!(
+            fs::read_to_string(&second).unwrap() != OLD_SLOT,
+            point == "retired_decision"
+        );
+        assert_eq!(fs::read_to_string(&prefs).unwrap(), OLD_PREFS);
+        if point == "retired_decision" {
+            assert!(!root.join(JOURNAL).join(DECISION).exists());
+            assert!(other.join(JOURNAL).join(DECISION).exists());
+        }
+        // Reopen the other participant first, including when only its link remains.
+        for participant in [other.as_path(), root] {
+            recover(participant).unwrap();
+            recover(participant).unwrap();
+            assert!(!participant.join(JOURNAL).exists());
+        }
+        assert_eq!(
+            fs::read_to_string(&prefs).unwrap(),
+            if point == "prepared" {
+                OLD_PREFS
+            } else {
+                NEW_PREFS
+            }
+        );
         for path in [first, second] {
             let data: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             if point == "prepared" {
