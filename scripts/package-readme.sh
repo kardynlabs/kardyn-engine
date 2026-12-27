@@ -47,6 +47,7 @@ cat <<'GUIDE'
 
 ## Guides
 
+See [project validation](docs/v0.29.0.md) for repeatable 2D and 3D tests.
 See [project diagnostics](docs/v0.28.0.md) for SDK checks and metadata migration.
 See [desktop packaging checks](docs/v0.27.0.md) for standalone launch and web manifest verification.
 See [v0.26.0 performance checks](docs/v0.26.0.md) for large-scene benchmarks and rendering limits.
