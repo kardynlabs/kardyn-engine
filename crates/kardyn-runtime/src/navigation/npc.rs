@@ -13,6 +13,10 @@ pub(super) struct Npc {
 }
 
 impl Navigation {
+    pub(crate) fn has_npcs(&self) -> bool {
+        !self.npcs.is_empty()
+    }
+
     pub(crate) fn npc_state(&self, id: EntityId) -> Option<&NpcState> {
         self.npcs.get(&id).map(|npc| &npc.state)
     }

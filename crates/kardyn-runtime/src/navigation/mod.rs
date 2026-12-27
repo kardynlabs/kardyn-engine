@@ -25,6 +25,10 @@ pub(super) struct Mover {
 }
 
 impl Navigation {
+    pub(super) fn mover_status(&self, id: EntityId) -> &'static str {
+        self.movers.get(&id).map_or("idle", |m| m.status)
+    }
+
     fn route(&mut self, id: EntityId, start: Vec3, goal: Vec3, speed: f32, radius: f32) -> bool {
         let path = self
             .surface

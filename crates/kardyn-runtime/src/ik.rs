@@ -48,6 +48,7 @@ impl SimCore {
                 })
                 .collect();
         }
+        self.entities[idx].anim_epoch = self.entities[idx].anim_epoch.wrapping_add(1);
         self.maybe_sync_hierarchy_for(idx);
         true
     }
@@ -136,6 +137,7 @@ impl SimCore {
             for (ik, contact) in anim.ik.iter_mut().zip(contacts) {
                 ik.contact = contact;
             }
+            self.entities[idx].anim_epoch = self.entities[idx].anim_epoch.wrapping_add(1);
         }
     }
 }

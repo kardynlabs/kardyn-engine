@@ -66,6 +66,7 @@ impl SimCore {
             if !anim.playing {
                 continue;
             }
+            rec.anim_epoch = rec.anim_epoch.wrapping_add(1);
             if let Some(machine) = &rec.machine {
                 machine.select(anim);
             }

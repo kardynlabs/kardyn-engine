@@ -34,19 +34,28 @@ fn vs_ssao(@builtin(vertex_index) idx: u32) -> FullscreenOut {
     return out;
 }
 
-fn load_view_pos(uv: vec2<f32>) -> vec3<f32> {
+fn load_depth(uv: vec2<f32>) -> f32 {
     let dims = vec2<i32>(i32(ssao_u.params.x), i32(ssao_u.params.y));
     let px = clamp(vec2<i32>(uv * ssao_u.params.xy), vec2<i32>(0), dims - vec2<i32>(1));
-    let d = textureLoad(depth_msaa, px, 0);
+    return textureLoad(depth_msaa, px, 0);
+}
+
+fn view_pos_from_depth(uv: vec2<f32>, d: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
     let vp = ssao_u.inv_proj * ndc;
     return vp.xyz / max(abs(vp.w), 0.00001) * sign(vp.w);
 }
 
-fn load_depth(uv: vec2<f32>) -> f32 {
-    let dims = vec2<i32>(i32(ssao_u.params.x), i32(ssao_u.params.y));
-    let px = clamp(vec2<i32>(uv * ssao_u.params.xy), vec2<i32>(0), dims - vec2<i32>(1));
-    return textureLoad(depth_msaa, px, 0);
+fn load_view_pos(uv: vec2<f32>) -> vec3<f32> {
+    return view_pos_from_depth(uv, load_depth(uv));
+}
+
+fn depth_to_view_z(d: f32) -> f32 {
+    // Both perspective and orthographic inverse projections have zeros in columns 0 and 1
+    // of rows 2 and 3, so view-space Z depends only on depth.
+    let z_num = ssao_u.inv_proj[2].z * d + ssao_u.inv_proj[3].z;
+    let w = ssao_u.inv_proj[2].w * d + ssao_u.inv_proj[3].w;
+    return z_num / max(abs(w), 0.00001) * sign(w);
 }
 
 @fragment
@@ -57,7 +66,7 @@ fn fs_ssao(input: FullscreenOut) -> @location(0) vec4<f32> {
     }
 
     let inv_res = vec2<f32>(1.0 / max(ssao_u.params.x, 1.0), 1.0 / max(ssao_u.params.y, 1.0));
-    let p_c = load_view_pos(input.uv);
+    let p_c = view_pos_from_depth(input.uv, d_center);
     let p_r = load_view_pos(input.uv + vec2<f32>(inv_res.x * 2.0, 0.0));
     let p_u = load_view_pos(input.uv + vec2<f32>(0.0, inv_res.y * 2.0));
     let p_l = load_view_pos(input.uv - vec2<f32>(inv_res.x * 2.0, 0.0));
@@ -78,10 +87,13 @@ fn fs_ssao(input: FullscreenOut) -> @location(0) vec4<f32> {
             if (clip.w <= 0.0) { break; }
             let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
             if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { break; }
-            let gap = load_view_pos(uv).z - ray.z;
-            if (gap > 0.012 && gap < 0.14 && load_depth(uv) >= ssao_u.params.w) {
-                contact = ssao_u.sun.w * (1.0 - f32(step) * 0.075);
-                break;
+            let sd = load_depth(uv);
+            if (sd >= ssao_u.params.w) {
+                let gap = depth_to_view_z(sd) - ray.z;
+                if (gap > 0.012 && gap < 0.14) {
+                    contact = ssao_u.sun.w * (1.0 - f32(step) * 0.075);
+                    break;
+                }
             }
         }
     }
@@ -124,10 +136,10 @@ fn fs_ssao(input: FullscreenOut) -> @location(0) vec4<f32> {
             let s_ndc = offset.xyz / offset.w;
             let s_uv = vec2<f32>(s_ndc.x * 0.5 + 0.5, 0.5 - s_ndc.y * 0.5);
             if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
-                let sample_view = load_view_pos(s_uv);
-                let range_check = 1.0 - smoothstep(radius, radius * 1.8, abs(p_c.z - sample_view.z));
+                let sample_z = depth_to_view_z(load_depth(s_uv));
+                let range_check = 1.0 - smoothstep(radius, radius * 1.8, abs(p_c.z - sample_z));
                 // Right-handed view space: closer surfaces have larger (less negative) z.
-                let occluded = select(0.0, 1.0, sample_view.z >= sample_pos.z + bias && sample_view.z < -0.099);
+                let occluded = select(0.0, 1.0, sample_z >= sample_pos.z + bias && sample_z < -0.099);
                 occlusion += occluded * range_check;
             }
         }

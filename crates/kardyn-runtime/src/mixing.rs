@@ -61,6 +61,7 @@ impl SimCore {
                 layer.weight = weight;
             }
         }
+        record.anim_epoch = record.anim_epoch.wrapping_add(1);
         true
     }
 }

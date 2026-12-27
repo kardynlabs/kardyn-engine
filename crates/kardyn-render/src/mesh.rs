@@ -39,6 +39,8 @@ pub struct MaterialKey {
     pub camera_space: bool,
     pub normal_scale_bits: u32,
     pub emissive_bits: [u32; 3],
+    pub metallic_bits: u32,
+    pub roughness_bits: u32,
     pub alpha_mode: AlphaMode,
     pub alpha_cutoff_bits: u32,
     pub double_sided: bool,
@@ -100,10 +102,32 @@ impl MaterialKey {
                 norm_bits(emissive[1]),
                 norm_bits(emissive[2]),
             ],
+            metallic_bits: 1.0f32.to_bits(),
+            roughness_bits: 1.0f32.to_bits(),
             alpha_mode,
             alpha_cutoff_bits: norm_bits(alpha_cutoff.clamp(0.0, 1.0)),
             double_sided,
         }
+    }
+
+    pub fn set_pbr_factors(&mut self, metallic: f32, roughness: f32) {
+        let norm_bits = |v: f32| {
+            if v == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        self.metallic_bits = norm_bits(metallic);
+        self.roughness_bits = norm_bits(roughness);
+    }
+
+    pub fn metallic_factor(&self) -> f32 {
+        f32::from_bits(self.metallic_bits)
+    }
+
+    pub fn roughness_factor(&self) -> f32 {
+        f32::from_bits(self.roughness_bits)
     }
 
     pub fn normal_scale(&self) -> f32 {
@@ -170,6 +194,10 @@ impl MeshBatch {
         tint: [f32; 4],
     ) {
         let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+        self.append_mesh_section_mat4(section, model, tint);
+    }
+
+    pub fn append_mesh_section_mat4(&mut self, section: &MeshSection, model: Mat4, tint: [f32; 4]) {
         let linear = Mat3::from_mat4(model);
         let normal_mat = normal_matrix_from_mat4(model);
         let flip_winding = model.determinant() < 0.0;
@@ -689,6 +717,58 @@ impl MeshBatch {
             tangent,
         });
         self.push_quad(vs[0], vs[1], vs[2], vs[3]);
+    }
+}
+
+/// Build a canonical unit 3D box section (half-extents `[1, 1, 1]`, white tint, unit PBR factors)
+/// suitable for GPU instancing across arbitrary per-instance transforms, tints, and materials.
+pub fn build_unit_box_section() -> MeshSection {
+    let mut batch = MeshBatch::new(MaterialKey::default(), true);
+    batch.append_box_3d(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE, [1.0; 4], [1.0, 1.0]);
+    MeshSection {
+        vertices: batch.vertices,
+        indices: batch.indices,
+        embedded_texture: None,
+        embedded_normal_texture: None,
+        embedded_mr_texture: None,
+        embedded_emissive_texture: None,
+        normal_scale: 1.0,
+        emissive_factor: [0.0; 3],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+    }
+}
+
+/// Build a canonical unit 3D sphere section (radii `[1, 1, 1]`, 24x36 segments, white tint, unit PBR
+/// factors) matching `MeshBatch::append_sphere_3d` for GPU instancing.
+pub fn build_unit_sphere_section() -> MeshSection {
+    let mut batch = MeshBatch::new(MaterialKey::default(), true);
+    batch.append_sphere_3d(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        Vec3::ONE,
+        [1.0; 4],
+        [1.0, 1.0],
+        (24, 36),
+    );
+    // `append_sphere_3d` winds triangles clockwise from outside (historically rendered un-culled);
+    // flip to outward CCW so instanced opaque spheres can use back-face culling and Early-Z.
+    for tri in batch.indices.as_chunks_mut::<3>().0 {
+        tri.swap(1, 2);
+    }
+    MeshSection {
+        vertices: batch.vertices,
+        indices: batch.indices,
+        embedded_texture: None,
+        embedded_normal_texture: None,
+        embedded_mr_texture: None,
+        embedded_emissive_texture: None,
+        normal_scale: 1.0,
+        emissive_factor: [0.0; 3],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
     }
 }
 

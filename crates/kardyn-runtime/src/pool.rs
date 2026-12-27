@@ -103,6 +103,8 @@ impl Pools {
         }
         rec.animation = None;
         rec.machine = None;
+        rec.anim_epoch = rec.anim_epoch.wrapping_add(1);
+        rec.cached_bone_pose = None;
         rec.emitter_credit = 0.0;
         rec.trail_points.clear();
         if rec.trail_points.capacity() > 256 {
@@ -172,6 +174,8 @@ fn build_slot_record(tpl: &ResolvedTemplate, name_capacity: usize) -> EntityReco
         double_sided: tpl.double_sided,
         animation: None,
         machine: None,
+        anim_epoch: 1,
+        cached_bone_pose: None,
     }
 }
 
@@ -674,6 +678,8 @@ impl SimCore {
         rec.double_sided = tpl.double_sided;
         rec.animation = None;
         rec.machine = None;
+        rec.anim_epoch = rec.anim_epoch.wrapping_add(1);
+        rec.cached_bone_pose = None;
 
         name_key.clear();
         name_key.push_str(&rec.name);
