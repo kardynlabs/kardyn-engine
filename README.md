@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in [v0.23.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.23.0)** Create a standalone desktop game with `kardyn init my-game --template third-person-3d`. Replay a combat drill, inspect the courier and drone with compact CLI or MCP filters, then export a native executable. See the [3D starter guide](https://kardynlabs.github.io/docs/v0.23.0/guides/third-person-3d-starter) and [release notes](docs/v0.23.0.md).
+> **New in [v0.24.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.24.0)** Run `kardyn upgrade my-game --json` to preview a metadata change that keeps the same project ID. Check for unsupported browser features with `kardyn validate my-game --target web`. See the [migration guide](docs/v0.24.0.md) and [target validation](docs/target-validation.md).
 
 ### Browser player and crossplay in v0.18.0
 
@@ -76,7 +76,7 @@ The native preview supports two to eight players on trusted private networks. Th
 
 ## Install
 
-The installers download the prebuilt `kardyn` v0.23.0 CLI. For Sparkshift, Signal Drift, Relay Arena, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.23.0).
+The installers download the prebuilt `kardyn` v0.24.0 CLI. For Sparkshift, Signal Drift, Relay Arena, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.24.0).
 
 **Linux / macOS:**
 
