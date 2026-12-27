@@ -11,6 +11,7 @@ guides=(
     abilities animation combat inventory npcs components entity-pools project-validation scene-transitions
     animation-mixing animation-motion ik impacts
     environment terrain particles profiling streaming shader-cache quality
+    v0.25.0 perf-gate
     v0.24.0 target-validation upgrade-checks
     v0.23.0 v0.22.0 v0.21.0 relay-arena v0.20.0 signal-drift v0.19.0 v0.18.0 browser v0.17.0 multiplayer network-scripting
     v0.16.0 menu-controls input-profiles top-down-2d audio-mixing audio-streaming text-input localization
@@ -21,9 +22,9 @@ done
 cp -R "$root/docs/benchmarks" "$destination/"
 
 # Keep offline links where the target ships. Other links use the matching source tag.
-source_dirs=crates
+source_dirs='crates|scripts'
 if [[ "$target" == wasm32 ]]; then
-    source_dirs='crates|examples|sdk'
+    source_dirs='crates|examples|sdk|scripts'
 fi
 for guide in "$destination"/*.md "$destination"/benchmarks/*.md; do
     sed -E "s@\\]\\((\\.\\./)+($source_dirs)/@](https://github.com/kardynlabs/kardyn-engine/blob/v$version/\\2/@g" \

@@ -39,8 +39,12 @@ fn files(storage: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 visit(&path, all);
-            } else {
-                all.push((path.clone(), fs::read(path).unwrap()));
+            } else if path
+                .file_name()
+                .is_none_or(|name| name != ".kardyn-storage.lock")
+            {
+                let data = fs::read(&path).unwrap();
+                all.push((path, data));
             }
         }
     }
@@ -246,12 +250,11 @@ export function onInit(w) {
 }
 
 #[test]
-fn commit_errors_propagate_and_clean_prepared_files_without_installing_candidate() {
+fn blocked_preferences_reject_candidate_writes_without_installing_candidate() {
     for transition in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let storage = root.join("saves");
-        // Loading preferences falls back to empty. Preflight must catch the directory.
         fs::create_dir_all(storage.join("preferences/settings.json")).unwrap();
         fs::write(root.join("writer.ts"), WRITE).unwrap();
         let candidate = scene(root, "candidate", &["writer.ts"]);
@@ -260,12 +263,12 @@ fn commit_errors_propagate_and_clean_prepared_files_without_installing_candidate
             let mut sim = start(&source, &storage).unwrap();
             assert!(sim.load_scene("candidate.toml"));
             let err = sim.step_once().unwrap_err();
-            assert!(format!("{err:#}").contains("failed to commit initialized storage"));
+            assert!(format!("{err:#}").contains("preferences"));
             assert_eq!(sim.snapshot().scene_name, "source");
             sim.step_once().unwrap();
         } else {
             let err = start(&candidate, &storage).err().unwrap();
-            assert!(format!("{err:#}").contains("failed to commit initialized storage"));
+            assert!(format!("{err:#}").contains("preferences"));
         }
         assert!(files(&storage).is_empty());
         assert!(storage.join("preferences/settings.json").is_dir());

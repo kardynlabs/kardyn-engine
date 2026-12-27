@@ -208,21 +208,28 @@ struct SimCore {
 }
 
 impl SimCore {
-    fn slot_read_path<'a>(&'a self, path: &'a Path) -> &'a Path {
+    fn read_slot(&self, path: &Path) -> std::result::Result<SavedProgress, SlotLoad> {
         self.pending_writes
             .as_ref()
-            .map_or(path, |writes| writes.path(path))
+            .and_then(|writes| writes.slot(path))
+            .map_or_else(|| SavedProgress::read(path), |slot| Ok(slot.clone()))
     }
 
     fn commit_initialization(&mut self) -> Result<()> {
         if let Some(writes) = self.pending_writes.take() {
-            writes.commit(|path| match SavedProgress::read(path) {
-                Ok(old) if old.compatible(&self.inventories) => Ok(()),
-                Err(SlotLoad::Missing) => Ok(()),
-                _ => anyhow::bail!("slot cannot be replaced: {}", path.display()),
-            })?;
+            writes
+                .commit(|path| self.validate_slot_replacement(path))
+                .context("failed to commit initialized storage")?;
         }
         Ok(())
+    }
+
+    fn validate_slot_replacement(&self, path: &Path) -> Result<()> {
+        match SavedProgress::read(path) {
+            Ok(old) if old.compatible(&self.inventories) => Ok(()),
+            Err(SlotLoad::Missing) => Ok(()),
+            _ => anyhow::bail!("slot cannot be replaced: {}", path.display()),
+        }
     }
 
     fn motion(&self, rec: &EntityRecord) -> kardyn_physics::BodyState {
@@ -1650,19 +1657,24 @@ impl ScriptHost for SimCore {
             return false;
         }
         if let Some(dir) = self.storage.directory(&self.base_dir) {
-            let path = dir.join(format!("{clean}.json"));
-            // Protect unreadable and newer saves even if a script skips loadSlot.
-            let replace = match SavedProgress::read(self.slot_read_path(&path)) {
-                Ok(old) if old.compatible(&self.inventories) => true,
-                Err(SlotLoad::Missing) => false,
-                _ => return false,
-            };
-            let mut save = || -> Result<()> {
-                let data = serde_json::to_vec_pretty(&saved)?;
+            let save = || -> Result<()> {
+                storage::recover(&dir)?;
+                let target = storage::Target::Slot(clean.clone());
+                let path = target.path(&dir)?;
+                storage::regular_file_exists(&path)?;
+                // Protect unreadable and newer saves even if a script skips loadSlot.
+                let replace = match self.read_slot(&path) {
+                    Ok(old) if old.compatible(&self.inventories) => true,
+                    Err(SlotLoad::Missing) => false,
+                    _ => anyhow::bail!("slot cannot be replaced: {}", path.display()),
+                };
                 if let Some(writes) = &mut self.pending_writes {
-                    writes.stage(&path, &data, replace, true)
+                    writes.stage_slot(&dir, target, saved, replace)
                 } else {
-                    storage::write(&path, &data, replace)
+                    let data = serde_json::to_vec_pretty(&saved)?;
+                    storage::write(&dir, target, &data, replace, |path| {
+                        self.validate_slot_replacement(path)
+                    })
                 }
             };
             if let Err(error) = save() {
@@ -1685,8 +1697,13 @@ impl ScriptHost for SimCore {
         };
         // A file may have been replaced or damaged since the last successful save.
         let saved = if let Some(dir) = self.storage.directory(&self.base_dir) {
-            let path = dir.join(format!("{clean}.json"));
-            match SavedProgress::read(self.slot_read_path(&path)) {
+            let path = storage::recover(&dir)
+                .and_then(|()| storage::Target::Slot(clean).path(&dir))
+                .and_then(|path| storage::regular_file_exists(&path).map(|_| path));
+            let Ok(path) = path else {
+                return SlotLoad::Unavailable;
+            };
+            match self.read_slot(&path) {
                 Ok(progress) => progress,
                 Err(status) => return status,
             }
@@ -2807,6 +2824,15 @@ impl Simulation {
         if let Some(log) = &replay {
             validate_replay_metadata(&scene, log)?;
         }
+        let storage = if is_test || replay.is_some() {
+            SaveStorage::Memory
+        } else {
+            storage
+        };
+        let storage_dir = storage.directory(base_dir);
+        if let Some(dir) = &storage_dir {
+            storage::recover(dir)?;
+        }
 
         let clock = SimClock::new(scene.scene.fixed_dt);
         let rng = DeterministicRng::from_seed(scene.scene.seed);
@@ -3046,16 +3072,8 @@ impl Simulation {
             persistent_state: BTreeMap::new(),
             pending_rumble: None,
             localization: Default::default(),
-            settings: Settings::load(if is_test || replay.is_some() {
-                None
-            } else {
-                storage.directory(base_dir)
-            }),
-            storage: if is_test || replay.is_some() {
-                SaveStorage::Memory
-            } else {
-                storage
-            },
+            settings: Settings::load(storage_dir),
+            storage,
             incoming: Default::default(),
             impacts: Default::default(),
             components: Default::default(),
@@ -3792,6 +3810,9 @@ impl Simulation {
         scene_history: Option<SceneHistory>,
         script_snapshot: Option<ScriptSnapshot>,
     ) -> Result<Self> {
+        if let Some(dir) = storage.directory(base_dir) {
+            storage::recover(&dir)?;
+        }
         let clock = SimClock::new_at_tick(scene_owned.scene.fixed_dt, start_tick);
         let rng = DeterministicRng::from_seed(scene_owned.scene.seed.wrapping_add(start_tick));
         let mut allocator = EntityAllocator::new();
@@ -4570,6 +4591,7 @@ pub struct InteractiveHost {
     replay: Option<InputLog>,
     record_out: Option<PathBuf>,
     audio: LiveAudioSink,
+    reset_assets: bool,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4599,6 +4621,7 @@ impl InteractiveHost {
             replay,
             record_out,
             audio,
+            reset_assets: false,
         }
     }
 }
@@ -4611,6 +4634,10 @@ impl WindowHost for InteractiveHost {
 
     fn has_menu(&self) -> bool {
         self.sim.has_menu()
+    }
+
+    fn take_asset_reset(&mut self) -> bool {
+        std::mem::take(&mut self.reset_assets)
     }
 
     fn asset_root(&self) -> Option<&Path> {
@@ -4672,6 +4699,7 @@ impl WindowHost for InteractiveHost {
             )?;
         }
         if self.sim.take_scene_transitioned() {
+            self.reset_assets = true;
             self.audio
                 .reload_clips(&self.sim.audio_clips(), Some(self.sim.base_dir()));
         }
@@ -4725,6 +4753,7 @@ impl WindowHost for InteractiveHost {
         let init_events = fresh.drain_live_audio();
         self.audio.push_events(&init_events);
         self.sim = fresh;
+        self.reset_assets = true;
         println!("[reset] restarted {}", self.scene_path.display());
         Ok(())
     }

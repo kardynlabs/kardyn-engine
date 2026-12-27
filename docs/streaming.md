@@ -19,7 +19,8 @@ At frame start the renderer commits completed assets to its `AssetCache`. GPU up
 - On the first load, pending materials use neutral textures and the sky uses a procedural gradient or clear color. Meshes appear once ready.
 - On reload, the last valid asset stays visible until a replacement succeeds. KTX2/BC7 textures are validated against the material slot color space and device limits on the render thread before replacing the cached texture. A failed reload sets `has_fallback` if the previous asset is available. Check `AssetStreamState::Failed`, `StreamStatus::errors` and stderr for details.
 - A changed source file or tracked dependency can trigger a retry, and moving a rejected KTX2/BC7 texture to a matching material slot clears its error on the next render without editing the file on disk. Use `check_asset_hot_reload()` to check explicitly. A newer generation or invalidation makes older results stale.
-- Cached assets remain resident until replaced or explicitly cleared. Use `invalidate_asset` for one path or `invalidate_all_assets` to clear the renderer's asset cache.
+- In the desktop player, successful scene changes and resets clear cached file textures and meshes before the next frame. This also discards pending loads for the previous scene, even if both scenes share a directory. Persistent objects reload their assets on demand. Failed transitions leave the current scene intact. A normal hot reload keeps the previous asset available while its replacement loads.
+- Custom window hosts can signal a scene replacement by returning `true` once from `WindowHost::take_asset_reset`. The default is `false`. Headless renderers keep assets until the caller replaces them or calls `invalidate_asset` for a single path or `invalidate_all_assets` for the whole cache.
 
 ## Bound the work
 
