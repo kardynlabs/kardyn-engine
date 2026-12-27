@@ -82,8 +82,11 @@ fn main() {
             let dest = template
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("engine/{name}"));
-            let source = path.canonicalize().unwrap();
-            sources.push_str(&format!("({dest:?},include_bytes!({source:?})),"));
+            // Cargo can reuse OUT_DIR after the source tree moves. Resolve the
+            // workspace relative to the crate being compiled, even on a cache hit.
+            sources.push_str(&format!(
+                r#"({dest:?},include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../", {name:?}))),"#
+            ));
         }
         if matches!(name.as_str(), "LICENSE" | "THIRD-PARTY-LICENSES.md") || name.ends_with(".ttf")
         {

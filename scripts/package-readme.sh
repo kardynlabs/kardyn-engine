@@ -47,6 +47,7 @@ cat <<'GUIDE'
 
 ## Guides
 
+See [desktop packaging checks](docs/v0.27.0.md) for standalone launch and web manifest verification.
 See [v0.26.0 performance checks](docs/v0.26.0.md) for large-scene benchmarks and rendering limits.
 See [v0.25.0 recovery and stability](docs/v0.25.0.md) for native saves and scene assets.
 
