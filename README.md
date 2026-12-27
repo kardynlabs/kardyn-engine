@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
-> **New in [v0.25.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.25.0)** Native games recover interrupted saves made during scene initialization. Read the [recovery guide](docs/v0.25.0.md) before upgrading. The desktop player releases old scene assets after a successful transition.
+> **New in [v0.26.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.26.0)** The renderer batches rigid meshes and the runtime reduces repeated work in scripts and animation. See the [benchmarks](docs/v0.26.0.md) and [compare builds](docs/perf-gate.md) on your hardware.
 
 ### Browser player and crossplay in v0.18.0
 
@@ -76,7 +76,7 @@ The native preview supports two to eight players on trusted private networks. Th
 
 ## Install
 
-The installers download the prebuilt `kardyn` v0.25.0 CLI. For Sparkshift, Signal Drift, Relay Arena, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.25.0).
+The installers download the prebuilt `kardyn` v0.26.0 CLI. For Sparkshift, Signal Drift, Relay Arena, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.26.0).
 
 **Linux / macOS:**
 
