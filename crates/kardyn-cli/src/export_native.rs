@@ -252,6 +252,7 @@ pub(crate) fn export(opts: ExportOptions) -> Result<()> {
         ensure!(
             !sources.values().any(|file| *file == target)
                 && target != scene.with_file_name("kardyn.project")
+                && target != scene.with_file_name("kardyn.project.bak")
                 && target != std::env::current_exe()?.canonicalize()?,
             "output executable would overwrite a project file or the running CLI"
         );

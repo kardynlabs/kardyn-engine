@@ -139,6 +139,10 @@ def verify_archive(directory, tag, target, public_key, require_signed):
             read("docs/v0.22.0.md")
         if version >= (0, 23, 0):
             read("docs/v0.23.0.md")
+        if version >= (0, 24, 0):
+            read("docs/v0.24.0.md")
+            read("docs/target-validation.md")
+            read("docs/upgrade-checks.md")
         if target == "wasm32":
             read("web/kardyn.js")
             wasm = read("web/kardyn_wasm.wasm")

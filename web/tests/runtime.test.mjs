@@ -45,6 +45,29 @@ const fakeCanvas = () => ({
     ),
 });
 
+test("WorldApi target annotations match browser player members", async () => {
+  const { world } = new Player(scene([], "3d"), fakeCanvas());
+  const sdk = await readFile(new URL("../../sdk/kardyn.d.ts", import.meta.url), "utf8");
+  const api = sdk.split("export interface WorldApi {")[1].split("\n}")[0];
+  // WorldApi members default to both targets. Only match top-level declarations.
+  const absent = [];
+  let desktopOnly = false;
+  let checked = 0;
+  for (const line of api.split("\n")) {
+    if (/^ +\* @target desktop$/.test(line)) desktopOnly = true;
+    const member = line.match(/^  (?:readonly )?(\w+)([(:])/);
+    if (!member) continue;
+    const [, key, kind] = member;
+    if (desktopOnly) absent.push(key);
+    const available = kind === "(" ? typeof world[key] === "function" : key in world;
+    assert.equal(available, !desktopOnly, key);
+    checked++;
+    desktopOnly = false;
+  }
+  assert.ok(checked >= 96, "unexpectedly few top-level WorldApi declarations");
+  assert.deepEqual(absent.sort(), ["setEmitter", "setPostProcess", "setTrail"]);
+});
+
 test("portrait framing keeps the horizontal view at the design aspect", () => {
   const canvas = fakeCanvas();
   let pixel;

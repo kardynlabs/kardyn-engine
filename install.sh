@@ -71,7 +71,7 @@ trap cleanup EXIT INT TERM
 
 if [ "$VERSION" = "latest" ]; then
   REL_JSON="$TMP_DIR/release.json"
-  fetch "https://api.github.com/repos/$REPO/releases?per_page=1" "$REL_JSON" \
+  fetch "https://api.github.com/repos/$REPO/releases/latest" "$REL_JSON" \
     || err "failed to resolve latest release tag from GitHub"
   VERSION="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REL_JSON" | head -n 1)"
   [ -n "$VERSION" ] || err "could not determine latest release tag"

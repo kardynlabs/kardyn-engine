@@ -8,6 +8,24 @@ Kardyn v0.23.0 adds the standalone `third-person-3d` desktop starter and compact
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
 3. Test clean installs, native launches and playable web exports. Check resource use with bounded runs and exercise regressions on Linux, macOS and Windows.
 
+## Path to 1.0
+
+The goal is a general-purpose 2D and 3D engine that developers can upgrade without losing projects, builds or player progress. Use games to check the engine. Keep performance-critical work in Rust and gameplay scripts in TypeScript.
+
+- **v0.24.0, compatibility (in development).** Validate supported targets, classify SDK capabilities, version project metadata and run games created with the previous CLI. See the [migration guide](docs/v0.24.0.md).
+- **v0.25.0, stability.** Test interrupted writes, recover the last good state, and track memory and loaded assets through repeated scene changes.
+- **v0.26.0, performance.** Measure and optimize CPU and GPU work on representative hardware. Check large scenes against repeatable baselines.
+- **v0.27.0, platform reliability.** Verify installation, packaging and gameplay on Linux, Windows and macOS. Exercise the supported browser subset in real browsers.
+- **v0.28.0, developer experience.** Improve diagnostics, migration tools, debugging, SDK and guides based on integration failures.
+- **v0.29.0, production validation.** Exercise complete 2D and 3D projects and extended runs. Collect external developer results and resolve blocking failures.
+- **v1.0.0-beta.** Freeze the documented public contracts. Run compatibility checks and fix regressions.
+- **v1.0.0-rc.** Rehearse the release, including signed artifacts, clean installs, upgrades and recovery on supported platforms.
+- **v1.0.0.** Publish the verified API, support matrix, compatibility policy and recovery guarantees.
+
+Keep stable downloads pinned until each release is verified. Update the versioned developer documentation and landing page together. Publish prereleases separately from stable downloads.
+
+## Feature tracks
+
 For feature work, follow the tracks and numbered items in order. Pick the first eligible open issue with work remaining. For a large issue, ship one testable step at a time and keep the issue open until its acceptance criteria are met.
 
 Follow the [Rust and TypeScript boundary](docs/architecture.md#rust-and-typescript-boundary) throughout. Rust owns every hot loop. TypeScript connects game rules to native operations. The [completed milestones](docs/architecture.md#roadmap) describe the starting point.

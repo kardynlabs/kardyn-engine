@@ -102,7 +102,7 @@ kardyn run my-game/scene.toml --window
 
 **Installer options**
 
-- Set `KARDYN_VERSION` to a specific tag or use `KARDYN_VERSION=latest` for the newest published release.
+- Set `KARDYN_VERSION` to a specific tag or use `KARDYN_VERSION=latest` for GitHub's latest stable release. To try a prerelease, specify its exact tag.
 - `KARDYN_INSTALL_DIR=/custom/bin` changes the install location (defaults to `~/.local/bin` on Unix and `%USERPROFILE%\.kardyn\bin` on Windows).
 
 Native downloads support Linux (x86_64), macOS (Apple silicon and Intel) and Windows (x86_64). The separate wasm32 archive contains the browser runtime and the Sparkshift Crystal Race web client. Use the matching native archive for the host executable. All archives have SHA-256 checksums. See [signature verification](docs/fingerprints-and-telemetry.md#release-signatures) for the native executables.
@@ -320,6 +320,8 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | `kardyn init <dir> --mode 2d\|3d` | Scaffold a runnable project with `scene.toml`, `script.ts`, `tsconfig.json`, `sdk/kardyn.d.ts`, `AGENTS.md`, `.mcp.json`, and `.agents/skills/`. |
 | `kardyn skills install [dir] [--force]` | Install or update the bundled Kardyn agent skills, `AGENTS.md`, and `.mcp.json` in an existing project directory. |
 | `kardyn package <scene> --out <dir> [--verify]` | Bundle scenes, linked levels, prefabs, scripts, meshes, skyboxes, textures, and audio with a SHA-256 manifest. |
+| `kardyn validate <scene> [--target desktop\|web] [--json]` | Check dependencies and [platform support](docs/target-validation.md). |
+| `kardyn upgrade [dir] [--apply] [--json]` | Preview a [metadata upgrade](docs/v0.24.0.md) or back up and migrate a project UUID. |
 | `kardyn project-id [dir]` | Create or show the persistent project UUID. |
 | `kardyn verify <dir> [--signature file]` | Check bundle contents, compare the packaging executable, and verify Ed25519 release signatures. |
 | `kardyn telemetry <action>` | Show status, inspect pending events, enable or disable telemetry. |

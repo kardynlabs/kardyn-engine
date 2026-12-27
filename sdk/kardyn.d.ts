@@ -1,6 +1,23 @@
 // Type definitions for the Kardyn scripting runtime.
+//
+// Target availability and stability annotations (v0.24):
+// - `@target desktop, web`: available in desktop builds (`kardyn run`, `kardyn test`,
+//   `kardyn export --native`) and browser exports (`kardyn export --web`).
+// - `@target desktop`: desktop runtime only; refused by `kardyn validate --target web`.
+//   Browser-absent visual hooks (`setPostProcess`, `setEmitter`, `setTrail`) may be
+//   shared across targets when guarded with `typeof world.<method> === "function"`
+//   or optional chaining (`world.<method>?.(...)`).
+// - `@stability stable-candidate`: candidate v1.0 contract backed by deterministic
+//   headless verification and starter templates across desktop and web.
+// - `@stability experimental`: preview or desktop-specialized surface whose parameters,
+//   solver behavior, or wire protocol may evolve before v1.0.
 
-/** Native particle controls shared by emitters and bursts. */
+/**
+ * Desktop particle controls shared by persistent emitters and native bursts.
+ * Browser bursts ignore `profile`.
+ * @target desktop
+ * @stability experimental
+ */
 export interface ParticleProfile {
   /** Half-angle from 0 to 180 degrees about velocity. Spread varies speed by ±spread. */
   coneDeg?: number;
@@ -14,7 +31,11 @@ export interface ParticleProfile {
   colorCurve?: { at: number; value: [number, number, number, number] }[];
 }
 
-/** Continuous particles. Offset and velocity use entity local space; lifetimes use seconds. */
+/**
+ * Continuous particles attached to an entity. Offset and velocity use entity local space; lifetimes use seconds.
+ * @target desktop
+ * @stability experimental
+ */
 export interface ParticleEmitterDesc {
   profile?: ParticleProfile;
   /** Particles per second, accumulated on fixed simulation ticks. */
@@ -30,6 +51,11 @@ export interface ParticleEmitterDesc {
   gravityScale?: number;
   enabled?: boolean;
 }
+/**
+ * World-space motion ribbon retained for a fixed lifetime.
+ * @target desktop
+ * @stability experimental
+ */
 export interface TrailDesc {
   width?: number;
   lifetime?: number;
@@ -70,7 +96,11 @@ export interface EntityState {
   angularVelocity: Vec3;
 }
 
-/** Native contact response measured before the physics solver runs. */
+/**
+ * Contact response measured before the physics solver runs.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface Impact {
   tick: number;
   other: string;
@@ -80,6 +110,11 @@ export interface Impact {
   remainingTicks: number;
 }
 
+/**
+ * Pre-solver contact speed watches and optional animation parameter triggers.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface ImpactApi {
   watch(entity: string, spec: { minSpeed: number; recoveryTicks: number; parameter?: string }): boolean;
   get(entity: string): Impact | null;
@@ -102,13 +137,22 @@ export interface RaycastHit {
   distance: number;
 }
 
-/** Entry fields match raycast. A clipped or open surface has no exit. */
+/**
+ * Entry fields match raycast. A clipped or open surface has no exit.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface RaySpan extends RaycastHit {
   exit: RaycastHit | null;
 }
 
 export type NavPoint = [number, number, number];
 
+/**
+ * Walkable 2D grid or 3D triangle navigation surface.
+ * @target desktop, web
+ * @stability experimental
+ */
 export type NavigationSurface =
   | { kind: "grid"; origin: [number, number]; size: [number, number]; cellSize: number;
       blocked?: [number, number][] }
@@ -120,6 +164,11 @@ export interface SpatialFilter {
   exclude?: string;
 }
 
+/**
+ * 3D ballistic round parameters for multi-surface penetration and impulse transfer.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface RoundSpec {
   origin: [number, number, number];
   direction: [number, number, number];
@@ -157,7 +206,12 @@ export interface CharacterMoveResult {
   groundNormal: Vec3;
 }
 
-/** Native 3D motor. Supply intent each fixed tick. Positive forward faces -Z at yaw zero. */
+/**
+ * 3D character motor input. Supply intent each fixed tick. Positive forward faces -Z at yaw zero.
+ * Browser physics runs a JavaScript approximation of the native Jolt 3D sweep.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface ThirdPersonInput {
   right?: number;
   forward?: number;
@@ -184,6 +238,11 @@ export interface ThirdPersonInput {
   maxSlopeDeg?: number;
 }
 
+/**
+ * Result of a 3D third-person character motor step.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface ThirdPersonResult extends CharacterMoveResult {
   /** Actual displacement per second after collision response. */
   velocity: Vec3;
@@ -191,7 +250,11 @@ export interface ThirdPersonResult extends CharacterMoveResult {
   dodging: boolean;
 }
 
-/** Native 3D orbit. All angles in radians. Look deltas are per tick. */
+/**
+ * 3D collision-aware orbit camera input. All angles in radians. Look deltas are per tick.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface OrbitCameraInput {
   yaw?: number;
   pitch?: number;
@@ -210,6 +273,11 @@ export interface OrbitCameraInput {
   lockYawOffset?: number;
 }
 
+/**
+ * Resolved heading and lock state from `world.orbitCamera`.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface OrbitView {
   yaw: number;
   pitch: number;
@@ -218,6 +286,11 @@ export interface OrbitView {
   targetYaw?: number;
 }
 
+/**
+ * Key-value gameplay state carried across `world.loadScene` transitions and included in save slots.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface StateApi {
   get<T = unknown>(key: string): T | null;
   set(key: string, value: unknown): void;
@@ -226,6 +299,11 @@ export interface StateApi {
   clear(): void;
 }
 
+/**
+ * Immediate-mode world-space debug primitives cleared on each simulation tick.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface DebugApi {
   clear(): void;
   line(
@@ -245,6 +323,11 @@ export interface DebugApi {
   ): void;
 }
 
+/**
+ * Circular world-space decal projected onto 3D geometry in the desktop renderer.
+ * @target desktop
+ * @stability experimental
+ */
 export interface Decal {
   position: [number, number, number];
   normal: [number, number, number];
@@ -253,6 +336,11 @@ export interface Decal {
   color: [number, number, number, number];
 }
 
+/**
+ * Runtime 3D post-processing and decal parameters for `world.setPostProcess`.
+ * @target desktop
+ * @stability experimental
+ */
 export interface PostProcessSpec {
   /** Directional contact shadow strength in [0, 1]. */
   contactShadows?: number;
@@ -279,6 +367,11 @@ export interface InputProfiles {
   profiles: Record<string, InputBindings>;
 }
 
+/**
+ * Fixed-tick keyboard, mouse, controller, and action-profile queries.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface InputApi {
   /** Define or replace a complete profile atomically. Up to 16 profiles and 256 actions each. */
   defineProfile(name: string, bindings: InputBindings): boolean;
@@ -424,8 +517,13 @@ export type MenuAction =
   | { kind: "edit"; id: string; value: string }
   | { kind: "submit"; id: string; value: string };
 
+/**
+ * Normalized screen-space HUD drawing and retained flex/grid menus on desktop and web.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface HudApi {
-  /** Native only. Set once when opening. Pass null to close. */
+  /** Open or replace the active menu layout on desktop and web. Set once when opening; pass null to close. */
   setMenu(spec: MenuSpec | null): boolean;
   /** The action for this tick, including edited or submitted text input values. */
   menuAction(): MenuAction | null;
@@ -484,7 +582,11 @@ export interface SpawnEntitySpec {
   parentBone?: string;
 }
 
-/** Native 2D or 3D arc from the actor origin to visible collider centers. */
+/**
+ * 2D or 3D targeting arc from the actor origin to visible collider centers.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface TargetArc {
   range: number;
   /** Defaults to 60 degrees. Use 180 for all directions. */
@@ -521,7 +623,11 @@ export interface ActiveEffect {
   nextPulseTicks: number | null;
 }
 
-/** Native 2D and 3D. Durations count unpaused simulation ticks including the cast tick. */
+/**
+ * 2D and 3D abilities, fixed-tick cooldowns, and status effects. Durations count unpaused simulation ticks including the cast tick.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface AbilityApi {
   define(actor: string, id: string, spec: AbilitySpec): boolean;
   /** Returns the affected entity, or null if the cast failed. */
@@ -544,7 +650,11 @@ export interface MeleeSpec {
   recoveryTicks?: number;
 }
 
-/** Native kinematic behavior on a configured navigation surface. */
+/**
+ * Kinematic NPC behavior on a configured navigation surface.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface NpcSpec {
   speed: number;
   radius: number;
@@ -581,7 +691,11 @@ export interface CombatState {
   hits: { target: string; damage: number; remaining: number }[];
 }
 
-/** Native glTF pose mixing driven by the base clip clock. */
+/**
+ * glTF pose blend trees and masked bone layers driven by the base clip clock.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface AnimationMix {
   tree?: {
     value: number;
@@ -601,7 +715,11 @@ export interface AnimationMix {
   }[];
 }
 
-/** Three consecutive glTF nodes. Pole and target are mesh-local points. */
+/**
+ * Three consecutive glTF nodes for 3D two-bone IK. Pole and target are mesh-local points.
+ * @target desktop, web
+ * @stability experimental
+ */
 export type IKChain = {
   root: string;
   mid: string;
@@ -624,6 +742,11 @@ export interface AnimationCue {
   time: number;
 }
 
+/**
+ * Root-motion extraction and detached clip cue configuration.
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface AnimationMotionSpec {
   /** Extract horizontal movement from a glTF scene root. Include local Y with vertical. */
   root?: { node: string; vertical?: boolean };
@@ -652,6 +775,7 @@ export interface PointLightSpec {
 }
 
 export interface ParticleBurstSpec {
+  /** Desktop-only velocity cone, wind, drag, and lifetime curves. Ignored by the browser player. @target desktop @stability experimental */
   profile?: ParticleProfile;
   /** Render a 3D ribbon from this offset to each particle. */
   tailOffset?: [number, number, number];
@@ -686,7 +810,11 @@ export interface InventoryView {
   modifiers: Record<string, number | undefined>;
 }
 
-/** Native 2D and 3D. Mutations are atomic. Counts exclude worn equipment. */
+/**
+ * 2D and 3D item stacks and equipment slots on desktop and web. Mutations are atomic. Counts exclude worn equipment.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface InventoryApi {
   configure(owner: string, catalog: InventoryCatalog): boolean;
   add(owner: string, item: string, count?: number): boolean;
@@ -700,7 +828,11 @@ export interface InventoryApi {
   modifier(owner: string, key: string): number;
 }
 
-/** Native only. Each value is copied and must fit in 4096 bytes of JSON. */
+/**
+ * Per-entity JSON components on desktop and web. Each value is copied and must fit in 4096 bytes of JSON.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface ComponentApi {
   set(entity: string, key: string, value: unknown): boolean;
   get<T = unknown>(entity: string, key: string): T | null;
@@ -718,7 +850,11 @@ export interface GameEvent<T = unknown> {
   payload: T;
 }
 
-/** Native only. All readers see the same events for one tick after emission. */
+/**
+ * Scene-local fixed-tick event bus on desktop and web. All readers see the same events for one tick after emission.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface EventApi {
   emit(topic: string, payload?: unknown): boolean;
   read<T = unknown>(topic?: string): GameEvent<T>[];
@@ -790,7 +926,11 @@ export interface PoolStats {
   reused: number;
 }
 
-/** Native 2D and 3D scene-local entity pools. Pooled entities are not persistent across scenes. */
+/**
+ * 2D and 3D scene-local entity pools on desktop and web. Pooled entities are not persistent across scenes.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface PoolApi {
   create(pool: string, spec: PoolSpec): boolean;
   /** Acquire a slot and spawn a live entity reset to the template, or null when full or invalid. */
@@ -813,6 +953,11 @@ export interface LocalizationConfig {
   locale: string;
   catalogs: Record<string, Record<string, string>>;
 }
+/**
+ * String localization catalogs with deterministic fallback and single-pass interpolation.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface LocalizationApi {
   configure(config: LocalizationConfig): boolean;
   setLocale(locale: string): boolean;
@@ -831,37 +976,59 @@ export interface NetworkSnapshot {
   localPlayerId: number | null;
   players: NetworkPlayerInput[];
 }
+/**
+ * Fixed-tick multiplayer input session bridge (`kardyn host` on desktop and `?ws=` on web).
+ * @target desktop, web
+ * @stability experimental
+ */
 export interface NetworkApi {
   snapshot(): NetworkSnapshot;
   /** Replace this tick's local input. Returns false offline or for invalid input. */
   submitInput(input: NetworkInput): boolean;
 }
 
+/**
+ * Simulation and presentation surface passed to `KardynScript` lifecycle hooks.
+ * Members default to `@target desktop, web` and `@stability stable-candidate` unless annotated otherwise.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface WorldApi {
   readonly tick: number;
   readonly dt: number;
   readonly elapsedSecs: number;
   readonly hasReplay: boolean;
   readonly isTest: boolean;
-  /** A native menu is currently suspending gameplay. */
+  /** A retained menu with `pause: true` is currently suspending gameplay. @target desktop, web @stability stable-candidate */
   isPaused(): boolean;
+  /** Hosted multiplayer input session preview. @target desktop, web @stability experimental */
   readonly network: NetworkApi;
+  /** Digital bindings, profiles, pointer state, and axes. @target desktop, web @stability stable-candidate */
   readonly input: InputApi;
+  /** Normalized HUD primitives and retained menus. @target desktop, web @stability stable-candidate */
   readonly ui: HudApi;
+  /** Scene-carried key-value gameplay state. @target desktop, web @stability stable-candidate */
   readonly state: StateApi;
+  /** Pre-solver contact watches. @target desktop, web @stability experimental */
   readonly impacts: ImpactApi;
+  /** Per-entity JSON components. @target desktop, web @stability stable-candidate */
   readonly components: ComponentApi;
+  /** One-tick scene event bus. @target desktop, web @stability stable-candidate */
   readonly events: EventApi;
+  /** Fixed-capacity scene-local entity pools. @target desktop, web @stability stable-candidate */
   readonly pools: PoolApi;
+  /** Item stacks and equipment slots. @target desktop, web @stability stable-candidate */
   readonly inventory: InventoryApi;
+  /** Cooldown abilities and status effects. @target desktop, web @stability stable-candidate */
   readonly abilities: AbilityApi;
-  /** Native catalogs with deterministic fallback and single-pass interpolation. */
+  /** String catalogs with deterministic fallback and single-pass interpolation. @target desktop, web @stability stable-candidate */
   readonly i18n: LocalizationApi;
-  /** Small string preferences independent of save slots. Tests and replays use memory. */
+  /** Small string preferences independent of save slots. Tests and replays use memory. @target desktop, web @stability stable-candidate */
   readonly settings: {
     get(key: string): string | null;
     set(key: string, value: string): boolean;
   };
+  /** Immediate-mode world-space debug lines, boxes, and spheres. @target desktop, web @stability stable-candidate */
   readonly debug: DebugApi;
 
   getEntity(name: string): EntityState | null;
@@ -877,10 +1044,21 @@ export interface WorldApi {
   applyImpulse(name: string, x: number, y: number, z?: number): boolean;
   setAngularVelocity(name: string, wx: number, wy: number, wz?: number): boolean;
   applyAngularImpulse(name: string, tx: number, ty: number, tz?: number): boolean;
-  /** Request the camera before movement. Placement resolves after physics. */
+  /**
+   * 3D collision-aware orbit camera. Request before movement; placement resolves after physics.
+   * Browser physics approximates camera clearance against JavaScript collider shapes.
+   * @target desktop, web
+   * @stability experimental
+   */
   orbitCamera(subject: string, input: OrbitCameraInput): OrbitView | null;
-  /** Call once per fixed tick for an unparented, kinematic 3D character. */
+  /**
+   * 3D character motor. Call once per fixed tick for an unparented, kinematic 3D character.
+   * Browser physics runs a JavaScript approximation of the native Jolt 3D sweep.
+   * @target desktop, web
+   * @stability experimental
+   */
   moveThirdPerson(name: string, input: ThirdPersonInput): ThirdPersonResult | null;
+  /** Swept kinematic character movement on desktop and web. @target desktop, web @stability stable-candidate */
   moveCharacter(
     name: string,
     dx: number,
@@ -899,6 +1077,12 @@ export interface WorldApi {
     orthoHeight?: number,
   ): void;
   shakeCamera(intensity: number, duration: number): void;
+  /**
+   * Desktop 3D post-processing and projected decals (`undefined` in the browser player).
+   * Refused by `kardyn validate --target web` unless guarded.
+   * @target desktop
+   * @stability experimental
+   */
   setPostProcess(spec: PostProcessSpec): void;
   cameraRay(normX: number, normY: number, aspect?: number): Ray;
 
@@ -917,59 +1101,76 @@ export interface WorldApi {
   playMusic(clip: string, volume?: number, looping?: boolean, pitch?: number, fadeInSeconds?: number): void;
   /** Fade from the current gain. Omitted, non-positive and non-finite fades are instant. */
   stopMusic(fadeOutSeconds?: number): void;
-  /** Native. Transition music with crossfade or fade-out-in, curve, and optional time continuity. */
+  /** Transition music with crossfade or fade-out-in, curve, and optional time continuity. @target desktop, web @stability stable-candidate */
   transitionMusic(spec: MusicTransitionSpec): boolean;
   /** Set linear bus volume in [0, 2]. Optional fadeSeconds in [0, 60] ramps from the current gain. */
   setAudioBusVolume(bus: AudioBus, volume: number, fadeSeconds?: number): boolean;
   getAudioBusVolume(bus: AudioBus): number;
-  /** Native. Configure a per-bus filter, or pass null to bypass. Invalid input preserves the current filter. */
+  /** Configure a per-bus filter, or pass null to bypass. Invalid input preserves the current filter. @target desktop, web @stability stable-candidate */
   setAudioBusFilter(bus: AudioBus, spec: AudioBusFilterSpec | null): boolean;
   getAudioBusFilter(bus: AudioBus): AudioBusFilterSpec;
-  /** Native. Set a sub-bus send level in [0, 1] to the shared aux effect bus. Rejects "master". */
+  /** Set a sub-bus send level in [0, 1] to the shared aux effect bus. Rejects "master". @target desktop, web @stability stable-candidate */
   setAudioBusSend(bus: AudioSubBus, level: number, fadeSeconds?: number): boolean;
   getAudioBusSend(bus: AudioSubBus): number;
-  /** Native. Configure the shared stereo aux effect ("delay" or "room"), or pass null to disable. */
+  /** Configure the shared stereo aux effect ("delay" or "room"), or pass null to disable. @target desktop, web @stability stable-candidate */
   setAudioAuxEffect(spec: AudioAuxEffectSpec | null): boolean;
   getAudioAuxEffect(): AudioAuxEffectSpec;
-  /** Native. Prepare one declared scene and its scripts on a worker. Activate with loadScene. */
+  /** Prepare one declared scene in advance (worker on desktop, descriptor prefetch on web). Activate with loadScene. @target desktop, web @stability stable-candidate */
   preloadScene(relativePath: string): boolean;
-  /** Native. Carry a scene-defined root and its components across same-mode scene changes. */
+  /** Carry a scene-defined root and its components across same-mode scene changes. @target desktop, web @stability stable-candidate */
   setPersistent(name: string, enabled: boolean): boolean;
-  /** Queue a transition at the end of this tick. Wait for a matching preload if necessary. */
+  /** Queue a transition at the end of this tick. Wait for a matching preload if necessary. @target desktop, web @stability stable-candidate */
   loadScene(relativePath: string): boolean;
-  /** Protects unreadable, incompatible and future-format slots from overwrite. Tests and replays use memory. */
+  /** Protects unreadable, incompatible and future-format slots from overwrite. Tests and replays use memory. @target desktop, web @stability stable-candidate */
   saveSlot(slot: string): boolean;
-  /** Register saved inventory owners first. A failed native load preserves current progress. */
+  /** Register saved inventory owners first. A failed load preserves current progress. @target desktop, web @stability stable-candidate */
   loadSlot(slot: string): boolean;
-  /** Loads once. Initialize new progress only for a missing slot. */
+  /** Loads once. Initialize new progress only for a missing slot. @target desktop, web @stability stable-candidate */
   loadSlotStatus(slot: string): "loaded" | "missing" | "invalid" | "unavailable";
-  /** Name of the active machine state at the last completed tick, or null for manual playback. */
+  /** Name of the active machine state at the last completed tick, or null for manual playback. @target desktop, web @stability stable-candidate */
   animationState(name: string): string | null;
-  /** Replace native motion tracks, or pass null to disable. */
+  /** Replace root-motion and clip event tracks, or pass null to disable. @target desktop, web @stability experimental */
   setAnimationMotion(name: string, spec: AnimationMotionSpec | null): boolean;
-  /** Detached events from the last animation step, in chronological order. */
+  /** Detached events from the last animation step, in chronological order. @target desktop, web @stability experimental */
   animationEvents(name: string): (AnimationCue & { clip: string })[];
-  /** World-space movement applied during the last animation step, or null if disabled. */
+  /** World-space movement applied during the last animation step, or null if disabled. @target desktop, web @stability experimental */
   rootMotion(name: string): [number, number, number] | null;
-  /** Update a declared input. Transitions run after onFixedUpdate. */
+  /** Update a declared input. Transitions run after onFixedUpdate. @target desktop, web @stability stable-candidate */
   setAnimationParameter(name: string, key: string, value: boolean | number): boolean;
-  /** Supplying a clip takes over playback from the machine. */
+  /** Supplying a clip takes over playback from the machine. @target desktop, web @stability stable-candidate */
   setAnimation(name: string, spec: AnimationControlSpec): boolean;
-  /** Native 3D. Replace up to eight disjoint two-bone chains atomically. Pass [] to clear. */
+  /**
+   * 3D two-bone inverse kinematics. Replace up to eight disjoint chains atomically; pass [] to clear.
+   * @target desktop, web
+   * @stability experimental
+   */
   setIK(name: string, chains: IKChain[]): boolean;
-  /** Replace a native mix, or pass null to show the underlying clip. */
+  /** Replace a pose blend tree or masked layers, or pass null to show the underlying clip. @target desktop, web @stability experimental */
   setAnimationMix(name: string, mix: AnimationMix | null): boolean;
+  /** Update the active blend-tree parameter. @target desktop, web @stability experimental */
   setAnimationBlendValue(name: string, value: number): boolean;
-  /** Layer index starts at zero. Weight ranges from zero to one. */
+  /** Layer index starts at zero. Weight ranges from zero to one. @target desktop, web @stability experimental */
   setAnimationLayerWeight(name: string, index: number, weight: number): boolean;
-  /** Native scenes support 64 named lights. Existing lights can still be updated at capacity. */
+  /** Scenes declare up to 64 named lights; browser WebGPU and WebGL mesh shaders evaluate the first four. @target desktop, web @stability stable-candidate */
   setLight(name: string, spec: PointLightSpec): boolean;
-  /** Replace the emitter configuration, or remove it with null. */
+  /**
+   * Desktop persistent entity particle emitter (`undefined` in the browser player).
+   * Refused by `kardyn validate --target web` unless guarded.
+   * @target desktop
+   * @stability experimental
+   */
   setEmitter(name: string, spec: ParticleEmitterDesc | null): boolean;
-  /** Replace the trail configuration and clear its recorded points, or remove it with null. */
+  /**
+   * Desktop world-space motion ribbon trail (`undefined` in the browser player).
+   * Refused by `kardyn validate --target web` unless guarded.
+   * @target desktop
+   * @stability experimental
+   */
   setTrail(name: string, spec: TrailDesc | null): boolean;
+  /** One-shot particle burst on desktop and web (browser bursts ignore `spec.profile`). @target desktop, web @stability stable-candidate */
   spawnParticles(spec: ParticleBurstSpec): boolean;
 
+  /** First-hit solid raycast on desktop and web. @target desktop, web @stability stable-candidate */
   raycast(
     ox: number,
     oy: number,
@@ -982,42 +1183,46 @@ export interface WorldApi {
     exclude?: string,
   ): RaycastHit | null;
 
-  /** Native 3D solid intersections, nearest first. Sensors are skipped. */
+  /** 3D solid entry/exit intersections, nearest first. Sensors are skipped. @target desktop, web @stability experimental */
   raycastAll(
     ox: number, oy: number, oz: number,
     dx: number, dy: number, dz: number,
     maxDistance: number, exclude?: string,
   ): RaySpan[];
-  /** Resolve a native 3D shot and apply point impulses to dynamic bodies. */
+  /** Resolve a 3D ballistic shot and apply point impulses to dynamic bodies. @target desktop, web @stability experimental */
   fireRound(spec: RoundSpec): RoundImpact[];
-  /** Closest matching visible entity, with names breaking distance ties. */
+  /** Closest matching visible entity, with names breaking distance ties. @target desktop, web @stability stable-candidate */
   interactionTarget(actor: string, arc: TargetArc): string | null;
-  /** Starts one attack. Each target takes damage at most once per swing. */
+  /** Starts one attack. Each target takes damage at most once per swing. @target desktop, web @stability stable-candidate */
   startMelee(actor: string, spec: MeleeSpec): boolean;
   combatState(name: string): CombatState | null;
   setHealth(name: string, points: number): boolean;
   /** Actual points removed, or null for invalid input or an entity without health. */
   damage(name: string, amount: number): number | null;
 
-  /** Collider overlaps, sorted by distance to center then name. Includes sensors. */
+  /** Collider overlaps, sorted by distance to center then name. Includes sensors. @target desktop, web @stability stable-candidate */
   overlapSphere(origin: [number, number, number], radius: number, options?: SpatialFilter): string[];
-  /** Visible centers within the inclusive cone. Occluders default to all solid layers. */
+  /** Visible centers within the inclusive cone. Occluders default to all solid layers. @target desktop, web @stability stable-candidate */
   visionCone(origin: [number, number, number], direction: [number, number, number], radius: number,
     halfAngleDeg: number, options?: SpatialFilter & { occluders?: number }): string[];
-  /** Cast to the named target. The layer filter selects possible blockers. */
+  /** Cast to the named target. The layer filter selects possible blockers. @target desktop, web @stability stable-candidate */
   hasLineOfSight(origin: [number, number, number], target: string, options?: SpatialFilter): boolean;
 
-  /** Take control of a solid root kinematic body after configuring navigation. */
+  /** Take control of a solid root kinematic body after configuring navigation. @target desktop, web @stability experimental */
   configureNpc(name: string, spec: NpcSpec): boolean;
+  /** Release an NPC controller and stop its active route. @target desktop, web @stability experimental */
   stopNpc(name: string): boolean;
+  /** Current NPC controller state, or null when unconfigured. @target desktop, web @stability experimental */
   npcState(name: string): NpcState | null;
-  /** Replace the walkable surface and stop all current routes on success. */
+  /** Replace the walkable surface and stop all current routes on success. @target desktop, web @stability experimental */
   configureNavigation(surface: NavigationSurface): boolean;
-  /** Waypoints after start, including the projected destination. Null if unreachable. */
+  /** Waypoints after start, including the projected destination. Null if unreachable. @target desktop, web @stability experimental */
   findPath(start: NavPoint, goal: NavPoint, radius?: number): NavPoint[] | null;
-  /** Follow a path with a kinematic body. Speed is in world units per second. */
+  /** Follow a path with a kinematic body. Speed is in world units per second. @target desktop, web @stability experimental */
   setDestination(name: string, goal: NavPoint, options: { speed: number; radius: number }): boolean;
+  /** Cancel an active navigation route. @target desktop, web @stability experimental */
   stopNavigation(name: string): boolean;
+  /** Current route status for a named actor. @target desktop, web @stability experimental */
   navigationStatus(name: string): "idle" | "moving" | "arrived" | "unreachable" | "blocked";
 
   rand(): number;
@@ -1025,6 +1230,11 @@ export interface WorldApi {
   assert(condition: boolean, message: string): void;
 }
 
+/**
+ * Script module lifecycle hooks invoked by desktop and browser runtimes.
+ * @target desktop, web
+ * @stability stable-candidate
+ */
 export interface KardynScript {
   onInit?(world: WorldApi): void;
   onFixedUpdate?(world: WorldApi, dt: number): void;
