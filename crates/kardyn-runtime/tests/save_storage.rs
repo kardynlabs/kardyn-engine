@@ -54,6 +54,10 @@ export function onFixedUpdate(w) {
     let settings = r#"{"button":"KeyF"}"#;
     fs::write(&slot, equipped).unwrap();
     fs::write(&prefs, settings).unwrap();
+    let journal = saves.join(".kardyn-init");
+    fs::create_dir(&journal).unwrap();
+    fs::write(journal.join("decision"), [1]).unwrap();
+    fs::write(journal.join("plan.json"), "{").unwrap();
     let recording = root.join("input.json");
     let mut sim = Simulation::from_scene_file_for_recording(&path).unwrap();
     let initial = sim.snapshot();
@@ -86,6 +90,8 @@ export function onFixedUpdate(w) {
     assert_eq!(expected.first_bit_diff(&replay.snapshot()), None);
     assert_eq!(fs::read_to_string(slot).unwrap(), equipped);
     assert_eq!(fs::read_to_string(prefs).unwrap(), settings);
+    assert_eq!(fs::read(journal.join("decision")).unwrap(), [1]);
+    assert_eq!(fs::read_to_string(journal.join("plan.json")).unwrap(), "{");
 }
 
 #[test]

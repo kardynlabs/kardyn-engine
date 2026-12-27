@@ -34,7 +34,11 @@ impl SavedProgress {
             std::io::ErrorKind::NotFound => SlotLoad::Missing,
             _ => SlotLoad::Unavailable,
         })?;
-        let disk = serde_json::from_slice(&bytes).map_err(|_| SlotLoad::Invalid)?;
+        Self::decode(&bytes)
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, SlotLoad> {
+        let disk = serde_json::from_slice(bytes).map_err(|_| SlotLoad::Invalid)?;
         let (state, inventories) = match disk {
             DiskProgress::Versioned {
                 schema_version: SAVE_SCHEMA_VERSION,
@@ -155,7 +159,14 @@ mod tests {
             assert!(core.commit_initialization().is_err());
             assert_eq!(std::fs::read(&slot).unwrap(), unsupported);
             assert!(!saves.join("a.json").exists());
-            assert_eq!(std::fs::read_dir(saves).unwrap().count(), 1);
+            let files: BTreeSet<_> = std::fs::read_dir(&saves)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(
+                files,
+                BTreeSet::from([slot, saves.join(".kardyn-storage.lock")])
+            );
         }
     }
 

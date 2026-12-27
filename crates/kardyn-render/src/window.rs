@@ -60,6 +60,13 @@ pub trait WindowHost {
         false
     }
 
+    /// Request cache invalidation before the next frame loads assets.
+    /// Return true once after replacing a scene, even if the asset root is unchanged.
+    /// Leave this false on failed transitions and ordinary hot reloads.
+    fn take_asset_reset(&mut self) -> bool {
+        false
+    }
+
     /// Override the initial window root when a game switches scene directories.
     fn asset_root(&self) -> Option<&Path> {
         None
@@ -956,6 +963,11 @@ fn prepare_window_frame_streaming_and_hud<H: WindowHost>(
     snapshot: &mut WorldSnapshot,
     input: &WindowRenderFrameInput<'_>,
 ) -> Option<crate::StreamStatus> {
+    // Consume the reset before accepting worker results for the new scene.
+    if host.take_asset_reset() {
+        core.invalidate_all_assets();
+        *stream_bridge = crate::streaming::WindowStreamBridge::new();
+    }
     let stream_status = if core.is_streaming_enabled() {
         core.poll_streaming();
         let status = core.streaming_status();
@@ -1864,11 +1876,16 @@ mod tests {
     }
 
     struct StreamingSpyHost {
+        reset_assets: bool,
         updates: Vec<crate::StreamStatus>,
         prefetch_on_update: Option<(usize, PathBuf)>,
     }
 
     impl WindowHost for StreamingSpyHost {
+        fn take_asset_reset(&mut self) -> bool {
+            std::mem::take(&mut self.reset_assets)
+        }
+
         fn fixed_dt(&self) -> f32 {
             1.0 / 60.0
         }
@@ -1957,6 +1974,7 @@ mod tests {
         wait_until_ready(&renderer.core, 3);
 
         let mut host = StreamingSpyHost {
+            reset_assets: false,
             updates: Vec::new(),
             prefetch_on_update: None,
         };
@@ -1993,6 +2011,35 @@ mod tests {
             "F3 HUD should reflect the single pre-render poll, got {:?}",
             snap.hud
         );
+
+        // One old texture is resident and two completions are still queued.
+        host.reset_assets = true;
+        let status = prepare_window_frame_streaming_and_hud(
+            &mut renderer.core,
+            &mut host,
+            &mut bridge,
+            &history,
+            &mut snap,
+            &input,
+        )
+        .unwrap();
+        assert_eq!(status.cached_textures, 0);
+        assert_eq!(status.ready_to_commit, 0);
+        assert_eq!(
+            prefetcher.prefetch_texture(&p1),
+            crate::StreamSubmit::Queued
+        );
+        wait_until_ready(&renderer.core, 1);
+        let status = prepare_window_frame_streaming_and_hud(
+            &mut renderer.core,
+            &mut host,
+            &mut bridge,
+            &history,
+            &mut snap,
+            &input,
+        )
+        .unwrap();
+        assert_eq!(status.cached_textures, 1);
     }
 
     #[test]
@@ -2085,6 +2132,7 @@ mod tests {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut host = StreamingSpyHost {
+            reset_assets: false,
             updates: Vec::new(),
             // On frame 3 (call index 2), prefetch a 4th asset and wait for decode inside
             // on_streaming_update to verify it is not prematurely committed in the same frame.
