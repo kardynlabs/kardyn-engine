@@ -10,7 +10,42 @@ use uuid::Uuid;
 pub const SOURCE: &str = env!("KARDYN_SOURCE_HASH");
 pub const OFFICIAL_RELEASE_PUBLIC_KEY: &[u8; 32] =
     include_bytes!("../../../keys/kardyn-release.pub");
-const ID_FILE: &str = "kardyn.project";
+pub(crate) const ID_FILE: &str = "kardyn.project";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectMetadata {
+    pub schema_version: u32,
+    pub project_id: Uuid,
+}
+
+impl ProjectMetadata {
+    pub fn parse(value: &str) -> Result<Self> {
+        let metadata = if value.trim_start().starts_with('{') {
+            let parsed: Self =
+                serde_json::from_str(value).context("invalid kardyn.project JSON")?;
+            ensure!(
+                parsed.schema_version == 1,
+                "unsupported kardyn.project schema_version {} (expected 1)",
+                parsed.schema_version
+            );
+            parsed
+        } else {
+            Self {
+                schema_version: 0,
+                project_id: Uuid::parse_str(value.trim()).context("invalid kardyn.project UUID")?,
+            }
+        };
+        ensure!(!metadata.project_id.is_nil(), "invalid nil project UUID");
+        Ok(metadata)
+    }
+}
+
+pub fn check_entry(scene: &Path) -> Result<()> {
+    let entry = crate::project::entry_path(scene)?;
+    project(entry.parent().context("scene has no parent")?)?;
+    Ok(())
+}
 
 pub fn project(dir: &Path) -> Result<Option<Uuid>> {
     let path = dir.join(ID_FILE);
@@ -18,9 +53,7 @@ pub fn project(dir: &Path) -> Result<Option<Uuid>> {
         return Ok(None);
     }
     let value = fs::read_to_string(path)?;
-    let id = Uuid::parse_str(value.trim()).context("invalid kardyn.project UUID")?;
-    ensure!(!id.is_nil(), "invalid nil project UUID");
-    Ok(Some(id))
+    Ok(Some(ProjectMetadata::parse(&value)?.project_id))
 }
 
 pub fn initialize(dir: &Path) -> Result<Uuid> {

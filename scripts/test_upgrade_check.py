@@ -1,0 +1,65 @@
+"""Focused tests for upgrade-gate failure detection."""
+
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+spec = importlib.util.spec_from_file_location("upgrade_check", Path(__file__).with_name("check-upgrade.py"))
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+
+class UpgradeCheckTests(unittest.TestCase):
+    def test_expected_failure_requires_nonzero_exit_and_the_specific_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            env = gate.isolated_env(cwd)
+            fragment = "missing-upgrade-module"
+            for exit_code, message in ((0, fragment), (1, "unrelated error")):
+                with self.subTest(exit_code=exit_code, message=message):
+                    code = f"import sys; sys.stderr.write({message!r}); sys.exit({exit_code})"
+                    with self.assertRaisesRegex(gate.GateFailure, f"got exit {exit_code}"):
+                        gate.run(sys.executable, "-c", code, cwd=cwd, env=env, failure=(fragment,))
+            code = f"import sys; sys.exit({fragment!r})"
+            gate.run(sys.executable, "-c", code, cwd=cwd, env=env, failure=(fragment,))
+
+    def test_output_check_detects_changed_bytes_and_extra_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            artifact = output / "game"
+            artifact.write_bytes(b"original")
+            before = gate.snapshot_tree(output)
+            gate.require_unchanged(output, before, "Failed rebuild")
+            artifact.write_bytes(b"modified")
+            (output / "leftover").mkdir()
+            with self.assertRaisesRegex(gate.GateFailure, "game, leftover"):
+                gate.require_unchanged(output, before, "Failed rebuild")
+
+    def test_signal_drift_checks_semantics_after_successful_replays(self):
+        summary = {
+            "state": {"last_score": "0", "last_hits": "0", "save_failed": "false"},
+            "hud": [{"text": "SIGNAL LOCKED"}, {"text": "Score: 878"}],
+        }
+        with patch.object(gate, "inspect_replay", side_effect=[{}, summary]):
+            with self.assertRaisesRegex(gate.GateFailure, "expected last_score=878, got 0"):
+                gate.check_signal_drift(Path("candidate"), Path("signal-drift"), {})
+
+    def test_child_process_uses_isolated_storage_and_opt_out(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict(os.environ, {"KARDYN_TELEMETRY": "1", "DO_NOT_TRACK": "0"}):
+                env = gate.isolated_env(root)
+            code = "import os; print(os.environ['KARDYN_TELEMETRY'], os.environ['DO_NOT_TRACK'])"
+            self.assertEqual(gate.run(sys.executable, "-c", code, cwd=root, env=env).strip(), "0 1")
+            self.assertEqual(Path(env["KARDYN_GAME_DATA_HOME"]), root / "player-data")
+            self.assertEqual(Path(env["TMPDIR"]), root / "temp")
+            self.assertEqual(Path(env["HOME"]), root / "home")
+
+
+if __name__ == "__main__":
+    unittest.main()

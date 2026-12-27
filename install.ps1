@@ -6,8 +6,8 @@ $Version = if ($env:KARDYN_VERSION) { $env:KARDYN_VERSION } else { $DefaultVersi
 $InstallDir = if ($env:KARDYN_INSTALL_DIR) { $env:KARDYN_INSTALL_DIR } else { Join-Path $HOME ".kardyn\bin" }
 
 if ($Version -eq "latest") {
-    $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=1"
-    $Version = $Release[0].tag_name
+    $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest"
+    $Version = $Release.tag_name
     if (-not $Version) {
         throw "Could not resolve latest release tag from GitHub."
     }

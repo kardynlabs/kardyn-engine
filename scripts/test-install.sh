@@ -10,18 +10,20 @@ cat > "$root/curl" <<'MOCK'
 #!/bin/sh
 set -eu
 case "$2" in
-  *.sha256)
+  */releases/latest) echo '{"tag_name":"v0.0.0"}' > "$4" ;;
+  */releases/download/v0.0.0/*.tar.gz.sha256)
     case "$scenario" in
       missing) exit 22 ;;
       incorrect) echo wrong > "$4" ;;
       valid) shasum -a 256 "${4%.sha256}" > "$4" ;;
     esac ;;
-  *)
+  */releases/download/v0.0.0/*.tar.gz)
     project=$(basename "$2" .tar.gz)
     dir=$(dirname "$4")
     mkdir "$dir/$project"
     printf '#!/bin/sh\necho fixture\n' > "$dir/$project/kardyn"
     tar -czf "$4" -C "$dir" "$project" ;;
+  *) echo "unexpected URL $2" >&2; exit 1 ;;
 esac
 MOCK
 chmod +x "$root/curl"
@@ -33,4 +35,6 @@ for scenario in missing incorrect; do
   test "$(cat "$KARDYN_INSTALL_DIR/kardyn")" = original
 done
 scenario=valid sh install.sh
+test "$("$KARDYN_INSTALL_DIR/kardyn" --version)" = fixture
+KARDYN_VERSION=latest scenario=valid sh install.sh
 test "$("$KARDYN_INSTALL_DIR/kardyn" --version)" = fixture

@@ -14,6 +14,8 @@ without changing the scene. Running it again prints the same ID. Scenes
 without an adjacent ID still work and report a null project ID. They do
 not contribute to distinct project counts.
 
+The optional [metadata upgrade](v0.24.0.md) changes the file format while preserving the ID. Older tools require the original text file. When making an independent copy, exclude both `kardyn.project` and `kardyn.project.bak`.
+
 ## Check a package
 
 ```sh

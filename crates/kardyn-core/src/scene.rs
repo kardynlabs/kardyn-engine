@@ -85,6 +85,13 @@ pub struct Scene {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneMeta {
+    /// An omitted version denotes the original scene format.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "scene_schema"
+    )]
+    pub schema_version: Option<u32>,
     pub name: String,
     pub mode: PhysicsMode,
     #[serde(default = "default_fixed_dt")]
@@ -103,6 +110,18 @@ pub struct SceneMeta {
     /// Optional list of relative scene paths reachable via `world.loadScene(...)` (used by `kardyn package`).
     #[serde(default)]
     pub scenes: Vec<String>,
+}
+
+fn scene_schema<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    let version = u32::deserialize(deserializer)?;
+    if version != 1 {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported scene schema_version {version} (expected 1)"
+        )));
+    }
+    Ok(Some(version))
 }
 
 fn default_fixed_dt() -> f32 {

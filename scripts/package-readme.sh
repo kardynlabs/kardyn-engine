@@ -47,6 +47,8 @@ cat <<'GUIDE'
 
 ## Guides
 
+Read the [v0.24.0 upgrade notes](docs/v0.24.0.md) before changing project metadata. Check your [target platform](docs/target-validation.md) and [test a previous build](docs/upgrade-checks.md).
+
 See the [v0.23.0 upgrade notes](docs/v0.23.0.md) for the standalone `kardyn init --template third-person-3d` starter template and compact entity-filtered MCP inspection.
 
 See the [v0.22.0 upgrade notes](docs/v0.22.0.md) for the standalone `kardyn init --template signal-drift` starter and the [Signal Drift walkthrough](docs/signal-drift.md).

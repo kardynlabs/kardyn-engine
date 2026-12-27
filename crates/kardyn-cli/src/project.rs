@@ -1,5 +1,7 @@
 //! Dependency traversal shared by packaging, native exports and headless validation.
 
+mod target;
+
 use crate::fingerprint;
 use anyhow::{Context, Result, ensure};
 use kardyn_core::{ColliderShape, Scene};
@@ -9,6 +11,7 @@ use kardyn_script::ScriptSnapshot;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+pub use target::Target;
 
 #[derive(clap::Args)]
 pub struct Options {
@@ -20,6 +23,9 @@ pub struct Options {
     /// List all files that depend on this project-relative file, including indirectly.
     #[arg(long, value_name = "PATH")]
     affected_by: Option<PathBuf>,
+    /// Check scene, asset, and script compatibility for a target runtime (desktop or web).
+    #[arg(long, value_enum)]
+    target: Option<Target>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -487,11 +493,19 @@ struct Report {
     files: BTreeMap<String, File>,
     #[serde(skip_serializing_if = "Option::is_none")]
     affected: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<Target>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_validation: Option<target::TargetReport>,
 }
 
 pub fn validate(opts: Options) -> Result<()> {
     let entry = entry_path(&opts.scene)?;
     let graph = Graph::discover(&entry, None, true)?;
+    let target_validation = opts
+        .target
+        .map(|t| target::validate_target(&graph, t))
+        .transpose()?;
     let mut report = Report {
         schema_version: 1,
         entry_scene: graph.relative(&entry)?,
@@ -503,6 +517,8 @@ pub fn validate(opts: Options) -> Result<()> {
             .as_deref()
             .map(|p| graph.affected(p))
             .transpose()?,
+        target: opts.target,
+        target_validation,
     };
     for (path, node) in &graph.nodes {
         let name = graph.relative(path)?;
@@ -524,13 +540,28 @@ pub fn validate(opts: Options) -> Result<()> {
     }
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!(
-            "PASS {} ({} files, {} bytes)",
-            report.entry_scene,
-            report.files.len(),
-            report.total_bytes
-        );
+    }
+    if let Some(ref tr) = report.target_validation
+        && !tr.compatible
+    {
+        anyhow::bail!("{}", target::format_failure(&report.entry_scene, tr));
+    }
+    if !opts.json {
+        if let Some(target) = report.target {
+            println!(
+                "PASS {} ({} files, {} bytes, target={target})",
+                report.entry_scene,
+                report.files.len(),
+                report.total_bytes
+            );
+        } else {
+            println!(
+                "PASS {} ({} files, {} bytes)",
+                report.entry_scene,
+                report.files.len(),
+                report.total_bytes
+            );
+        }
         if let Some(affected) = report.affected {
             for path in affected {
                 println!("  {path}");

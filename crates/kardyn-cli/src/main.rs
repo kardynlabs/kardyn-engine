@@ -18,6 +18,7 @@ mod project;
 mod publication;
 mod scene_write;
 mod telemetry;
+mod upgrade;
 mod video;
 
 use anyhow::{Result, bail};
@@ -62,8 +63,10 @@ enum SkillsAction {
 enum Command {
     /// Export a desktop binary, browser game or native mobile project.
     Export(export_native::ExportOptions),
-    /// Validate a scene and all its declared dependencies without running gameplay.
+    /// Validate a scene, its declared dependencies, and optional target compatibility without running gameplay.
     Validate(project::Options),
+    /// Preview or apply a project metadata migration. Never changes the project UUID.
+    Upgrade(upgrade::Options),
     /// Host a 60 Hz script input session over WebSocket and UDP on a trusted network.
     Host(host::Options),
     /// Check a packaged game's files and compare its packaging executable.
@@ -292,6 +295,7 @@ fn main() -> Result<()> {
 fn execute(command: Command) -> Result<()> {
     match command {
         Command::Export(opts) => {
+            fingerprint::check_entry(&opts.scene)?;
             if opts.target.android || opts.target.ios {
                 export_mobile::export(&opts.scene, &opts.out, opts.target.android, opts.force)?;
             } else if opts.target.web {
@@ -301,6 +305,7 @@ fn execute(command: Command) -> Result<()> {
             }
         }
         Command::Validate(opts) => project::validate(opts)?,
+        Command::Upgrade(opts) => upgrade::run(opts)?,
         Command::Host(opts) => host::run(opts)?,
         Command::Verify(opts) => opts.check()?,
         Command::ProjectId { dir } => println!("{}", fingerprint::initialize(&dir)?),
@@ -320,6 +325,7 @@ fn execute(command: Command) -> Result<()> {
             width,
             height,
         } => {
+            fingerprint::check_entry(&scene)?;
             if editor {
                 return editor::open(scene, window_title, width, height);
             }
