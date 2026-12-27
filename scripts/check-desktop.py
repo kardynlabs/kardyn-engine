@@ -4,6 +4,7 @@ import json
 import os
 import platform
 import importlib.util
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -13,8 +14,16 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 
-def check_web(folder, version):
+WEB_MODULES = (
+    'scene.json', 'kardyn.js', 'index.html', 'webgpu.mjs', 'physics.mjs',
+    'animation.mjs', 'gameplay.mjs', 'net.mjs', 'ui_audio_input.mjs', 'audio_stream.mjs',
+)
+
+
+def check_web(folder, version, mode, required_assets):
     manifest = json.loads((folder / 'manifest.json').read_bytes())
+    if manifest['format'] != 'kardyn-web-v1':
+        raise RuntimeError('Unexpected web manifest format')
     if manifest['engine_version'] != version or manifest['entry_scene'] != 'scene.json':
         raise RuntimeError('Wrong web runtime version or entry scene')
     actual = {file.relative_to(folder).as_posix(): file
@@ -23,7 +32,7 @@ def check_web(folder, version):
     entries = manifest['files']
     if len(entries) != len(actual) or {entry['path'] for entry in entries} != set(actual):
         raise RuntimeError('Web manifest differs from packaged resources')
-    for path in ('scene.json', 'kardyn.js', 'index.html', 'webgpu.mjs', 'physics.mjs'):
+    for path in (*WEB_MODULES, *required_assets):
         if path not in actual or not actual[path].stat().st_size:
             raise RuntimeError(f'Missing web resource: {path}')
     for entry in entries:
@@ -31,7 +40,18 @@ def check_web(folder, version):
         if (asset.stat().st_size != entry['bytes'] or
                 gate.file_digest(asset) != entry['sha256']):
             raise RuntimeError(f'Web resource digest mismatch: {asset.name}')
+    if json.loads(actual['scene.json'].read_bytes())['scene']['mode'] != mode:
+        raise RuntimeError('Wrong scene mode')
     return len(entries)
+
+
+def export_web(cli, project, workspace, env, version, mode, required_assets):
+    gate.run(cli, 'validate', project, '--target', 'web', cwd=workspace, env=env)
+    web = workspace / ('Browser export ' + mode)
+    gate.run(cli, 'export', '--web', project, '--out', web, cwd=workspace, env=env)
+    relocated = workspace / ('Browser moved ' + mode)
+    web.rename(relocated)
+    return check_web(relocated, version, mode, required_assets)
 
 
 def verify(cli, version):
@@ -46,6 +66,16 @@ def verify(cli, version):
             raise RuntimeError(current)
         report = dict(version=current, os=platform.system(), arch=platform.machine(),
                       binary_sha256=gate.file_digest(cli), projects=[])
+        animated = workspace / 'Animated arm'
+        source = Path(__file__).resolve().parents[1] / 'examples' / 'animated-3d'
+        shutil.copytree(source, animated)
+        original_scene = gate.snapshot_tree(animated)
+        report['web'] = {'animated-3d': export_web(
+            cli, animated, workspace, env, version, '3d',
+            ('assets/script.js', 'assets/assets/robot_arm.gltf', 'assets/assets/robot_arm.bin',
+             'assets/assets/cad_pedestal.glb', 'assets/assets/chime.wav'),
+        )}
+        gate.require_unchanged(animated, original_scene, 'Animated browser export')
         projects = [('signal-drift', gate.check_signal_drift), ('third-person-3d', gate.check_beacon)]
         for name, check in projects:
             project = workspace / name
@@ -59,10 +89,10 @@ def verify(cli, version):
             run(cli, 'validate', project, '--target', 'desktop', cwd=root, env=env)
             check(cli, project, env)
             if name == 'signal-drift':
-                run(cli, 'validate', project, '--target', 'web', cwd=root, env=env)
-                web = workspace / 'Browser export'
-                run(cli, 'export', '--web', project, '--out', web, cwd=root, env=env)
-                report['verified_web_files'] = check_web(web, version)
+                report['web'][name] = export_web(
+                    cli, project, workspace, env, version, '2d',
+                    ('assets/title.js', 'assets/shared.js', 'assets/arena.json', 'assets/summary.json'),
+                )
                 gate.require_unchanged(project, snapshot, 'Browser export')
             output = root / 'native build'
             run(cli, 'export', '--native', 'scene.toml', '--name', 'trial', '--out', output, cwd=project, env=env)

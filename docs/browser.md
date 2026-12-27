@@ -1,6 +1,6 @@
 # Browser player
 
-Use the v0.21.0 desktop archive to export games. For an existing game, read the [upgrade notes](v0.21.0.md). The CLI embeds the browser modules at build time. Rebuild it after editing files under `web/` in a source checkout.
+Use the desktop archive for the version you plan to ship. Use the [packaging checks](v0.27.0.md) to test the CLI with sample games, then run your own export in each supported browser. The CLI embeds the browser modules at build time. Rebuild it after editing files under `web/` in a source checkout.
 
 ## Export and play
 
