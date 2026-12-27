@@ -28,6 +28,8 @@ foreach ($scenario in "missing", "incorrect", "valid", "latest") {
         "missing" { "missing checksum" }
         "incorrect" { "SHA-256 checksum mismatch*" }
         "valid" { "reached extraction" }
+        "latest" { "reached extraction" }
+        default { throw "Unknown installer test scenario: $scenario" }
     }
     try {
         & "$PSScriptRoot/../install.ps1"
