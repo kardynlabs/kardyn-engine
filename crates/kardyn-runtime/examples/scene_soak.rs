@@ -13,9 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::borrow::Cow;
-use std::fs::{self, File};
+use std::fs;
 use std::hint::black_box;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -223,8 +222,10 @@ pub fn parse_proc_status(content: &str) -> ProcessMemorySample {
 
 #[cfg(target_os = "linux")]
 pub fn sample_process_memory() -> Option<ProcessMemorySample> {
+    use std::io::Read;
+
     // Use a fixed stack buffer so memory sampling itself allocates zero heap bytes.
-    let mut file = File::open("/proc/self/status").ok()?;
+    let mut file = fs::File::open("/proc/self/status").ok()?;
     let mut buf = [0u8; 8192];
     let mut len = 0usize;
     while len < buf.len() {
