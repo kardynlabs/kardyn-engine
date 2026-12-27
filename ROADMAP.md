@@ -1,8 +1,8 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The latest stable release is [v0.24.0](docs/v0.24.0.md). Defer mobile stability work and further editor changes.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The latest stable release is [v0.25.0](docs/v0.25.0.md). Defer mobile stability work and further editor changes.
 
-Kardyn v0.24.0 adds project versioning, upgrade checks and [desktop and web validation](docs/target-validation.md). Existing projects keep their UUID and can use the original metadata format. The TypeScript SDK now marks candidate and experimental APIs.
+Kardyn v0.25.0 adds [save recovery](docs/v0.25.0.md) during scene initialization, desktop asset cleanup on scene changes and [memory checks](docs/perf-gate.md) for 2D and 3D games.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
@@ -13,7 +13,7 @@ Kardyn v0.24.0 adds project versioning, upgrade checks and [desktop and web vali
 The goal is a general-purpose 2D and 3D engine that developers can upgrade without losing projects, builds or player progress. Use games to check the engine. Keep performance-critical work in Rust and gameplay scripts in TypeScript.
 
 - **v0.24.0, compatibility (released).** Validate supported targets, classify SDK capabilities, version project metadata and run games created with the previous CLI. See the [migration guide](docs/v0.24.0.md).
-- **v0.25.0, stability.** Test interrupted writes, recover the last good state, and track memory and loaded assets through repeated scene changes.
+- **v0.25.0, stability (released).** Test interrupted writes, recover the last good state, and track memory and loaded assets through repeated scene changes.
 - **v0.26.0, performance.** Measure and optimize CPU and GPU work on representative hardware. Check large scenes against repeatable baselines.
 - **v0.27.0, platform reliability.** Verify installation, packaging and gameplay on Linux, Windows and macOS. Exercise the supported browser subset in real browsers.
 - **v0.28.0, developer experience.** Improve diagnostics, migration tools, debugging, SDK and guides based on integration failures.
