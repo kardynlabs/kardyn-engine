@@ -108,3 +108,84 @@ fn desktop_project_keeps_web_debug_locations() {
     let text = invoke(&root, &["doctor", "--target", "web"], false);
     assert!(String::from_utf8_lossy(&text.stdout).contains("world.setTrail"));
 }
+
+#[test]
+fn streamed_replay_matches_individual_filtered_inspections() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/third-person-3d");
+    let base = [
+        "inspect",
+        "scene.toml",
+        "--replay",
+        "replay.json",
+        "--entity",
+        "courier",
+        "--ticks",
+    ];
+    let output = invoke(&dir, &[&base[..], &["65", "--every", "30"]].concat(), true);
+    let checkpoints: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(checkpoints.len(), 4);
+    for (sample, tick) in checkpoints.iter().zip([0, 30, 60, 65]) {
+        let expected = json(
+            &dir,
+            &[&base[..], &[tick.to_string().as_str()]].concat(),
+            true,
+        );
+        assert_eq!(sample["elapsed_ticks"], tick);
+        assert_eq!(sample["snapshot"], expected);
+    }
+}
+
+#[test]
+fn trace_requires_a_positive_interval_and_finite_endpoint() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/signal-drift");
+    invoke(&dir, &["inspect", "scene.toml", "--every", "1"], false);
+    invoke(
+        &dir,
+        &["inspect", "scene.toml", "--ticks", "12", "--every", "0"],
+        false,
+    );
+    let start = json(
+        &dir,
+        &["inspect", "scene.toml", "--ticks", "0", "--every", "1"],
+        true,
+    );
+    assert_eq!(start["elapsed_ticks"], 0);
+    assert_eq!(
+        start["snapshot"],
+        json(&dir, &["inspect", "scene.toml"], true)
+    );
+}
+
+#[test]
+fn trace_continues_through_signal_drift_scene_changes() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/signal-drift");
+    let args = [
+        "inspect",
+        "scene.toml",
+        "--replay",
+        "replay.json",
+        "--compact",
+        "--ticks",
+        "420",
+    ];
+    let result = invoke(&dir, &[&args[..], &["--every", "150"]].concat(), true);
+    let checkpoints: Vec<Value> = std::str::from_utf8(&result.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(checkpoints.len(), 4);
+    for (sample, tick) in checkpoints.iter().zip([0, 150, 300, 420]) {
+        assert_eq!(sample["elapsed_ticks"], tick);
+        assert_eq!(sample["snapshot"]["tick"], tick);
+    }
+    assert_ne!(
+        checkpoints[0]["snapshot"]["entities"],
+        checkpoints[1]["snapshot"]["entities"]
+    );
+    assert_eq!(checkpoints[3]["snapshot"], json(&dir, &args, true));
+}

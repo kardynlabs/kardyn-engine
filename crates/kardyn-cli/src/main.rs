@@ -196,6 +196,9 @@ enum Command {
         scene: PathBuf,
         #[arg(long)]
         ticks: Option<u64>,
+        /// Stream JSON Lines at tick zero, each interval and the final tick.
+        #[arg(long, requires = "ticks", value_name = "TICKS")]
+        every: Option<std::num::NonZeroU64>,
         #[arg(long)]
         replay: Option<PathBuf>,
         /// Filter output to specific entity names (repeatable).
@@ -293,6 +296,31 @@ fn main() -> Result<()> {
     if let Some(activity) = activity {
         let _ = telemetry::record(activity);
     }
+    Ok(())
+}
+
+fn write_snapshot(
+    mut output: impl std::io::Write,
+    elapsed: Option<u64>,
+    snapshot: &impl serde::Serialize,
+) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct Checkpoint<'a, T> {
+        elapsed_ticks: u64,
+        snapshot: &'a T,
+    }
+    if let Some(elapsed_ticks) = elapsed {
+        serde_json::to_writer(
+            &mut output,
+            &Checkpoint {
+                elapsed_ticks,
+                snapshot,
+            },
+        )?;
+    } else {
+        serde_json::to_writer_pretty(&mut output, snapshot)?;
+    }
+    writeln!(output)?;
     Ok(())
 }
 
@@ -550,6 +578,7 @@ fn execute(command: Command) -> Result<()> {
             physics_debug,
             scene,
             ticks,
+            every,
             replay,
             entities,
             tags,
@@ -557,22 +586,35 @@ fn execute(command: Command) -> Result<()> {
         } => {
             let replay_log = load_replay(replay.as_ref())?;
             let mut sim = load_sim(&scene, false, replay_log)?;
-            let n = ticks.unwrap_or(0);
-            sim.step_ticks(n)?;
-            let mut snap = sim.snapshot();
-            if physics_debug {
-                snap.debug_lines.extend(sim.collider_debug_lines());
-            }
+            let end = ticks.unwrap_or(0);
             let filter = mcp::SnapshotFilter {
                 entities,
                 tags,
                 compact: compact.then_some(true),
             };
-            if filter.is_active() {
-                let output = mcp::format_snapshot(&snap, &filter)?;
-                println!("{}", serde_json::to_string_pretty(&output)?);
-            } else {
-                println!("{}", serde_json::to_string_pretty(&snap)?);
+            // Use the requested replay interval independently of the active scene.
+            let mut elapsed = 0;
+            let mut next = if every.is_some() { 0 } else { end };
+            let step = every.map_or(end, |interval| interval.get());
+            loop {
+                sim.step_ticks(next - elapsed)?;
+                elapsed = next;
+                let mut snap = sim.snapshot();
+                if physics_debug {
+                    snap.debug_lines.extend(sim.collider_debug_lines());
+                }
+                let checkpoint = every.map(|_| elapsed);
+                let mut output = std::io::stdout().lock();
+                if filter.is_active() {
+                    let state = mcp::format_snapshot(&snap, &filter)?;
+                    write_snapshot(&mut output, checkpoint, &state)?;
+                } else {
+                    write_snapshot(&mut output, checkpoint, &snap)?;
+                }
+                if elapsed == end {
+                    break;
+                }
+                next = elapsed.saturating_add(step).min(end);
             }
         }
         Command::Bench(options) => bench::run(options)?,
