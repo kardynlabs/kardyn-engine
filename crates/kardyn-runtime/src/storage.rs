@@ -61,7 +61,7 @@ struct PendingFile {
     after: String,
     slot: Option<SavedProgress>,
     replace: bool,
-    original_preferences: Option<String>,
+    original: Option<String>,
 }
 
 #[derive(Default)]
@@ -89,7 +89,7 @@ impl PendingWrites {
             after: serde_json::to_string_pretty(&slot)?,
             slot: Some(slot),
             replace,
-            original_preferences: None,
+            original: None,
         })
     }
 
@@ -97,7 +97,7 @@ impl PendingWrites {
         &mut self,
         root: &Path,
         after: String,
-        original_preferences: Option<String>,
+        original: Option<String>,
     ) -> Result<()> {
         self.stage(PendingFile {
             root: root.to_owned(),
@@ -105,7 +105,7 @@ impl PendingWrites {
             after,
             slot: None,
             replace: true,
-            original_preferences,
+            original,
         })
     }
 
@@ -117,17 +117,24 @@ impl PendingWrites {
             previous.is_some() || self.0.len() < MAX_ENTRIES,
             "too many initialized storage writes"
         );
-        let staged_bytes = self.0.values().map(|file| file.after.len()).sum::<usize>()
-            - previous.map_or(0, |file| file.after.len());
+        // Preserve the first snapshot even if the script stages the same slot again.
+        if let Some(previous) = previous {
+            pending.original = previous.original.clone();
+        } else if pending.slot.is_some() {
+            pending.original = read_text(&path, MAX_JOURNAL_BYTES)?;
+            ensure!(
+                pending.original.is_some() == pending.replace,
+                "slot changed before staging: {}",
+                path.display()
+            );
+        }
+        let size =
+            |file: &PendingFile| file.after.len() + file.original.as_ref().map_or(0, String::len);
+        let staged_bytes = self.0.values().map(size).sum::<usize>() - previous.map_or(0, size);
         ensure!(
-            pending.after.len() <= MAX_JOURNAL_BYTES - staged_bytes,
+            size(&pending) <= MAX_JOURNAL_BYTES - staged_bytes,
             "initialized storage writes exceed the size limit"
         );
-
-        if let Some(previous) = previous {
-            pending.replace = previous.replace;
-            pending.original_preferences = previous.original_preferences.clone();
-        }
         self.0.insert(path, pending);
         Ok(())
     }
@@ -159,27 +166,17 @@ impl PendingWrites {
             recover_locked(root)?;
         }
 
-        let mut remaining =
-            MAX_JOURNAL_BYTES - self.0.values().map(|file| file.after.len()).sum::<usize>();
         for pending in self.0.into_values() {
             let root = &roots[&pending.root];
             let path = pending.target.path(root)?;
-            let before = read_text(&path, remaining)?;
-            if let Some(before) = &before {
-                remaining -= before.len();
-            }
+            let before = pending.original;
             ensure!(
-                pending.replace || before.is_none(),
-                "storage file appeared during initialization: {}",
+                read_text(&path, MAX_JOURNAL_BYTES)? == before,
+                "storage file changed during initialization: {}",
                 path.display()
             );
-            match pending.target {
-                Target::Slot(_) if before.is_some() => validate_slot(&path)?,
-                Target::Preferences => ensure!(
-                    before == pending.original_preferences,
-                    "preferences changed during initialization"
-                ),
-                _ => {}
+            if matches!(pending.target, Target::Slot(_)) && before.is_some() {
+                validate_slot(&path)?;
             }
             let plan = plans.get_mut(root).context("missing storage root")?;
             plan.entries.push(Entry {

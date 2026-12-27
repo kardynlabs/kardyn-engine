@@ -58,6 +58,40 @@ fn initialized_storage_validates_all_destinations_before_committing() {
 }
 
 #[test]
+fn initialization_never_replaces_newer_progress_or_recreates_a_deleted_slot() {
+    for external in [Some(r#"{"level":"3"}"#), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("run.json");
+        fs::write(&path, OLD_SLOT).unwrap();
+        let mut writes = PendingWrites::default();
+        let stage = |writes: &mut PendingWrites| {
+            writes
+                .stage_slot(
+                    root,
+                    Target::Slot("run".into()),
+                    SavedProgress::decode(NEW_SLOT.as_bytes()).unwrap(),
+                    true,
+                )
+                .unwrap();
+        };
+        stage(&mut writes);
+        writes
+            .stage_preferences(root, NEW_PREFS.into(), None)
+            .unwrap();
+        match external {
+            Some(contents) => fs::write(&path, contents).unwrap(),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        stage(&mut writes);
+        assert!(writes.commit(|_| Ok(())).is_err());
+        assert_eq!(read_text(&path, 256).unwrap().as_deref(), external);
+        assert!(!Target::Preferences.path(root).unwrap().exists());
+        assert!(!root.join(JOURNAL).exists());
+    }
+}
+
+#[test]
 fn storage_recovery_discards_an_interrupted_preparation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
