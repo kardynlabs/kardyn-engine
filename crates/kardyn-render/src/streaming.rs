@@ -2035,7 +2035,7 @@ impl RenderCore {
         self.gpu_linear_textures.clear();
         self.material_bgs.clear();
         self.static_meshes
-            .retain(|(k, _, _), _| k.starts_with("__heightfield::"));
+            .retain(|(k, _, _), _| k.starts_with("__heightfield::") || k.starts_with("__prim_"));
         self.static_skinned_meshes.clear();
         if matches!(self.env_cache_key, EnvCacheKey::File(_, _)) {
             self.reset_env_to_default();
@@ -2058,7 +2058,9 @@ impl RenderCore {
         removed |= self.gpu_linear_textures.len() != before;
 
         let before = self.static_meshes.len();
-        self.static_meshes.retain(|(k, _, _), _| k != canon_str);
+        let rigid_node_key = format!("__gltf_node::{canon_str}");
+        self.static_meshes
+            .retain(|(k, _, _), _| k != canon_str && k != &rigid_node_key);
         removed |= self.static_meshes.len() != before;
 
         let before = self.static_skinned_meshes.len();

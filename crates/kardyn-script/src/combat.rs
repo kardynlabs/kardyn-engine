@@ -44,20 +44,30 @@ pub(super) fn install<'js>(
     let h = host.clone();
     bridge.set(
         "setHealth",
-        Function::new(ctx.clone(), move |name: String, v: Value<'js>| {
-            points(v).is_some_and(|hp| h.borrow_mut().set_health(&name, hp))
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |name: rquickjs::CString<'js>, v: Value<'js>| {
+                std::str::from_utf8(name.as_bytes())
+                    .ok()
+                    .zip(points(v))
+                    .is_some_and(|(n, hp)| h.borrow_mut().set_health(n, hp))
+            },
+        )?,
     )?;
     let h = host.clone();
     bridge.set(
         "damage",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, name: String, v: Value<'js>| match points(v)
-                .and_then(|n| h.borrow_mut().damage(&name, n))
-            {
-                Some(amount) => Value::new_float(ctx, amount as f64),
-                None => Value::new_null(ctx),
+            move |ctx: Ctx<'js>, name: rquickjs::CString<'js>, v: Value<'js>| {
+                match std::str::from_utf8(name.as_bytes())
+                    .ok()
+                    .zip(points(v))
+                    .and_then(|(n, amount)| h.borrow_mut().damage(n, amount))
+                {
+                    Some(amount) => Value::new_float(ctx, amount as f64),
+                    None => Value::new_null(ctx),
+                }
             },
         )?,
     )?;
@@ -65,8 +75,11 @@ pub(super) fn install<'js>(
         "combatState",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
-                let Some(state) = host.borrow().combat_state(&name) else {
+            move |ctx: Ctx<'js>, name: rquickjs::CString<'js>| -> rquickjs::Result<Value<'js>> {
+                let Ok(name_str) = std::str::from_utf8(name.as_bytes()) else {
+                    return Ok(Value::new_null(ctx));
+                };
+                let Some(state) = host.borrow().combat_state(name_str) else {
                     return Ok(Value::new_null(ctx));
                 };
                 let obj = Object::new(ctx.clone())?;

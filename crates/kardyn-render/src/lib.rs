@@ -189,6 +189,71 @@ struct PostUniforms {
 struct MaterialUniforms {
     emissive_and_normal_scale: [f32; 4],
     alpha_params: [f32; 4], // alpha_cutoff, alpha_mode (0/1/2), double_sided, camera_space
+    pbr_factors: [f32; 4],  // metallic_scale, roughness_scale, has_normal_tex, has_mr_tex
+    tex_flags: [f32; 4],    // has_albedo_tex, has_emissive_tex, 0, 0
+}
+
+const PRIM_BOX_KEY: &str = "__prim_box";
+const PRIM_SPHERE_KEY: &str = "__prim_sphere";
+const MAX_MATERIAL_BGS: usize = 2048;
+
+#[derive(Default)]
+struct SceneBuildScratch {
+    opaque_batch_pool: Vec<MeshBatch>,
+    instanced_vec_pool: Vec<Vec<(Visibility, InstanceRaw)>>,
+    occluders: Vec<occlusion::Occluder>,
+    debug_verts: Vec<DebugVertex>,
+    skinned_instances: Vec<SkinnedInstanceRaw>,
+}
+
+impl SceneBuildScratch {
+    fn take_batch(&mut self, material_key: MaterialKey, cast_shadow: bool) -> MeshBatch {
+        if let Some(mut b) = self.opaque_batch_pool.pop() {
+            b.material_key = material_key;
+            b.cast_shadow = cast_shadow;
+            b.vertices.clear();
+            b.indices.clear();
+            b
+        } else {
+            MeshBatch::new(material_key, cast_shadow)
+        }
+    }
+
+    fn recycle_batch(&mut self, mut batch: MeshBatch) {
+        if self.opaque_batch_pool.len() >= 64 {
+            return;
+        }
+        batch.vertices.clear();
+        batch.indices.clear();
+        if batch.vertices.capacity() > 131_072 {
+            batch.vertices.shrink_to(131_072);
+        }
+        if batch.indices.capacity() > 262_144 {
+            batch.indices.shrink_to(262_144);
+        }
+        batch.material_key = MaterialKey::default();
+        self.opaque_batch_pool.push(batch);
+    }
+
+    fn take_instance_vec(&mut self) -> Vec<(Visibility, InstanceRaw)> {
+        if let Some(mut v) = self.instanced_vec_pool.pop() {
+            v.clear();
+            v
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn recycle_instance_vec(&mut self, mut v: Vec<(Visibility, InstanceRaw)>) {
+        if self.instanced_vec_pool.len() >= 128 {
+            return;
+        }
+        v.clear();
+        if v.capacity() > 65_536 {
+            v.shrink_to(65_536);
+        }
+        self.instanced_vec_pool.push(v);
+    }
 }
 
 /// Grow-only persistent GPU vertex/index buffer slot reused across frames.
@@ -369,12 +434,14 @@ pub(crate) struct RenderCore {
     reference_mode: bool,
     instance_scratch: Vec<InstanceRaw>,
     previous_instances: Vec<InstanceRaw>,
+    scene_scratch: SceneBuildScratch,
     samples: u32,
     shadow_signatures: [Option<u64>; 3],
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     shadow_pipeline: wgpu::RenderPipeline,
     instanced_shadow_pipeline: wgpu::RenderPipeline,
+    instanced_solid_shadow_pipeline: wgpu::RenderPipeline,
     skinned_shadow_pipeline: wgpu::RenderPipeline,
     shadow_array_view: wgpu::TextureView,
     shadow_layer_views: [wgpu::TextureView; 3],
@@ -1042,48 +1109,56 @@ impl RenderCore {
             },
         );
 
-        let instanced_shadow_pipeline = shader_cache.create_render_pipeline(
-            &device,
-            wgpu::RenderPipelineDescriptor {
-                label: Some("kardyn-instanced-shadow-pipeline"),
-                layout: Some(&shadow_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shadow_shader,
-                    entry_point: Some("vs_shadow_instanced"),
-                    buffers: &[
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<[f32; 3]>() as u64,
-                            ..shadow_vertex_layout
-                        }),
-                        Some(shadow_instance_layout),
-                    ],
-                    compilation_options: Default::default(),
-                },
-                fragment: None,
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 2.0,
-                        clamp: 0.0,
+        let make_instanced_shadow = |label: &str, cull_mode: Option<wgpu::Face>| {
+            shader_cache.create_render_pipeline(
+                &device,
+                wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&shadow_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shadow_shader,
+                        entry_point: Some("vs_shadow_instanced"),
+                        buffers: &[
+                            Some(wgpu::VertexBufferLayout {
+                                array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+                                ..shadow_vertex_layout.clone()
+                            }),
+                            Some(shadow_instance_layout.clone()),
+                        ],
+                        compilation_options: Default::default(),
                     },
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            },
+                    fragment: None,
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        unclipped_depth: false,
+                        conservative: false,
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: depth_format,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState {
+                            constant: 2,
+                            slope_scale: 2.0,
+                            clamp: 0.0,
+                        },
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                },
+            )
+        };
+        let instanced_shadow_pipeline =
+            make_instanced_shadow("kardyn-instanced-shadow-pipeline", None);
+        let instanced_solid_shadow_pipeline = make_instanced_shadow(
+            "kardyn-instanced-solid-shadow-pipeline",
+            Some(wgpu::Face::Back),
         );
 
         let skinned_shadow_pipeline = shader_cache.create_render_pipeline(
@@ -1936,6 +2011,8 @@ impl RenderCore {
             &pbr_sampler,
             0.0,
             [0.0; 3],
+            [1.0, 1.0],
+            [false, false, false, false],
             AlphaMode::Opaque,
             0.5,
             false,
@@ -1965,6 +2042,7 @@ impl RenderCore {
             queue,
             shadow_pipeline,
             instanced_shadow_pipeline,
+            instanced_solid_shadow_pipeline,
             skinned_shadow_pipeline,
             shadow_array_view,
             shadow_layer_views,
@@ -2042,6 +2120,7 @@ impl RenderCore {
             reference_mode: false,
             instance_scratch: Vec::new(),
             previous_instances: Vec::new(),
+            scene_scratch: SceneBuildScratch::default(),
             instance_cap,
             skinned_instance_buf,
             skinned_instance_cap,
@@ -2437,6 +2516,23 @@ impl RenderCore {
             .and_then(|k| self.gpu_linear_textures.get(k).map(|(_, v)| v))
             .unwrap_or(&self.white_mr_view);
 
+        let has_albedo = key
+            .albedo_key
+            .as_deref()
+            .is_some_and(|k| self.gpu_srgb_textures.contains_key(k));
+        let has_normal = key
+            .normal_key
+            .as_deref()
+            .is_some_and(|k| self.gpu_linear_textures.contains_key(k));
+        let has_mr = key
+            .mr_key
+            .as_deref()
+            .is_some_and(|k| self.gpu_linear_textures.contains_key(k));
+        let has_emissive = key
+            .emissive_key
+            .as_deref()
+            .is_some_and(|k| self.gpu_srgb_textures.contains_key(k));
+
         let bg = create_material_bg(
             &self.device,
             &self.material_bgl,
@@ -2451,12 +2547,17 @@ impl RenderCore {
             &self.pbr_sampler,
             key.normal_scale(),
             key.emissive(),
+            [key.metallic_factor(), key.roughness_factor()],
+            [has_albedo, has_normal, has_mr, has_emissive],
             key.alpha_mode,
             key.alpha_cutoff(),
             key.double_sided,
             key.camera_space,
             "kardyn-material-bg",
         );
+        if self.material_bgs.len() >= MAX_MATERIAL_BGS {
+            self.material_bgs.clear();
+        }
         self.material_bgs.insert(key.clone(), (combined_stamp, bg));
     }
 
@@ -2651,6 +2752,49 @@ impl RenderCore {
         }
     }
 
+    fn ensure_static_rigid_hierarchy_meshes(
+        &mut self,
+        canon_key: &str,
+        stamp: u64,
+        loaded: &LoadedMesh,
+    ) {
+        let prefix = format!("__gltf_node::{canon_key}");
+        for (sec_idx, section) in loaded.rigid_node_sections.iter().enumerate() {
+            if section.indices.is_empty() {
+                continue;
+            }
+            let key = (prefix.clone(), sec_idx, false);
+            let up_to_date = self
+                .static_meshes
+                .get(&key)
+                .is_some_and(|(cached_stamp, _)| *cached_stamp == stamp);
+            if up_to_date {
+                continue;
+            }
+            let mesh = RigidGpuMesh::upload(&self.device, section);
+            self.static_meshes.insert(key, (stamp, mesh));
+        }
+    }
+
+    fn ensure_primitive_meshes(&mut self, need_box: bool, need_sphere: bool) {
+        if need_box {
+            let key = (PRIM_BOX_KEY.to_owned(), 0, false);
+            if !self.static_meshes.contains_key(&key) {
+                let section = mesh::build_unit_box_section();
+                self.static_meshes
+                    .insert(key, (1, RigidGpuMesh::upload(&self.device, &section)));
+            }
+        }
+        if need_sphere {
+            let key = (PRIM_SPHERE_KEY.to_owned(), 0, false);
+            if !self.static_meshes.contains_key(&key) {
+                let section = mesh::build_unit_sphere_section();
+                self.static_meshes
+                    .insert(key, (1, RigidGpuMesh::upload(&self.device, &section)));
+            }
+        }
+    }
+
     fn ensure_static_section(&mut self, key: String, section: &MeshSection) {
         if section.indices.is_empty() {
             return;
@@ -2757,7 +2901,8 @@ impl RenderCore {
         let inv_proj_mat = (depth_remap * proj_mat).inverse();
         let is_3d = matches!(snapshot.mode, PhysicsMode::Mode3D);
         let light = &snapshot.lighting;
-        let light_dir = Vec3::from_array(light.direction).normalize_or(Vec3::new(0.45, 0.85, 0.55));
+        let light_dir =
+            Vec3::from_array(light.direction).normalize_or(Vec3::new(0.45, 0.85, 0.55).normalize());
         let light_center = Vec3::from_array(camera.target);
         let light_view_proj_near = build_light_view_proj(
             light_dir,
@@ -2820,15 +2965,17 @@ impl RenderCore {
             shadows.then(|| Frustum::from_view_proj(light_view_proj_far)),
             (spot_shadow_idx >= 0).then(|| Frustum::from_view_proj(spot_view_proj)),
         ];
-        let occluders = if is_3d && !self.reference_mode {
-            occlusion::collect(
+        let mut occluders = std::mem::take(&mut self.scene_scratch.occluders);
+        if is_3d && !self.reference_mode {
+            occlusion::collect_into(
                 snapshot,
                 Vec3::from_array(camera.position),
                 view_proj.row(3).truncate(),
-            )
+                &mut occluders,
+            );
         } else {
-            Vec::new()
-        };
+            occluders.clear();
+        }
         self.profiler.mark_scene_build_start();
         let BuiltScene {
             occluded_sections,
@@ -2840,8 +2987,11 @@ impl RenderCore {
             pending_textures,
             suppressed_texture_slots,
             pending_static_meshes,
+            pending_rigid_hierarchy_meshes,
             pending_skinned_meshes,
             pending_heightfield_meshes,
+            need_unit_box,
+            need_unit_sphere,
         } = build_scene_batches_with_streaming(
             snapshot,
             camera,
@@ -2854,7 +3004,10 @@ impl RenderCore {
             &mut self.assets,
             self.streamer.as_mut(),
             &self.cached_heightfields,
+            Some((&self.gpu_srgb_textures, &self.gpu_linear_textures)),
+            &mut self.scene_scratch,
         )?;
+        self.scene_scratch.occluders = occluders;
         self.profiler.mark_upload_start();
         if self.streamer.is_some() {
             let mut succeeded_bc7 = Vec::new();
@@ -2912,6 +3065,10 @@ impl RenderCore {
         for (canon_key, stamp, loaded) in pending_static_meshes {
             self.ensure_static_meshes(&canon_key, stamp, &loaded);
         }
+        for (canon_key, stamp, loaded) in pending_rigid_hierarchy_meshes {
+            self.ensure_static_rigid_hierarchy_meshes(&canon_key, stamp, &loaded);
+        }
+        self.ensure_primitive_meshes(need_unit_box, need_unit_sphere);
         for (canon_key, stamp, loaded) in pending_skinned_meshes {
             self.ensure_static_skinned_meshes(&canon_key, stamp, &loaded);
         }
@@ -3047,7 +3204,12 @@ impl RenderCore {
                 .to_array(),
             probe_extent: Vec3::from_array(extents).extend(count as f32).to_array(),
             point_lights: gpu_lights,
-            cluster_scale: [16. / render_width as f32, 8. / render_height as f32, 0., 0.],
+            cluster_scale: [
+                16. / render_width as f32,
+                8. / render_height as f32,
+                1. / self.quality.shadow_map_size.max(1) as f32,
+                0.,
+            ],
             clusters,
             decals,
         };
@@ -3055,7 +3217,9 @@ impl RenderCore {
             .write_buffer(&self.main_ubuf, 0, bytemuck::bytes_of(&main_uniforms));
 
         let debug_vertex_count = if !snapshot.debug_lines.is_empty() {
-            let mut dverts = Vec::with_capacity(snapshot.debug_lines.len() * 2);
+            let mut dverts = std::mem::take(&mut self.scene_scratch.debug_verts);
+            dverts.clear();
+            dverts.reserve(snapshot.debug_lines.len() * 2);
             for line in &snapshot.debug_lines {
                 dverts.push(DebugVertex {
                     position: line.start,
@@ -3072,7 +3236,9 @@ impl RenderCore {
                 bytemuck::cast_slice(&dverts),
                 &[],
             );
-            dverts.len() as u32
+            let count = dverts.len() as u32;
+            self.scene_scratch.debug_verts = dverts;
+            count
         } else {
             0
         };
@@ -3102,8 +3268,9 @@ impl RenderCore {
         let mut opaque_slots = Vec::new();
         let mut transparent_slots = Vec::new();
         let mut pool_cursor = 0usize;
-        let mut push_batch = |b: MeshBatch, dst: &mut Vec<DrawSlot>| {
+        let mut push_batch = |mut b: MeshBatch, dst: &mut Vec<DrawSlot>| {
             if b.indices.is_empty() {
+                self.scene_scratch.recycle_batch(b);
                 return;
             }
             self.ensure_material_bg(&b.material_key);
@@ -3119,12 +3286,16 @@ impl RenderCore {
                 ));
             }
             self.batch_pool[pool_idx].upload(&self.device, &self.queue, vbytes, ibytes);
+            let index_count = b.indices.len() as u32;
+            let cast_shadow = b.cast_shadow;
+            let material_key = std::mem::take(&mut b.material_key);
             dst.push(DrawSlot {
                 pool_idx,
-                material_key: b.material_key,
-                cast_shadow: b.cast_shadow,
-                index_count: b.indices.len() as u32,
+                material_key,
+                cast_shadow,
+                index_count,
             });
+            self.scene_scratch.recycle_batch(b);
         };
         for b in opaque_batches {
             push_batch(b, &mut opaque_slots);
@@ -3135,6 +3306,8 @@ impl RenderCore {
 
         struct InstancedDrawSlot {
             kind: SurfaceKind,
+            encloses_camera: bool,
+            min_depth: f32,
             mesh_key: RigidKey,
             material_key: MaterialKey,
             shadows: [std::ops::Range<u32>; 3],
@@ -3148,25 +3321,35 @@ impl RenderCore {
         let mut previous_ranges = [0..0, 0..0, 0..0, 0..0];
         let mut triangles = 0;
         for ib in instanced_batches {
-            let Some((_, mesh)) = self.static_meshes.get(&ib.mesh_key) else {
+            let InstancedBatch {
+                mesh_key,
+                material_key,
+                encloses_camera,
+                min_depth,
+                instances,
+            } = ib;
+            let Some((_, mesh)) = self.static_meshes.get(&mesh_key) else {
+                self.scene_scratch.recycle_instance_vec(instances);
                 continue;
             };
             let triangle_count = mesh.surface.index_count / 3;
-            if ib.instances.is_empty() {
+            if instances.is_empty() {
+                self.scene_scratch.recycle_instance_vec(instances);
                 continue;
             }
-            self.ensure_material_bg(&ib.material_key);
-            let is_blend = ib.material_key.alpha_mode == AlphaMode::Blend;
+            self.ensure_material_bg(&material_key);
+            let is_blend = material_key.alpha_mode == AlphaMode::Blend;
             let [camera, near, far, spot] =
-                pack_passes(&ib.instances, &mut all_instances, &mut previous_ranges);
+                pack_passes(&instances, &mut all_instances, &mut previous_ranges);
+            self.scene_scratch.recycle_instance_vec(instances);
             triangles += u64::from(triangle_count) * camera.len() as u64;
             let visible = &all_instances[camera.start as usize..camera.end as usize];
             let slot = InstancedDrawSlot {
-                kind: if ib.material_key.alpha_mode != AlphaMode::Opaque
+                kind: if material_key.alpha_mode != AlphaMode::Opaque
                     || visible.iter().any(|inst| inst.tint[3] < 0.02)
                 {
                     SurfaceKind::General
-                } else if ib.material_key.double_sided {
+                } else if material_key.double_sided {
                     SurfaceKind::TwoSidedSolid
                 } else if visible
                     .iter()
@@ -3177,8 +3360,10 @@ impl RenderCore {
                     // Mirrored geometry has reversed winding.
                     SurfaceKind::General
                 },
-                mesh_key: ib.mesh_key,
-                material_key: ib.material_key,
+                encloses_camera,
+                min_depth,
+                mesh_key,
+                material_key,
                 shadows: [near, far, spot],
                 instance_range: camera,
             };
@@ -3188,8 +3373,16 @@ impl RenderCore {
                 instanced_opaque_slots.push(slot);
             }
         }
-        // Draw the foreground first so early-Z rejects hidden surface shading.
-        instanced_opaque_slots.sort_by_key(|s| !s.material_key.camera_space);
+        // Draw foreground first, then group by pipeline kind, putting non-enclosing objects
+        // front-to-back before large enclosing backdrops/halls to maximize Early-Z rejection.
+        instanced_opaque_slots.sort_by_key(|s| {
+            (
+                !s.material_key.camera_space,
+                s.kind as u8,
+                s.encloses_camera,
+                s.min_depth.max(0.0).to_bits(),
+            )
+        });
         self.instance_stats = InstanceStats {
             draws: [0; 4],
             occluded_sections,
@@ -3211,7 +3404,8 @@ impl RenderCore {
             instance_range: std::ops::Range<u32>,
         }
 
-        let mut all_skinned_instances: Vec<SkinnedInstanceRaw> = Vec::new();
+        let mut all_skinned_instances = std::mem::take(&mut self.scene_scratch.skinned_instances);
+        all_skinned_instances.clear();
         let mut skinned_opaque_slots: Vec<SkinnedDrawSlot> = Vec::new();
         let mut skinned_transparent_slots: Vec<SkinnedDrawSlot> = Vec::new();
         for sb in skinned_batches {
@@ -3236,6 +3430,7 @@ impl RenderCore {
             }
         }
         self.upload_skinned_instances(&all_skinned_instances);
+        self.scene_scratch.skinned_instances = all_skinned_instances;
         self.profiler.mark_encode_start();
 
         // Pass 1: Active layers of 3-Layer Shadow Array (Layer 0 = CSM Near, Layer 1 = CSM Far, Layer 2 = Spotlight).
@@ -3294,19 +3489,52 @@ impl RenderCore {
                 spass.draw_indexed(0..slot.index_count, 0, 0..1);
             }
             if !instanced_opaque_slots.is_empty() {
-                spass.set_pipeline(&self.instanced_shadow_pipeline);
                 spass.set_bind_group(0, &self.shadow_bgs[layer], &[]);
                 spass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                let mut any_culled = false;
+                let mut bound_uncull = false;
                 for slot in &instanced_opaque_slots {
                     if slot.shadows[layer].is_empty() {
                         continue;
                     }
+                    // Guaranteed-closed convex primitive solids can safely cull shadow back faces.
+                    let cull_back = slot.kind == SurfaceKind::Solid
+                        && (slot.mesh_key.0 == PRIM_BOX_KEY || slot.mesh_key.0 == PRIM_SPHERE_KEY);
+                    if cull_back {
+                        any_culled = true;
+                        continue;
+                    }
                     if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                        if !bound_uncull {
+                            spass.set_pipeline(&self.instanced_shadow_pipeline);
+                            bound_uncull = true;
+                        }
                         self.instance_stats.draws[layer + 1] += 1;
                         let mesh = &mesh.shadow;
                         spass.set_vertex_buffer(0, mesh.vb.slice(..));
                         spass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
                         spass.draw_indexed(0..mesh.index_count, 0, slot.shadows[layer].clone());
+                    }
+                }
+                if any_culled {
+                    spass.set_pipeline(&self.instanced_solid_shadow_pipeline);
+                    for slot in &instanced_opaque_slots {
+                        if slot.shadows[layer].is_empty() {
+                            continue;
+                        }
+                        let cull_back = slot.kind == SurfaceKind::Solid
+                            && (slot.mesh_key.0 == PRIM_BOX_KEY
+                                || slot.mesh_key.0 == PRIM_SPHERE_KEY);
+                        if !cull_back {
+                            continue;
+                        }
+                        if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
+                            self.instance_stats.draws[layer + 1] += 1;
+                            let mesh = &mesh.shadow;
+                            spass.set_vertex_buffer(0, mesh.vb.slice(..));
+                            spass.set_index_buffer(mesh.ib.slice(..), mesh.index_format);
+                            spass.draw_indexed(0..mesh.index_count, 0, slot.shadows[layer].clone());
+                        }
                     }
                 }
             }
@@ -4704,6 +4932,8 @@ fn create_material_bg(
     pbr_sampler: &wgpu::Sampler,
     normal_scale: f32,
     emissive: [f32; 3],
+    pbr_factors: [f32; 2],
+    tex_present: [bool; 4], // [albedo, normal, mr, emissive]
     alpha_mode: AlphaMode,
     alpha_cutoff: f32,
     double_sided: bool,
@@ -4722,6 +4952,18 @@ fn create_material_bg(
             alpha_mode_f,
             if double_sided { 1.0 } else { 0.0 },
             if camera_space { 1.0 } else { 0.0 },
+        ],
+        pbr_factors: [
+            pbr_factors[0],
+            pbr_factors[1],
+            if tex_present[1] { 1.0 } else { 0.0 },
+            if tex_present[2] { 1.0 } else { 0.0 },
+        ],
+        tex_flags: [
+            if tex_present[0] { 1.0 } else { 0.0 },
+            if tex_present[3] { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
         ],
     };
     let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -4952,8 +5194,15 @@ fn pack_passes(
 struct InstancedBatch {
     mesh_key: RigidKey,
     material_key: MaterialKey,
+    encloses_camera: bool,
+    min_depth: f32,
     instances: Vec<(Visibility, InstanceRaw)>,
 }
+
+type UploadedTexMaps<'a> = (
+    &'a HashMap<String, (u64, wgpu::TextureView)>,
+    &'a HashMap<String, (u64, wgpu::TextureView)>,
+);
 
 struct SkinnedBatch {
     mesh_key: (String, usize),
@@ -4977,8 +5226,11 @@ struct BuiltScene {
     pending_textures: Vec<(String, bool, u64, MaterialImage)>,
     suppressed_texture_slots: Vec<(PathBuf, bool)>,
     pending_static_meshes: Vec<(String, u64, Arc<LoadedMesh>)>,
+    pending_rigid_hierarchy_meshes: Vec<(String, u64, Arc<LoadedMesh>)>,
     pending_skinned_meshes: Vec<(String, u64, Arc<LoadedMesh>)>,
     pending_heightfield_meshes: Vec<(String, MeshSection)>,
+    need_unit_box: bool,
+    need_unit_sphere: bool,
 }
 
 fn heightfield_cache_key(
@@ -5035,6 +5287,7 @@ fn build_scene_batches(
     assets: &mut AssetCache,
     cached_heightfields: &std::collections::HashSet<String>,
 ) -> Result<BuiltScene, RenderError> {
+    let mut scratch = SceneBuildScratch::default();
     build_scene_batches_with_streaming(
         snapshot,
         camera,
@@ -5044,6 +5297,8 @@ fn build_scene_batches(
         assets,
         None,
         cached_heightfields,
+        None,
+        &mut scratch,
     )
 }
 
@@ -5057,6 +5312,8 @@ fn build_scene_batches_with_streaming(
     assets: &mut AssetCache,
     mut streamer: Option<&mut AssetStreamer>,
     cached_heightfields: &std::collections::HashSet<String>,
+    uploaded_textures: Option<UploadedTexMaps<'_>>,
+    scratch: &mut SceneBuildScratch,
 ) -> Result<BuiltScene, RenderError> {
     let aspect = viewport[0] as f32 / viewport[1] as f32;
     let views = frame.frusta;
@@ -5094,11 +5351,18 @@ fn build_scene_batches_with_streaming(
     let mut pending_static_meshes: Vec<(String, u64, Arc<LoadedMesh>)> = Vec::new();
     let mut seen_static_meshes: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut pending_rigid_hierarchy_meshes: Vec<(String, u64, Arc<LoadedMesh>)> = Vec::new();
+    let mut seen_rigid_hierarchy_meshes: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut pending_skinned_meshes: Vec<(String, u64, Arc<LoadedMesh>)> = Vec::new();
     let mut seen_skinned_meshes: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut pending_heightfield_meshes: Vec<(String, MeshSection)> = Vec::new();
     let mut seen_heightfields: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut need_unit_box = false;
+    let mut need_unit_sphere = false;
+    let mut last_2d_batch: Option<(Option<&str>, usize)> = None;
+    let mut last_prim_batch: Option<(bool, MaterialKey, usize)> = None;
     enum FrameMapEntry {
         Missing,
         FallbackOnly(String),
@@ -5117,8 +5381,16 @@ fn build_scene_batches_with_streaming(
         )
         .inverse(),
     );
+    let cam_fwd = camera_rot * -Vec3::Z;
+    let skip_uploaded_tex = streamer.is_none();
 
     let mut push_pending_tex = |k: &str, is_srgb: bool, stamp: u64, img: &MaterialImage| {
+        if skip_uploaded_tex && let Some((srgb_map, lin_map)) = uploaded_textures {
+            let map = if is_srgb { srgb_map } else { lin_map };
+            if map.get(k).is_some_and(|(s, _)| *s == stamp) {
+                return;
+            }
+        }
         let dedup = (k.to_string(), is_srgb);
         if seen_pending_textures.insert(dedup.clone()) {
             pending_textures.push((dedup.0, is_srgb, stamp, img.clone()));
@@ -5184,6 +5456,7 @@ fn build_scene_batches_with_streaming(
 
     let get_batch = |batches: &mut Vec<MeshBatch>,
                      index: &mut HashMap<(MaterialKey, bool), usize>,
+                     scratch: &mut SceneBuildScratch,
                      mat_key: MaterialKey,
                      cast_shadow: bool|
      -> usize {
@@ -5192,21 +5465,27 @@ fn build_scene_batches_with_streaming(
             i
         } else {
             let i = batches.len();
-            batches.push(MeshBatch::new(mat_key, cast_shadow));
+            batches.push(scratch.take_batch(mat_key, cast_shadow));
             index.insert(key, i);
             i
         }
     };
 
-    // In 2D mode, emit static tilemap quads at bounded background depth with camera-frustum culling.
-    if snapshot.mode == PhysicsMode::Mode2D && !snapshot.tile_visuals.is_empty() {
+    let ortho_2d_bounds = (snapshot.mode == PhysicsMode::Mode2D).then(|| {
         let half_h = camera.ortho_height * 0.5;
         let half_w = half_h * aspect;
-        let min_x = camera.target[0] - half_w;
-        let max_x = camera.target[0] + half_w;
-        let min_y = camera.target[1] - half_h;
-        let max_y = camera.target[1] + half_h;
+        (
+            camera.target[0] - half_w,
+            camera.target[0] + half_w,
+            camera.target[1] - half_h,
+            camera.target[1] + half_h,
+        )
+    });
 
+    // In 2D mode, emit static tilemap quads at bounded background depth with camera-frustum culling.
+    if let Some((min_x, max_x, min_y, max_y)) = ortho_2d_bounds
+        && !snapshot.tile_visuals.is_empty()
+    {
         for tile in &snapshot.tile_visuals {
             let tx = tile.position[0];
             let ty = tile.position[1];
@@ -5221,7 +5500,13 @@ fn build_scene_batches_with_streaming(
                 None => None,
             };
             let mat_key = MaterialKey::new(tex_key, None, None, 0.0, [0.0; 3]);
-            let bi = get_batch(&mut opaque_batches, &mut batch_index, mat_key, false);
+            let bi = get_batch(
+                &mut opaque_batches,
+                &mut batch_index,
+                scratch,
+                mat_key,
+                false,
+            );
             opaque_batches[bi].append_rect_2d(
                 Vec3::new(tx, ty, 0.0),
                 Quat::IDENTITY,
@@ -5259,16 +5544,63 @@ fn build_scene_batches_with_streaming(
 
         match snapshot.mode {
             PhysicsMode::Mode2D => {
+                if !ent.camera_space
+                    && let Some((min_x, max_x, min_y, max_y)) = ortho_2d_bounds
+                {
+                    let cull_r = match prim {
+                        RenderPrimitive::Box | RenderPrimitive::Sprite | RenderPrimitive::Mesh => {
+                            let hx = (size.x * scale.x).abs();
+                            let hy = (size.y * scale.y).abs();
+                            Some(hx.hypot(hy))
+                        }
+                        RenderPrimitive::Circle | RenderPrimitive::Sphere => {
+                            Some((size.x * scale.x).abs().max(0.05))
+                        }
+                        RenderPrimitive::Capsule => {
+                            let r = (size.x * scale.x).abs().max(0.05);
+                            let hh = (size.y * scale.y).abs().max(0.02);
+                            Some(r + hh)
+                        }
+                        RenderPrimitive::Heightfield => continue,
+                        RenderPrimitive::Plane => None,
+                    };
+                    if let Some(r) = cull_r
+                        && (pos.x + r < min_x
+                            || pos.x - r > max_x
+                            || pos.y + r < min_y
+                            || pos.y - r > max_y)
+                    {
+                        continue;
+                    }
+                }
                 // Bounded painter's order in [-0.30, +0.50] so arbitrary entity counts never clip.
                 let z = -0.30 + 0.80 * (idx as f32 / entity_count);
-                let tex_key = match &ent.texture_path {
-                    Some(rel) => {
-                        resolve_map_key(rel, true, assets, &mut streamer, &mut push_pending_tex)?
-                    }
-                    None => None,
+                let bi = if let Some((cached_tex, cached_bi)) = last_2d_batch
+                    && cached_tex == ent.texture_path.as_deref()
+                {
+                    cached_bi
+                } else {
+                    let tex_key = match &ent.texture_path {
+                        Some(rel) => resolve_map_key(
+                            rel,
+                            true,
+                            assets,
+                            &mut streamer,
+                            &mut push_pending_tex,
+                        )?,
+                        None => None,
+                    };
+                    let mat_key = MaterialKey::new(tex_key, None, None, 0.0, [0.0; 3]);
+                    let bi = get_batch(
+                        &mut opaque_batches,
+                        &mut batch_index,
+                        scratch,
+                        mat_key,
+                        false,
+                    );
+                    last_2d_batch = Some((ent.texture_path.as_deref(), bi));
+                    bi
                 };
-                let mat_key = MaterialKey::new(tex_key, None, None, 0.0, [0.0; 3]);
-                let bi = get_batch(&mut opaque_batches, &mut batch_index, mat_key, false);
                 let batch = &mut opaque_batches[bi];
                 match prim {
                     RenderPrimitive::Box | RenderPrimitive::Sprite | RenderPrimitive::Mesh => {
@@ -5379,11 +5711,14 @@ fn build_scene_batches_with_streaming(
                             }
                             let effective_scale =
                                 Vec3::new(scale.x * size.x, scale.y * size.y, scale.z * size.z);
-                            let model_mat =
-                                Mat4::from_scale_rotation_translation(effective_scale, rot, pos)
-                                    .to_cols_array_2d();
+                            let entity_model =
+                                Mat4::from_scale_rotation_translation(effective_scale, rot, pos);
+                            let model_mat = entity_model.to_cols_array_2d();
                             let is_static = loaded.is_static(ent.animation.as_ref());
                             let use_gpu_skinning = !is_static && loaded.supports_gpu_skinning();
+                            let use_gpu_rigid_hierarchy = !is_static
+                                && !use_gpu_skinning
+                                && loaded.supports_gpu_rigid_hierarchy();
 
                             if use_gpu_skinning {
                                 if seen_skinned_meshes.insert(canon_str.clone()) {
@@ -5509,6 +5844,185 @@ fn build_scene_batches_with_streaming(
                                         _pad: [0; 3],
                                     });
                                 }
+                            } else if use_gpu_rigid_hierarchy {
+                                if seen_rigid_hierarchy_meshes.insert(canon_str.clone()) {
+                                    pending_rigid_hierarchy_meshes.push((
+                                        canon_str.clone(),
+                                        stamp,
+                                        Arc::clone(&loaded),
+                                    ));
+                                }
+                                let world_mats = loaded
+                                    .compute_pose_world_matrices_for_render(ent.animation.as_ref());
+                                let mesh_prefix = format!("__gltf_node::{canon_str}");
+                                for draw in &loaded.rigid_node_draws {
+                                    let sec_idx = draw.section_idx;
+                                    let section = &loaded.rigid_node_sections[sec_idx];
+                                    if section.indices.is_empty() {
+                                        continue;
+                                    }
+                                    let node_world = world_mats
+                                        .get(draw.node_idx)
+                                        .copied()
+                                        .unwrap_or(Mat4::IDENTITY);
+                                    let combined = entity_model * node_world;
+                                    let (local_center, local_radius) =
+                                        loaded.rigid_node_bounds[sec_idx];
+                                    let world_center = combined.transform_point3(local_center);
+                                    let max_col = combined
+                                        .x_axis
+                                        .truncate()
+                                        .length()
+                                        .max(combined.y_axis.truncate().length())
+                                        .max(combined.z_axis.truncate().length());
+                                    let world_radius = local_radius * max_col;
+                                    let mut visibility = Visibility::test(
+                                        views,
+                                        world_center,
+                                        world_radius,
+                                        ent.cast_shadow && !ent.camera_space,
+                                    );
+                                    if visibility.0 == 0 && !preload_only {
+                                        continue;
+                                    }
+                                    if !ent.camera_space
+                                        && !preload_only
+                                        && visibility.0 & 1 != 0
+                                        && !frame.occluders.is_empty()
+                                    {
+                                        let offset = world_center - cam_pos;
+                                        if frame
+                                            .occluders
+                                            .iter()
+                                            .any(|face| face.hides(offset, world_radius))
+                                        {
+                                            occluded_sections += 1;
+                                            visibility.0 &= !1;
+                                            if visibility.0 == 0 {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    let albedo_key = if let Some(et) = &explicit_albedo {
+                                        Some(et.clone())
+                                    } else if let Some(emb) = &section.embedded_texture {
+                                        let k = format!("__gltf_rn_emb::{canon_str}#sec{sec_idx}");
+                                        push_pending_tex(
+                                            &k,
+                                            true,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
+                                        Some(k)
+                                    } else {
+                                        None
+                                    };
+                                    let (normal_key, eff_normal_scale) = if let Some(en) =
+                                        &explicit_normal
+                                    {
+                                        (Some(en.clone()), ent.normal_scale)
+                                    } else if let Some(emb) = &section.embedded_normal_texture {
+                                        let k = format!("__gltf_rn_nrm::{canon_str}#sec{sec_idx}");
+                                        push_pending_tex(
+                                            &k,
+                                            false,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
+                                        (Some(k), section.normal_scale * ent.normal_scale)
+                                    } else {
+                                        (None, 0.0)
+                                    };
+                                    let mr_key = if let Some(emr) = &explicit_mr {
+                                        Some(emr.clone())
+                                    } else if let Some(emb) = &section.embedded_mr_texture {
+                                        let k = format!("__gltf_rn_mr::{canon_str}#sec{sec_idx}");
+                                        push_pending_tex(
+                                            &k,
+                                            false,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
+                                        Some(k)
+                                    } else {
+                                        None
+                                    };
+                                    let emissive = [
+                                        section.emissive_factor[0] + ent.emissive[0],
+                                        section.emissive_factor[1] + ent.emissive[1],
+                                        section.emissive_factor[2] + ent.emissive[2],
+                                    ];
+                                    let eff_alpha_mode =
+                                        ent.alpha_mode.unwrap_or(section.alpha_mode);
+                                    let eff_cutoff = if ent.alpha_mode.is_some() {
+                                        ent.alpha_cutoff
+                                    } else {
+                                        section.alpha_cutoff
+                                    };
+                                    let mut mat_key = MaterialKey::with_alpha(
+                                        albedo_key,
+                                        normal_key,
+                                        mr_key,
+                                        eff_normal_scale,
+                                        emissive,
+                                        eff_alpha_mode,
+                                        eff_cutoff,
+                                        ent.double_sided || section.double_sided,
+                                    );
+                                    mat_key.camera_space = ent.camera_space;
+                                    if let Some(emb) = &section.embedded_emissive_texture {
+                                        let k = format!("__gltf_rn_emit::{canon_str}#sec{sec_idx}");
+                                        push_pending_tex(
+                                            &k,
+                                            true,
+                                            stamp,
+                                            &MaterialImage::Rgba(emb.clone()),
+                                        );
+                                        mat_key.emissive_key = Some(k);
+                                    }
+                                    if preload_only {
+                                        continue;
+                                    }
+                                    if eff_alpha_mode == AlphaMode::Blend {
+                                        let mut tb = MeshBatch::new(mat_key, false);
+                                        tb.append_mesh_section_mat4(section, combined, color);
+                                        transparent_batches
+                                            .push((cam_pos.distance_squared(world_center), tb));
+                                    } else {
+                                        let mesh_key = (mesh_prefix.clone(), sec_idx, false);
+                                        let group_key = (mesh_key.clone(), mat_key.clone());
+                                        let gi = if let Some(&i) = instanced_index.get(&group_key) {
+                                            i
+                                        } else {
+                                            let i = instanced_batches.len();
+                                            instanced_batches.push(InstancedBatch {
+                                                mesh_key,
+                                                material_key: mat_key,
+                                                encloses_camera: false,
+                                                min_depth: f32::MAX,
+                                                instances: scratch.take_instance_vec(),
+                                            });
+                                            instanced_index.insert(group_key, i);
+                                            i
+                                        };
+                                        if visibility.0 & 1 != 0 {
+                                            let off = world_center - cam_pos;
+                                            if off.length_squared() < world_radius * world_radius {
+                                                instanced_batches[gi].encloses_camera = true;
+                                            }
+                                            let depth = off.dot(cam_fwd);
+                                            instanced_batches[gi].min_depth =
+                                                instanced_batches[gi].min_depth.min(depth);
+                                        }
+                                        instanced_batches[gi].instances.push((
+                                            visibility,
+                                            InstanceRaw {
+                                                model: combined.to_cols_array_2d(),
+                                                tint: color,
+                                            },
+                                        ));
+                                    }
+                                }
                             } else {
                                 if is_static && seen_static_meshes.insert(canon_str.clone()) {
                                     pending_static_meshes.push((
@@ -5603,6 +6117,18 @@ fn build_scene_batches_with_streaming(
                                     if let Some(&gi) =
                                         embedded.as_ref().and_then(|key| embedded_batches.get(key))
                                     {
+                                        if visibility.0 & 1 != 0 {
+                                            let (center, radius) = loaded.bounds[sec_idx];
+                                            let wc = pos + rot * (effective_scale * center);
+                                            let wr = radius * effective_scale.abs().max_element();
+                                            let off = wc - cam_pos;
+                                            if off.length_squared() < wr * wr {
+                                                instanced_batches[gi].encloses_camera = true;
+                                            }
+                                            let depth = off.dot(cam_fwd);
+                                            instanced_batches[gi].min_depth =
+                                                instanced_batches[gi].min_depth.min(depth);
+                                        }
                                         instanced_batches[gi].instances.push((
                                             visibility,
                                             InstanceRaw {
@@ -5703,13 +6229,27 @@ fn build_scene_batches_with_streaming(
                                             instanced_batches.push(InstancedBatch {
                                                 mesh_key,
                                                 material_key: mat_key,
-                                                instances: Vec::new(),
+                                                encloses_camera: false,
+                                                min_depth: f32::MAX,
+                                                instances: scratch.take_instance_vec(),
                                             });
                                             instanced_index.insert(group_key, i);
                                             i
                                         };
                                         if let Some(key) = embedded {
                                             embedded_batches.insert(key, gi);
+                                        }
+                                        if visibility.0 & 1 != 0 {
+                                            let (center, radius) = loaded.bounds[sec_idx];
+                                            let wc = pos + rot * (effective_scale * center);
+                                            let wr = radius * effective_scale.abs().max_element();
+                                            let off = wc - cam_pos;
+                                            if off.length_squared() < wr * wr {
+                                                instanced_batches[gi].encloses_camera = true;
+                                            }
+                                            let depth = off.dot(cam_fwd);
+                                            instanced_batches[gi].min_depth =
+                                                instanced_batches[gi].min_depth.min(depth);
                                         }
                                         instanced_batches[gi].instances.push((
                                             visibility,
@@ -5733,6 +6273,7 @@ fn build_scene_batches_with_streaming(
                                         let bi = get_batch(
                                             &mut opaque_batches,
                                             &mut batch_index,
+                                            scratch,
                                             mat_key,
                                             ent.cast_shadow,
                                         );
@@ -5781,10 +6322,85 @@ fn build_scene_batches_with_streaming(
                             let mut tb = MeshBatch::new(mat_key, false);
                             tb.append_box_3d(pos, rot, eff_size, color, material);
                             transparent_batches.push((cam_pos.distance_squared(pos), tb));
+                        } else if ent.roughness >= 0.01 && eff_size.min_element() > 1e-4 {
+                            let radius = eff_size.length();
+                            let mut visibility = Visibility::test(
+                                views,
+                                pos,
+                                radius,
+                                ent.cast_shadow && !ent.camera_space,
+                            );
+                            if visibility.0 == 0 {
+                                continue;
+                            }
+                            if !ent.camera_space
+                                && visibility.0 & 1 != 0
+                                && !frame.occluders.is_empty()
+                            {
+                                let offset = pos - cam_pos;
+                                if frame
+                                    .occluders
+                                    .iter()
+                                    .any(|face| face.hides(offset, radius))
+                                {
+                                    occluded_sections += 1;
+                                    visibility.0 &= !1;
+                                    if visibility.0 == 0 {
+                                        continue;
+                                    }
+                                }
+                            }
+                            need_unit_box = true;
+                            mat_key.set_pbr_factors(ent.metallic, ent.roughness);
+                            let gi = if let Some((false, ref cached_mat, cached_gi)) =
+                                last_prim_batch
+                                && cached_mat == &mat_key
+                            {
+                                cached_gi
+                            } else {
+                                let mesh_key = (PRIM_BOX_KEY.to_owned(), 0, false);
+                                let group_key = (mesh_key.clone(), mat_key.clone());
+                                let gi = if let Some(&i) = instanced_index.get(&group_key) {
+                                    i
+                                } else {
+                                    let i = instanced_batches.len();
+                                    instanced_batches.push(InstancedBatch {
+                                        mesh_key,
+                                        material_key: mat_key.clone(),
+                                        encloses_camera: false,
+                                        min_depth: f32::MAX,
+                                        instances: scratch.take_instance_vec(),
+                                    });
+                                    instanced_index.insert(group_key, i);
+                                    i
+                                };
+                                last_prim_batch = Some((false, mat_key, gi));
+                                gi
+                            };
+                            if visibility.0 & 1 != 0 {
+                                let off = pos - cam_pos;
+                                if off.length_squared() < radius * radius {
+                                    instanced_batches[gi].encloses_camera = true;
+                                }
+                                let depth = off.dot(cam_fwd);
+                                instanced_batches[gi].min_depth =
+                                    instanced_batches[gi].min_depth.min(depth);
+                            }
+                            let model_mat =
+                                Mat4::from_scale_rotation_translation(eff_size, rot, pos)
+                                    .to_cols_array_2d();
+                            instanced_batches[gi].instances.push((
+                                visibility,
+                                InstanceRaw {
+                                    model: model_mat,
+                                    tint: color,
+                                },
+                            ));
                         } else {
                             let bi = get_batch(
                                 &mut opaque_batches,
                                 &mut batch_index,
+                                scratch,
                                 mat_key,
                                 ent.cast_shadow,
                             );
@@ -5824,10 +6440,85 @@ fn build_scene_batches_with_streaming(
                             let mut tb = MeshBatch::new(mat_key, false);
                             tb.append_sphere_3d(pos, rot, eff_radii, color, material, (24, 36));
                             transparent_batches.push((cam_pos.distance_squared(pos), tb));
+                        } else if ent.roughness >= 0.01 {
+                            let radius = eff_radii.max_element();
+                            let mut visibility = Visibility::test(
+                                views,
+                                pos,
+                                radius,
+                                ent.cast_shadow && !ent.camera_space,
+                            );
+                            if visibility.0 == 0 {
+                                continue;
+                            }
+                            if !ent.camera_space
+                                && visibility.0 & 1 != 0
+                                && !frame.occluders.is_empty()
+                            {
+                                let offset = pos - cam_pos;
+                                if frame
+                                    .occluders
+                                    .iter()
+                                    .any(|face| face.hides(offset, radius))
+                                {
+                                    occluded_sections += 1;
+                                    visibility.0 &= !1;
+                                    if visibility.0 == 0 {
+                                        continue;
+                                    }
+                                }
+                            }
+                            need_unit_sphere = true;
+                            mat_key.set_pbr_factors(ent.metallic, ent.roughness);
+                            let gi = if let Some((true, ref cached_mat, cached_gi)) =
+                                last_prim_batch
+                                && cached_mat == &mat_key
+                            {
+                                cached_gi
+                            } else {
+                                let mesh_key = (PRIM_SPHERE_KEY.to_owned(), 0, false);
+                                let group_key = (mesh_key.clone(), mat_key.clone());
+                                let gi = if let Some(&i) = instanced_index.get(&group_key) {
+                                    i
+                                } else {
+                                    let i = instanced_batches.len();
+                                    instanced_batches.push(InstancedBatch {
+                                        mesh_key,
+                                        material_key: mat_key.clone(),
+                                        encloses_camera: false,
+                                        min_depth: f32::MAX,
+                                        instances: scratch.take_instance_vec(),
+                                    });
+                                    instanced_index.insert(group_key, i);
+                                    i
+                                };
+                                last_prim_batch = Some((true, mat_key, gi));
+                                gi
+                            };
+                            if visibility.0 & 1 != 0 {
+                                let off = pos - cam_pos;
+                                if off.length_squared() < radius * radius {
+                                    instanced_batches[gi].encloses_camera = true;
+                                }
+                                let depth = off.dot(cam_fwd);
+                                instanced_batches[gi].min_depth =
+                                    instanced_batches[gi].min_depth.min(depth);
+                            }
+                            let model_mat =
+                                Mat4::from_scale_rotation_translation(eff_radii, rot, pos)
+                                    .to_cols_array_2d();
+                            instanced_batches[gi].instances.push((
+                                visibility,
+                                InstanceRaw {
+                                    model: model_mat,
+                                    tint: color,
+                                },
+                            ));
                         } else {
                             let bi = get_batch(
                                 &mut opaque_batches,
                                 &mut batch_index,
+                                scratch,
                                 mat_key,
                                 ent.cast_shadow,
                             );
@@ -5881,6 +6572,7 @@ fn build_scene_batches_with_streaming(
                             let bi = get_batch(
                                 &mut opaque_batches,
                                 &mut batch_index,
+                                scratch,
                                 mat_key,
                                 ent.cast_shadow,
                             );
@@ -5942,7 +6634,9 @@ fn build_scene_batches_with_streaming(
                                     instanced_batches.push(InstancedBatch {
                                         mesh_key,
                                         material_key: mat_key,
-                                        instances: Vec::new(),
+                                        encloses_camera: true,
+                                        min_depth: f32::MAX,
+                                        instances: scratch.take_instance_vec(),
                                     });
                                     instanced_index.insert(group_key, i);
                                     i
@@ -5975,7 +6669,13 @@ fn build_scene_batches_with_streaming(
                             true,
                         );
                         mat_key.camera_space = ent.camera_space;
-                        let bi = get_batch(&mut opaque_batches, &mut batch_index, mat_key, false);
+                        let bi = get_batch(
+                            &mut opaque_batches,
+                            &mut batch_index,
+                            scratch,
+                            mat_key,
+                            false,
+                        );
                         opaque_batches[bi].append_plane_3d(pos, size.x.max(10.0), color, material);
                     }
                 }
@@ -6021,6 +6721,7 @@ fn build_scene_batches_with_streaming(
                 let bi = get_batch(
                     &mut opaque_batches,
                     &mut batch_index,
+                    scratch,
                     MaterialKey::default(),
                     false,
                 );
@@ -6094,8 +6795,11 @@ fn build_scene_batches_with_streaming(
         pending_textures,
         suppressed_texture_slots,
         pending_static_meshes,
+        pending_rigid_hierarchy_meshes,
         pending_skinned_meshes,
         pending_heightfield_meshes,
+        need_unit_box,
+        need_unit_sphere,
     })
 }
 
@@ -8117,5 +8821,235 @@ mod tests {
         assert_ne!(restored_accent_px, restored_qmark_px);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rigid_hierarchy_instancing_matches_cpu_evaluate_pose() {
+        let glb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/third-person-3d/assets/courier.glb");
+        let mut assets = AssetCache::new();
+        let (_, loaded) = assets.load_gltf(&glb_path).expect("load courier.glb");
+        assert!(
+            loaded.supports_gpu_rigid_hierarchy(),
+            "courier.glb should use GPU rigid hierarchy instancing"
+        );
+        assert!(!loaded.supports_gpu_skinning());
+
+        for (clip, time) in [("idle", 0.0f32), ("run", 0.35), ("strike", 0.18)] {
+            let anim = AnimationState {
+                clip: Some(clip.to_string()),
+                playing: true,
+                looping: true,
+                speed: 1.0,
+                time,
+                ..Default::default()
+            };
+            let cpu_sections = loaded.evaluate(Some(&anim));
+            let world_mats = loaded.compute_pose_world_matrices_for_render(Some(&anim));
+
+            let cpu_tris: usize = cpu_sections.iter().map(|s| s.indices.len() / 3).sum();
+            let inst_tris: usize = loaded
+                .rigid_node_draws
+                .iter()
+                .map(|d| loaded.rigid_node_sections[d.section_idx].indices.len() / 3)
+                .sum();
+            assert_eq!(
+                inst_tris, cpu_tris,
+                "triangle count must match CPU evaluate for clip={clip}"
+            );
+
+            // Compare world-space transformed vertex positions between rigid_node_draws and evaluate().
+            let mut inst_positions: Vec<Vec3> = Vec::new();
+            for draw in &loaded.rigid_node_draws {
+                let sec = &loaded.rigid_node_sections[draw.section_idx];
+                let m = world_mats[draw.node_idx];
+                for v in &sec.vertices {
+                    inst_positions.push(m.transform_point3(Vec3::from_array(v.position)));
+                }
+            }
+            let cpu_positions: Vec<Vec3> = cpu_sections
+                .iter()
+                .flat_map(|s| s.vertices.iter().map(|v| Vec3::from_array(v.position)))
+                .collect();
+            assert_eq!(inst_positions.len(), cpu_positions.len());
+            let mut max_err = 0.0f32;
+            for (a, b) in inst_positions.iter().zip(&cpu_positions) {
+                max_err = max_err.max(a.distance(*b));
+            }
+            assert!(
+                max_err < 1e-4,
+                "rigid hierarchy vertex parity exceeded tolerance for clip={clip}: max_err={max_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn instanced_primitives_preserve_outward_winding_and_cache_shadows() {
+        for (label, section) in [
+            ("box", mesh::build_unit_box_section()),
+            ("sphere", mesh::build_unit_sphere_section()),
+        ] {
+            let mut outward = 0usize;
+            for tri in section.indices.as_chunks::<3>().0 {
+                let p0 = Vec3::from_array(section.vertices[tri[0] as usize].position);
+                let p1 = Vec3::from_array(section.vertices[tri[1] as usize].position);
+                let p2 = Vec3::from_array(section.vertices[tri[2] as usize].position);
+                let face_n = (p1 - p0).cross(p2 - p0);
+                if face_n.length_squared() < 1e-10 {
+                    continue;
+                }
+                let avg_n = Vec3::from_array(section.vertices[tri[0] as usize].normal)
+                    + Vec3::from_array(section.vertices[tri[1] as usize].normal)
+                    + Vec3::from_array(section.vertices[tri[2] as usize].normal);
+                assert!(
+                    face_n.dot(avg_n) > 0.0,
+                    "{label} triangle must wind outward CCW"
+                );
+                outward += 1;
+            }
+            assert!(outward > 0);
+        }
+
+        let cam = CameraDesc {
+            position: [0.0, 3.0, 7.0],
+            target: [0.0, 0.5, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 55.0,
+            ..Default::default()
+        };
+        let mut bx = make_entity(
+            EntityId::new(1, 1),
+            "crate",
+            [-1.2, 0.5, 0.0],
+            RenderPrimitive::Box,
+            [0.8, 0.3, 0.2, 1.0],
+            [0.6, 0.6, 0.6],
+        );
+        bx.cast_shadow = true;
+        let mut sp = make_entity(
+            EntityId::new(2, 1),
+            "orb",
+            [1.2, 0.6, 0.0],
+            RenderPrimitive::Sphere,
+            [0.2, 0.7, 0.9, 1.0],
+            [0.5, 0.5, 0.5],
+        );
+        sp.cast_shadow = true;
+        let snap = WorldSnapshot {
+            scene_name: "instanced-prim-test".into(),
+            font: None,
+            mode: PhysicsMode::Mode3D,
+            tick: 1,
+            elapsed_secs: 0.016,
+            background: [0.05, 0.07, 0.1, 1.0],
+            camera: cam.clone(),
+            lighting: LightingDesc {
+                shadows: true,
+                intensity: 2.0,
+                ..Default::default()
+            },
+            post_process: Default::default(),
+            point_lights: vec![],
+            entities: vec![bx, sp],
+            tile_visuals: vec![],
+            particles: vec![],
+            trails: vec![],
+            debug_lines: vec![],
+            hud: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            inventories: Default::default(),
+            impacts: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: Vec::new(),
+            logs: vec![],
+        };
+
+        let mut renderer = HeadlessRenderer::new().expect("wgpu headless renderer");
+        assert!(
+            !renderer
+                .core
+                .static_meshes
+                .contains_key(&(PRIM_BOX_KEY.to_owned(), 0, false))
+        );
+        let f1 = renderer.render_to_rgba(&snap, &cam, 160, 90, None).unwrap();
+        assert!(
+            renderer
+                .core
+                .static_meshes
+                .contains_key(&(PRIM_BOX_KEY.to_owned(), 0, false))
+        );
+        assert!(
+            renderer
+                .core
+                .static_meshes
+                .contains_key(&(PRIM_SPHERE_KEY.to_owned(), 0, false))
+        );
+        let sig_after_f1 = renderer.core.shadow_signatures;
+        assert!(sig_after_f1[0].is_some() && sig_after_f1[1].is_some());
+
+        // Second identical frame must reuse cached shadow layers (zero shadow draws).
+        let f2 = renderer.render_to_rgba(&snap, &cam, 160, 90, None).unwrap();
+        assert_eq!(f1, f2);
+        let stats = renderer.instance_stats();
+        assert_eq!(stats.draws[1], 0, "near shadow cascade should be cached");
+        assert_eq!(stats.draws[2], 0, "far shadow cascade should be cached");
+        assert!(
+            stats.draws[0] >= 2,
+            "camera pass should draw instanced box & sphere"
+        );
+    }
+
+    #[test]
+    fn ssao_depth_to_view_z_matches_full_inv_proj() {
+        let proj_persp = perspective_rh(55.0f32.to_radians().tan() * 0.5, 16.0 / 9.0, 0.1, 200.0);
+        let proj_ortho = orthographic_rh(-10.0, 10.0, -6.0, 6.0, -10.0, 10.0);
+        let mut matrices = vec![proj_persp.inverse(), proj_ortho.inverse()];
+        for world_min in [0.02f32, 0.05] {
+            let mut remap = Mat4::IDENTITY;
+            remap.z_axis.z = 1.0 - world_min;
+            remap.w_axis.z = world_min;
+            matrices.push((remap * proj_persp).inverse());
+        }
+        for inv_proj in matrices {
+            let cols = inv_proj.to_cols_array_2d();
+            for &nx in &[-0.9f32, -0.25, 0.0, 0.4, 0.95] {
+                for &ny in &[-0.85f32, 0.0, 0.7] {
+                    for &d in &[0.05f32, 0.25, 0.5, 0.85, 0.995] {
+                        let full = inv_proj * glam::Vec4::new(nx, ny, d, 1.0);
+                        let expected_z = full.z / full.w;
+                        let fast_z = (cols[2][2] * d + cols[3][2]) / (cols[2][3] * d + cols[3][3]);
+                        assert!(
+                            (expected_z - fast_z).abs() < 1e-4,
+                            "depth_to_view_z mismatch: expected={expected_z}, fast={fast_z}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scene_build_scratch_recycles_and_caps_capacity() {
+        let mut scratch = SceneBuildScratch::default();
+        let mut batch = scratch.take_batch(MaterialKey::default(), false);
+        batch.vertices.reserve(200_000);
+        batch.indices.reserve(300_000);
+        scratch.recycle_batch(batch);
+        assert_eq!(scratch.opaque_batch_pool.len(), 1);
+        assert!(scratch.opaque_batch_pool[0].vertices.capacity() <= 131_072);
+        assert!(scratch.opaque_batch_pool[0].indices.capacity() <= 262_144);
+
+        let mut vec = scratch.take_instance_vec();
+        vec.reserve(80_000);
+        scratch.recycle_instance_vec(vec);
+        assert_eq!(scratch.instanced_vec_pool.len(), 1);
+        assert!(scratch.instanced_vec_pool[0].capacity() <= 65_536);
+
+        let reused = scratch.take_instance_vec();
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= 65_536);
     }
 }

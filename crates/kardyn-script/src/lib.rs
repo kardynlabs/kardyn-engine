@@ -709,6 +709,14 @@ pub trait ScriptHost {
     fn navigation(&mut self, _request: navigation::Request) -> navigation::Reply {
         navigation::Reply::Unavailable
     }
+    fn navigation_status(&mut self, name: &str) -> &'static str {
+        match self.navigation(navigation::Request::Status {
+            name: name.to_owned(),
+        }) {
+            navigation::Reply::Status(status) => status,
+            _ => "idle",
+        }
+    }
     fn pool(&mut self, _op: pool::Op<'_>) -> pool::Reply {
         pool::Reply::Unavailable
     }
@@ -1584,6 +1592,11 @@ impl ScriptHost for SwitchableHost {
             .map(|h| h.borrow_mut().navigation(request))
             .unwrap_or_default()
     }
+    fn navigation_status(&mut self, name: &str) -> &'static str {
+        self.live
+            .as_ref()
+            .map_or("idle", |h| h.borrow_mut().navigation_status(name))
+    }
     fn pool(&mut self, op: pool::Op<'_>) -> pool::Reply {
         self.live
             .as_ref()
@@ -1664,7 +1677,11 @@ impl ScriptHost for SwitchableHost {
 /// during module evaluation can never poison the active context, live host, module cache,
 /// or dependency set, and all entry scripts in a generation share one consistent module graph.
 struct JsVm {
+    has_init: std::cell::Cell<bool>,
+    has_fixed_update: std::cell::Cell<bool>,
     has_after_update: std::cell::Cell<bool>,
+    has_collision: std::cell::Cell<bool>,
+    cached_meta: std::cell::Cell<Option<(u32, bool, bool)>>,
     _runtime: Runtime,
     context: Context,
     host_proxy: Rc<RefCell<SwitchableHost>>,
@@ -1736,7 +1753,11 @@ impl JsVm {
 
         Ok(Self {
             _runtime: runtime,
+            has_init: std::cell::Cell::new(false),
+            has_fixed_update: std::cell::Cell::new(false),
             has_after_update: std::cell::Cell::new(false),
+            has_collision: std::cell::Cell::new(false),
+            cached_meta: std::cell::Cell::new(None),
             context,
             host_proxy,
             entry_paths,
@@ -1749,6 +1770,7 @@ impl JsVm {
     }
 
     fn attach_live_host(&self, host: Rc<RefCell<dyn ScriptHost>>) {
+        self.cached_meta.set(None);
         self.host_proxy.borrow_mut().attach(host);
     }
 
@@ -1774,11 +1796,32 @@ impl JsVm {
             let globals = ctx.globals();
             let scripts: rquickjs::Array = globals.get("__kardyn_scripts").map_err(js_err)?;
             let len = scripts.len();
-            let after = entry.contains_key("onAfterFixedUpdate").map_err(js_err)?;
-            scripts.set(len, entry).map_err(js_err)?;
-            if after {
-                self.has_after_update.set(true);
+            for (hook, arr_name, flag) in [
+                ("onInit", "__kardyn_hooks_init", &self.has_init),
+                (
+                    "onFixedUpdate",
+                    "__kardyn_hooks_fixed",
+                    &self.has_fixed_update,
+                ),
+                (
+                    "onAfterFixedUpdate",
+                    "__kardyn_hooks_after",
+                    &self.has_after_update,
+                ),
+                (
+                    "onCollision",
+                    "__kardyn_hooks_collision",
+                    &self.has_collision,
+                ),
+            ] {
+                if let Ok(func) = entry.get::<_, Function>(hook) {
+                    let hooks: rquickjs::Array = globals.get(arr_name).map_err(js_err)?;
+                    let hlen = hooks.len();
+                    hooks.set(hlen, func).map_err(js_err)?;
+                    flag.set(true);
+                }
             }
+            scripts.set(len, entry).map_err(js_err)?;
             Ok(())
         });
         self.clear_timeout();
@@ -1972,27 +2015,36 @@ impl ScriptRuntime {
     }
 
     pub fn call_init(&mut self) -> Result<(), ScriptError> {
-        self.invoke_hook("onInit", None, None)
+        if self.vm.has_init.get() {
+            self.invoke_hook("__kardyn_hooks_init", None, None)?;
+        }
+        Ok(())
     }
 
     pub fn call_fixed_update(&mut self, dt: f32) -> Result<(), ScriptError> {
-        self.invoke_hook("onFixedUpdate", Some(dt), None)
+        if self.vm.has_fixed_update.get() {
+            self.invoke_hook("__kardyn_hooks_fixed", Some(dt), None)?;
+        }
+        Ok(())
     }
 
     pub fn call_after_fixed_update(&mut self, dt: f32) -> Result<(), ScriptError> {
         if self.vm.has_after_update.get() {
-            self.invoke_hook("onAfterFixedUpdate", Some(dt), None)?;
+            self.invoke_hook("__kardyn_hooks_after", Some(dt), None)?;
         }
         Ok(())
     }
 
     pub fn call_collision(&mut self, event: &CollisionEvent) -> Result<(), ScriptError> {
-        self.invoke_hook("onCollision", None, Some(event))
+        if self.vm.has_collision.get() {
+            self.invoke_hook("__kardyn_hooks_collision", None, Some(event))?;
+        }
+        Ok(())
     }
 
     fn invoke_hook(
         &mut self,
-        hook_name: &str,
+        hooks_array_name: &str,
         dt: Option<f32>,
         collision: Option<&CollisionEvent>,
     ) -> Result<(), ScriptError> {
@@ -2002,22 +2054,26 @@ impl ScriptRuntime {
             let world_obj: Object = globals.get("__kardyn_world").map_err(js_err)?;
             {
                 let h = self.host.borrow();
-                world_obj.set("tick", h.tick() as f64).map_err(js_err)?;
-                world_obj.set("dt", h.dt() as f64).map_err(js_err)?;
-                world_obj
-                    .set("elapsedSecs", h.elapsed_secs())
-                    .map_err(js_err)?;
-                world_obj.set("hasReplay", h.has_replay()).map_err(js_err)?;
-                world_obj.set("isTest", h.is_test()).map_err(js_err)?;
+                let tick = h.tick();
+                let h_dt = h.dt();
+                let elapsed = h.elapsed_secs();
+                let has_replay = h.has_replay();
+                let is_test = h.is_test();
+                world_obj.set("tick", tick as f64).map_err(js_err)?;
+                world_obj.set("elapsedSecs", elapsed).map_err(js_err)?;
+                let meta = (h_dt.to_bits(), has_replay, is_test);
+                if self.vm.cached_meta.get() != Some(meta) {
+                    world_obj.set("dt", h_dt as f64).map_err(js_err)?;
+                    world_obj.set("hasReplay", has_replay).map_err(js_err)?;
+                    world_obj.set("isTest", is_test).map_err(js_err)?;
+                    self.vm.cached_meta.set(Some(meta));
+                }
             }
             let world: Value = world_obj.into_value();
-            let scripts: rquickjs::Array = globals.get("__kardyn_scripts").map_err(js_err)?;
+            let hooks: rquickjs::Array = globals.get(hooks_array_name).map_err(js_err)?;
 
-            for idx in 0..scripts.len() {
-                let entry: Object = scripts.get(idx).map_err(js_err)?;
-                let Ok(func) = entry.get::<_, Function>(hook_name) else {
-                    continue;
-                };
+            for idx in 0..hooks.len() {
+                let func: Function = hooks.get(idx).map_err(js_err)?;
                 if let Some(dt_val) = dt {
                     func.call::<_, ()>((world.clone(), dt_val as f64))
                         .catch(&ctx)
@@ -2292,8 +2348,11 @@ fn install_in_ctx<'js>(
     }
     for method in ["isActionDown", "wasActionPressed", "wasActionReleased"] {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |name: String| {
-            let (now, prev) = h.borrow().action_state(&name);
+        let f = Function::new(ctx.clone(), move |name: rquickjs::CString<'js>| {
+            let Ok(name_str) = std::str::from_utf8(name.as_bytes()) else {
+                return false;
+            };
+            let (now, prev) = h.borrow().action_state(name_str);
             match method {
                 "wasActionPressed" => now && !prev,
                 "wasActionReleased" => !now && prev,
@@ -2420,81 +2479,117 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |args: rquickjs::function::Rest<f64>| {
-            let a = &args.0;
-            if a.len() >= 8 {
-                h.borrow_mut().hud_rect(
-                    a[0] as f32,
-                    a[1] as f32,
-                    a[2] as f32,
-                    a[3] as f32,
-                    [a[4] as f32, a[5] as f32, a[6] as f32, a[7] as f32],
-                );
-            }
-        })
+        let f = Function::new(
+            ctx.clone(),
+            move |x: f64,
+                  y: f64,
+                  w: f64,
+                  h_val: f64,
+                  color: rquickjs::function::Opt<Value<'js>>| {
+                let c = js_color_or(color.0, [0.1, 0.12, 0.16, 0.8]);
+                h.borrow_mut()
+                    .hud_rect(x as f32, y as f32, w as f32, h_val as f32, c);
+            },
+        )
         .map_err(js_err)?;
-        ui_obj.set("_rect", f).map_err(js_err)?;
-    }
-    {
-        let h = host.clone();
-        let f = Function::new(ctx.clone(), move |args: rquickjs::function::Rest<f64>| {
-            let a = &args.0;
-            if a.len() >= 13 {
-                h.borrow_mut().hud_panel(
-                    a[0] as f32,
-                    a[1] as f32,
-                    a[2] as f32,
-                    a[3] as f32,
-                    [a[4] as f32, a[5] as f32, a[6] as f32, a[7] as f32],
-                    [a[8] as f32, a[9] as f32, a[10] as f32, a[11] as f32],
-                    a[12] as f32,
-                );
-            }
-        })
-        .map_err(js_err)?;
-        ui_obj.set("_panel", f).map_err(js_err)?;
-    }
-    {
-        let h = host.clone();
-        let f = Function::new(ctx.clone(), move |args: rquickjs::function::Rest<f64>| {
-            let a = &args.0;
-            if a.len() >= 13 {
-                h.borrow_mut().hud_bar(
-                    a[0] as f32,
-                    a[1] as f32,
-                    a[2] as f32,
-                    a[3] as f32,
-                    a[4] as f32,
-                    [a[5] as f32, a[6] as f32, a[7] as f32, a[8] as f32],
-                    [a[9] as f32, a[10] as f32, a[11] as f32, a[12] as f32],
-                );
-            }
-        })
-        .map_err(js_err)?;
-        ui_obj.set("_bar", f).map_err(js_err)?;
+        ui_obj.set("rect", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |text: String,
-                  align: rquickjs::CString<'js>,
-                  args: rquickjs::function::Rest<f64>| {
-                let a = &args.0;
-                if a.len() >= 7 {
-                    h.borrow_mut().hud_text(
-                        a[0] as f32,
-                        a[1] as f32,
-                        text,
-                        a[2] as f32,
-                        [a[3] as f32, a[4] as f32, a[5] as f32, a[6] as f32],
-                        std::str::from_utf8(align.as_bytes()).unwrap_or("left"),
-                    );
-                }
+            move |x: f64,
+                  y: f64,
+                  w: f64,
+                  h_val: f64,
+                  fill: rquickjs::function::Opt<Value<'js>>,
+                  border: rquickjs::function::Opt<Value<'js>>,
+                  border_px: rquickjs::function::Opt<Value<'js>>| {
+                let f_col = js_color_or(fill.0, [0.06, 0.09, 0.14, 0.82]);
+                let b_col = js_color_or(border.0, [0.35, 0.72, 1.0, 0.9]);
+                let b_px = match border_px.0 {
+                    None => 2.0,
+                    Some(v) if v.is_undefined() => 2.0,
+                    Some(v) => v.as_number().map_or(f32::NAN, |n| n as f32),
+                };
+                h.borrow_mut().hud_panel(
+                    x as f32,
+                    y as f32,
+                    w as f32,
+                    h_val as f32,
+                    f_col,
+                    b_col,
+                    b_px,
+                );
             },
         )
         .map_err(js_err)?;
-        ui_obj.set("_text", f).map_err(js_err)?;
+        ui_obj.set("panel", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |x: f64,
+                  y: f64,
+                  w: f64,
+                  h_val: f64,
+                  value: f64,
+                  bg: rquickjs::function::Opt<Value<'js>>,
+                  fill: rquickjs::function::Opt<Value<'js>>| {
+                let bg_col = js_color_or(bg.0, [0.12, 0.14, 0.18, 0.85]);
+                let fill_col = js_color_or(fill.0, [0.22, 0.85, 0.55, 1.0]);
+                h.borrow_mut().hud_bar(
+                    x as f32,
+                    y as f32,
+                    w as f32,
+                    h_val as f32,
+                    value as f32,
+                    bg_col,
+                    fill_col,
+                );
+            },
+        )
+        .map_err(js_err)?;
+        ui_obj.set("bar", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  x: f64,
+                  y: f64,
+                  text: Value<'js>,
+                  scale: rquickjs::function::Opt<Value<'js>>,
+                  color: rquickjs::function::Opt<Value<'js>>,
+                  align: rquickjs::function::Opt<Value<'js>>|
+                  -> rquickjs::Result<()> {
+                let text_str = if let Some(s) = text.as_string() {
+                    s.to_string()?
+                } else {
+                    ctx.globals()
+                        .get::<_, Function>("String")?
+                        .call::<_, String>((text,))?
+                };
+                let sc = match scale.0 {
+                    None => 1.2,
+                    Some(v) if v.is_undefined() => 1.2,
+                    Some(v) => v.as_number().map_or(f32::NAN, |n| n as f32),
+                };
+                let col = js_color_or(color.0, [0.95, 0.97, 1.0, 1.0]);
+                let align_owned = align
+                    .0
+                    .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                    .filter(|s| !s.is_empty());
+                let align_str = align_owned.as_deref().unwrap_or("left");
+                h.borrow_mut()
+                    .hud_text(x as f32, y as f32, text_str, sc, col, align_str);
+                Ok(())
+            },
+        )
+        .map_err(js_err)?;
+        ui_obj.set("text", f).map_err(js_err)?;
     }
     bridge.set("ui", ui_obj).map_err(js_err)?;
 
@@ -2769,22 +2864,25 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |px: f64,
-                  py: f64,
-                  pz: f64,
-                  tx: f64,
-                  ty: f64,
-                  tz: f64,
-                  ortho: rquickjs::function::Opt<f64>| {
-                h.borrow_mut().set_camera(
-                    [px as f32, py as f32, pz as f32],
-                    [tx as f32, ty as f32, tz as f32],
-                    ortho.0.map(|v| v as f32),
-                );
+            move |pos: Value<'js>,
+                  target: Value<'js>,
+                  ortho: rquickjs::function::Opt<Value<'js>>| {
+                let Some(p) = js_val_to_vec3(&pos) else {
+                    return;
+                };
+                let Some(t) = js_val_to_vec3(&target) else {
+                    return;
+                };
+                let ortho_h = ortho
+                    .0
+                    .and_then(|v| (!v.is_undefined()).then(|| v.as_number()))
+                    .flatten()
+                    .map(|n| n as f32);
+                h.borrow_mut().set_camera(p, t, ortho_h);
             },
         )
         .map_err(js_err)?;
-        bridge.set("_setCamera", f).map_err(js_err)?;
+        bridge.set("setCamera", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -3106,33 +3204,41 @@ fn install_in_ctx<'js>(
         let f = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>,
-                  name: String,
-                  dx: f64,
-                  dy: f64,
-                  dz: f64,
-                  opts: Object<'js>|
+                  name: rquickjs::CString<'js>,
+                  dx: rquickjs::function::Opt<Value<'js>>,
+                  dy: rquickjs::function::Opt<Value<'js>>,
+                  dz: rquickjs::function::Opt<Value<'js>>,
+                  opts_val: rquickjs::function::Opt<Value<'js>>|
                   -> rquickjs::Result<Value<'js>> {
-                let opts = CharacterMoveOptionsSpec {
-                    capsule_half_height: opts
-                        .get::<_, f64>("capsuleHalfHeight")
-                        .ok()
-                        .map(|v| v as f32),
-                    max_slope_deg: opts
-                        .get::<_, f64>("maxSlopeDeg")
-                        .map_or_else(|_| default_max_slope_deg(), |v| v as f32),
-                    step_height: opts
-                        .get::<_, f64>("stepHeight")
-                        .map_or_else(|_| default_step_height(), |v| v as f32),
-                    skin_width: opts
-                        .get::<_, f64>("skinWidth")
-                        .map_or_else(|_| default_skin_width(), |v| v as f32),
-                    max_slides: opts
-                        .get("maxSlides")
-                        .unwrap_or_else(|_| default_max_slides()),
+                let Ok(name_str) = std::str::from_utf8(name.as_bytes()) else {
+                    return Ok(Value::new_null(ctx));
                 };
-                let res =
-                    h.borrow_mut()
-                        .move_character(&name, [dx as f32, dy as f32, dz as f32], opts);
+                let dx = dx.0.and_then(|v| v.as_number()).unwrap_or(0.0) as f32;
+                let dy = dy.0.and_then(|v| v.as_number()).unwrap_or(0.0) as f32;
+                let dz = dz.0.and_then(|v| v.as_number()).unwrap_or(0.0) as f32;
+                let opts = if let Some(obj) = opts_val.0.as_ref().and_then(Value::as_object) {
+                    CharacterMoveOptionsSpec {
+                        capsule_half_height: obj
+                            .get::<_, f64>("capsuleHalfHeight")
+                            .ok()
+                            .map(|v| v as f32),
+                        max_slope_deg: obj
+                            .get::<_, f64>("maxSlopeDeg")
+                            .map_or_else(|_| default_max_slope_deg(), |v| v as f32),
+                        step_height: obj
+                            .get::<_, f64>("stepHeight")
+                            .map_or_else(|_| default_step_height(), |v| v as f32),
+                        skin_width: obj
+                            .get::<_, f64>("skinWidth")
+                            .map_or_else(|_| default_skin_width(), |v| v as f32),
+                        max_slides: obj
+                            .get("maxSlides")
+                            .unwrap_or_else(|_| default_max_slides()),
+                    }
+                } else {
+                    CharacterMoveOptionsSpec::default()
+                };
+                let res = h.borrow_mut().move_character(name_str, [dx, dy, dz], opts);
                 match res {
                     Some(r) => Ok(third_person::movement_object(&ctx, r)?.into_value()),
                     None => Ok(Value::new_null(ctx)),
@@ -3140,7 +3246,7 @@ fn install_in_ctx<'js>(
             },
         )
         .map_err(js_err)?;
-        bridge.set("_moveCharacter", f).map_err(js_err)?;
+        bridge.set("moveCharacter", f).map_err(js_err)?;
     }
     let state_obj = Object::new(ctx.clone()).map_err(js_err)?;
     {
@@ -3197,13 +3303,88 @@ fn install_in_ctx<'js>(
     bridge.set("state", state_obj).map_err(js_err)?;
     {
         let h = host.clone();
-        let f = Function::new(ctx.clone(), move |json: String| -> Vec<String> {
-            serde_json::from_str::<SpatialQuery>(&json)
-                .map(|spec| h.borrow().spatial_query(spec))
-                .unwrap_or_default()
-        })
+        let f = Function::new(
+            ctx.clone(),
+            move |origin: Value<'js>,
+                  radius: Value<'js>,
+                  options: rquickjs::function::Opt<Value<'js>>|
+                  -> Vec<String> {
+                let Some(mut spec) = parse_spatial_options(options.0) else {
+                    return Vec::new();
+                };
+                let Some(orig) = js_val_to_vec3(&origin) else {
+                    return Vec::new();
+                };
+                let Some(rad) = radius.as_number().filter(|v| v.is_finite()) else {
+                    return Vec::new();
+                };
+                spec.origin = orig;
+                spec.radius = Some(rad as f32);
+                h.borrow().spatial_query(spec)
+            },
+        )
         .map_err(js_err)?;
-        bridge.set("_spatialQuery", f).map_err(js_err)?;
+        bridge.set("overlapSphere", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |origin: Value<'js>,
+                  direction: Value<'js>,
+                  radius: Value<'js>,
+                  half_angle_deg: Value<'js>,
+                  options: rquickjs::function::Opt<Value<'js>>|
+                  -> Vec<String> {
+                let Some(mut spec) = parse_spatial_options(options.0) else {
+                    return Vec::new();
+                };
+                let Some(orig) = js_val_to_vec3(&origin) else {
+                    return Vec::new();
+                };
+                let Some(dir) = js_val_to_vec3(&direction) else {
+                    return Vec::new();
+                };
+                let Some(rad) = radius.as_number().filter(|v| v.is_finite()) else {
+                    return Vec::new();
+                };
+                let Some(ang) = half_angle_deg.as_number().filter(|v| v.is_finite()) else {
+                    return Vec::new();
+                };
+                spec.origin = orig;
+                spec.direction = Some(dir);
+                spec.radius = Some(rad as f32);
+                spec.half_angle_deg = Some(ang as f32);
+                h.borrow().spatial_query(spec)
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("visionCone", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |origin: Value<'js>,
+                  target: Value<'js>,
+                  options: rquickjs::function::Opt<Value<'js>>|
+                  -> bool {
+                let Some(mut spec) = parse_spatial_options(options.0) else {
+                    return false;
+                };
+                let Some(orig) = js_val_to_vec3(&origin) else {
+                    return false;
+                };
+                let Some(tgt) = target.as_string().and_then(|s| s.to_string().ok()) else {
+                    return false;
+                };
+                spec.origin = orig;
+                spec.target = Some(tgt);
+                !h.borrow().spatial_query(spec).is_empty()
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("hasLineOfSight", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -3218,6 +3399,83 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  actor: Value<'js>,
+                  id: Value<'js>|
+                  -> rquickjs::Result<Value<'js>> {
+                let (Some(a), Some(i)) = (actor.as_string(), id.as_string()) else {
+                    return Ok(Value::new_null(ctx));
+                };
+                let a_str = a.to_string()?;
+                let i_str = i.to_string()?;
+                match h
+                    .borrow_mut()
+                    .ability(&a_str, abilities::Request::Cooldown { id: i_str })
+                {
+                    abilities::Reply::Ticks(t) => Ok(Value::new_float(ctx, t as f64)),
+                    _ => Ok(Value::new_null(ctx)),
+                }
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_abilityCooldown", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  actor: Value<'js>,
+                  id: Value<'js>|
+                  -> rquickjs::Result<Value<'js>> {
+                let (Some(a), Some(i)) = (actor.as_string(), id.as_string()) else {
+                    return Ok(Value::new_null(ctx));
+                };
+                let a_str = a.to_string()?;
+                let i_str = i.to_string()?;
+                match h
+                    .borrow_mut()
+                    .ability(&a_str, abilities::Request::Status { id: i_str })
+                {
+                    abilities::Reply::Status(eff) => {
+                        let json =
+                            serde_json::to_string(&eff).unwrap_or_else(|_| "null".to_owned());
+                        ctx.json_parse(json)
+                    }
+                    _ => Ok(Value::new_null(ctx)),
+                }
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_abilityStatus", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |actor: Value<'js>, key: Value<'js>| -> i32 {
+                let (Some(a), Some(k)) = (actor.as_string(), key.as_string()) else {
+                    return 0;
+                };
+                let (Ok(a_str), Ok(k_str)) = (a.to_string(), k.to_string()) else {
+                    return 0;
+                };
+                match h
+                    .borrow_mut()
+                    .ability(&a_str, abilities::Request::Modifier { key: k_str })
+                {
+                    abilities::Reply::Modifier(m) => m,
+                    _ => 0,
+                }
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_abilityModifier", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
         let f = Function::new(ctx.clone(), move |json: String| -> String {
             let result = serde_json::from_str::<inventory::Request>(&json)
                 .map(|request| h.borrow_mut().inventory(request))
@@ -3226,6 +3484,79 @@ fn install_in_ctx<'js>(
         })
         .map_err(js_err)?;
         bridge.set("_inventory", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |owner: Value<'js>, item: Value<'js>| -> u32 {
+                let (Some(o), Some(i)) = (owner.as_string(), item.as_string()) else {
+                    return 0;
+                };
+                let (Ok(o_str), Ok(i_str)) = (o.to_string(), i.to_string()) else {
+                    return 0;
+                };
+                match h.borrow_mut().inventory(inventory::Request::Count {
+                    owner: o_str,
+                    item: i_str,
+                }) {
+                    inventory::Reply::Count(c) => c,
+                    _ => 0,
+                }
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_inventoryCount", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  owner: Value<'js>,
+                  slot: Value<'js>|
+                  -> rquickjs::Result<Value<'js>> {
+                let (Some(o), Some(s)) = (owner.as_string(), slot.as_string()) else {
+                    return Ok(Value::new_null(ctx));
+                };
+                let o_str = o.to_string()?;
+                let s_str = s.to_string()?;
+                match h.borrow_mut().inventory(inventory::Request::Equipped {
+                    owner: o_str,
+                    slot: s_str,
+                }) {
+                    inventory::Reply::Equipped(Some(item)) => {
+                        Ok(rquickjs::String::from_str(ctx, &item)?.into_value())
+                    }
+                    _ => Ok(Value::new_null(ctx)),
+                }
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_inventoryEquipped", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |owner: Value<'js>, key: Value<'js>| -> i32 {
+                let (Some(o), Some(k)) = (owner.as_string(), key.as_string()) else {
+                    return 0;
+                };
+                let (Ok(o_str), Ok(k_str)) = (o.to_string(), k.to_string()) else {
+                    return 0;
+                };
+                match h.borrow_mut().inventory(inventory::Request::Modifier {
+                    owner: o_str,
+                    key: k_str,
+                }) {
+                    inventory::Reply::Modifier(m) => m,
+                    _ => 0,
+                }
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_inventoryModifier", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -3243,6 +3574,29 @@ fn install_in_ctx<'js>(
     }
     {
         let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |entity: Value<'js>, key: Value<'js>| -> bool {
+                let (Some(e), Some(k)) = (entity.as_string(), key.as_string()) else {
+                    return false;
+                };
+                let (Ok(e_str), Ok(k_str)) = (e.to_string(), k.to_string()) else {
+                    return false;
+                };
+                matches!(
+                    h.borrow_mut().component_data(components::Request::Has {
+                        entity: e_str,
+                        key: k_str,
+                    }),
+                    components::Reply::Success(true)
+                )
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("_componentHas", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
         let f = Function::new(ctx.clone(), move |json: String| -> String {
             let result = serde_json::from_str::<navigation::Request>(&json)
                 .map(|request| h.borrow_mut().navigation(request))
@@ -3251,6 +3605,21 @@ fn install_in_ctx<'js>(
         })
         .map_err(js_err)?;
         bridge.set("_navigation", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(ctx.clone(), move |name: Value<'js>| -> &'static str {
+            let Some(s) = name.into_string() else {
+                return "idle";
+            };
+            let Ok(cs) = s.to_cstring() else {
+                return "idle";
+            };
+            std::str::from_utf8(cs.as_bytes())
+                .map_or("idle", |n| h.borrow_mut().navigation_status(n))
+        })
+        .map_err(js_err)?;
+        bridge.set("navigationStatus", f).map_err(js_err)?;
     }
     // Strictly returns JS `null` (not `undefined`) when ray misses, matching sdk/kardyn.d.ts.
     for all in [false, true] {
@@ -3382,8 +3751,11 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
-                match h.borrow().animation_state(&name) {
+            move |ctx: Ctx<'js>, name: rquickjs::CString<'js>| -> rquickjs::Result<Value<'js>> {
+                let Ok(name_str) = std::str::from_utf8(name.as_bytes()) else {
+                    return Ok(Value::new_null(ctx));
+                };
+                match h.borrow().animation_state(name_str) {
                     Some(state) => Ok(rquickjs::String::from_str(ctx, &state)?.into_value()),
                     None => Ok(Value::new_null(ctx)),
                 }
@@ -3394,7 +3766,13 @@ fn install_in_ctx<'js>(
         let h = host.clone();
         let f = Function::new(
             ctx.clone(),
-            move |name: String, key: String, v: Value<'js>| {
+            move |name: rquickjs::CString<'js>, key: rquickjs::CString<'js>, v: Value<'js>| {
+                let (Ok(name_str), Ok(key_str)) = (
+                    std::str::from_utf8(name.as_bytes()),
+                    std::str::from_utf8(key.as_bytes()),
+                ) else {
+                    return false;
+                };
                 let value = if let Some(flag) = v.as_bool() {
                     Parameter::Flag(flag)
                 } else if let Some(n) = v.as_number() {
@@ -3402,7 +3780,8 @@ fn install_in_ctx<'js>(
                 } else {
                     return false;
                 };
-                h.borrow_mut().set_animation_parameter(&name, &key, value)
+                h.borrow_mut()
+                    .set_animation_parameter(name_str, key_str, value)
             },
         )
         .map_err(js_err)?;
@@ -3521,7 +3900,7 @@ fn install_in_ctx<'js>(
         r#"
         globalThis.__kardyn_world = Object.create(globalThis.__kardyn_bridge);
         globalThis.__kardyn_world.network = {
-            snapshot: () => JSON.parse(globalThis.__kardyn_bridge._networkSnapshot()),
+            snapshot: globalThis.__kardyn_bridge._networkSnapshot,
             submitInput: input => {
                 try {
                     const json = JSON.stringify(input);
@@ -3587,11 +3966,11 @@ fn install_in_ctx<'js>(
             world.abilities = {
                 define: (actor, id, spec) => ability(actor, { op: "define", id, spec }) === true,
                 cast: (actor, id) => ability(actor, { op: "cast", id }),
-                cooldown: (actor, id) => ability(actor, { op: "cooldown", id }),
+                cooldown: globalThis.__kardyn_bridge._abilityCooldown,
                 apply: (actor, effect) => ability(actor, { op: "apply", effect }) === true,
                 remove: (actor, id) => ability(actor, { op: "remove", id }) === true,
-                status: (actor, id) => ability(actor, { op: "status", id }),
-                modifier: (actor, key) => ability(actor, { op: "modifier", key }) ?? 0,
+                status: globalThis.__kardyn_bridge._abilityStatus,
+                modifier: globalThis.__kardyn_bridge._abilityModifier,
             };
             const componentData = spec => {
                 let json;
@@ -3614,7 +3993,7 @@ fn install_in_ctx<'js>(
             world.components = {
                 set: (entity, key, value) => componentData({ set: { entity, key, value } }) === true,
                 get: (entity, key) => componentData({ get: { entity, key } }),
-                has: (entity, key) => componentData({ has: { entity, key } }) === true,
+                has: globalThis.__kardyn_bridge._componentHas,
                 remove: (entity, key) => componentData({ remove: { entity, key } }) === true,
                 keys: entity => componentData({ keys: { entity } }) ?? [],
                 query: (...keys) => componentData({ query: { keys } }) ?? [],
@@ -3646,9 +4025,9 @@ fn install_in_ctx<'js>(
                 equip: (owner, slot, item) => inventory({ op: "equip", owner, slot, item }) === true,
                 unequip: (owner, slot) => inventory({ op: "unequip", owner, slot }) === true,
                 inspect: owner => inventory({ op: "inspect", owner }),
-                count: (owner, item) => inventory({ op: "count", owner, item }) ?? 0,
-                equipped: (owner, slot) => inventory({ op: "equipped", owner, slot }),
-                modifier: (owner, key) => inventory({ op: "modifier", owner, key }) ?? 0,
+                count: globalThis.__kardyn_bridge._inventoryCount,
+                equipped: globalThis.__kardyn_bridge._inventoryEquipped,
+                modifier: globalThis.__kardyn_bridge._inventoryModifier,
             };
             world.configureNpc = (name, spec) => nav({ op: "configureNpc", name, spec }) === true;
             world.stopNpc = name => nav({ op: "stopNpc", name }) === true;
@@ -3658,21 +4037,11 @@ fn install_in_ctx<'js>(
             world.setDestination = (name, goal, { speed, radius }) =>
                 nav({ op: "destination", name, goal, speed, radius }) === true;
             world.stopNavigation = name => nav({ op: "stop", name }) === true;
-            world.navigationStatus = name => nav({ op: "status", name }) || "idle";
         }
         globalThis.__kardyn_world.interactionTarget = (actor, arc) =>
             globalThis.__kardyn_bridge._interactionTarget(actor, JSON.stringify(arc ?? null));
         globalThis.__kardyn_world.startMelee = (actor, spec) =>
             globalThis.__kardyn_bridge._startMelee(actor, JSON.stringify(spec ?? null));
-        globalThis.__kardyn_world.overlapSphere = function(origin, radius, options) {
-            return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, radius }));
-        };
-        globalThis.__kardyn_world.visionCone = function(origin, direction, radius, halfAngleDeg, options) {
-            return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, direction, radius, halfAngleDeg }));
-        };
-        globalThis.__kardyn_world.hasLineOfSight = function(origin, target, options) {
-            return globalThis.__kardyn_bridge._spatialQuery(JSON.stringify({ ...options, origin, target })).length > 0;
-        };
         globalThis.__kardyn_world.fireRound = function(spec) {
             return globalThis.__kardyn_bridge._fireRoundJson(JSON.stringify(spec));
         };
@@ -3768,15 +4137,6 @@ fn install_in_ctx<'js>(
         globalThis.__kardyn_world.getAudioAuxEffect = function() {
             return JSON.parse(globalThis.__kardyn_bridge._getAudioAuxEffectJson());
         };
-        globalThis.__kardyn_world.moveCharacter = function(name, dx, dy, dz, options) {
-            return globalThis.__kardyn_bridge._moveCharacter(
-                name,
-                dx || 0,
-                dy || 0,
-                dz === undefined ? 0 : dz,
-                options || {},
-            );
-        };
         globalThis.__kardyn_bridge.state.get = function(key) {
             const raw = globalThis.__kardyn_bridge.state._getJson(key);
             if (raw === null || raw === undefined) return null;
@@ -3791,43 +4151,11 @@ fn install_in_ctx<'js>(
         };
         globalThis.__kardyn_bridge.ui.setMenu = spec => globalThis.__kardyn_bridge.ui._setMenu(JSON.stringify(spec));
         globalThis.__kardyn_bridge.ui.menuAction = () => JSON.parse(globalThis.__kardyn_bridge.ui._menuAction());
-        globalThis.__kardyn_bridge.ui.rect = function(x, y, w, h, color) {
-            const c = color || [0.1, 0.12, 0.16, 0.8];
-            globalThis.__kardyn_bridge.ui._rect(x, y, w, h, c[0], c[1], c[2], c[3]);
-        };
-        globalThis.__kardyn_bridge.ui.panel = function(x, y, w, h, fillColor, borderColor, borderPx) {
-            const f = fillColor || [0.06, 0.09, 0.14, 0.82];
-            const b = borderColor || [0.35, 0.72, 1.0, 0.9];
-            globalThis.__kardyn_bridge.ui._panel(
-                x, y, w, h, f[0], f[1], f[2], f[3], b[0], b[1], b[2], b[3],
-                borderPx === undefined ? 2.0 : borderPx,
-            );
-        };
-        globalThis.__kardyn_bridge.ui.bar = function(x, y, w, h, value, bg, fill) {
-            const b = bg || [0.12, 0.14, 0.18, 0.85];
-            const f = fill || [0.22, 0.85, 0.55, 1.0];
-            globalThis.__kardyn_bridge.ui._bar(
-                x, y, w, h, value, b[0], b[1], b[2], b[3], f[0], f[1], f[2], f[3],
-            );
-        };
-        globalThis.__kardyn_bridge.ui.text = function(x, y, text, scale, color, align) {
-            const c = color || [0.95, 0.97, 1.0, 1.0];
-            globalThis.__kardyn_bridge.ui._text(
-                String(text),
-                align || "left",
-                x, y,
-                scale === undefined ? 1.2 : scale,
-                c[0], c[1], c[2], c[3],
-            );
-        };
-        globalThis.__kardyn_world.setCamera = function(pos, target, orthoHeight) {
-            if (orthoHeight === undefined) {
-                globalThis.__kardyn_bridge._setCamera(pos[0], pos[1], pos[2], target[0], target[1], target[2]);
-            } else {
-                globalThis.__kardyn_bridge._setCamera(pos[0], pos[1], pos[2], target[0], target[1], target[2], orthoHeight);
-            }
-        };
         globalThis.__kardyn_scripts = [];
+        globalThis.__kardyn_hooks_init = [];
+        globalThis.__kardyn_hooks_fixed = [];
+        globalThis.__kardyn_hooks_after = [];
+        globalThis.__kardyn_hooks_collision = [];
         globalThis.console = {
             log(...args) {
                 globalThis.__kardyn_bridge.log(args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' '));
@@ -3871,6 +4199,82 @@ fn install_in_ctx<'js>(
 
 fn js_val_to_f32(v: &Value<'_>) -> Option<f32> {
     v.as_number().map(|n| n as f32)
+}
+
+fn js_color_or(v: Option<Value<'_>>, default: [f32; 4]) -> [f32; 4] {
+    let Some(v) = v else {
+        return default;
+    };
+    if v.is_undefined() || v.is_null() || v.as_bool() == Some(false) {
+        return default;
+    }
+    let Some(arr) = v.as_array() else {
+        return [f32::NAN; 4];
+    };
+    let mut out = [f32::NAN; 4];
+    for (i, dst) in out.iter_mut().enumerate() {
+        if let Ok(n) = arr.get::<f64>(i) {
+            *dst = n as f32;
+        }
+    }
+    out
+}
+
+fn js_opt_u32(v: &Value<'_>) -> Option<Option<u32>> {
+    if v.is_undefined() || v.is_null() {
+        return Some(None);
+    }
+    let n = v.as_number()?;
+    if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n > u32::MAX as f64 {
+        return None;
+    }
+    Some(Some(n as u32))
+}
+
+fn parse_spatial_options(val: Option<Value<'_>>) -> Option<SpatialQuery> {
+    let mut spec = SpatialQuery {
+        origin: [0.0; 3],
+        radius: None,
+        direction: None,
+        half_angle_deg: None,
+        layers: None,
+        occluders: None,
+        exclude: None,
+        target: None,
+    };
+    let Some(v) = val else {
+        return Some(spec);
+    };
+    if v.is_undefined() || v.is_null() {
+        return Some(spec);
+    }
+    if v.is_array() {
+        return None;
+    }
+    let Some(obj) = v.as_object() else {
+        return Some(spec);
+    };
+    for key_res in obj.keys::<String>() {
+        let key = key_res.ok()?;
+        let val: Value<'_> = obj.get(&key).ok()?;
+        if val.is_undefined() {
+            continue;
+        }
+        match key.as_str() {
+            "layers" => spec.layers = js_opt_u32(&val)?,
+            "occluders" => spec.occluders = js_opt_u32(&val)?,
+            "exclude" => {
+                if val.is_null() {
+                    spec.exclude = None;
+                } else {
+                    spec.exclude = Some(val.as_string()?.to_string().ok()?);
+                }
+            }
+            "origin" | "radius" | "direction" | "halfAngleDeg" | "target" => {}
+            _ => return None,
+        }
+    }
+    Some(spec)
 }
 
 fn js_val_to_vec3(v: &Value<'_>) -> Option<[f32; 3]> {
@@ -4532,5 +4936,256 @@ mod tests {
         .unwrap();
         let err = rt.call_init().unwrap_err();
         assert!(err.to_string().contains("interrupted"));
+    }
+
+    #[test]
+    fn direct_native_bindings_match_contract_and_empty_hooks_short_circuit() {
+        #[derive(Default)]
+        struct BridgeHost {
+            logs: Vec<String>,
+            hud_calls: usize,
+            online: bool,
+        }
+        impl ScriptHost for BridgeHost {
+            fn tick(&self) -> u64 {
+                5
+            }
+            fn dt(&self) -> f32 {
+                1.0 / 60.0
+            }
+            fn elapsed_secs(&self) -> f64 {
+                5.0 / 60.0
+            }
+            fn get_entity(&self, _: &str) -> Option<ScriptEntityView> {
+                None
+            }
+            fn list_entities(&self) -> Vec<ScriptEntityView> {
+                Vec::new()
+            }
+            fn set_position(&mut self, _: &str, _: [f32; 3]) -> bool {
+                false
+            }
+            fn set_velocity(&mut self, _: &str, _: [f32; 3]) -> bool {
+                false
+            }
+            fn apply_impulse(&mut self, _: &str, _: [f32; 3]) -> bool {
+                false
+            }
+            fn spawn_entity(&mut self, _: SpawnEntitySpec) -> bool {
+                false
+            }
+            fn despawn_entity(&mut self, _: &str) -> bool {
+                false
+            }
+            fn play_sound(&mut self, _: String, _: f32, _: f32) {}
+            fn is_key_down(&self, _: &str) -> bool {
+                false
+            }
+            fn input_axis(&self, _: &str) -> f32 {
+                0.0
+            }
+            fn raycast(
+                &self,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: f32,
+                _: Option<&str>,
+            ) -> Option<RaycastHit> {
+                None
+            }
+            fn next_rand(&mut self) -> f32 {
+                0.5
+            }
+            fn log(&mut self, message: String) {
+                self.logs.push(message);
+            }
+            fn record_assertion_failure(&mut self, msg: String) {
+                panic!("script assertion failed: {msg}");
+            }
+            fn take_assertion_failure(&mut self) -> Option<String> {
+                None
+            }
+            fn network_snapshot(&self) -> network::SessionSnapshot {
+                if self.online {
+                    network::SessionSnapshot {
+                        online: true,
+                        tick: 9,
+                        local_player_id: Some(2),
+                        players: vec![network::PlayerInput {
+                            player_id: 2,
+                            input: network::LocalInput {
+                                buttons: 3,
+                                axes: [0.5, -0.25],
+                            },
+                        }],
+                    }
+                } else {
+                    network::SessionSnapshot::default()
+                }
+            }
+            fn ability(&mut self, actor: &str, request: abilities::Request) -> abilities::Reply {
+                match (actor, request) {
+                    ("hero", abilities::Request::Cooldown { id }) if id == "dash" => {
+                        abilities::Reply::Ticks(42)
+                    }
+                    ("hero", abilities::Request::Modifier { key }) if key == "dmg" => {
+                        abilities::Reply::Modifier(7)
+                    }
+                    ("hero", abilities::Request::Status { id }) if id == "burn" => {
+                        abilities::Reply::Status(kardyn_core::abilities::ActiveEffect {
+                            spec: kardyn_core::abilities::EffectSpec {
+                                id: "burn".into(),
+                                duration_ticks: 60,
+                                max_stacks: 1,
+                                pulse: None,
+                                silence: false,
+                                modifiers: Default::default(),
+                            },
+                            remaining_ticks: 15,
+                            stacks: 1,
+                            next_pulse_ticks: None,
+                        })
+                    }
+                    _ => abilities::Reply::Unavailable,
+                }
+            }
+            fn inventory(&mut self, request: inventory::Request) -> inventory::Reply {
+                match request {
+                    inventory::Request::Count { owner, item }
+                        if owner == "hero" && item == "cell" =>
+                    {
+                        inventory::Reply::Count(3)
+                    }
+                    inventory::Request::Equipped { owner, slot }
+                        if owner == "hero" && slot == "hand" =>
+                    {
+                        inventory::Reply::Equipped(Some("blade".into()))
+                    }
+                    inventory::Request::Modifier { owner, key }
+                        if owner == "hero" && key == "jump" =>
+                    {
+                        inventory::Reply::Modifier(2)
+                    }
+                    _ => inventory::Reply::Unavailable,
+                }
+            }
+            fn component_data(&mut self, request: components::Request) -> components::Reply {
+                match request {
+                    components::Request::Has { entity, key }
+                        if entity == "hero" && key == "tag" =>
+                    {
+                        components::Reply::Success(true)
+                    }
+                    _ => components::Reply::Unavailable,
+                }
+            }
+            fn navigation_status(&mut self, name: &str) -> &'static str {
+                if name == "bot0" { "arrived" } else { "idle" }
+            }
+            fn spatial_query(&self, spec: SpatialQuery) -> Vec<String> {
+                if spec.layers == Some(2) && spec.radius == Some(1.5) {
+                    vec!["crate".into()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn hud_rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: [f32; 4]) {
+                self.hud_calls += 1;
+            }
+            fn hud_bar(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: [f32; 4],
+                _: [f32; 4],
+            ) {
+                self.hud_calls += 1;
+            }
+            fn hud_text(&mut self, _: f32, _: f32, text: String, _: f32, _: [f32; 4], align: &str) {
+                self.hud_calls += 1;
+                self.logs.push(format!("hud:{text}:{align}"));
+            }
+        }
+
+        // Verify transpile cache hits cleanly and does not cache syntax errors.
+        let src = "export const ANSWER: number = 42;";
+        let js1 = transpile_typescript("cache_check.ts", src).unwrap();
+        let js2 = transpile_typescript("cache_check.ts", src).unwrap();
+        assert_eq!(js1, js2);
+        assert!(transpile_typescript("bad.ts", "export const = ;").is_err());
+
+        let host = Rc::new(RefCell::new(BridgeHost {
+            online: true,
+            ..Default::default()
+        }));
+        let mut rt = ScriptRuntime::new(host.clone()).unwrap();
+        rt.load_source(
+            "bindings.ts",
+            r#"
+            export function onInit(w: any): void {
+                w.assert(w.abilities.cooldown("hero", "dash") === 42, "cooldown hit");
+                w.assert(w.abilities.cooldown("hero", "missing") === null, "cooldown miss");
+                w.assert(w.abilities.cooldown(123, "dash") === null, "cooldown non-string");
+                w.assert(w.abilities.modifier("hero", "dmg") === 7, "ability modifier hit");
+                w.assert(w.abilities.modifier("hero", "none") === 0, "ability modifier miss");
+                const burn = w.abilities.status("hero", "burn");
+                w.assert(burn !== null && burn.remainingTicks === 15 && burn.spec.id === "burn", "status hit");
+                w.assert(w.abilities.status("hero", "none") === null, "status miss");
+
+                w.assert(w.inventory.count("hero", "cell") === 3, "inv count hit");
+                w.assert(w.inventory.count("hero", "none") === 0, "inv count miss");
+                w.assert(w.inventory.equipped("hero", "hand") === "blade", "inv equipped hit");
+                w.assert(w.inventory.equipped("hero", "feet") === null, "inv equipped miss");
+                w.assert(w.inventory.modifier("hero", "jump") === 2, "inv modifier hit");
+
+                w.assert(w.components.has("hero", "tag") === true, "comp has hit");
+                w.assert(w.components.has("hero", "other") === false, "comp has miss");
+
+                w.assert(w.navigationStatus("bot0") === "arrived", "nav status hit");
+                w.assert(w.navigationStatus("unknown") === "idle", "nav status miss");
+                w.assert(w.navigationStatus(99) === "idle", "nav status non-string");
+
+                const net = w.network.snapshot();
+                w.assert(net.online === true && net.tick === 9 && net.localPlayerId === 2, "net header");
+                w.assert(net.players.length === 1 && net.players[0].input.buttons === 3, "net player");
+
+                const hits = w.overlapSphere([0, 0, 0], 1.5, { layers: 2 });
+                w.assert(hits.length === 1 && hits[0] === "crate", "overlapSphere hit");
+                const bad = w.overlapSphere([0, 0, 0], 1.5, { layers: 2, bogus: 1 });
+                w.assert(bad.length === 0, "overlapSphere rejects unknown options");
+
+                w.ui.rect(0.1, 0.1, 0.2, 0.2);
+                w.ui.bar(0.1, 0.2, 0.2, 0.05, 0.5);
+                w.ui.text(0.1, 0.3, 12345, undefined, undefined, "right");
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(rt.vm.has_init.get());
+        assert!(!rt.vm.has_fixed_update.get());
+        assert!(!rt.vm.has_collision.get());
+        assert!(!rt.vm.has_after_update.get());
+
+        rt.call_init().unwrap();
+        // Empty hooks must be safe no-ops.
+        rt.call_fixed_update(1.0 / 60.0).unwrap();
+        rt.call_collision(&CollisionEvent {
+            tick: 1,
+            entity_a: EntityId::new(1, 1),
+            entity_b: EntityId::new(2, 1),
+            name_a: "a".into(),
+            name_b: "b".into(),
+            point: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            is_sensor: false,
+        })
+        .unwrap();
+
+        let h = host.borrow();
+        assert_eq!(h.hud_calls, 3);
+        assert_eq!(h.logs, vec!["hud:12345:right"]);
     }
 }

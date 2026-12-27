@@ -54,11 +54,34 @@ pub(super) fn install<'js>(
     let h = host.clone();
     bridge.set(
         "_networkSnapshot",
-        Function::new(ctx.clone(), move || {
-            serde_json::to_string(&h.borrow().network_snapshot()).unwrap_or_else(|_| {
-                "{\"online\":false,\"tick\":0,\"localPlayerId\":null,\"players\":[]}".to_owned()
-            })
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>| -> rquickjs::Result<Object<'js>> {
+                let snap = h.borrow().network_snapshot();
+                let obj = Object::new(ctx.clone())?;
+                obj.set("online", snap.online)?;
+                obj.set("tick", snap.tick)?;
+                match snap.local_player_id {
+                    Some(id) => obj.set("localPlayerId", id)?,
+                    None => obj.set("localPlayerId", Value::new_null(ctx.clone()))?,
+                }
+                let players = rquickjs::Array::new(ctx.clone())?;
+                for (i, p) in snap.players.iter().enumerate() {
+                    let po = Object::new(ctx.clone())?;
+                    po.set("playerId", p.player_id)?;
+                    let inp = Object::new(ctx.clone())?;
+                    inp.set("buttons", p.input.buttons)?;
+                    let axes = rquickjs::Array::new(ctx.clone())?;
+                    axes.set(0, p.input.axes[0] as f64)?;
+                    axes.set(1, p.input.axes[1] as f64)?;
+                    inp.set("axes", axes)?;
+                    po.set("input", inp)?;
+                    players.set(i, po)?;
+                }
+                obj.set("players", players)?;
+                Ok(obj)
+            },
+        )?,
     )?;
     bridge.set(
         "_networkSubmitInput",

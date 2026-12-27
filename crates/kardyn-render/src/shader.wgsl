@@ -34,6 +34,8 @@ struct Uniforms {
 struct MaterialUniforms {
     emissive_and_normal_scale: vec4<f32>, // xyz: emissive RGB, w: normal_scale (0.0 disables normal map)
     alpha_params: vec4<f32>,              // x: alpha_cutoff, y: alpha_mode (0=opaque, 1=mask, 2=blend), z: two-sided, w: camera space
+    pbr_factors: vec4<f32>,               // x: metallic_scale, y: roughness_scale, z: has_normal_tex, w: has_mr_tex
+    tex_flags: vec4<f32>,                 // x: has_albedo_tex, y: has_emissive_tex, z/w: reserved
 };
 
 @group(0) @binding(0)
@@ -128,6 +130,28 @@ fn vs_main_instanced(input: VertexIn, inst: InstanceIn) -> VertexOut {
 }
 
 const PI: f32 = 3.14159265359;
+const FILL_L: vec3<f32> = vec3<f32>(-0.70606308, 0.38018781, -0.59743799);
+
+fn sample_shadow_ndc_pcf(ndc: vec3<f32>, layer: i32, bias: f32) -> f32 {
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z;
+
+    if (uv.x < 0.001 || uv.x > 0.999 || uv.y < 0.001 || uv.y > 0.999 || depth <= 0.0 || depth >= 1.0) {
+        return 1.0;
+    }
+
+    // Each linear comparison averages four neighboring depths. A rotated
+    // four-point pattern gives a soft kernel without a dynamic tap loop.
+    let inv_size = uniforms.cluster_scale.z;
+    let step = vec2<f32>(select(1.0, 1.25, layer == 1) * inv_size);
+    let a = vec2<f32>(0.55, 1.24) * step;
+    let b = vec2<f32>(1.24, -0.55) * step;
+    let z = depth - bias;
+    return 0.25 * (textureSampleCompareLevel(shadow_map, shadow_sampler, uv+a, layer, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv-a, layer, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv+b, layer, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv-b, layer, z));
+}
 
 fn sample_shadow_layer_pcf(
     light_vp: mat4x4<f32>,
@@ -139,24 +163,7 @@ fn sample_shadow_layer_pcf(
     if (light_clip.w <= 0.0001) {
         return 1.0;
     }
-    let ndc = light_clip.xyz / light_clip.w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let depth = ndc.z;
-
-    if (uv.x < 0.001 || uv.x > 0.999 || uv.y < 0.001 || uv.y > 0.999 || depth <= 0.0 || depth >= 1.0) {
-        return 1.0;
-    }
-
-    // Each linear comparison averages four neighboring depths. A rotated
-    // four-point pattern gives a soft kernel without a dynamic tap loop.
-    let step = select(1.0, 1.25, layer == 1) / vec2<f32>(textureDimensions(shadow_map));
-    let a = vec2<f32>(0.55, 1.24) * step;
-    let b = vec2<f32>(1.24, -0.55) * step;
-    let z = depth - bias;
-    return 0.25 * (textureSampleCompareLevel(shadow_map, shadow_sampler, uv+a, layer, z)
-        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv-a, layer, z)
-        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv+b, layer, z)
-        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv-b, layer, z));
+    return sample_shadow_ndc_pcf(light_clip.xyz / light_clip.w, layer, bias);
 }
 
 fn sample_csm_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, l: vec3<f32>) -> f32 {
@@ -165,19 +172,20 @@ fn sample_csm_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, l: vec3<f32>
     }
     let ndotl = max(dot(world_normal, l), 0.0);
     let offset_near = world_pos + world_normal * (0.022 + 0.028 * (1.0 - ndotl));
-    let near_clip = uniforms.light_view_proj_near * vec4<f32>(offset_near, 1.0);
-    let near_ndc = near_clip.xyz / max(near_clip.w, 0.0001);
+    // Directional cascades use orthographic projections (clip.w == 1.0).
+    let near_ndc = (uniforms.light_view_proj_near * vec4<f32>(offset_near, 1.0)).xyz;
     let near_edge = max(abs(near_ndc.x), abs(near_ndc.y));
     let cam_dist = length(world_pos - uniforms.camera_pos.xyz);
     let split_dist = uniforms.fog_params.w;
 
     if (near_edge < 0.85 && cam_dist < split_dist * 0.85) {
-        return sample_shadow_layer_pcf(uniforms.light_view_proj_near, 0, offset_near, 0.0008);
+        return sample_shadow_ndc_pcf(near_ndc, 0, 0.0008);
     }
     let offset_far = world_pos + world_normal * (0.055 + 0.06 * (1.0 - ndotl));
-    let s_far = sample_shadow_layer_pcf(uniforms.light_view_proj_far, 1, offset_far, 0.0014);
+    let far_ndc = (uniforms.light_view_proj_far * vec4<f32>(offset_far, 1.0)).xyz;
+    let s_far = sample_shadow_ndc_pcf(far_ndc, 1, 0.0014);
     if (near_edge < 0.98 && cam_dist < split_dist) {
-        let s_near = sample_shadow_layer_pcf(uniforms.light_view_proj_near, 0, offset_near, 0.0008);
+        let s_near = sample_shadow_ndc_pcf(near_ndc, 0, 0.0008);
         let blend_edge = smoothstep(0.85, 0.98, near_edge);
         let blend_dist = smoothstep(split_dist * 0.85, split_dist, cam_dist);
         return mix(s_near, s_far, max(blend_edge, blend_dist));
@@ -229,7 +237,9 @@ fn geometry_schlick_ggx(ndotv: f32, roughness: f32) -> f32 {
 }
 
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    let x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
 }
 
 fn cook_torrance_brdf(
@@ -308,14 +318,18 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
     return shade_surface(input, is_front, base_color);
 }
 
-// Opaque glTF sections can use early depth testing, with no discard or blending.
+// Opaque glTF and instanced primitive sections can use early depth testing, with no discard or blending.
 @fragment
 fn fs_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    return shade_surface(input, is_front, textureSample(albedo_tex, pbr_sampler, input.uv) * input.color);
+    let tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
+    return shade_surface(input, is_front, tex_sample * input.color);
 }
 
 fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec4<f32> {
     let alpha_mode = material_u.alpha_params.y;
+    let ns = material_u.emissive_and_normal_scale.w;
+    // Issue normal and metallic-roughness fetches unconditionally so the GPU batches
+    // all three material texture loads in parallel (unbound slots use 1x1 fallback textures).
     let map_n_sample = textureSample(normal_tex, pbr_sampler, input.uv).xyz;
     let mr_sample = textureSample(mr_tex, pbr_sampler, input.uv);
 
@@ -323,7 +337,6 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     let face_sign = select(1.0, select(-1.0, 1.0, is_front), is_double_sided);
     let geom_n = normalize(input.world_normal) * face_sign;
     var n = geom_n;
-    let ns = material_u.emissive_and_normal_scale.w;
 
     if (ns > 0.0) {
         let raw_t = input.world_tangent.xyz;
@@ -339,10 +352,10 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     }
 
     let v = normalize(uniforms.camera_pos.xyz - input.world_pos);
-    let l = normalize(uniforms.light_dir.xyz);
+    let l = uniforms.light_dir.xyz;
 
     var albedo = base_color.rgb;
-    if (material_u.alpha_params.w == 0.0 && alpha_mode < 1.5) {
+    if (material_u.alpha_params.w == 0.0 && alpha_mode < 1.5 && uniforms.probe_extent.w > 0.5) {
         for (var i = 0u; i < u32(uniforms.probe_extent.w); i++) {
             let mark = uniforms.decals[i];
             let delta = input.world_pos - mark.center_radius.xyz;
@@ -357,61 +370,63 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
             albedo = mix(albedo, mark.color.rgb, coverage * mark.color.a);
         }
     }
-    let metallic = clamp(input.material.x * mr_sample.b, 0.0, 1.0);
-    let roughness = clamp(input.material.y * mr_sample.g, 0.04, 1.0);
+    let metallic = clamp(input.material.x * material_u.pbr_factors.x * mr_sample.b, 0.0, 1.0);
+    let roughness = clamp(input.material.y * material_u.pbr_factors.y * mr_sample.g, 0.04, 1.0);
     let ndotv = max(dot(n, v), 0.001);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
+    var direct = vec3<f32>(0.0);
     let ndotl_sun = dot(n, l);
-    var shadow: f32 = 1.0;
-    if (ndotl_sun > 0.0) {
-        shadow = sample_csm_shadow(input.world_pos, geom_n, l);
+    if (ndotl_sun > 0.0 && uniforms.light_dir.w > 0.0) {
+        let shadow = sample_csm_shadow(input.world_pos, geom_n, l);
+        let radiance = uniforms.light_color.rgb * uniforms.light_dir.w;
+        direct = cook_torrance_brdf(n, v, l, albedo, metallic, roughness, f0, ndotv) * radiance * shadow;
     }
-    let radiance = uniforms.light_color.rgb * uniforms.light_dir.w;
-    var direct = cook_torrance_brdf(n, v, l, albedo, metallic, roughness, f0, ndotv) * radiance * shadow;
 
-    // Fragment position.w is reciprocal eye depth. Each pair of tiles
-    // shares a uniform vec4, with two mask words per tile.
-    let tile = min(vec2<u32>(input.clip_position.xy * uniforms.cluster_scale.xy), vec2<u32>(15u,7u));
-    let slice = u32(clamp(1.0 - log2(input.clip_position.w), 0.0, 7.0));
-    let cell = (slice * 8u + tile.y) * 16u + tile.x;
-    let pair = uniforms.clusters[cell / 2u];
-    let mask = select(pair.xy, pair.zw, (cell & 1u) != 0u);
-    let spot_shadow_idx = i32(floor(uniforms.mode_flags.z + 0.5));
-    // FXC cannot write through a dynamically indexed vector component.
-    var low = mask.x;
-    var high = mask.y;
-    while ((low | high) != 0u) {
-        var i: u32;
-        if (low != 0u) {
-            i = firstTrailingBit(low);
-            low &= low - 1u;
-        } else {
-            i = 32u + firstTrailingBit(high);
-            high &= high - 1u;
-        }
-        let pl = uniforms.point_lights[i];
-        let to_light = pl.pos_range.xyz - input.world_pos;
-        let dist = length(to_light);
-        let range = max(pl.pos_range.w, 0.001);
-        if (dist < range && dist > 0.0001) {
-            let pl_dir = to_light / dist;
-            let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
-            var atten = (falloff * falloff) / (1.0 + dist * dist * 0.22);
-            if (pl.spot_dir_cos.w > -1.5) {
-                let spot_cos = dot(-pl_dir, normalize(pl.spot_dir_cos.xyz));
-                let outer_cos = pl.spot_dir_cos.w;
-                let inner_cos = mix(outer_cos, 1.0, 0.28);
-                atten *= smoothstep(outer_cos, inner_cos, spot_cos);
+    if (uniforms.mode_flags.y > 0.5) {
+        // Fragment position.w is reciprocal eye depth. Each pair of tiles
+        // shares a uniform vec4, with two mask words per tile.
+        let tile = min(vec2<u32>(input.clip_position.xy * uniforms.cluster_scale.xy), vec2<u32>(15u,7u));
+        let slice = u32(clamp(1.0 - log2(input.clip_position.w), 0.0, 7.0));
+        let cell = (slice * 8u + tile.y) * 16u + tile.x;
+        let pair = uniforms.clusters[cell / 2u];
+        let mask = select(pair.xy, pair.zw, (cell & 1u) != 0u);
+        let spot_shadow_idx = i32(floor(uniforms.mode_flags.z + 0.5));
+        // FXC cannot write through a dynamically indexed vector component.
+        var low = mask.x;
+        var high = mask.y;
+        while ((low | high) != 0u) {
+            var i: u32;
+            if (low != 0u) {
+                i = firstTrailingBit(low);
+                low &= low - 1u;
+            } else {
+                i = 32u + firstTrailingBit(high);
+                high &= high - 1u;
             }
-            if (atten > 0.0001 && dot(n, pl_dir) > 0.0) {
-                var spot_shadow: f32 = 1.0;
-                if (i32(i) == spot_shadow_idx) {
-                    let spot_offset = input.world_pos + geom_n * 0.035;
-                    spot_shadow = sample_shadow_layer_pcf(uniforms.spot_view_proj, 2, spot_offset, 0.0012);
+            let pl = uniforms.point_lights[i];
+            let to_light = pl.pos_range.xyz - input.world_pos;
+            let dist = length(to_light);
+            let range = max(pl.pos_range.w, 0.001);
+            if (dist < range && dist > 0.0001) {
+                let pl_dir = to_light / dist;
+                let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
+                var atten = (falloff * falloff) / (1.0 + dist * dist * 0.22);
+                if (pl.spot_dir_cos.w > -1.5) {
+                    let spot_cos = dot(-pl_dir, normalize(pl.spot_dir_cos.xyz));
+                    let outer_cos = pl.spot_dir_cos.w;
+                    let inner_cos = mix(outer_cos, 1.0, 0.28);
+                    atten *= smoothstep(outer_cos, inner_cos, spot_cos);
                 }
-                let pl_rad = pl.color_intensity.rgb * pl.color_intensity.w * atten * spot_shadow;
-                direct += cook_torrance_brdf(n, v, pl_dir, albedo, metallic, roughness, f0, ndotv) * pl_rad;
+                if (atten > 0.0001 && dot(n, pl_dir) > 0.0) {
+                    var spot_shadow: f32 = 1.0;
+                    if (i32(i) == spot_shadow_idx) {
+                        let spot_offset = input.world_pos + geom_n * 0.035;
+                        spot_shadow = sample_shadow_layer_pcf(uniforms.spot_view_proj, 2, spot_offset, 0.0012);
+                    }
+                    let pl_rad = pl.color_intensity.rgb * pl.color_intensity.w * atten * spot_shadow;
+                    direct += cook_torrance_brdf(n, v, pl_dir, albedo, metallic, roughness, f0, ndotv) * pl_rad;
+                }
             }
         }
     }
@@ -419,40 +434,42 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     // Prefiltered equirectangular IBL irradiance + roughness-mip specular reflections, modulated by ORM occlusion (R).
     let ao = clamp(mr_sample.r, 0.0, 1.0);
     let ibl_scale = uniforms.mode_flags.w;
-    let refl = reflect(-v, n);
 
-    var ambient: vec3<f32>;
-    var env_spec: vec3<f32>;
-    let hemi_up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    if (uniforms.probe_center.w > 0.5) {
-        let diff_env = textureSampleLevel(env_tex, env_sampler, equirect_uv(n), 4.0).rgb;
-        let spec_env = reflected_radiance(input.world_pos, refl, roughness);
-        // Grounded hemisphere ambient attenuation so shadowed undersides & ground contacts read with natural depth.
-        let hemi_grounding = mix(0.68, 1.06, hemi_up);
-        let floor_amb = mix(vec3<f32>(0.05, 0.06, 0.07), vec3<f32>(0.10, 0.12, 0.16), hemi_up);
-        ambient = max(diff_env * 0.85 * hemi_grounding, floor_amb) * albedo * (1.0 - metallic * 0.5) * ao * ibl_scale;
-        let spec_weight = mix(0.25, 1.05, 1.0 - roughness);
-        env_spec = fresnel_schlick(ndotv, f0) * spec_env * spec_weight * ao * ibl_scale;
-    } else {
-        let default_ground = vec3<f32>(0.15, 0.17, 0.22);
-        let default_zenith = vec3<f32>(0.42, 0.48, 0.58);
-        let hemi_color = mix(default_ground, default_zenith, hemi_up);
-        ambient = hemi_color * albedo * (1.0 - metallic * 0.45) * ao * ibl_scale;
-        let refl_t = clamp(refl.y * 0.5 + 0.5, 0.0, 1.0);
-        let env_tint = mix(default_ground * 1.1, default_zenith * 1.35, refl_t);
-        env_spec = fresnel_schlick(ndotv, f0) * env_tint * (1.0 - roughness) * 0.65 * ao * ibl_scale;
+    var ambient = vec3<f32>(0.0);
+    var env_spec = vec3<f32>(0.0);
+    if (ibl_scale > 0.0) {
+        let refl = reflect(-v, n);
+        let hemi_up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+        if (uniforms.probe_center.w > 0.5) {
+            if (uniforms.environment.x > 0.0) {
+                let diff_env = textureSampleLevel(env_tex, env_sampler, equirect_uv(n), 4.0).rgb;
+                // Grounded hemisphere ambient attenuation so shadowed undersides & ground contacts read with natural depth.
+                let hemi_grounding = mix(0.68, 1.06, hemi_up);
+                let floor_amb = mix(vec3<f32>(0.05, 0.06, 0.07), vec3<f32>(0.10, 0.12, 0.16), hemi_up);
+                ambient = max(diff_env * 0.85 * hemi_grounding, floor_amb) * albedo * (1.0 - metallic * 0.5) * ao * ibl_scale * uniforms.environment.x;
+            }
+            if (uniforms.environment.y > 0.0) {
+                let spec_env = reflected_radiance(input.world_pos, refl, roughness);
+                let spec_weight = mix(0.25, 1.05, 1.0 - roughness);
+                env_spec = fresnel_schlick(ndotv, f0) * spec_env * spec_weight * ao * ibl_scale * uniforms.environment.y;
+            }
+        } else {
+            let default_ground = vec3<f32>(0.15, 0.17, 0.22);
+            let default_zenith = vec3<f32>(0.42, 0.48, 0.58);
+            let hemi_color = mix(default_ground, default_zenith, hemi_up);
+            ambient = hemi_color * albedo * (1.0 - metallic * 0.45) * ao * ibl_scale * uniforms.environment.x;
+            let refl_t = clamp(refl.y * 0.5 + 0.5, 0.0, 1.0);
+            let env_tint = mix(default_ground * 1.1, default_zenith * 1.35, refl_t);
+            env_spec = fresnel_schlick(ndotv, f0) * env_tint * (1.0 - roughness) * 0.65 * ao * ibl_scale * uniforms.environment.y;
+        }
     }
 
-    ambient *= uniforms.environment.x;
-    env_spec *= uniforms.environment.y;
-
-    let fill_l = normalize(vec3<f32>(-0.65, 0.35, -0.55));
-    let fill_ndotl = max(dot(n, fill_l), 0.0);
+    let fill_ndotl = max(dot(n, FILL_L), 0.0);
     let kd_fill = (1.0 - metallic) * albedo / PI;
     let fill = kd_fill * vec3<f32>(0.30, 0.38, 0.52) * fill_ndotl;
 
     var emissive = material_u.emissive_and_normal_scale.xyz;
-    if (any(emissive > vec3<f32>(0.0))) {
+    if (material_u.tex_flags.y > 0.5 && any(emissive > vec3<f32>(0.0))) {
         emissive *= textureSampleLevel(emissive_tex, pbr_sampler, input.uv, 0.0).rgb;
     }
     var linear_color = ambient + env_spec + direct + fill + emissive;

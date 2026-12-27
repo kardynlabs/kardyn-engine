@@ -98,6 +98,9 @@ struct TrailPoint {
     age: f32,
 }
 
+type BonePose = (Vec3, Quat, Vec3);
+type CachedBonePose = (EntityId, u64, Option<BonePose>);
+
 struct EntityRecord {
     source_index: Option<usize>,
     combat: Option<Box<CombatState>>,
@@ -138,6 +141,8 @@ struct EntityRecord {
     double_sided: bool,
     animation: Option<AnimationState>,
     machine: Option<Box<animation::Machine>>,
+    anim_epoch: u64,
+    cached_bone_pose: Option<CachedBonePose>,
 }
 
 struct SimCore {
@@ -172,6 +177,7 @@ struct SimCore {
     controls: third_person::Controls,
     assets: AssetCache,
     motion_meshes: HashMap<String, std::sync::Arc<kardyn_render::LoadedMesh>>,
+    bone_meshes: HashMap<String, std::sync::Arc<kardyn_render::LoadedMesh>>,
     input: InputState,
     network_pending: Option<kardyn_script::network::SessionSnapshot>,
     network_active: kardyn_script::network::SessionSnapshot,
@@ -441,18 +447,44 @@ impl SimCore {
                 self.entities[idx].parent_bone.as_deref()
                 && let Some(mesh_rel) = self.entities[p_idx].mesh_path.as_deref()
             {
-                let full = {
-                    let p = Path::new(mesh_rel);
-                    if p.is_absolute() {
-                        p.to_path_buf()
-                    } else {
-                        self.base_dir.join(p)
-                    }
-                };
-                if let Ok((_, loaded)) = self.assets.load_gltf(&full)
-                    && let Some((b_pos, b_rot, b_scale)) = loaded
-                        .evaluate_node_transform(bone_name, self.entities[p_idx].animation.as_ref())
+                let parent_id = self.entities[p_idx].id;
+                let parent_epoch = self.entities[p_idx].anim_epoch;
+                let bone_pose = if let Some((cached_pid, cached_epoch, cached_pose)) =
+                    self.entities[idx].cached_bone_pose
+                    && cached_pid == parent_id
+                    && cached_epoch == parent_epoch
                 {
+                    cached_pose
+                } else {
+                    let loaded = if let Some(m) = self.bone_meshes.get(mesh_rel) {
+                        Some(std::sync::Arc::clone(m))
+                    } else {
+                        let full = {
+                            let p = Path::new(mesh_rel);
+                            if p.is_absolute() {
+                                p.to_path_buf()
+                            } else {
+                                self.base_dir.join(p)
+                            }
+                        };
+                        if let Ok((_, loaded)) = self.assets.load_gltf(&full) {
+                            self.bone_meshes
+                                .insert(mesh_rel.to_string(), std::sync::Arc::clone(&loaded));
+                            Some(loaded)
+                        } else {
+                            None
+                        }
+                    };
+                    let pose = loaded.and_then(|m| {
+                        m.evaluate_node_transform(
+                            bone_name,
+                            self.entities[p_idx].animation.as_ref(),
+                        )
+                    });
+                    self.entities[idx].cached_bone_pose = Some((parent_id, parent_epoch, pose));
+                    pose
+                };
+                if let Some((b_pos, b_rot, b_scale)) = bone_pose {
                     let eff_p_scale = p_scale * Vec3::from_array(self.entities[p_idx].render_size);
                     (
                         p_pos + p_rot * (b_pos * eff_p_scale),
@@ -496,6 +528,7 @@ impl SimCore {
             let rec = &mut self.entities[c_idx];
             rec.parent = None;
             rec.parent_bone = None;
+            rec.cached_bone_pose = None;
             rec.local_pos = rec.static_pos;
             rec.local_rot = rec.static_rot;
             rec.local_scale = rec.scale;
@@ -526,6 +559,7 @@ impl SimCore {
         let rec = &mut self.entities[c_idx];
         rec.parent = Some(parent_name.to_string());
         rec.parent_bone = bone.map(|s| s.to_string());
+        rec.cached_bone_pose = None;
         self.rebuild_hierarchy();
         self.sync_hierarchy_transforms();
         true
@@ -836,6 +870,8 @@ impl SimCore {
             double_sided: false,
             animation: None,
             machine: None,
+            anim_epoch: 1,
+            cached_bone_pose: None,
         });
         if has_parent {
             self.rebuild_hierarchy();
@@ -905,6 +941,7 @@ impl SimCore {
             }
             animation::blend_from(anim, outgoing, spec.blend_duration.unwrap_or_default());
         }
+        record.anim_epoch = record.anim_epoch.wrapping_add(1);
         true
     }
 
@@ -1250,77 +1287,73 @@ impl SimCore {
     }
 
     fn build_snapshot(&self, include_history: bool) -> WorldSnapshot {
-        let entities = self
-            .entities
-            .iter()
-            .map(|rec| {
-                let motion = self.motion(rec);
-                EntitySnapshot {
-                    npc: self.navigation.npc_state(rec.id).cloned().map(Box::new),
-                    combat: rec.combat.clone(),
-                    id: rec.id,
-                    name: rec.name.clone(),
-                    tags: rec.tags.clone(),
-                    position: motion.position.to_array(),
-                    rotation: motion.rotation.to_array(),
-                    scale: rec.scale.to_array(),
-                    linear_velocity: motion.linear_velocity.to_array(),
-                    angular_velocity: motion.angular_velocity.to_array(),
-                    heightfield: rec
-                        .collider
-                        .as_ref()
-                        .map(|c| c.shape.clone())
-                        .filter(|s| matches!(s, ColliderShape::Heightfield { .. })),
-                    primitive: rec.primitive,
-                    color: rec.color,
-                    terrain: rec.terrain.clone(),
-                    render_size: rec.render_size,
-                    mesh_path: rec.mesh_path.clone(),
-                    texture_path: rec.texture_path.clone(),
-                    normal_texture_path: rec.normal_texture_path.clone(),
-                    metallic_roughness_texture_path: rec.metallic_roughness_texture_path.clone(),
-                    normal_scale: rec.normal_scale,
-                    emissive: rec.emissive,
-                    uv_rect: rec.uv_rect,
-                    metallic: rec.metallic,
-                    roughness: rec.roughness,
-                    camera_space: rec.camera_space,
-                    cast_shadow: rec.cast_shadow,
-                    alpha_mode: rec.alpha_mode,
-                    alpha_cutoff: rec.alpha_cutoff,
-                    double_sided: rec.double_sided,
-                    animation: rec.animation.clone(),
-                }
-            })
-            .collect();
+        let has_npcs = self.navigation.has_npcs();
+        let mut entities = Vec::with_capacity(self.entities.len());
+        for rec in &self.entities {
+            let motion = self.motion(rec);
+            entities.push(EntitySnapshot {
+                npc: if has_npcs {
+                    self.navigation.npc_state(rec.id).cloned().map(Box::new)
+                } else {
+                    None
+                },
+                combat: rec.combat.clone(),
+                id: rec.id,
+                name: rec.name.clone(),
+                tags: rec.tags.clone(),
+                position: motion.position.to_array(),
+                rotation: motion.rotation.to_array(),
+                scale: rec.scale.to_array(),
+                linear_velocity: motion.linear_velocity.to_array(),
+                angular_velocity: motion.angular_velocity.to_array(),
+                heightfield: rec.collider.as_ref().and_then(|c| {
+                    matches!(c.shape, ColliderShape::Heightfield { .. }).then(|| c.shape.clone())
+                }),
+                primitive: rec.primitive,
+                color: rec.color,
+                terrain: rec.terrain.clone(),
+                render_size: rec.render_size,
+                mesh_path: rec.mesh_path.clone(),
+                texture_path: rec.texture_path.clone(),
+                normal_texture_path: rec.normal_texture_path.clone(),
+                metallic_roughness_texture_path: rec.metallic_roughness_texture_path.clone(),
+                normal_scale: rec.normal_scale,
+                emissive: rec.emissive,
+                uv_rect: rec.uv_rect,
+                metallic: rec.metallic,
+                roughness: rec.roughness,
+                camera_space: rec.camera_space,
+                cast_shadow: rec.cast_shadow,
+                alpha_mode: rec.alpha_mode,
+                alpha_cutoff: rec.alpha_cutoff,
+                double_sided: rec.double_sided,
+                animation: rec.animation.clone(),
+            });
+        }
 
-        let particles = self
-            .particles
-            .iter()
-            .map(|p| {
-                let age = (p.age / p.lifetime).clamp(0.0, 1.0);
-                let life_left = (1.0 - age).clamp(0.0, 1.0);
-                let mut color = std::array::from_fn(|i| {
-                    p.color_end[i] + (p.color[i] - p.color_end[i]) * life_left
-                });
-                let mut size = p.size_end + (p.size - p.size_end) * life_left;
-                if let Some(profile) = &p.profile {
-                    if !profile.color_curve.is_empty() {
-                        color = profile.color_at(age, p.color, p.color_end);
-                    }
-                    if !profile.size_curve.is_empty() {
-                        size = profile.size_at(age, p.size, p.size_end);
-                    }
+        let mut particles = Vec::with_capacity(self.particles.len());
+        for p in &self.particles {
+            let age = (p.age / p.lifetime).clamp(0.0, 1.0);
+            let life_left = (1.0 - age).clamp(0.0, 1.0);
+            let mut color =
+                std::array::from_fn(|i| p.color_end[i] + (p.color[i] - p.color_end[i]) * life_left);
+            let mut size = p.size_end + (p.size - p.size_end) * life_left;
+            if let Some(profile) = &p.profile {
+                if !profile.color_curve.is_empty() {
+                    color = profile.color_at(age, p.color, p.color_end);
                 }
-                ParticleSnapshot {
-                    tail_offset: (p.tail_offset - p.velocity * p.streak_seconds).to_array(),
-                    camera_space: p.camera_space,
-                    position: p.position.to_array(),
-                    color,
-                    size,
+                if !profile.size_curve.is_empty() {
+                    size = profile.size_at(age, p.size, p.size_end);
                 }
-            })
-            .collect();
+            }
+            particles.push(ParticleSnapshot {
+                tail_offset: (p.tail_offset - p.velocity * p.streak_seconds).to_array(),
+                camera_space: p.camera_space,
+                position: p.position.to_array(),
+                color,
+                size,
+            });
+        }
 
         let mut eff_camera = self.camera.clone();
         if self.shake_offset != [0.0; 3] {
@@ -2483,6 +2516,12 @@ impl ScriptHost for SimCore {
         self.navigate(request)
     }
 
+    fn navigation_status(&mut self, name: &str) -> &'static str {
+        self.name_to_idx.get(name).map_or("idle", |&idx| {
+            self.navigation.mover_status(self.entities[idx].id)
+        })
+    }
+
     fn pool(&mut self, op: kardyn_script::pool::Op<'_>) -> kardyn_script::pool::Reply {
         self.pool_request(op)
     }
@@ -2970,6 +3009,8 @@ impl Simulation {
                 alpha_cutoff: props.alpha_cutoff,
                 double_sided: props.double_sided,
                 machine: None,
+                anim_epoch: 1,
+                cached_bone_pose: None,
                 animation: ent.animation.as_ref().map(|a| AnimationState {
                     clip: a.clip.clone(),
                     playing: a.playing,
@@ -3055,6 +3096,7 @@ impl Simulation {
             physics,
             assets: AssetCache::new(),
             motion_meshes: HashMap::new(),
+            bone_meshes: HashMap::new(),
             input: InputState::new(),
             network_pending: None,
             network_active: Default::default(),
@@ -3942,6 +3984,8 @@ impl Simulation {
                 alpha_cutoff: props.alpha_cutoff,
                 double_sided: props.double_sided,
                 machine: None,
+                anim_epoch: 1,
+                cached_bone_pose: None,
                 animation: ent.animation.as_ref().map(|a| AnimationState {
                     clip: a.clip.clone(),
                     playing: a.playing,
@@ -4011,6 +4055,7 @@ impl Simulation {
             physics,
             assets: AssetCache::new(),
             motion_meshes: HashMap::new(),
+            bone_meshes: HashMap::new(),
             input: InputState::new(),
             network_pending: None,
             network_active: Default::default(),
@@ -6026,6 +6071,108 @@ collider = { shape = "box", half_extents = [1.0, 1.0, 1.0], is_sensor = true }
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bone_hierarchy_cache_reuses_within_epoch_and_invalidates_on_animation_changes() {
+        let asset_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/third-person-3d");
+        let toml = r#"
+[scene]
+name = "bone-cache-test"
+mode = "3d"
+fixed_dt = 0.016666668
+gravity = [0.0, 0.0, 0.0]
+seed = 1
+
+[[entities]]
+name = "courier"
+transform = { position = [1.0, 0.5, -2.0] }
+render = { primitive = "mesh", mesh = "assets/courier.glb", size = [1.0, 1.0, 1.0] }
+animation = { clip = "run", playing = true, looping = true, speed = 1.0 }
+
+[[entities]]
+name = "gauntlet"
+parent = "courier"
+parent_bone = "fistR"
+transform = { position = [0.05, 0.0, 0.0], scale = [0.2, 0.2, 0.2] }
+render = { primitive = "box", size = [0.2, 0.2, 0.2] }
+"#;
+        let scene = Scene::from_toml_str(toml).unwrap();
+        let mut sim = Simulation::from_scene(scene, &asset_dir).unwrap();
+
+        let assert_matches_uncached = |sim: &Simulation, label: &str| {
+            let core = sim.core.borrow();
+            let p_idx = core.name_to_idx["courier"];
+            let c_idx = core.name_to_idx["gauntlet"];
+            let loaded = core
+                .bone_meshes
+                .get("assets/courier.glb")
+                .expect("bone mesh must be cached");
+            let (b_pos, b_rot, b_scale) = loaded
+                .evaluate_node_transform("fistR", core.entities[p_idx].animation.as_ref())
+                .expect("fistR bone exists");
+            let p_rec = &core.entities[p_idx];
+            let c_rec = &core.entities[c_idx];
+            let eff_p_scale = p_rec.scale * Vec3::from_array(p_rec.render_size);
+            let anchor_pos = p_rec.static_pos + p_rec.static_rot * (b_pos * eff_p_scale);
+            let anchor_rot = (p_rec.static_rot * b_rot).normalize();
+            let anchor_scale = eff_p_scale * b_scale;
+            let expected_pos = anchor_pos + anchor_rot * (c_rec.local_pos * anchor_scale);
+            assert!(
+                c_rec.static_pos.distance(expected_pos) < 1e-5,
+                "{label}: cached bone transform diverged from uncached evaluate_node_transform"
+            );
+        };
+
+        // Initial sync populates bone_meshes and cached_bone_pose at initial anim_epoch.
+        assert_matches_uncached(&sim, "init");
+        let epoch_0 = {
+            let mut core = sim.core.borrow_mut();
+            let p_idx = core.name_to_idx["courier"];
+            let c_idx = core.name_to_idx["gauntlet"];
+            let e0 = core.entities[p_idx].anim_epoch;
+            let cached_before = core.entities[c_idx].cached_bone_pose;
+            assert!(cached_before.is_some());
+            // Repeated sync within the same epoch reuses the cached bone pose.
+            core.sync_hierarchy_transforms();
+            assert_eq!(core.entities[c_idx].cached_bone_pose, cached_before);
+            e0
+        };
+
+        // Stepping advances animation, bumps anim_epoch, and invalidates cached_bone_pose.
+        sim.step_ticks(12).unwrap();
+        let epoch_1 = {
+            let core = sim.core.borrow();
+            let p_idx = core.name_to_idx["courier"];
+            let c_idx = core.name_to_idx["gauntlet"];
+            let e1 = core.entities[p_idx].anim_epoch;
+            assert!(e1 > epoch_0, "advancing animation must bump anim_epoch");
+            assert_eq!(
+                core.entities[c_idx].cached_bone_pose.map(|(_, ep, _)| ep),
+                Some(e1)
+            );
+            e1
+        };
+        assert_matches_uncached(&sim, "after step_ticks");
+
+        // Manual clip change must also bump anim_epoch and update socket transform.
+        assert!(sim.core.borrow_mut().set_animation_control(
+            "courier",
+            kardyn_script::AnimationControlSpec {
+                clip: Some("strike".into()),
+                reset_time: true,
+                ..Default::default()
+            }
+        ));
+        sim.core.borrow_mut().sync_hierarchy_transforms();
+        let epoch_2 =
+            sim.core.borrow().entities[sim.core.borrow().name_to_idx["courier"]].anim_epoch;
+        assert!(
+            epoch_2 > epoch_1,
+            "set_animation_control must bump anim_epoch"
+        );
+        assert_matches_uncached(&sim, "after clip switch");
     }
 }
 

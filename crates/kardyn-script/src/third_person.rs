@@ -70,7 +70,13 @@ pub(super) fn install<'js>(
         "moveThirdPerson",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, name: String, o: Object<'js>| -> rquickjs::Result<Value<'js>> {
+            move |ctx: Ctx<'js>,
+                  name: rquickjs::CString<'js>,
+                  o: Object<'js>|
+                  -> rquickjs::Result<Value<'js>> {
+                let Ok(name_str) = std::str::from_utf8(name.as_bytes()) else {
+                    return Ok(Value::new_null(ctx));
+                };
                 let input = MotorInput {
                     right: field(&o, "right", 0.)?,
                     forward: field(&o, "forward", 0.)?,
@@ -91,7 +97,7 @@ pub(super) fn install<'js>(
                     step_height: field(&o, "stepHeight", default_step_height())?,
                     max_slope_deg: field(&o, "maxSlopeDeg", default_max_slope_deg())?,
                 };
-                let Some(result) = h.borrow_mut().move_third_person(&name, input) else {
+                let Some(result) = h.borrow_mut().move_third_person(name_str, input) else {
                     return Ok(Value::new_null(ctx));
                 };
                 let obj = movement_object(&ctx, result.movement)?;
@@ -106,7 +112,13 @@ pub(super) fn install<'js>(
         "orbitCamera",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, name: String, o: Object<'js>| -> rquickjs::Result<Value<'js>> {
+            move |ctx: Ctx<'js>,
+                  name: rquickjs::CString<'js>,
+                  o: Object<'js>|
+                  -> rquickjs::Result<Value<'js>> {
+                let Ok(name_str) = std::str::from_utf8(name.as_bytes()) else {
+                    return Ok(Value::new_null(ctx));
+                };
                 let input = OrbitInput {
                     yaw: o.get("yaw")?,
                     pitch: o.get("pitch")?,
@@ -120,7 +132,7 @@ pub(super) fn install<'js>(
                     lock_yaw_offset: field(&o, "lockYawOffset", 0.)?,
                     lock_target: o.get("lockTarget")?,
                 };
-                let Some(view) = host.borrow_mut().orbit_camera(&name, input) else {
+                let Some(view) = host.borrow_mut().orbit_camera(name_str, input) else {
                     return Ok(Value::new_null(ctx));
                 };
                 let obj = Object::new(ctx)?;

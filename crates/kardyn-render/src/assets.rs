@@ -134,6 +134,12 @@ struct MeshInstance {
     skin_idx: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RigidNodeDraw {
+    pub(crate) node_idx: usize,
+    pub(crate) section_idx: usize,
+}
+
 /// Decoded glTF/GLB asset preserving scene hierarchy, skins, animations, and PBR materials.
 #[derive(Debug, Clone)]
 pub struct LoadedMesh {
@@ -144,6 +150,12 @@ pub struct LoadedMesh {
     pub(crate) bounds: Vec<(Vec3, f32)>,
     /// Bind-pose skinned sections used directly by the GPU skinning pipeline when all instances are skinned.
     pub skinned_sections: Vec<SkinnedMeshSection>,
+    /// Local-space sections for rigid hierarchical animated glTFs (zero skins, animated node TRS).
+    pub(crate) rigid_node_sections: Vec<MeshSection>,
+    /// Local-space bounding spheres matching `rigid_node_sections`.
+    pub(crate) rigid_node_bounds: Vec<(Vec3, f32)>,
+    /// Node-to-section draws evaluated via GPU instancing when animating rigid hierarchies.
+    pub(crate) rigid_node_draws: Vec<RigidNodeDraw>,
     nodes: Vec<GltfNodeData>,
     root_nodes: Vec<usize>,
     instances: Vec<MeshInstance>,
@@ -295,6 +307,19 @@ impl LoadedMesh {
             && self.instances.iter().all(|inst| inst.skin_idx.is_some())
     }
 
+    /// Returns true when this asset is an unskinned hierarchical animated glTF eligible for
+    /// per-node GPU instancing without CPU vertex re-transformation.
+    pub fn supports_gpu_rigid_hierarchy(&self) -> bool {
+        !self.rigid_node_sections.is_empty() && !self.rigid_node_draws.is_empty()
+    }
+
+    pub(crate) fn compute_pose_world_matrices_for_render(
+        &self,
+        anim: Option<&AnimationState>,
+    ) -> Vec<Mat4> {
+        self.compute_pose_world_matrices(anim)
+    }
+
     /// Compute per-skin joint matrices (`world_joint * inverse_bind_matrix`) for GPU skinning.
     pub fn compute_skin_matrices(&self, anim: Option<&AnimationState>) -> Vec<Vec<[[f32; 4]; 4]>> {
         let world_mats = self.compute_pose_world_matrices(anim);
@@ -344,6 +369,7 @@ pub type AssetStamp = (PathBuf, u64);
 pub struct AssetCache {
     pub(crate) lod: super::lod::History,
     preloaded: HashMap<String, u64>,
+    canonical_paths: HashMap<PathBuf, PathBuf>,
     bc7: HashMap<PathBuf, (u64, Arc<super::compressed::Bc7>)>,
     textures: HashMap<PathBuf, (u64, Arc<RgbaImage>)>,
     meshes: HashMap<PathBuf, (u64, Vec<PathBuf>, Arc<LoadedMesh>)>,
@@ -373,11 +399,22 @@ impl AssetCache {
             let (stamp, img) = self.load_png(path)?;
             return Ok((stamp, super::MaterialImage::Rgba(img)));
         }
+        if let Some(canonical) = self.canonical_paths.get(path)
+            && let Some((cached, img)) = self.bc7.get(canonical)
+            && *cached == mtime_fingerprint(&[path])
+        {
+            return Ok((
+                (canonical.clone(), *cached),
+                super::MaterialImage::Bc7(img.clone()),
+            ));
+        }
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let stamp = mtime_fingerprint(&[&canonical]);
         if let Some((cached, img)) = self.bc7.get(&canonical)
             && *cached == stamp
         {
+            self.canonical_paths
+                .insert(path.to_path_buf(), canonical.clone());
             return Ok(((canonical, stamp), super::MaterialImage::Bc7(img.clone())));
         }
         let bytes = std::fs::read(&canonical).map_err(|source| RenderError::AssetIo {
@@ -388,45 +425,86 @@ impl AssetCache {
             super::compressed::Bc7::parse(&bytes)
                 .map_err(|e| RenderError::AssetDecode(format!("{}: {e}", canonical.display())))?,
         );
+        self.canonical_paths
+            .insert(path.to_path_buf(), canonical.clone());
         self.bc7.insert(canonical.clone(), (stamp, img.clone()));
         Ok(((canonical, stamp), super::MaterialImage::Bc7(img)))
     }
 
     pub fn load_png(&mut self, path: &Path) -> Result<(AssetStamp, Arc<RgbaImage>), RenderError> {
+        if let Some(canonical) = self.canonical_paths.get(path)
+            && let Some((cached_stamp, cached_img)) = self.textures.get(canonical)
+            && *cached_stamp == mtime_fingerprint(&[path])
+        {
+            return Ok(((canonical.clone(), *cached_stamp), cached_img.clone()));
+        }
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let stamp = mtime_fingerprint(&[canonical.as_path()]);
         if let Some((cached_stamp, cached_img)) = self.textures.get(&canonical)
             && *cached_stamp == stamp
         {
+            self.canonical_paths
+                .insert(path.to_path_buf(), canonical.clone());
             return Ok(((canonical, stamp), cached_img.clone()));
         }
         let img = Arc::new(decode_png_file(&canonical)?);
+        self.canonical_paths
+            .insert(path.to_path_buf(), canonical.clone());
         self.textures
             .insert(canonical.clone(), (stamp, img.clone()));
         Ok(((canonical, stamp), img))
     }
 
     pub fn load_gltf(&mut self, path: &Path) -> Result<(AssetStamp, Arc<LoadedMesh>), RenderError> {
+        if let Some(canonical) = self.canonical_paths.get(path)
+            && let Some((cached_stamp, deps, cached_mesh)) = self.meshes.get(canonical)
+        {
+            let cur_stamp = if deps.is_empty() {
+                mtime_fingerprint(&[path])
+            } else {
+                let mut dep_refs: Vec<&Path> = Vec::with_capacity(deps.len() + 1);
+                dep_refs.push(path);
+                for d in deps {
+                    dep_refs.push(d.as_path());
+                }
+                mtime_fingerprint(&dep_refs)
+            };
+            if *cached_stamp == cur_stamp {
+                return Ok(((canonical.clone(), cur_stamp), cached_mesh.clone()));
+            }
+        }
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some((cached_stamp, deps, cached_mesh)) = self.meshes.get(&canonical) {
-            let mut dep_refs: Vec<&Path> = Vec::with_capacity(deps.len() + 1);
-            dep_refs.push(canonical.as_path());
-            for d in deps {
-                dep_refs.push(d.as_path());
-            }
-            let cur_stamp = mtime_fingerprint(&dep_refs);
+            let cur_stamp = if deps.is_empty() {
+                mtime_fingerprint(&[canonical.as_path()])
+            } else {
+                let mut dep_refs: Vec<&Path> = Vec::with_capacity(deps.len() + 1);
+                dep_refs.push(canonical.as_path());
+                for d in deps {
+                    dep_refs.push(d.as_path());
+                }
+                mtime_fingerprint(&dep_refs)
+            };
             if *cached_stamp == cur_stamp {
+                self.canonical_paths
+                    .insert(path.to_path_buf(), canonical.clone());
                 return Ok(((canonical, cur_stamp), cached_mesh.clone()));
             }
         }
         let (mesh, deps) = decode_gltf_file_with_deps(&canonical)?;
-        let mut dep_refs: Vec<&Path> = Vec::with_capacity(deps.len() + 1);
-        dep_refs.push(canonical.as_path());
-        for d in &deps {
-            dep_refs.push(d.as_path());
-        }
-        let stamp = mtime_fingerprint(&dep_refs);
+        let stamp = if deps.is_empty() {
+            mtime_fingerprint(&[canonical.as_path()])
+        } else {
+            let mut dep_refs: Vec<&Path> = Vec::with_capacity(deps.len() + 1);
+            dep_refs.push(canonical.as_path());
+            for d in &deps {
+                dep_refs.push(d.as_path());
+            }
+            mtime_fingerprint(&dep_refs)
+        };
         let mesh = Arc::new(mesh);
+        self.canonical_paths
+            .insert(path.to_path_buf(), canonical.clone());
         self.meshes
             .insert(canonical.clone(), (stamp, deps, mesh.clone()));
         Ok(((canonical, stamp), mesh))
@@ -489,16 +567,19 @@ impl AssetCache {
     }
 
     pub(crate) fn remove_texture(&mut self, canonical: &Path) -> bool {
+        self.canonical_paths.retain(|_, v| v != canonical);
         self.textures.remove(canonical).is_some() | self.bc7.remove(canonical).is_some()
     }
 
     pub(crate) fn remove_mesh(&mut self, canonical: &Path) -> bool {
+        self.canonical_paths.retain(|_, v| v != canonical);
         let key_str = canonical.display().to_string();
         self.preloaded.remove(&key_str);
         self.meshes.remove(canonical).is_some()
     }
 
     pub(crate) fn clear_assets(&mut self) {
+        self.canonical_paths.clear();
         self.textures.clear();
         self.bc7.clear();
         self.meshes.clear();
@@ -1036,6 +1117,84 @@ pub(crate) fn decode_gltf_file_with_deps(
         )));
     }
 
+    let section_bounds = |section: &MeshSection| -> (Vec3, f32) {
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
+        for vertex in &section.vertices {
+            let p = Vec3::from_array(vertex.position);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        ((min + max) * 0.5, (max - min).length() * 0.5)
+    };
+
+    // Build deduplicated local-space rigid node meshes for unskinned animated glTFs
+    // (such as hierarchical character rigs) so they render through GPU instancing.
+    let mut rigid_node_sections = Vec::new();
+    let mut rigid_node_bounds = Vec::new();
+    let mut rigid_node_draws = Vec::new();
+    if skins.is_empty() && !animations.is_empty() && instances.iter().all(|i| i.skin_idx.is_none())
+    {
+        let mut prim_to_section: HashMap<(usize, usize), usize> = HashMap::new();
+        for inst in &instances {
+            let Some(prims) = raw_meshes.get(inst.mesh_idx) else {
+                continue;
+            };
+            for (prim_idx, prim) in prims.iter().enumerate() {
+                if prim.indices.is_empty() {
+                    continue;
+                }
+                let sec_idx = *prim_to_section
+                    .entry((inst.mesh_idx, prim_idx))
+                    .or_insert_with(|| {
+                        let mut vertices = Vec::with_capacity(prim.positions.len());
+                        for i in 0..prim.positions.len() {
+                            let n = prim.normals[i].normalize_or(Vec3::Y);
+                            let t_in = prim.tangents[i];
+                            let t_raw = t_in.truncate();
+                            let t_ortho = t_raw - n * n.dot(t_raw);
+                            let t = if t_ortho.length_squared() > 1e-8 {
+                                t_ortho.normalize()
+                            } else {
+                                fallback_tangent(n)
+                            };
+                            let w = if t_in.w < 0.0 { -1.0 } else { 1.0 };
+                            vertices.push(Vertex {
+                                position: prim.positions[i].to_array(),
+                                normal: n.to_array(),
+                                uv: prim.uvs[i],
+                                color: prim.base_color,
+                                material: prim.material,
+                                tangent: [t.x, t.y, t.z, w],
+                            });
+                        }
+                        let sec = MeshSection {
+                            vertices,
+                            indices: prim.indices.clone(),
+                            embedded_texture: prim.embedded_texture.clone(),
+                            embedded_normal_texture: prim.embedded_normal_texture.clone(),
+                            embedded_mr_texture: prim.embedded_mr_texture.clone(),
+                            embedded_emissive_texture: prim.embedded_emissive_texture.clone(),
+                            normal_scale: prim.normal_scale,
+                            emissive_factor: prim.emissive_factor,
+                            alpha_mode: prim.alpha_mode,
+                            alpha_cutoff: prim.alpha_cutoff,
+                            double_sided: prim.double_sided,
+                        };
+                        let bounds = section_bounds(&sec);
+                        let idx = rigid_node_sections.len();
+                        rigid_node_sections.push(sec);
+                        rigid_node_bounds.push(bounds);
+                        idx
+                    });
+                rigid_node_draws.push(RigidNodeDraw {
+                    node_idx: inst.node_idx,
+                    section_idx: sec_idx,
+                });
+            }
+        }
+    }
+
     Ok((
         LoadedMesh {
             reduced: if std::env::var("KARDYN_LOD").as_deref() == Ok("1")
@@ -1046,21 +1205,12 @@ pub(crate) fn decode_gltf_file_with_deps(
             } else {
                 Vec::new()
             },
-            bounds: sections
-                .iter()
-                .map(|section| {
-                    let mut min = Vec3::splat(f32::MAX);
-                    let mut max = Vec3::splat(f32::MIN);
-                    for vertex in &section.vertices {
-                        let p = Vec3::from_array(vertex.position);
-                        min = min.min(p);
-                        max = max.max(p);
-                    }
-                    ((min + max) * 0.5, (max - min).length() * 0.5)
-                })
-                .collect(),
+            bounds: sections.iter().map(section_bounds).collect(),
             sections,
             skinned_sections,
+            rigid_node_sections,
+            rigid_node_bounds,
+            rigid_node_draws,
             nodes,
             root_nodes,
             instances,

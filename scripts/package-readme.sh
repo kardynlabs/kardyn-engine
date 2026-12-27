@@ -47,6 +47,7 @@ cat <<'GUIDE'
 
 ## Guides
 
+See [v0.26.0 performance checks](docs/v0.26.0.md) for large-scene benchmarks and rendering limits.
 See [v0.25.0 recovery and stability](docs/v0.25.0.md) for native saves and scene assets.
 
 Read the [v0.24.0 upgrade notes](docs/v0.24.0.md) before changing project metadata. Check your [target platform](docs/target-validation.md) and [test a previous build](docs/upgrade-checks.md).

@@ -325,6 +325,7 @@ impl StateReplication {
                 animation.looping = playback.looping;
                 animation.speed = playback.speed;
                 animation.time = playback.time;
+                core.entities[index].anim_epoch = core.entities[index].anim_epoch.wrapping_add(1);
             }
         }
         self.last_tick = Some(frame.tick);
