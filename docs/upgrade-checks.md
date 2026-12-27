@@ -1,21 +1,21 @@
 # Cross-version upgrade checks
 
-The v0.26 gate checks that the candidate can use projects and player data written by the published v0.25.0 CLI. It runs headlessly with the original project format and replays.
+The v0.27 gate checks that the candidate can use projects and player data written by the published v0.26.0 CLI. It runs headlessly with the original project format and replays.
 
 Build the candidate from the engine checkout and pass both native executables to the gate. Use the unpacked release for the host platform. The example uses the Linux x86-64 release and a debug candidate. Use the corresponding executable paths, including `.exe` on Windows.
 
 ```sh
 CARGO_BUILD_JOBS=4 KARDYN_TELEMETRY=0 cargo build --locked -p kardyn-cli --bin kardyn
 python3 scripts/check-upgrade.py \
-  --baseline out/v025/public/kardyn-v0.25.0-x86_64-unknown-linux-gnu/kardyn \
+  --baseline out/v026/public/kardyn-v0.26.0-x86_64-unknown-linux-gnu/kardyn \
   --candidate target/debug/kardyn
 ```
 
-The gate requires Python 3 and the two binaries. It reports both versions and defaults to an expected baseline version of `0.25.0`. When adopting a new baseline, set `--baseline-version` and review the replay expectations against that release. All game data, source fixtures, exports and extraction caches live in temporary directories. The gate disables development telemetry in both CLIs and the exported game. The temporary location must allow executables to run.
+The gate requires Python 3 and the two binaries. It reports both versions and defaults to an expected baseline version of `0.26.0`. When adopting a new baseline, set `--baseline-version` and review the replay expectations against that release. All game data, source fixtures, exports and extraction caches live in temporary directories. The gate disables development telemetry in both CLIs and the exported game. The temporary location must allow executables to run.
 
 ## Automated runs
 
-The Linux and Windows x86-64 GitHub Actions jobs run this check as a Cargo integration test. The `--published` option downloads the matching v0.25.0 release with curl, checks its pinned SHA-256 digest and extracts just the native executable into a temporary directory. For an offline local run, set `KARDYN_UPGRADE_BASELINE` to the absolute path of the published binary before running `cargo test -p kardyn-cli --test upgrade`. Otherwise local Cargo tests skip the download.
+The Linux and Windows x86-64 GitHub Actions jobs run this check as a Cargo integration test. The `--published` option downloads the matching v0.26.0 release with curl, checks its pinned SHA-256 digest and extracts just the native executable into a temporary directory. For an offline local run, set `KARDYN_UPGRADE_BASELINE` to the absolute path of the published binary before running `cargo test -p kardyn-cli --test upgrade`. Otherwise local Cargo tests skip the download.
 
 ## What the gate checks
 
