@@ -31,7 +31,7 @@ impl ProjectTemplate {
     }
 }
 
-const SDK_DTS: &str = include_str!("../../../sdk/kardyn.d.ts");
+pub(crate) const SDK_DTS: &str = include_str!("../../../sdk/kardyn.d.ts");
 const SKILL_GAME_DEV: &str = include_str!("../../../skills/kardyn-game-dev/SKILL.md");
 const SKILL_MCP_TESTING: &str = include_str!("../../../skills/kardyn-mcp-testing/SKILL.md");
 const SIGNAL_DRIFT_SCENE: &str = include_str!("../../../examples/signal-drift/scene.toml");

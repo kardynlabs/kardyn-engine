@@ -65,6 +65,10 @@ enum Command {
     Export(export_native::ExportOptions),
     /// Validate a scene, its declared dependencies, and optional target compatibility without running gameplay.
     Validate(project::Options),
+    /// Check the dependency graph, project identity and SDK without writing any files.
+    Doctor(project::doctor::Options),
+    /// Print the TypeScript declarations embedded in this CLI to stdout.
+    Sdk,
     /// Preview or apply a project metadata migration. Never changes the project UUID.
     Upgrade(upgrade::Options),
     /// Host a 60 Hz script input session over WebSocket and UDP on a trusted network.
@@ -305,6 +309,10 @@ fn execute(command: Command) -> Result<()> {
             }
         }
         Command::Validate(opts) => project::validate(opts)?,
+        Command::Doctor(opts) => project::doctor::run(opts)?,
+        Command::Sdk => {
+            std::io::Write::write_all(&mut std::io::stdout().lock(), init::SDK_DTS.as_bytes())?
+        }
         Command::Upgrade(opts) => upgrade::run(opts)?,
         Command::Host(opts) => host::run(opts)?,
         Command::Verify(opts) => opts.check()?,
