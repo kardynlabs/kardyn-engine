@@ -12,6 +12,9 @@ pub struct Options {
     /// Save the original to kardyn.project.bak and replace kardyn.project.
     #[arg(long)]
     apply: bool,
+    /// Exit unsuccessfully if migration is needed. Leaves project files untouched.
+    #[arg(long, conflicts_with = "apply")]
+    check: bool,
     /// Emit a machine-readable migration report.
     #[arg(long)]
     json: bool,
@@ -88,5 +91,9 @@ pub fn run(options: Options) -> Result<()> {
             _ => println!("Already on schema 1. No changes."),
         }
     }
+    ensure!(
+        !options.check || previous == 1,
+        "metadata upgrade required. Review the preview before running upgrade --apply"
+    );
     Ok(())
 }

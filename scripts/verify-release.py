@@ -143,6 +143,8 @@ def verify_archive(directory, tag, target, public_key, require_signed):
             read("docs/v0.24.0.md")
             read("docs/target-validation.md")
             read("docs/upgrade-checks.md")
+        if version >= (0, 28, 0):
+            read("docs/v0.28.0.md")
         if version >= (0, 27, 0):
             read("docs/v0.27.0.md")
         if version >= (0, 26, 0):

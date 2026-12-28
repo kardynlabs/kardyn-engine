@@ -1,5 +1,6 @@
 //! Dependency traversal shared by packaging, native exports and headless validation.
 
+pub(crate) mod doctor;
 mod target;
 
 use crate::fingerprint;
