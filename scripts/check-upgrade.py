@@ -283,15 +283,15 @@ def check_upgrade(baseline, candidate, baseline_version, negative):
 def published_baseline(root):
     if sys.platform == "win32":
         target, ext, binary = "x86_64-pc-windows-msvc", "zip", "kardyn.exe"
-        digest = "28d41cca331fda510d426fef9563e3f435e9653cd080ab388757e5afdcb25cb7"
+        digest = "d9d9a00e2295d242366ed224bfe393999fcf118ea52422e19ae59171b2c9f7f1"
     elif sys.platform == "linux":
         target, ext, binary = "x86_64-unknown-linux-gnu", "tar.gz", "kardyn"
-        digest = "2313373d44aa5394a03bc09fee5835e731f58cd3dc9595adb5e6b55b135f7eb9"
+        digest = "aa36a25b454dac5cd6fff69ef8fdbb60fe401455660fa0457f7e4ffe7aebc1e8"
     else:
         raise GateFailure("Use --baseline to specify a local release for this platform")
-    base = f"kardyn-v0.27.0-{target}"
+    base = f"kardyn-v0.28.0-{target}"
     archive = root / f"{base}.{ext}"
-    url = f"https://github.com/kardynlabs/kardyn-engine/releases/download/v0.27.0/{archive.name}"
+    url = f"https://github.com/kardynlabs/kardyn-engine/releases/download/v0.28.0/{archive.name}"
     subprocess.run(["curl", "-fsSL", "--retry", "3", url, "-o", str(archive)],
                    check=True, timeout=180)
     require(file_digest(archive) == digest, f"Unexpected checksum for {archive.name}")
@@ -312,9 +312,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--baseline", type=Path, help="Published native Kardyn executable")
-    source.add_argument("--published", action="store_true", help="Fetch the pinned v0.27.0 archive for Linux or Windows x86-64")
+    source.add_argument("--published", action="store_true", help="Fetch the pinned v0.28.0 archive for Linux or Windows x86-64")
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate native Kardyn executable")
-    parser.add_argument("--baseline-version", default="0.27.0", help="Expected baseline version (default: %(default)s)")
+    parser.add_argument("--baseline-version", default="0.28.0", help="Expected baseline version (default: %(default)s)")
     parser.add_argument("--negative", action="store_true", help="Check that a zero-damage melee regression fails")
     args = parser.parse_args()
     try:
