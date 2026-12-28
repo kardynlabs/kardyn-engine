@@ -1,0 +1,69 @@
+name: Desktop playtest builds
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - scripts/check-production.py
+      - .github/workflows/playtest.yml
+  pull_request:
+    paths:
+      - scripts/check-production.py
+      - scripts/test_production_check.py
+      - .github/workflows/playtest.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  playtest:
+    name: Relocated games (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            binary: kardyn
+          - os: windows-latest
+            platform: windows-x86_64
+            binary: kardyn.exe
+    env:
+      KARDYN_TELEMETRY: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ pkg-config
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-playtest
+      - name: Verify the checker
+        run: python -B scripts/test_production_check.py
+      - name: Build and test the standalone CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p kardyn-cli --bin kardyn
+          python -B scripts/check-production.py --cli target/release/${{ matrix.binary }} --games-only --out playtest
+          cp target/release/${{ matrix.binary }} LICENSE playtest/
+          printf '%s\n' "$GITHUB_SHA" > playtest/commit.txt
+      - name: Share the tested build from main
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kardyn-playtest-${{ matrix.platform }}-${{ github.sha }}
+          path: playtest/
+          if-no-files-found: error
+          retention-days: 30
