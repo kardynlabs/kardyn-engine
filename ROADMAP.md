@@ -1,8 +1,8 @@
 # Kardyn roadmap
 
-Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The latest stable release is [v0.27.0](docs/v0.27.0.md). Defer mobile stability work and further editor changes.
+Stability comes first. Fix broken CI, crashes, data loss and reproducible bugs before expanding features. The latest stable release is [v0.28.0](docs/v0.28.0.md). Defer mobile stability work and further editor changes.
 
-Kardyn v0.27.0 adds [desktop and browser package checks](docs/v0.27.0.md). Replay the starter games, launch relocated desktop builds and verify browser files against their manifests.
+Kardyn v0.28.0 adds [project diagnostics and replay tracing](docs/v0.28.0.md). Check migration status without writing files and compare the TypeScript SDK against the CLI.
 
 1. Protect save files, source assets and the last successful build. Check failure paths with temporary projects.
 2. Keep CLI and MCP runs repeatable. Compare replay state across builds and check that failed commands preserve the active session.
@@ -16,7 +16,7 @@ The goal is a general-purpose 2D and 3D engine that developers can upgrade witho
 - **v0.25.0, stability (released).** Test interrupted writes, recover the last good state, and track memory and loaded assets through repeated scene changes.
 - **v0.26.0, performance (released).** Measure and optimize CPU and GPU work on representative hardware. Check large scenes against repeatable baselines.
 - **v0.27.0, platform reliability (released).** Verify installation, packaging and gameplay on Linux, Windows and macOS. Exercise the supported browser subset in real browsers.
-- **v0.28.0, developer experience.** Improve diagnostics, migration tools, debugging, SDK and guides based on integration failures.
+- **v0.28.0, developer experience (released).** Improve diagnostics, migration tools, debugging, SDK and guides based on integration failures.
 - **v0.29.0, production validation.** Exercise complete 2D and 3D projects and extended runs. Collect external developer results and resolve blocking failures.
 - **v1.0.0-beta.** Freeze the documented public contracts. Run compatibility checks and fix regressions.
 - **v1.0.0-rc.** Rehearse the release, including signed artifacts, clean installs, upgrades and recovery on supported platforms.
