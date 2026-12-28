@@ -112,11 +112,14 @@ def soak(binary, mode, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True, type=Path)
-    parser.add_argument("--soak-bin", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--soak-bin", type=Path)
+    mode.add_argument("--games-only", action="store_true",
+                      help="Check relocated games without producing a full stress report")
     parser.add_argument("--out", required=True, type=Path, help="New directory for test evidence")
     args = parser.parse_args()
     cli = args.cli.resolve(strict=True)
-    binary = args.soak_bin.resolve(strict=True)
+    binary = None if args.games_only else args.soak_bin.resolve(strict=True)
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=False)
     start = time.monotonic()
@@ -132,9 +135,12 @@ def main():
                  gate.check_beacon),
         ]
     evidence = dict(schema_version=1, engine_version=VERSION, os=platform.system(),
-                    arch=platform.machine(), cli_sha256=gate.file_digest(cli),
-                    soak_binary_sha256=gate.file_digest(binary), projects=projects)
+                    arch=platform.machine(), cli_sha256=gate.file_digest(cli), projects=projects)
     (output / "games.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    if binary is None:
+        print(f"PASS relocated games for Kardyn {VERSION}. Stress tests skipped.")
+        return
+    evidence["soak_binary_sha256"] = gate.file_digest(binary)
     evidence["soak_sha256"] = {mode: soak(binary, mode, output) for mode in ("2d", "3d")}
     evidence["elapsed_seconds"] = round(time.monotonic() - start, 2)
     (output / "complete.json").write_text(json.dumps(evidence, indent=2) + "\n")
