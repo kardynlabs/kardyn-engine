@@ -1,0 +1,163 @@
+kardyn --help|-h Help 0
+kardyn --version|-V Version 0
+kardyn aliases=[]
+kardyn bench #1:scene Set 1 required
+kardyn bench --height Set 1 default=["360"]
+kardyn bench --help|-h Help 0
+kardyn bench --no-gpu-timestamps SetTrue 0 default=["false"]
+kardyn bench --render SetTrue 0 default=["false"]
+kardyn bench --replay Set 1
+kardyn bench --samples Set 1 default=["5"]
+kardyn bench --seed Set 1
+kardyn bench --ticks Set 1
+kardyn bench --warmup Set 1 default=["1"]
+kardyn bench --width Set 1 default=["640"]
+kardyn bench aliases=[]
+kardyn capture #1:scene Set 1 required
+kardyn capture --compare Set 1
+kardyn capture --height Set 1 default=["600"]
+kardyn capture --help|-h Help 0
+kardyn capture --max-diff-ratio Set 1
+kardyn capture --out Set 1 required
+kardyn capture --physics-debug SetTrue 0 default=["false"]
+kardyn capture --pixel-threshold Set 1
+kardyn capture --replay Set 1
+kardyn capture --ticks Set 1
+kardyn capture --width Set 1 default=["800"]
+kardyn capture aliases=[]
+kardyn doctor #1:scene Set 1 default=["."]
+kardyn doctor --help|-h Help 0
+kardyn doctor --json SetTrue 0 default=["false"]
+kardyn doctor --target Set 1 default=["desktop"] choices=["desktop", "web"]
+kardyn doctor aliases=[]
+kardyn export #1:scene Set 1 required
+kardyn export --android SetTrue 0 default=["false"]
+kardyn export --force SetTrue 0 default=["false"]
+kardyn export --height Set 1 default=["768"]
+kardyn export --help|-h Help 0
+kardyn export --ios SetTrue 0 default=["false"]
+kardyn export --name Set 1 default=["game"]
+kardyn export --native SetTrue 0 default=["false"]
+kardyn export --out Set 1 required
+kardyn export --title Set 1
+kardyn export --web SetTrue 0 default=["false"]
+kardyn export --width Set 1 default=["1024"]
+kardyn export aliases=[]
+kardyn host #1:scene Set 1
+kardyn host --help|-h Help 0
+kardyn host --players Set 1 default=["2"]
+kardyn host --protocol-id Set 1 default=["1262767617"]
+kardyn host --ticks Set 1
+kardyn host --udp Set 1 default=["127.0.0.1:0"]
+kardyn host --ws Set 1 required
+kardyn host aliases=[]
+kardyn import #1:source Set 1 required
+kardyn import --help|-h Help 0
+kardyn import --out Set 1 required
+kardyn import aliases=[]
+kardyn init #1:dir Set 1 required
+kardyn init --force SetTrue 0 default=["false"]
+kardyn init --help|-h Help 0
+kardyn init --mode Set 1 choices=["2d", "3d"]
+kardyn init --name Set 1
+kardyn init --template Set 1 choices=["top-down-2d", "signal-drift", "third-person-3d"]
+kardyn init aliases=[]
+kardyn inspect #1:scene Set 1 required
+kardyn inspect --compact SetTrue 0 default=["false"]
+kardyn inspect --entity Append 1
+kardyn inspect --every Set 1
+kardyn inspect --help|-h Help 0
+kardyn inspect --physics-debug SetTrue 0 default=["false"]
+kardyn inspect --replay Set 1
+kardyn inspect --tag Append 1
+kardyn inspect --ticks Set 1
+kardyn inspect aliases=[]
+kardyn mcp --help|-h Help 0
+kardyn mcp aliases=[]
+kardyn package #1:scene Set 1 required
+kardyn package --force SetTrue 0 default=["false"]
+kardyn package --help|-h Help 0
+kardyn package --out Set 1 required
+kardyn package --replay Set 1
+kardyn package --verify SetTrue 0 default=["false"]
+kardyn package aliases=[]
+kardyn profile #1:scene Set 1 required
+kardyn profile --help|-h Help 0
+kardyn profile --replay Set 1
+kardyn profile --ticks Set 1 default=["300"]
+kardyn profile aliases=[]
+kardyn project-id #1:dir Set 1 default=["."]
+kardyn project-id --help|-h Help 0
+kardyn project-id aliases=[]
+kardyn run #1:scene Set 1 required
+kardyn run --audio-out Set 1
+kardyn run --editor SetTrue 0 default=["false"] conflicts={"audio_out", "record", "replay", "ticks"}
+kardyn run --height Set 1 default=["768"]
+kardyn run --help|-h Help 0
+kardyn run --mute SetTrue 0 default=["false"]
+kardyn run --record Set 1
+kardyn run --replay Set 1
+kardyn run --save-dir Set 1
+kardyn run --ticks Set 1
+kardyn run --width Set 1 default=["1024"]
+kardyn run --window SetTrue 0 default=["false"]
+kardyn run --window-title Set 1
+kardyn run aliases=[]
+kardyn sdk --help|-h Help 0
+kardyn sdk aliases=[]
+kardyn skills --help|-h Help 0
+kardyn skills aliases=[]
+kardyn skills install #1:dir Set 1 default=["."]
+kardyn skills install --force SetTrue 0 default=["false"]
+kardyn skills install --help|-h Help 0
+kardyn skills install aliases=[]
+kardyn telemetry --help|-h Help 0
+kardyn telemetry aliases=[]
+kardyn telemetry disable --help|-h Help 0
+kardyn telemetry disable aliases=[]
+kardyn telemetry enable --help|-h Help 0
+kardyn telemetry enable aliases=[]
+kardyn telemetry info --help|-h Help 0
+kardyn telemetry info aliases=[]
+kardyn telemetry inspect --help|-h Help 0
+kardyn telemetry inspect aliases=[]
+kardyn telemetry status --help|-h Help 0
+kardyn telemetry status aliases=[]
+kardyn test #1:scene Set 1 required
+kardyn test --headless SetTrue 0 default=["false"]
+kardyn test --help|-h Help 0
+kardyn test --no-determinism-check SetTrue 0 default=["false"]
+kardyn test --replay Set 1
+kardyn test --ticks Set 1
+kardyn test aliases=[]
+kardyn upgrade #1:scene Set 1 default=["."]
+kardyn upgrade --apply SetTrue 0 default=["false"]
+kardyn upgrade --check SetTrue 0 default=["false"] conflicts={"apply"}
+kardyn upgrade --help|-h Help 0
+kardyn upgrade --json SetTrue 0 default=["false"]
+kardyn upgrade aliases=[]
+kardyn validate #1:scene Set 1 required
+kardyn validate --affected-by Set 1
+kardyn validate --help|-h Help 0
+kardyn validate --json SetTrue 0 default=["false"]
+kardyn validate --target Set 1 choices=["desktop", "web"]
+kardyn validate aliases=[]
+kardyn verify #1:bundle Set 1 required
+kardyn verify --engine Set 1
+kardyn verify --help|-h Help 0
+kardyn verify --public-key Set 1
+kardyn verify --signature Set 1
+kardyn verify aliases=[]
+kardyn video #1:scene Set 1 required
+kardyn video --crf Set 1 default=["18"]
+kardyn video --duration Set 1
+kardyn video --fps Set 1
+kardyn video --height Set 1 default=["600"]
+kardyn video --help|-h Help 0
+kardyn video --no-audio SetTrue 0 default=["false"]
+kardyn video --out Set 1 required
+kardyn video --replay Set 1
+kardyn video --start-tick Set 1 default=["0"]
+kardyn video --ticks Set 1
+kardyn video --width Set 1 default=["800"]
+kardyn video aliases=[]

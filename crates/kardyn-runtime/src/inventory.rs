@@ -1,3 +1,4 @@
+use super::storage::UniqueMap;
 use super::*;
 use kardyn_core::inventory::Contents;
 use kardyn_script::inventory::{Reply, Request};
@@ -18,14 +19,21 @@ pub(super) struct SavedProgress {
 enum DiskProgress {
     Versioned {
         schema_version: u32,
-        state: BTreeMap<String, String>,
-        inventories: BTreeMap<String, Contents>,
+        state: UniqueMap<String>,
+        inventories: UniqueMap<DiskBag>,
     },
     WithInventories {
-        state: BTreeMap<String, String>,
-        inventories: BTreeMap<String, Contents>,
+        state: UniqueMap<String>,
+        inventories: UniqueMap<DiskBag>,
     },
-    Flat(BTreeMap<String, String>),
+    Flat(UniqueMap<String>),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiskBag {
+    counts: UniqueMap<u32>,
+    equipped: UniqueMap<String>,
 }
 
 impl SavedProgress {
@@ -39,20 +47,35 @@ impl SavedProgress {
 
     pub(super) fn decode(bytes: &[u8]) -> Result<Self, SlotLoad> {
         let disk = serde_json::from_slice(bytes).map_err(|_| SlotLoad::Invalid)?;
-        let (state, inventories) = match disk {
+        let (UniqueMap(state), UniqueMap(inventories)) = match disk {
             DiskProgress::Versioned {
                 schema_version: SAVE_SCHEMA_VERSION,
                 state,
                 inventories,
             }
             | DiskProgress::WithInventories { state, inventories } => (state, inventories),
-            DiskProgress::Flat(state) => (state, BTreeMap::new()),
+            DiskProgress::Flat(state) => (state, UniqueMap(BTreeMap::new())),
             DiskProgress::Versioned { .. } => return Err(SlotLoad::Invalid),
         };
+        let mut bags = BTreeMap::new();
+        for (owner, bag) in inventories {
+            // Recovery runs before scripts have configured the item catalogs.
+            // Zero quantities can never be produced by a valid inventory.
+            if bag.counts.0.values().any(|&count| count == 0) {
+                return Err(SlotLoad::Invalid);
+            }
+            bags.insert(
+                owner,
+                Contents {
+                    counts: bag.counts.0,
+                    equipped: bag.equipped.0,
+                },
+            );
+        }
         Ok(Self {
             schema_version: SAVE_SCHEMA_VERSION,
             state,
-            inventories,
+            inventories: bags,
         })
     }
 
@@ -477,6 +500,11 @@ export function onFixedUpdate(w) {
             br#"{"schema_version":1,"state":{"bad":"["},"inventories":{}}"#,
             br#"{"schema_version":1,"state":{},"inventories":{"ground":{"counts":{"pulse":0},"equipped":{}}}}"#,
             br#"[1,{},{}]"#,
+            br#"{"checkpoint":"1","checkpoint":"2"}"#,
+            br#"{"state":{"a":"1","\u0061":"2"},"inventories":{}}"#,
+            br#"{"schema_version":1,"state":{},"inventories":{"ground":{"counts":{},"equipped":{}},"ground":{"counts":{},"equipped":{}}}}"#,
+            br#"{"state":{},"inventories":{"ground":{"counts":{"pulse":0,"pulse":1},"equipped":{}}}}"#,
+            br#"{"state":{},"inventories":{"courier":{"counts":{},"equipped":{"hand":"missing","hand":"pulse"}}}}"#,
             br#"{"checkpoint":"broken"}"#,
             br#"{"":"1"}"#,
         ] {

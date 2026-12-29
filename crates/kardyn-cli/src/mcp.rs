@@ -18,12 +18,24 @@ use reloads::ReloadHistory;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
+    jsonrpc: String,
+    #[serde(default, deserialize_with = "request_id")]
     id: Option<Value>,
     method: String,
     #[serde(default)]
     params: Value,
+}
+
+// A missing ID denotes a notification. An explicit invalid ID must never reach a tool.
+fn request_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
+    let id = Value::deserialize(de)?;
+    if id.is_string() || id.is_i64() || id.is_u64() {
+        Ok(Some(id))
+    } else {
+        Err(serde::de::Error::custom(
+            "expected a string or integer request ID",
+        ))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -57,17 +69,25 @@ pub fn run_mcp_stdio() -> Result<()> {
             continue;
         }
 
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(e) => {
+        let req = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+            // Serde also accepts positional arrays for structs. Only objects are MCP requests.
+            Ok(req) if trimmed.starts_with('{') && req.jsonrpc == "2.0" => req,
+            invalid => {
+                let error = match invalid {
+                    Err(e) if !e.is_data() => JsonRpcError {
+                        code: -32700,
+                        message: format!("parse error: {e}"),
+                    },
+                    _ => JsonRpcError {
+                        code: -32600,
+                        message: "invalid JSON-RPC 2.0 request".into(),
+                    },
+                };
                 let resp = JsonRpcResponse {
                     jsonrpc: "2.0",
                     id: Value::Null,
                     result: None,
-                    error: Some(JsonRpcError {
-                        code: -32700,
-                        message: format!("parse error: {e}"),
-                    }),
+                    error: Some(error),
                 };
                 serde_json::to_writer(&mut out, &resp)?;
                 writeln!(&mut out)?;
@@ -200,7 +220,7 @@ fn tool_definitions() -> Value {
                     "reset": { "type": "boolean", "default": false },
                     "replay": { "type": "string" },
                     "keys_down": { "type": "array", "items": { "type": "string" } },
-                    "axes": { "type": "object" },
+                    "axes": { "type": "object", "additionalProperties": { "type": "number" } },
                     "entities": { "type": "array", "items": { "type": "string" } },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "compact": { "type": "boolean" }
@@ -237,7 +257,7 @@ fn tool_definitions() -> Value {
                         "enum": ["set_position", "set_velocity", "apply_impulse", "spawn_entity", "despawn_entity", "reload_scripts"]
                     },
                     "entity": { "type": "string" },
-                    "value": { "type": "array", "items": { "type": "number" } },
+                    "value": { "type": "array", "minItems": 2, "maxItems": 3, "items": { "type": "number" } },
                     "spec": { "type": "object" }
                 },
                 "required": ["scene", "op"]
@@ -250,8 +270,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "scene": { "type": "string" },
-                    "origin": { "type": "array", "items": { "type": "number" } },
-                    "direction": { "type": "array", "items": { "type": "number" } },
+                    "origin": { "type": "array", "minItems": 2, "maxItems": 3, "items": { "type": "number" } },
+                    "direction": { "type": "array", "minItems": 2, "maxItems": 3, "items": { "type": "number" } },
                     "max_distance": { "type": "number", "default": 50.0 }
                 },
                 "required": ["scene", "origin", "direction"]

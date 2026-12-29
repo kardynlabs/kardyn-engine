@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - scripts/check-production.py
+      - scripts/check-upgrade.py
       - .github/workflows/playtest.yml
   pull_request:
     paths:
       - scripts/check-production.py
+      - scripts/check-upgrade.py
       - scripts/test_production_check.py
       - .github/workflows/playtest.yml
   workflow_dispatch:

@@ -1,5 +1,5 @@
 //! Small preference map separate from game state and save slots.
-use super::storage::{self, PendingWrites, Target};
+use super::storage::{self, PendingWrites, Target, UniqueMap};
 use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ pub(super) struct Settings {
 
 pub(super) fn decode(data: &str) -> Result<BTreeMap<String, String>> {
     ensure!(data.len() <= MAX_BYTES, "preferences exceed the size limit");
-    let values: BTreeMap<String, String> = serde_json::from_str(data)?;
+    let UniqueMap(values): UniqueMap<String> = serde_json::from_str(data)?;
     ensure!(
         values.iter().all(|(key, value)| valid_entry(key, value)),
         "preferences contain an invalid key or value"
@@ -127,6 +127,7 @@ mod tests {
         std::fs::create_dir(path.parent().unwrap()).unwrap();
         for bad in [
             b"{".to_vec(),
+            br#"{"volume":"high","volume":"low"}"#.to_vec(),
             br#"{"volume":1}"#.to_vec(),
             br#"{"":"value"}"#.to_vec(),
             vec![b' '; MAX_BYTES + 1],

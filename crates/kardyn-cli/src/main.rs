@@ -15,6 +15,8 @@ mod init;
 mod mcp;
 mod package;
 mod project;
+#[cfg(test)]
+mod public_contract;
 mod publication;
 mod scene_write;
 mod telemetry;

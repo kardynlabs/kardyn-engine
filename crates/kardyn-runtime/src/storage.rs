@@ -16,6 +16,33 @@ const VERSION: u32 = 1;
 const MAX_ENTRIES: usize = 128;
 const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
 
+// BTreeMap normally keeps only the last occurrence of a JSON key. A damaged
+// save must remain recoverable instead of silently discarding earlier values.
+pub(super) struct UniqueMap<T>(pub(super) BTreeMap<String, T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for UniqueMap<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Self(BTreeMap::new()))
+    }
+}
+
+impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for UniqueMap<T> {
+    type Value = Self;
+
+    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("an object with unique keys")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> Result<Self, A::Error> {
+        while let Some((key, value)) = map.next_entry()? {
+            if self.0.insert(key, value).is_some() {
+                return Err(serde::de::Error::custom("duplicate key in stored data"));
+            }
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) enum Target {
     Slot(String),

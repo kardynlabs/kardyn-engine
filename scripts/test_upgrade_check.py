@@ -1,6 +1,7 @@
 """Focused tests for upgrade-gate failure detection."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -15,6 +16,23 @@ spec.loader.exec_module(gate)
 
 
 class UpgradeCheckTests(unittest.TestCase):
+    def test_intermediate_drift_and_truncated_traces_are_rejected(self):
+        def trace(ticks, value=1):
+            return "\n".join(json.dumps({
+                "elapsed_ticks": tick,
+                "snapshot": {"scene_name": "game", "tick": tick,
+                             "state": {"score": str(value if tick == 60 else 0)}},
+            }) for tick in ticks)
+
+        ticks = [0, 60, 120, 130]
+        original = trace(ticks)
+        for altered, error in [(trace(ticks, 2), "elapsed tick 60: state changed"),
+                               (trace(ticks[:-1]), "incomplete trace"),
+                               (trace([0, 60, 60, 130]), "incomplete trace")]:
+            with self.subTest(error=error), patch.object(gate, "run", side_effect=[original, altered]):
+                with self.assertRaisesRegex(gate.GateFailure, error):
+                    gate.compare_checkpoints("old", "new", Path("game"), {}, "replay.json", 130)
+
     def test_expected_failure_requires_nonzero_exit_and_the_specific_error(self):
         with tempfile.TemporaryDirectory() as directory:
             cwd = Path(directory)
