@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Build and archive a self-contained Kardyn CLI release archive (.tar.gz on Unix, .zip on Windows) + SHA-256 checksum.
-# Usage: ./scripts/package-release.sh [out_dir] [target_triple]
+# Usage: ./scripts/package-release.sh [out_dir] [target_triple] [--prebuilt-macos]
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR_RAW="${1:-${ROOT_DIR}/dist}"
@@ -38,8 +38,19 @@ token_file="${XDG_CONFIG_HOME:-$HOME/.config}/kardyn/posthog-token"
 if [[ -z "${KARDYN_POSTHOG_TOKEN_FILE+x}" && -f "$token_file" ]]; then
   export KARDYN_POSTHOG_TOKEN_FILE="$token_file"
 fi
-echo "Building kardyn v${VERSION} (${TRIPLE})..."
-(cd "${ROOT_DIR}" && cargo build "${BUILD_ARGS[@]}")
+case "${3:-}" in
+  --prebuilt-macos)
+    # Only the GitHub-hosted packaging job handles the signing key.
+    [[ "$TARGET" == aarch64-apple-darwin || "$TARGET" == x86_64-apple-darwin ]] || exit 1
+    : "${KARDYN_SIGNING_KEY_FILE:?prebuilt Mac releases must be signed}"
+    BIN_DIR="${ROOT_DIR}/mac-binaries/${TARGET}"
+    ;;
+  "")
+    echo "Building kardyn v${VERSION} (${TRIPLE})..."
+    (cd "${ROOT_DIR}" && cargo build "${BUILD_ARGS[@]}")
+    ;;
+  *) echo "Unknown packaging option: $3" >&2; exit 1 ;;
+esac
 
 BIN_PATH="${BIN_DIR}/${BIN_NAME}"
 if [[ ! -f "${BIN_PATH}" ]]; then
