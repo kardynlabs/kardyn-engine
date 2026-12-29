@@ -32,6 +32,8 @@ Kardyn is built agent-first and headless-first, decoupling simulation from rende
 
 > **New in [v0.29.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.29.0)** Check that a desktop game still runs after you move it away from its source folder. Follow the [validation guide](docs/v0.29.0.md) to compare replays and track memory across a simulated day.
 
+**In development for v1.0.0-beta.** The source build adds stricter save recovery and MCP request checks. Keep a copy of your game and player data before running the [upgrade and rollback checks](docs/upgrade-checks.md). Share results from your own v0.29.0 projects in [issue #85](https://github.com/kardynlabs/kardyn-engine/issues/85).
+
 ### Browser player and crossplay in v0.18.0
 
 Export skeletal animation, menus and persistent scenes with the [browser player](docs/browser.md). Race a native Sparkshift host from a browser with the [WebSocket client](docs/browser.md#sparkshift-crystal-race). See the [v0.18.0 upgrade notes](docs/v0.18.0.md).

@@ -7,6 +7,30 @@ use kardyn_render::{AntiAliasing, HeadlessRenderer, QualityPreset, QualitySettin
 use std::fs::File;
 use std::io::BufReader;
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+
+// Hold the permit until the last device drops or the child process exits.
+// A normal cargo test run can schedule every quality case concurrently.
+fn quality_device() -> MutexGuard<'static, ()> {
+    static DEVICE: Mutex<()> = Mutex::new(());
+    let guard = DEVICE.lock().unwrap_or_else(|err| err.into_inner());
+    eprintln!(
+        "quality case: {}",
+        std::thread::current().name().unwrap_or("unknown")
+    );
+    guard
+}
+
+fn renderer(settings: QualitySettings) -> HeadlessRenderer {
+    eprintln!("creating renderer: {settings:?}");
+    let renderer = HeadlessRenderer::with_quality(settings).unwrap();
+    let info = renderer.adapter_info();
+    eprintln!(
+        "adapter: {} ({:?}, {:?})",
+        info.name, info.backend, info.device_type
+    );
+    renderer
+}
 
 fn make_entity(
     id: u32,
@@ -82,6 +106,7 @@ fn empty_snapshot(mode: PhysicsMode, camera: CameraDesc) -> WorldSnapshot {
 
 #[test]
 fn resolution_scaling_preserves_target_capture_dimensions_and_resamples_real_pixels() {
+    let _device = quality_device();
     let cam = CameraDesc {
         position: [0.0, 4.0, 8.5],
         target: [0.0, 0.4, 0.0],
@@ -140,69 +165,56 @@ fn resolution_scaling_preserves_target_capture_dimensions_and_resamples_real_pix
     let target_w = 256u32;
     let target_h = 192u32;
 
-    let mut r_native = HeadlessRenderer::with_quality(
-        QualityPreset::High
-            .settings()
-            .with_anti_aliasing(AntiAliasing::Off),
-    )
-    .unwrap();
-    let mut r_quarter = HeadlessRenderer::with_quality(
-        QualityPreset::High
-            .settings()
-            .with_anti_aliasing(AntiAliasing::Off)
-            .with_render_scale(0.25),
-    )
-    .unwrap();
-    let mut r_half = HeadlessRenderer::with_quality(
-        QualityPreset::High
-            .settings()
-            .with_anti_aliasing(AntiAliasing::Off)
-            .with_render_scale(0.5),
-    )
-    .unwrap();
-    let mut r_super = HeadlessRenderer::with_quality(
-        QualityPreset::High
-            .settings()
-            .with_anti_aliasing(AntiAliasing::Off)
-            .with_render_scale(1.5),
-    )
-    .unwrap();
+    // Keep pixel buffers for comparisons instead of keeping four devices alive.
+    let mut capture = |r: &mut HeadlessRenderer, expected| {
+        assert_eq!(r.render_dimensions(target_w, target_h), expected);
+        [false, true].map(|hdr_enabled| {
+            snap.post_process = if hdr_enabled {
+                PostProcessDesc {
+                    tonemap: true,
+                    exposure: 1.0,
+                    bloom_intensity: 0.35,
+                    bloom_threshold: 0.9,
+                    ssao_intensity: 0.6,
+                    ssao_radius: 0.7,
+                    ..Default::default()
+                }
+            } else {
+                PostProcessDesc::default()
+            };
 
-    assert_eq!(r_native.render_dimensions(target_w, target_h), (256, 192));
-    assert_eq!(r_quarter.render_dimensions(target_w, target_h), (64, 48));
-    assert_eq!(r_half.render_dimensions(target_w, target_h), (128, 96));
-    assert_eq!(r_super.render_dimensions(target_w, target_h), (384, 288));
+            let lit = r
+                .render_to_rgba(&snap, &cam, target_w, target_h, None)
+                .unwrap();
+            let mut unlit_snap = snap.clone();
+            unlit_snap.point_lights.clear();
+            let unlit = r
+                .render_to_rgba(&unlit_snap, &cam, target_w, target_h, None)
+                .unwrap();
+            (lit, unlit)
+        })
+    };
+    let scaled = |scale| {
+        renderer(
+            QualityPreset::High
+                .settings()
+                .with_anti_aliasing(AntiAliasing::Off)
+                .with_render_scale(scale),
+        )
+    };
+    let native = capture(&mut scaled(1.0), (256, 192));
+    let quarter = capture(&mut scaled(0.25), (64, 48));
+    let supersampled = capture(&mut scaled(1.5), (384, 288));
+    let mut r_half = scaled(0.5);
+    let half = capture(&mut r_half, (128, 96));
 
     // Check both LDR (!use_post) and HDR (use_post) paths.
-    for hdr_enabled in [false, true] {
-        snap.post_process = if hdr_enabled {
-            PostProcessDesc {
-                tonemap: true,
-                exposure: 1.0,
-                bloom_intensity: 0.35,
-                bloom_threshold: 0.9,
-                ssao_intensity: 0.6,
-                ssao_radius: 0.7,
-                ..Default::default()
-            }
-        } else {
-            PostProcessDesc::default()
-        };
-
-        let px_native = r_native
-            .render_to_rgba(&snap, &cam, target_w, target_h, None)
-            .unwrap();
-        let px_quarter = r_quarter
-            .render_to_rgba(&snap, &cam, target_w, target_h, None)
-            .unwrap();
-        let px_half = r_half
-            .render_to_rgba(&snap, &cam, target_w, target_h, None)
-            .unwrap();
-        let px_super = r_super
-            .render_to_rgba(&snap, &cam, target_w, target_h, None)
-            .unwrap();
-
-        for px in [&px_native, &px_quarter, &px_half, &px_super] {
+    for (i, hdr_enabled) in [false, true].into_iter().enumerate() {
+        let (px_native, px_unlit_native) = &native[i];
+        let (px_quarter, _) = &quarter[i];
+        let (px_super, px_unlit_super) = &supersampled[i];
+        let (px_half, px_unlit_half) = &half[i];
+        for px in [px_native, px_quarter, px_half, px_super] {
             assert_eq!(px.len(), (target_w * target_h * 4) as usize);
         }
 
@@ -224,17 +236,6 @@ fn resolution_scaling_preserves_target_capture_dimensions_and_resamples_real_pix
         // Clustered point light in the lower-right quadrant must illuminate identically across scales.
         // Without the render-space cluster_scale fix, 0.5x would index the left half of the cluster grid
         // and leave the lower-right quadrant unlit.
-        let mut unlit_snap = snap.clone();
-        unlit_snap.point_lights.clear();
-        let px_unlit_half = r_half
-            .render_to_rgba(&unlit_snap, &cam, target_w, target_h, None)
-            .unwrap();
-        let px_unlit_native = r_native
-            .render_to_rgba(&unlit_snap, &cam, target_w, target_h, None)
-            .unwrap();
-        let px_unlit_super = r_super
-            .render_to_rgba(&unlit_snap, &cam, target_w, target_h, None)
-            .unwrap();
         let right_quad_lit_delta = |lit: &[u8], unlit: &[u8]| -> usize {
             let mut count = 0;
             for y in (target_h / 2)..target_h {
@@ -247,9 +248,9 @@ fn resolution_scaling_preserves_target_capture_dimensions_and_resamples_real_pix
             }
             count
         };
-        let lit_native = right_quad_lit_delta(&px_native, &px_unlit_native);
-        let lit_half = right_quad_lit_delta(&px_half, &px_unlit_half);
-        let lit_super = right_quad_lit_delta(&px_super, &px_unlit_super);
+        let lit_native = right_quad_lit_delta(px_native, px_unlit_native);
+        let lit_half = right_quad_lit_delta(px_half, px_unlit_half);
+        let lit_super = right_quad_lit_delta(px_super, px_unlit_super);
         assert!(
             lit_native > 400 && lit_half > 400 && lit_super > 400,
             "point light cluster mapping must illuminate lower-right quadrant across scales (hdr={hdr_enabled}, native={lit_native}, half={lit_half}, super={lit_super})"
@@ -268,8 +269,8 @@ fn resolution_scaling_preserves_target_capture_dimensions_and_resamples_real_pix
             }
             count
         };
-        let g_native = hud_green(&px_native);
-        let g_half = hud_green(&px_half);
+        let g_native = hud_green(px_native);
+        let g_half = hud_green(px_half);
         assert!(
             g_native > 60 && g_half.abs_diff(g_native) <= g_native / 4 + 10,
             "HUD text should stay crisp at native resolution (hdr={hdr_enabled}, native={g_native}, half={g_half})"
@@ -319,6 +320,7 @@ fn resolution_scaling_preserves_target_capture_dimensions_and_resamples_real_pix
 
 #[test]
 fn quality_presets_gate_bloom_and_ssao_and_msaa_smooths_diagonal_edges() {
+    let _device = quality_device();
     let cam = CameraDesc {
         position: [0.0, 1.8, 6.2],
         target: [0.0, 0.8, 0.0],
@@ -368,14 +370,13 @@ fn quality_presets_gate_bloom_and_ssao_and_msaa_smooths_diagonal_edges() {
     };
 
     // Pin scale to 1.0 to isolate preset post-processing gating (bloom + SSAO).
-    let mut r_high =
-        HeadlessRenderer::with_quality(QualityPreset::High.settings().with_render_scale(1.0))
-            .unwrap();
-    let mut r_low =
-        HeadlessRenderer::with_quality(QualityPreset::Low.settings().with_render_scale(1.0))
-            .unwrap();
-    let px_high = r_high.render_to_rgba(&snap, &cam, 200, 140, None).unwrap();
-    let px_low = r_low.render_to_rgba(&snap, &cam, 200, 140, None).unwrap();
+    let capture = |preset: QualityPreset| {
+        renderer(preset.settings().with_render_scale(1.0))
+            .render_to_rgba(&snap, &cam, 200, 140, None)
+            .unwrap()
+    };
+    let px_high = capture(QualityPreset::High);
+    let px_low = capture(QualityPreset::Low);
 
     // Bloom on High brightens pixels around the orb relative to Low (where bloom is disabled).
     let brighter_on_high = px_high
@@ -421,27 +422,14 @@ fn quality_presets_gate_bloom_and_ssao_and_msaa_smooths_diagonal_edges() {
     tilted.rotation = [0.0, 0.0, 0.30, 0.9539392];
     edge_snap.entities.push(tilted);
 
-    let mut r_msaa4 = HeadlessRenderer::with_quality(
-        QualityPreset::High
-            .settings()
-            .with_anti_aliasing(AntiAliasing::Msaa4x),
-    )
-    .unwrap();
-    let mut r_msaa1 = HeadlessRenderer::with_quality(
-        QualityPreset::High
-            .settings()
-            .with_anti_aliasing(AntiAliasing::Off),
-    )
-    .unwrap();
-    assert_eq!(r_msaa4.sample_count(), 4);
-    assert_eq!(r_msaa1.sample_count(), 1);
-
-    let px_4x = r_msaa4
-        .render_to_rgba(&edge_snap, &edge_cam, 160, 160, None)
-        .unwrap();
-    let px_1x = r_msaa1
-        .render_to_rgba(&edge_snap, &edge_cam, 160, 160, None)
-        .unwrap();
+    let edge_capture = |aa, samples| {
+        let mut r = renderer(QualityPreset::High.settings().with_anti_aliasing(aa));
+        assert_eq!(r.sample_count(), samples);
+        r.render_to_rgba(&edge_snap, &edge_cam, 160, 160, None)
+            .unwrap()
+    };
+    let px_4x = edge_capture(AntiAliasing::Msaa4x, 4);
+    let px_1x = edge_capture(AntiAliasing::Off, 1);
 
     let intermediate = |px: &[u8]| -> usize {
         px.as_chunks::<4>()
@@ -460,6 +448,7 @@ fn quality_presets_gate_bloom_and_ssao_and_msaa_smooths_diagonal_edges() {
 
 #[test]
 fn env_overrides_apply_to_headless_renderer_new_in_subprocess() {
+    let _device = quality_device();
     let exe = std::env::current_exe().unwrap();
 
     let run_probe = |envs: &[(&str, &str)], remove: &[&str]| -> String {
@@ -478,7 +467,8 @@ fn env_overrides_apply_to_headless_renderer_new_in_subprocess() {
         let out = cmd.output().expect("spawn quality env probe");
         assert!(
             out.status.success(),
-            "probe failed:\nstdout: {}\nstderr: {}",
+            "probe {envs:?} failed with {}:\nstdout: {}\nstderr: {}",
+            out.status,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -522,6 +512,7 @@ fn env_overrides_apply_to_headless_renderer_new_in_subprocess() {
 #[test]
 #[ignore = "subprocess probe invoked by env_overrides_apply_to_headless_renderer_new_in_subprocess"]
 fn env_override_child_probe() {
+    let _device = quality_device();
     let mut renderer = HeadlessRenderer::new().unwrap();
     let q = renderer.quality();
     let (rw, rh) = renderer.render_dimensions(160, 120);
@@ -549,12 +540,13 @@ fn env_override_child_probe() {
 
 #[test]
 fn manual_bloom_blur_passes_are_clamped_and_preserve_gpu_timestamps() {
+    let _device = quality_device();
     let manual = QualitySettings {
         bloom: true,
         bloom_blur_passes: 20,
         ..QualityPreset::High.settings()
     };
-    let mut renderer = HeadlessRenderer::with_quality(manual).unwrap();
+    let mut renderer = renderer(manual);
     assert_eq!(renderer.quality().bloom_blur_passes, MAX_BLOOM_BLUR_PASSES);
 
     let cam = CameraDesc {

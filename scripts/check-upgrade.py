@@ -36,6 +36,28 @@ SAVE_SCRIPT = b"""export function onInit(w) {
   const preference = w.settings.set("fireKey", "KeyJ");
   w.log(`upgrade-check fresh saved=${saved} preference=${preference}`);
 }
+
+// Resuming takes one tick. Play a second tick to advance the save.
+let steps = 0;
+export function onFixedUpdate(w) {
+  if (++steps !== 2) return;
+  w.state.set("checkpoint", 43);
+  const saved = w.saveSlot("progress");
+  const preference = w.settings.set("fireKey", "KeyK");
+  w.log(`upgrade-check advanced saved=${saved} preference=${preference}`);
+}
+"""
+
+FAILED_INIT_SCRIPT = b"""export function onInit(w) {
+  // Export preflight has no player data. The packaged game must load the new save.
+  if (!w.loadSlot("progress")) return;
+  if (w.state.get("checkpoint") !== 43 ||
+      w.settings.get("fireKey") !== "KeyK") throw new Error("wrong checkpoint");
+  w.state.set("checkpoint", 99);
+  if (!w.saveSlot("progress") || !w.settings.set("fireKey", "KeyX"))
+    throw new Error("could not stage both writes");
+  throw new Error("upgrade-check intentional initialization failure");
+}
 """
 
 
@@ -148,6 +170,9 @@ def check_native_rebuild(baseline, candidate, root, env):
     require(preferences == {"fireKey": "KeyJ"}, f"Unexpected saved preferences: {preferences!r}")
     original_data = snapshot_tree(data)
     original_output = snapshot_tree(output)
+    backup = root / "backup"
+    shutil.copytree(output, backup / "native")
+    shutil.copytree(data, backup / "player-data")
 
     script.write_bytes(b'import "./missing-upgrade-module";\n' + SAVE_SCRIPT)
     broken_source = snapshot_tree(source)
@@ -175,9 +200,74 @@ def check_native_rebuild(baseline, candidate, root, env):
     require_unchanged(data, original_data, "Native build and launch")
     print(f"PASS native rebuild resumed checkpoint 42 and fireKey=KeyJ with project ID {project_id}")
 
+    advanced = run(executable, "--headless", "--ticks", "2", cwd=root, env=rebuilt_env)
+    require_game_log(advanced, resume, "Candidate before saving")
+    require_game_log(advanced, "advanced saved=true preference=true", "Candidate save")
+    updated_data = snapshot_tree(data)
+    for slot in (saves / "progress.json", saves / "preferences" / "settings.json"):
+        key = slot.relative_to(data).as_posix()
+        require(key in updated_data and updated_data[key] != original_data[key],
+                f"Candidate did not update {key}")
+
+    # A replacement game can build successfully but fail during startup.
+    broken = root / "broken-init"
+    shutil.copytree(source, broken)
+    (broken / "start.ts").write_bytes(FAILED_INIT_SCRIPT)
+    failed_output = root / "failed-native"
+    run(candidate, "export", "--native", "scene.toml", "--out", failed_output,
+        "--name", "checkpoint", cwd=broken, env=env)
+    run(failed_output / executable.name, *launch, cwd=root, env=env,
+        failure=("upgrade-check intentional initialization failure",))
+    require_unchanged(data, updated_data, "Failed initialization")
+    print("PASS failed startup discarded staged checkpoint and preference writes")
+
+    restart_env = {**env, **temporary_env(root / "restart-temp")}
+    restarted = run(executable, *launch, cwd=root, env=restart_env)
+    require_game_log(restarted, "resume checkpoint=43 fireKey=KeyK", "Restarted candidate")
+    require_unchanged(data, updated_data, "Candidate restart")
+    print("PASS candidate saved checkpoint 43 and fireKey=KeyK and resumed both after restart")
+
+    # Restore both halves of the backup into a new location. Never ask an older
+    # runtime to interpret the newer game's data or modify the original backup.
+    restored = root / "restored"
+    shutil.copytree(backup, restored)
+    restored_data = restored / "player-data"
+    restored_game = restored / "native"
+    require_unchanged(restored_game, original_output, "Restored build")
+    require_unchanged(restored_data, original_data, "Restored player data")
+    rollback_env = {**env, **temporary_env(restored / "temp"),
+                    "KARDYN_GAME_DATA_HOME": str(restored_data)}
+    rolled_back = run(restored_game / executable.name, *launch, cwd=restored, env=rollback_env)
+    require_game_log(rolled_back, resume, "Restored game")
+    require_unchanged(restored_data, original_data, "Restored game launch")
+    require_unchanged(data, updated_data, "Rollback isolation")
+    require_unchanged(source, original_source, "Save and rollback")
+    print("PASS restored the original game, checkpoint 42 and fireKey=KeyJ in isolation")
+
 
 def replay_args(replay, ticks):
     return ("scene.toml", "--replay", replay, "--ticks", ticks)
+
+
+def compare_checkpoints(baseline, candidate, project, env, replay, ticks):
+    """Detect intermediate gameplay drift even if both games end on the same screen."""
+    expected = [*range(0, ticks, 60), ticks]
+
+    def checkpoints(cli):
+        output = run(cli, "inspect", *replay_args(replay, ticks), "--every", 60,
+                     "--compact", cwd=project, env=env)
+        rows = [json.loads(line) for line in output.splitlines()]
+        require([row["elapsed_ticks"] for row in rows] == expected,
+                f"{project.name}/{replay}: incomplete trace from {cli}")
+        return [row["snapshot"] for row in rows]
+
+    for tick, before, after in zip(expected, checkpoints(baseline), checkpoints(candidate)):
+        # Compare discrete gameplay state. Floating-point rendering and physics
+        # fields can differ across compilers, profiles and graphics backends.
+        for field in ("scene_name", "tick", "state"):
+            require(before[field] == after[field],
+                    f"{project.name}/{replay} at elapsed tick {tick}: {field} changed")
+    print(f"PASS {project.name}/{replay} matched {len(expected)} gameplay checkpoints")
 
 
 def inspect_replay(candidate, project, env, replay, ticks, scene, *, test=True):
@@ -275,6 +365,10 @@ def check_upgrade(baseline, candidate, baseline_version, negative):
             project = root / template
             source = snapshot_tree(project)
             check(candidate, project, env)
+            if baseline_version == "0.29.0":
+                replay, ticks = (("replay.json", 420) if template == "signal-drift"
+                                 else ("ability-drill.json", 390))
+                compare_checkpoints(baseline, candidate, project, env, replay, ticks)
             require_unchanged(project, source, f"{template} replay checks")
         if negative:
             check_broken_combat(candidate, root / "third-person-3d", root, env)
@@ -283,15 +377,15 @@ def check_upgrade(baseline, candidate, baseline_version, negative):
 def published_baseline(root):
     if sys.platform == "win32":
         target, ext, binary = "x86_64-pc-windows-msvc", "zip", "kardyn.exe"
-        digest = "d9d9a00e2295d242366ed224bfe393999fcf118ea52422e19ae59171b2c9f7f1"
+        digest = "00d204995844647c5d7a08bc8f88ec4d5d3864341b2628dd2b688a1a2b516a75"
     elif sys.platform == "linux":
         target, ext, binary = "x86_64-unknown-linux-gnu", "tar.gz", "kardyn"
-        digest = "aa36a25b454dac5cd6fff69ef8fdbb60fe401455660fa0457f7e4ffe7aebc1e8"
+        digest = "a1bb38b697ef080e54138d56edf5e8898a1072d5395800c344a950059ae41e91"
     else:
         raise GateFailure("Use --baseline to specify a local release for this platform")
-    base = f"kardyn-v0.28.0-{target}"
+    base = f"kardyn-v0.29.0-{target}"
     archive = root / f"{base}.{ext}"
-    url = f"https://github.com/kardynlabs/kardyn-engine/releases/download/v0.28.0/{archive.name}"
+    url = f"https://github.com/kardynlabs/kardyn-engine/releases/download/v0.29.0/{archive.name}"
     subprocess.run(["curl", "-fsSL", "--retry", "3", url, "-o", str(archive)],
                    check=True, timeout=180)
     require(file_digest(archive) == digest, f"Unexpected checksum for {archive.name}")
@@ -312,9 +406,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--baseline", type=Path, help="Published native Kardyn executable")
-    source.add_argument("--published", action="store_true", help="Fetch the pinned v0.28.0 archive for Linux or Windows x86-64")
+    source.add_argument("--published", action="store_true", help="Fetch the pinned v0.29.0 archive for Linux or Windows x86-64")
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate native Kardyn executable")
-    parser.add_argument("--baseline-version", default="0.28.0", help="Expected baseline version (default: %(default)s)")
+    parser.add_argument("--baseline-version", default="0.29.0", help="Expected baseline version (default: %(default)s)")
     parser.add_argument("--negative", action="store_true", help="Check that a zero-damage melee regression fails")
     args = parser.parse_args()
     try:

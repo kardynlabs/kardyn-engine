@@ -18,7 +18,7 @@ Register `kardyn` as a stdio MCP server in your agent client:
 }
 ```
 
-Protocol: JSON-RPC 2.0 over newline-delimited stdin/stdout (`initialize`, `ping`, `tools/list`, `tools/call`).
+Use one JSON-RPC 2.0 object per line on stdin/stdout. Include `"jsonrpc": "2.0"` and a string or integer `id` on every request (`initialize`, `ping`, `tools/list`, `tools/call`). Notifications omit the ID. Call `tools/list` to check the input schemas before issuing tool calls.
 
 ## Available MCP Tools
 
@@ -36,7 +36,9 @@ Protocol: JSON-RPC 2.0 over newline-delimited stdin/stdout (`initialize`, `ping`
 
 - **Sessions are keyed by `scene` path.** Calling `step` advances the active session in memory.
 - **Transactional rollback on failure:** If a `step` batch fails mid-batch (for example a script exception or assertion failure), the session rolls back cleanly to its state and snapshotted scripts before that batch.
-- **Ephemeral vs persistent calls:** Calling `inspect` or `capture` with `ticks` (or `reset: true`) evaluates an ephemeral view without corrupting an existing stepped session.
+- **Temporary views:** For `inspect` and `capture`, supply `ticks` or `replay` and leave `reset` false to evaluate a separate view. Omit all three fields to read the active session.
+- **Replacing a session:** A successful `inspect`, `capture` or `step` with `reset: true` replaces the active session. A successful `step` with `replay` also replaces it. Continue an attached replay by omitting `replay` on later steps. Input injection requires a session without a replay.
+- **Input shapes:** Use numeric values in the `axes` map. Position, velocity, impulse, ray origin and direction vectors take two or three numbers. The third component defaults to zero.
 - **Explicit mutation errors:** `mutate` returns `isError: true` on missing entities, invalid vector lengths, NaN/Inf numbers, or velocity/impulse operations on static bodies.
 - **Hot reload over MCP:** After editing a `.ts` file on disk, call `mutate` with `op: "reload_scripts"`. If the edited script has a syntax error, the previous working hooks remain intact.
 
@@ -45,7 +47,7 @@ Protocol: JSON-RPC 2.0 over newline-delimited stdin/stdout (`initialize`, `ping`
 1. **Baseline determinism check:**
    Call `determinism_diff` on the scene (with `replay` if applicable). Fix any non-determinism before debugging gameplay.
 2. **Step and inspect filtered physics/state:**
-   On larger 3D scenes, pass `entities` (for example `["courier", "drone"]`) or `tags` (for example `["training"]`) on `step` or `inspect` to keep snapshots compact (`total_entities`, `matched_entities`, `missing_entities` omitted when empty, combat/animation state, HUD, `point_lights`, JSON-encoded `state` string values, filtered collisions/inventories/components/impacts, and audio events). Combining `entities` and `tags` uses union semantics. Set `compact: false` if you need full `EntitySnapshot` render fields for filtered entities (this omits the compact `total_entities`/`matched_entities`/`missing_entities` counters). When stepping incrementally through an attached replay, pass `replay` once on the initial `step` and omit `replay` on subsequent `step` calls (supplying `replay` again starts a fresh session). CLI `kardyn inspect --entity`/`--tag` always emits compact output.
+   On larger 3D scenes, pass `entities` (for example `["courier", "drone"]`) or `tags` (for example `["training"]`) on `step` or `inspect` to keep snapshots compact (`total_entities`, `matched_entities`, `missing_entities` omitted when empty, combat/animation state, HUD, `point_lights`, JSON-encoded `state` string values, filtered collisions/inventories/components/impacts, and audio events). Combining `entities` and `tags` uses union semantics. Set `compact: false` if you need full `EntitySnapshot` render fields for filtered entities (this omits the compact `total_entities`/`matched_entities`/`missing_entities` counters). CLI `kardyn inspect --entity`/`--tag` always emits compact output.
 3. **Verify sightlines and geometry with `raycast`:**
    Cast rays from camera or character origins to confirm colliders (including `trimesh` and `convex_hull`) align with rendered meshes.
 4. **Capture and inspect visuals:**

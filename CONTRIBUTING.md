@@ -23,6 +23,24 @@ If you use a coding agent to build games with Kardyn or contribute to the engine
 2. Keep each branch focused on one logical change.
 3. Include a regression test for every bug fix and keep [`sdk/kardyn.d.ts`](sdk/kardyn.d.ts) and [`docs/architecture.md`](docs/architecture.md) in sync when public APIs change.
 
+## Check the proposed 1.0 contract
+
+The API freeze is in development. Use the checks below when changing a public command, the SDK or a project report.
+
+```sh
+cargo test --locked -p kardyn-cli --bin kardyn public_contract
+cargo test --locked -p kardyn-cli --test public_contract
+cargo test --locked -p kardyn-cli --test mcp_contract
+```
+
+The first test prints removed and added lines for the [command baseline](crates/kardyn-cli/tests/contracts/cli.txt). It covers visible commands and options, positional arguments, defaults, value choices and direct conflicts. Exercise validation and error paths separately, including numeric bounds and options that require other flags.
+
+The second test checks the SDK embedded in the CLI and in both sample projects. It also runs a metadata upgrade and reads the diagnostic, validation and replay reports. The SDK digest includes comments, target annotations and experimental declarations, with line endings normalized. A digest change calls for review. It does not grant stable status to experimental features.
+
+The MCP test starts the stdio server, compares all seven input schemas against the [tool baseline](crates/kardyn-cli/tests/contracts/mcp.json) and drives Signal Drift. It checks that rejected calls preserve the current tick and that continuing the replay agrees with a fresh CLI run.
+
+Compare the change against the previous published version. Include a reproducer, migration guidance and results from the [upgrade checks](docs/upgrade-checks.md) before changing a baseline. Preserve the existing project ID and test loading real saves on a copy. During the beta and release candidate, keep stable installer defaults on the last verified stable version.
+
 ## Build and Verification
 
 Requirements: stable Rust (edition 2024 support), CMake, a C++ compiler, and Clang/libclang.
@@ -32,7 +50,9 @@ See [`docs/architecture.md`](docs/architecture.md) for crate boundaries. Before 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo test --workspace --exclude kardyn-render --locked
+cargo test -p kardyn-render --locked -- --test-threads=1
+python3 -B -m unittest discover -s scripts -p 'test_*.py'
 cargo build --locked --target wasm32-unknown-unknown --release -p kardyn-wasm
 ```
 
@@ -65,3 +85,20 @@ For a [commercial game](COMMERCIAL-USE.md), submit all engine changes before com
 - **Ownership:** [`.github/CODEOWNERS`](.github/CODEOWNERS) routes reviews to `@youhanasheriff`.
 - **CLA verification:** Maintainers verify a signed [CLA](CLA.md) before merging external contributions.
 - **Merge strategy:** Use **Squash and merge** by default to keep `main` linear and easy to bisect.
+
+## Publish a 1.0 preview on the sites
+
+Keep the stable installer pins and versioned guides on v0.29.0 during beta and RC.
+After the GitHub prerelease is published, download its assets into a fresh directory.
+Use the tested commit SHA from the release run and a new output file for each tag.
+
+```sh
+python3 scripts/verify-preview.py "$tag" "$commit" "$assets" "$record"
+```
+
+This checks the public tag, release channels, download hashes, archives and native
+signatures. Complete the platform smoke tests before copying the same record to
+`docs/scripts/preview.json` and `website/src/preview.json` in the workspace.
+Regenerate the landing page, build both sites and run the local cross-site link check.
+Replace the beta record with the RC record only after verifying the RC. Set both
+files to `null` to withdraw a preview or when publishing stable 1.0.

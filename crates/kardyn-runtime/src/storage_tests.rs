@@ -294,6 +294,8 @@ fn storage_recovery_refuses_symlinked_preference_parents() {
 fn invalid_committed_slot_never_overwrites_the_last_good_save() {
     for broken in [
         "{",
+        r#"{"level":"2","level":"3"}"#,
+        r#"{"state":{},"inventories":{"hero":{"counts":{"key":0},"equipped":{}}}}"#,
         r#"{"level":"oops"}"#,
         r#"{"schema_version":2,"state":{},"inventories":{}}"#,
     ] {
@@ -312,6 +314,27 @@ fn invalid_committed_slot_never_overwrites_the_last_good_save() {
         assert!(!root.join("first.json").exists());
         assert_eq!(fs::read_to_string(root.join("run.json")).unwrap(), OLD_SLOT);
         assert!(root.join(JOURNAL).join(PLAN).is_file());
+        assert!(root.join(JOURNAL).join(DECISION).is_file());
+
+        // A second launch must still refuse the bad plan. After restoring
+        // the journal from backup, recovery can complete the whole write.
+        assert!(recover(root).is_err());
+        fs::write(
+            root.join(JOURNAL).join(PLAN),
+            serde_json::to_vec(&plan(vec![
+                slot("first", None, NEW_SLOT),
+                slot("run", Some(OLD_SLOT), NEW_SLOT),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        recover(root).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("first.json")).unwrap(),
+            NEW_SLOT
+        );
+        assert_eq!(fs::read_to_string(root.join("run.json")).unwrap(), NEW_SLOT);
+        assert!(!root.join(JOURNAL).exists());
     }
 }
 

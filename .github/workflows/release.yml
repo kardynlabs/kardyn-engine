@@ -371,6 +371,18 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$TAG" != "v$VERSION" ]]; then
+            echo "::error::Release tag does not match the workspace version."
+            exit 1
+          fi
+          options=(--verify-tag --generate-notes)
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(beta|rc)$ ]]; then
+            options+=(--prerelease --latest=false)
+          elif [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unknown release channel for ${TAG}."
+            exit 1
+          fi
           python3 scripts/verify-release.py release-assets "$TAG" --require-signed
           echo "Publishing assets to release ${TAG}:"
           ls -lh release-assets/
@@ -378,5 +390,5 @@ jobs:
             echo "::error::Release ${TAG} already exists; refusing to replace published assets."
             exit 1
           else
-            gh release create "${TAG}" release-assets/* --title "Kardyn ${TAG}" --generate-notes
+            gh release create "${TAG}" release-assets/* --title "Kardyn ${TAG}" "${options[@]}"
           fi

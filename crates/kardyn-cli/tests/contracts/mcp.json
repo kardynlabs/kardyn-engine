@@ -1,0 +1,82 @@
+{
+  "inspect": {
+    "type": "object",
+    "required": ["scene"],
+    "properties": {
+      "compact": {"type": "boolean"},
+      "entities": {"items": {"type": "string"}, "type": "array"},
+      "replay": {"type": "string"},
+      "reset": {"default": false, "type": "boolean"},
+      "scene": {"type": "string"},
+      "tags": {"items": {"type": "string"}, "type": "array"},
+      "ticks": {"minimum": 0, "type": "integer"}
+    }
+  },
+  "step": {
+    "type": "object",
+    "required": ["scene"],
+    "properties": {
+      "axes": {"additionalProperties": {"type": "number"}, "type": "object"},
+      "compact": {"type": "boolean"},
+      "entities": {"items": {"type": "string"}, "type": "array"},
+      "keys_down": {"items": {"type": "string"}, "type": "array"},
+      "replay": {"type": "string"},
+      "reset": {"default": false, "type": "boolean"},
+      "scene": {"type": "string"},
+      "tags": {"items": {"type": "string"}, "type": "array"},
+      "ticks": {"default": 1, "minimum": 1, "type": "integer"}
+    }
+  },
+  "capture": {
+    "type": "object",
+    "required": ["scene", "out"],
+    "properties": {
+      "height": {"default": 600, "maximum": 4096, "minimum": 1, "type": "integer"},
+      "out": {"type": "string"},
+      "replay": {"type": "string"},
+      "reset": {"default": false, "type": "boolean"},
+      "scene": {"type": "string"},
+      "ticks": {"minimum": 0, "type": "integer"},
+      "width": {"default": 800, "maximum": 4096, "minimum": 1, "type": "integer"}
+    }
+  },
+  "mutate": {
+    "type": "object",
+    "required": ["scene", "op"],
+    "properties": {
+      "entity": {"type": "string"},
+      "op": {"enum": ["set_position", "set_velocity", "apply_impulse", "spawn_entity", "despawn_entity", "reload_scripts"], "type": "string"},
+      "scene": {"type": "string"},
+      "spec": {"type": "object"},
+      "value": {"items": {"type": "number"}, "maxItems": 3, "minItems": 2, "type": "array"}
+    }
+  },
+  "raycast": {
+    "type": "object",
+    "required": ["scene", "origin", "direction"],
+    "properties": {
+      "direction": {"items": {"type": "number"}, "maxItems": 3, "minItems": 2, "type": "array"},
+      "max_distance": {"default": 50.0, "type": "number"},
+      "origin": {"items": {"type": "number"}, "maxItems": 3, "minItems": 2, "type": "array"},
+      "scene": {"type": "string"}
+    }
+  },
+  "profile": {
+    "type": "object",
+    "required": ["scene"],
+    "properties": {
+      "replay": {"type": "string"},
+      "scene": {"type": "string"},
+      "ticks": {"default": 120, "minimum": 1, "type": "integer"}
+    }
+  },
+  "determinism_diff": {
+    "type": "object",
+    "required": ["scene"],
+    "properties": {
+      "replay": {"type": "string"},
+      "scene": {"type": "string"},
+      "ticks": {"minimum": 1, "type": "integer"}
+    }
+  }
+}
