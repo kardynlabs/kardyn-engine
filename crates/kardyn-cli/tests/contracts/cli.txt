@@ -74,6 +74,11 @@ kardyn inspect --ticks Set 1
 kardyn inspect aliases=[]
 kardyn mcp --help|-h Help 0
 kardyn mcp aliases=[]
+kardyn order-check #1:scene Set 1 required
+kardyn order-check --help|-h Help 0
+kardyn order-check --replay Set 1
+kardyn order-check --ticks Set 1 default=["120"]
+kardyn order-check aliases=[]
 kardyn package #1:scene Set 1 required
 kardyn package --force SetTrue 0 default=["false"]
 kardyn package --help|-h Help 0

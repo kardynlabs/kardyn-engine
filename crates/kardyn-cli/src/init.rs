@@ -97,7 +97,7 @@ kardyn run scene.toml --window
 
 ## MCP Server
 
-`.mcp.json` configures the local `kardyn mcp` stdio server (`inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, `determinism_diff`). Pass `entities` and `compact: true` to `inspect` or `step` to keep snapshots small on large 3D scenes.
+`.mcp.json` configures the local `kardyn mcp` stdio server (`inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, `order_check`, `determinism_diff`). Pass `entities` and `compact: true` to `inspect` or `step` to keep snapshots small on large 3D scenes.
 "#
     )
 }

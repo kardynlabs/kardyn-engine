@@ -1047,6 +1047,12 @@ export function createAnimationSystem(player) {
         : null;
     },
     getBoneWorldTransform,
+    clearFeedback() {
+      for (const s of states.values()) {
+        s.events = [];
+        s.delta = s.motion ? [0, 0, 0] : null;
+      }
+    },
     step(dt) {
       if (!Number.isFinite(dt) || dt < 0)
         throw new RangeError("Animation dt must be finite and nonnegative");

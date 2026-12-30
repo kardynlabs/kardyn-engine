@@ -8,6 +8,7 @@ pub mod components;
 pub mod inventory;
 pub mod navigation;
 pub mod network;
+pub mod order;
 pub mod pool;
 pub mod third_person;
 use third_person::{Motion, MotorInput, OrbitInput, OrbitView};
@@ -948,6 +949,7 @@ pub fn resolve_ts_or_js_path(base: &Path) -> Option<PathBuf> {
 /// live simulation host (preventing top-level module code from mutating entities, logs,
 /// audio, or RNG state before throwing), then attaching to the live host atomically on commit.
 struct SwitchableHost {
+    order_trace: Option<Rc<RefCell<order::TickTrace>>>,
     live: Option<Rc<RefCell<dyn ScriptHost>>>,
     staged_rng: DeterministicRng,
     staged_logs: Vec<String>,
@@ -959,6 +961,7 @@ impl SwitchableHost {
             live: Some(host),
             staged_rng: DeterministicRng::from_seed(0x9e37_79b9),
             staged_logs: Vec::new(),
+            order_trace: None,
         }
     }
 
@@ -967,6 +970,7 @@ impl SwitchableHost {
             live: None,
             staged_rng: DeterministicRng::from_seed(0x9e37_79b9),
             staged_logs: Vec::new(),
+            order_trace: None,
         }
     }
 
@@ -1282,6 +1286,9 @@ impl ScriptHost for SwitchableHost {
     }
     fn state_set(&mut self, key: String, json_value: String) {
         if let Some(h) = &self.live {
+            if let Some(trace) = &self.order_trace {
+                trace.borrow_mut().record("state.set", &key, None);
+            }
             h.borrow_mut().state_set(key, json_value);
         }
     }
@@ -1607,9 +1614,16 @@ impl ScriptHost for SwitchableHost {
         self.live.as_ref()?.borrow().interaction_target(actor, arc)
     }
     fn start_melee(&mut self, actor: &str, spec: MeleeSpec) -> bool {
-        self.live
+        let accepted = self
+            .live
             .as_ref()
-            .is_some_and(|h| h.borrow_mut().start_melee(actor, spec))
+            .is_some_and(|h| h.borrow_mut().start_melee(actor, spec));
+        if let Some(trace) = &self.order_trace {
+            trace
+                .borrow_mut()
+                .record("startMelee", actor, Some(accepted));
+        }
+        accepted
     }
     fn set_health(&mut self, name: &str, points: u32) -> bool {
         self.live
@@ -1670,6 +1684,8 @@ impl ScriptHost for SwitchableHost {
     }
 }
 
+type HookOwners = BTreeMap<&'static str, Vec<(usize, &'static str)>>;
+
 /// Self-contained QuickJS-ng VM instance.
 ///
 /// Building a fresh detached VM for every reload guarantees true transactional isolation:
@@ -1677,6 +1693,8 @@ impl ScriptHost for SwitchableHost {
 /// during module evaluation can never poison the active context, live host, module cache,
 /// or dependency set, and all entry scripts in a generation share one consistent module graph.
 struct JsVm {
+    hook_owners: RefCell<HookOwners>,
+    module_count: std::cell::Cell<usize>,
     has_init: std::cell::Cell<bool>,
     has_fixed_update: std::cell::Cell<bool>,
     has_after_update: std::cell::Cell<bool>,
@@ -1753,6 +1771,8 @@ impl JsVm {
 
         Ok(Self {
             _runtime: runtime,
+            hook_owners: RefCell::default(),
+            module_count: std::cell::Cell::new(0),
             has_init: std::cell::Cell::new(false),
             has_fixed_update: std::cell::Cell::new(false),
             has_after_update: std::cell::Cell::new(false),
@@ -1818,10 +1838,16 @@ impl JsVm {
                     let hooks: rquickjs::Array = globals.get(arr_name).map_err(js_err)?;
                     let hlen = hooks.len();
                     hooks.set(hlen, func).map_err(js_err)?;
+                    self.hook_owners
+                        .borrow_mut()
+                        .entry(arr_name)
+                        .or_default()
+                        .push((self.module_count.get(), hook));
                     flag.set(true);
                 }
             }
             scripts.set(len, entry).map_err(js_err)?;
+            self.module_count.set(self.module_count.get() + 1);
             Ok(())
         });
         self.clear_timeout();
@@ -2014,6 +2040,11 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    /// Attach a fresh observer before stepping an isolated diagnostic simulation.
+    pub fn trace_tick(&mut self, trace: Rc<RefCell<order::TickTrace>>) {
+        self.vm.host_proxy.borrow_mut().order_trace = Some(trace);
+    }
+
     pub fn call_init(&mut self) -> Result<(), ScriptError> {
         if self.vm.has_init.get() {
             self.invoke_hook("__kardyn_hooks_init", None, None)?;
@@ -2072,7 +2103,17 @@ impl ScriptRuntime {
             let world: Value = world_obj.into_value();
             let hooks: rquickjs::Array = globals.get(hooks_array_name).map_err(js_err)?;
 
+            let trace = self.vm.host_proxy.borrow().order_trace.clone();
             for idx in 0..hooks.len() {
+                if let Some(trace) = &trace {
+                    trace.borrow_mut().active = self
+                        .vm
+                        .hook_owners
+                        .borrow()
+                        .get(hooks_array_name)
+                        .and_then(|owners| owners.get(idx))
+                        .copied();
+                }
                 let func: Function = hooks.get(idx).map_err(js_err)?;
                 if let Some(dt_val) = dt {
                     func.call::<_, ()>((world.clone(), dt_val as f64))

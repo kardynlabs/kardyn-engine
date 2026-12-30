@@ -147,3 +147,178 @@ fn rejected_requests_preserve_a_new_projects_replay() {
         serde_json::from_slice::<Value>(&expected.stdout).unwrap()
     );
 }
+
+#[test]
+fn order_check_preserves_sessions_and_exposes_masked_writes_and_rejected_swings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write(
+        "scene.toml",
+        r#"
+[scene]
+name="conflict"
+mode="2d"
+seed=7
+[[scripts]]
+path="post.ts"
+[[scripts]]
+path="a.ts"
+[[scripts]]
+path="b.ts"
+[[entities]]
+name="hero"
+health=10
+"#,
+    );
+    write(
+        "post.ts",
+        r#"export function onAfterFixedUpdate(w){w.state.set("answer", "masked"); w.state.set("phase", 2);}"#,
+    );
+    write(
+        "a.ts",
+        r#"export function onFixedUpdate(w) {
+        w.state.set("answer", "private-a"); w.state.set("answer", "again");
+        w.state.set("phase", 1);
+        w.state.set("solo", 1); w.state.set("solo", 2);
+        w.startMelee("hero",{hitbox:{range:2,halfAngleDeg:180},damage:1});
+    }"#,
+    );
+    write(
+        "b.ts",
+        r#"export function onFixedUpdate(w) {
+        w.state.set("answer", "private-b");
+        w.startMelee("hero",{hitbox:{range:2,halfAngleDeg:180},damage:1});
+    }"#,
+    );
+    let args = |id, name, ticks| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":name,"arguments":{"scene":"scene.toml","ticks":ticks}}})
+    };
+    let replies = session(
+        dir,
+        &[
+            args(1, "step", 5),
+            args(2, "order_check", 1),
+            args(3, "order_check", 0),
+            args(4, "order_check", 100001),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"inspect","arguments":{"scene":"scene.toml"}}}),
+            args(6, "order_check", 50),
+        ],
+    );
+    assert_eq!(payload(&replies[0]), payload(&replies[4]));
+    for i in [2, 3] {
+        assert_eq!(replies[i]["result"]["isError"], true);
+    }
+    let bounded = payload(&replies[5]);
+    assert_eq!(bounded["truncated"], true);
+    assert_eq!(bounded["conflicts"].as_array().unwrap().len(), 128);
+    let output = cli(dir)
+        .args(["order-check", "scene.toml", "--ticks", "1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report, payload(&replies[1]));
+    assert!(!report.to_string().contains("private-"));
+    assert_eq!(report["truncated"], false);
+    let rows = report["conflicts"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let calls = |key: &str| rows.iter().find(|r| r["key"] == key).unwrap()["calls"].clone();
+    assert_eq!(calls("hero")[0]["accepted"], true);
+    assert_eq!(calls("hero")[1]["accepted"], false);
+    assert_eq!(calls("answer")[0]["script_index"], 1);
+    assert_eq!(calls("answer")[1]["script"], "b.ts");
+    assert_eq!(calls("phase")[1]["hook"], "onAfterFixedUpdate");
+    assert_eq!(calls("phase")[1]["script"], "post.ts");
+}
+
+#[test]
+fn order_check_attributes_collisions_to_the_source_before_scene_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write(
+        "scene.toml",
+        r#"
+[scene]
+name="arena"
+mode="2d"
+seed=7
+fixed_dt=0.016666668
+gravity=[0,0,0]
+scenes=["next.toml"]
+[[scripts]]
+path="impact.ts"
+[[scripts]]
+path="move.ts"
+[[entities]]
+name="ball"
+body={body_type="dynamic"}
+collider={shape="circle",radius=1.0}
+[[entities]]
+name="wall"
+transform={position=[0.0,1.5,0.0]}
+body={body_type="static"}
+collider={shape="circle",radius=1.0}
+"#,
+    );
+    write(
+        "impact.ts",
+        r#"export function onCollision(w){ w.state.set("outcome",2); }"#,
+    );
+    write(
+        "move.ts",
+        r#"export function onFixedUpdate(w) {
+        if(w.input.wasKeyPressed("Space")) {
+            w.state.set("outcome",1);
+            w.assert(w.loadScene("next.toml"), "transition failed");
+        }
+    }"#,
+    );
+    write(
+        "next.toml",
+        r#"
+[scene]
+name="finish"
+mode="2d"
+[[scripts]]
+path="first.ts"
+[[scripts]]
+path="last.ts"
+"#,
+    );
+    for script in ["first.ts", "last.ts"] {
+        write(
+            script,
+            r#"export function onFixedUpdate(w){w.state.set("done",true);}"#,
+        );
+    }
+    write(
+        "input.json",
+        r#"{"scene":"arena","seed":7,"fixed_dt":0.016666668,"frames":[{"tick":1,"keys_down":["Space"],"axes":{}}]}"#,
+    );
+    let output = cli(dir)
+        .args([
+            "order-check",
+            "scene.toml",
+            "--ticks",
+            "2",
+            "--replay",
+            "input.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = report["conflicts"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["scene"], "arena");
+    assert_eq!(rows[0]["tick"], 1);
+    assert_eq!(rows[0]["calls"][0]["script"], "move.ts");
+    assert_eq!(rows[0]["calls"][1]["script"], "impact.ts");
+    assert_eq!(rows[0]["calls"][1]["hook"], "onCollision");
+    assert_eq!(rows[1]["scene"], "finish");
+    assert_eq!(rows[1]["tick"], 2);
+    assert_eq!(rows[1]["calls"][0]["script"], "first.ts");
+}

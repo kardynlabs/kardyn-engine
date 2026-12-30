@@ -226,7 +226,7 @@ fn cli_init_scaffolds_passing_2d_and_3d_projects() {
 }
 
 #[test]
-fn cli_mcp_stdio_handles_all_seven_tools() {
+fn cli_mcp_stdio_handles_all_tools() {
     let root = workspace_root();
     let out_png = std::env::temp_dir().join("kardyn_it_mcp_full.png");
     let _ = std::fs::remove_file(&out_png);
@@ -251,6 +251,7 @@ fn cli_mcp_stdio_handles_all_seven_tools() {
             serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"capture","arguments":{"scene":"examples/platformer-2d/scene.toml","out":out_png.to_str().unwrap(),"width":320,"height":240}}}),
             serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"profile","arguments":{"scene":"examples/bounce-2d/scene.toml","ticks":60}}}),
             serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"determinism_diff","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":120,"replay":"examples/platformer-2d/replay.json"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"order_check","arguments":{"scene":"examples/platformer-2d/scene.toml","ticks":120,"replay":"examples/platformer-2d/replay.json"}}}),
         ];
         for r in reqs {
             writeln!(stdin, "{r}").unwrap();
@@ -263,9 +264,9 @@ fn cli_mcp_stdio_handles_all_seven_tools() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("valid json-rpc response"))
         .collect();
-    assert_eq!(lines.len(), 9);
+    assert_eq!(lines.len(), 10);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kardyn");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 8);
     for (idx, resp) in lines.iter().enumerate().skip(2) {
         assert!(
             resp["result"].get("isError").is_none(),
@@ -2305,9 +2306,14 @@ fn cli_web_export_resolves_imports_and_linked_scenes() {
             .contains("./next/helper.js")
     );
     assert!(out.join("assets/next/helper.js").is_file());
+    assert!(out.join("script_loader.js").is_file());
+    let entry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("scene.json")).unwrap()).unwrap();
+    assert_eq!(entry["isolate_modules"], true);
     let next: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out.join("assets/next/scene.json")).unwrap())
             .unwrap();
+    assert!(next.get("isolate_modules").is_none());
     assert_eq!(next["seed_u64"], "9007199254740993");
     assert_eq!(next["asset_base"], "assets/next/");
 }

@@ -935,3 +935,65 @@ test("Player with ws option attaches world.network and carries the connection ac
   next.dispose();
   assert.equal(sockets[0].closed, true, "disposing final scene must close socket");
 });
+
+test("fixed updates can resume gameplay without post hooks firing while paused", () => {
+  const p = new Player(scene(), fakeCanvas());
+  const calls = [];
+  p.hooks = [{
+    onFixedUpdate(w) {
+      calls.push("fixed" + w.tick);
+      if (w.tick === 1)
+        assert.ok(w.ui.setMenu({ width: 360, height: 240, pause: true,
+          root: { kind: "label", text: "Paused" } }));
+      if (w.tick === 3) w.ui.setMenu(null);
+    },
+    onAfterFixedUpdate(w) { calls.push("after" + w.tick); },
+  }];
+  for (let i = 0; i < 3; ++i) p.step();
+  assert.deepEqual(calls, ["fixed1", "fixed2", "fixed3", "after3"]);
+});
+
+test("script hooks use named exports first and default methods for missing hooks", async () => {
+  const s = scene();
+  const source = `
+    export function onInit(w) { w.state.set("winner", "named"); }
+    export default {
+      onInit(w) { w.state.set("winner", "default"); },
+      onFixedUpdate(w) { w.state.set("tick", w.tick); },
+      onAfterFixedUpdate(w) { w.state.set("after", w.tick); }
+    };
+  `;
+  s.scripts.push({ path: "data:text/javascript," + encodeURIComponent(source) });
+  const p = new Player(s, fakeCanvas(), new URL("file:///game/"));
+  await p.load();
+  p.step();
+  assert.equal(p.world.state.get("winner"), "named");
+  assert.equal(p.world.state.get("tick"), 1);
+  assert.equal(p.world.state.get("after"), 1);
+});
+
+test("editing captures held controls through release and allows a fresh press", () => {
+  const p = new Player(scene(), fakeCanvas());
+  const { input, ui } = p.world;
+  assert.ok(ui.setMenu({ width: 360, height: 240, pause: false,
+    root: { kind: "input", id: "name", text: "Name", value: "xx", maxLength: 10 } }));
+  const key = "ArrowLeft";
+  p.down.add(key);
+  p.pressed.add(key);
+  for (let tick = 1; tick <= 4; tick++) {
+    if (tick === 3) ui.setMenu(null);
+    if (tick === 4) {
+      p.down.delete(key);
+      p.released.add(key);
+    }
+    p.step();
+    assert.equal(input.isKeyDown(key), false);
+    assert.equal(input.wasKeyPressed(key), false);
+    assert.equal(input.wasKeyReleased(key), false);
+    assert.equal(input.axis("horizontal"), 0);
+  }
+  p.down.add(key);
+  p.hooks = [{ onFixedUpdate() { assert.ok(input.wasKeyPressed(key)); } }];
+  p.step();
+  assert.equal(input.axis("horizontal"), -1);
+});

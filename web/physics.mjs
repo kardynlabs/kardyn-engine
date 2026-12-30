@@ -609,6 +609,33 @@ function solveJointVelocities({ joints, members }, two) {
   for (let pass = 0; pass < 24; pass++) for (const solve of rows) solve();
 }
 
+// Box2D reports sensor begins after solid contacts, in shape creation order.
+// These are directed overlaps, even between two stationary sensors.
+function collectSensorBegins(player, visitors, constraints, contacts, events) {
+  for (const sensor of visitors) {
+    if (!sensor.collider.is_sensor) continue;
+    for (const visitor of visitors) {
+      if (
+        sensor === visitor ||
+        !matches(sensor, visitor) ||
+        constraints?.connected.has([sensor.name, visitor.name].sort().join("\0")) ||
+        !contact(player, sensor, visitor)
+      )
+        continue;
+      const key = `sensor\0${sensor.name}\0${visitor.name}`;
+      contacts.add(key);
+      events.set(key, {
+        tick: player.tick,
+        entityA: sensor.name,
+        entityB: visitor.name,
+        point: vec(planar(player, position(visitor))),
+        normal: vec([0, 0, 0]),
+        isSensor: true,
+      });
+    }
+  }
+}
+
 /** Advance physics only. The host owns tick increments, scripts and animation. */
 export function stepPhysics(player, onCollision) {
   const s = engineState(player),
@@ -622,6 +649,8 @@ export function stepPhysics(player, onCollision) {
   const bodies = colliders(player),
     constraints = sceneJoints(player, s.jointFrames),
     two = is2d(player),
+    hasSensors2d = two && bodies.some((e) => e.collider.is_sensor),
+    solverBodies = hasSensors2d ? bodies.filter((e) => !e.collider.is_sensor) : bodies,
     contacts = new Set(),
     events = new Map();
   let count = 1;
@@ -673,10 +702,10 @@ export function stepPhysics(player, onCollision) {
     }
     for (let iteration = 0; iteration < 8; iteration++) {
       if (constraints) for (const j of constraints.joints) projectJoint(player, j);
-      for (let i = 0; i < bodies.length; i++)
-        for (let j = i + 1; j < bodies.length; j++) {
-          const a = bodies[i],
-            b = bodies[j];
+      for (let i = 0; i < solverBodies.length; i++)
+        for (let j = i + 1; j < solverBodies.length; j++) {
+          const a = solverBodies[i],
+            b = solverBodies[j];
           if (
             !matches(a, b) ||
             constraints?.connected.has([a.name, b.name].sort().join("\0")) ||
@@ -721,6 +750,11 @@ export function stepPhysics(player, onCollision) {
         if (Math.abs(e.w[axis]) < 0.001) e.w[axis] = 0;
       }
     }
+  if (hasSensors2d) {
+    const visitors = [...player.entities.values()].filter((e) => e.collider);
+    for (const body of bodies) if (body.tilemap) visitors.push(body);
+    collectSensorBegins(player, visitors, constraints, contacts, events);
+  }
   for (const [key, event] of events) if (!s.contacts.has(key)) onCollision?.(event);
   s.contacts = contacts;
   player.activeContacts = contacts;

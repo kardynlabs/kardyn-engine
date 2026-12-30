@@ -527,3 +527,17 @@ test("malformed GLB headers, truncated buffers and cyclic rigs reject", async ()
     /Cyclic/,
   );
 });
+
+test("a paused tick clears motion feedback without advancing playback", () => {
+  const { system, api } = setup();
+  assert.ok(api.setAnimationMotion("actor", {
+    clips: { wave: { events: [{ name: "beat", time: 0.1 }] } },
+  }));
+  system.step(0.2);
+  assert.equal(api.animationEvents("actor").length, 1);
+  const before = system.getAnimationState("actor");
+  system.clearFeedback();
+  assert.deepEqual(system.getAnimationState("actor"), before);
+  assert.deepEqual(api.animationEvents("actor"), []);
+  assert.deepEqual(api.rootMotion("actor"), [0, 0, 0]);
+});

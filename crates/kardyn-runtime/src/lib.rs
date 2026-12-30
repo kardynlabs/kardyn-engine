@@ -10,6 +10,8 @@ mod impacts;
 mod inventory;
 mod mixing;
 mod navigation;
+mod order;
+pub use order::OrderReport;
 mod perception;
 mod pool;
 pub mod replicated_state;
@@ -3773,6 +3775,7 @@ impl Simulation {
         let carried = self.core.borrow().carry_into(&mut next_scene, &next_base)?;
         let mut next_sim = Self::from_scene_with_carry(
             carried,
+            self.core.borrow().input.for_scene_transition(),
             next_scene,
             &next_base,
             is_test,
@@ -3833,6 +3836,7 @@ impl Simulation {
     #[allow(clippy::too_many_arguments)]
     fn from_scene_with_carry(
         carried: transitions::Carried,
+        input: InputState,
         scene_owned: Scene,
         base_dir: &Path,
         is_test: bool,
@@ -4056,7 +4060,7 @@ impl Simulation {
             assets: AssetCache::new(),
             motion_meshes: HashMap::new(),
             bone_meshes: HashMap::new(),
-            input: InputState::new(),
+            input,
             network_pending: None,
             network_active: Default::default(),
             network_input: None,

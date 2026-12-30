@@ -34,15 +34,20 @@ const PAD_BUTTONS = [
   "GamepadHome",
 ];
 
+// Copy physical buttons and editor captures, leaving profiles and edges scene-local.
+function heldControls(previous) {
+  return { pad: new Set(previous?.pad), captured: new Set(previous?.captured) };
+}
+
 /** Uses the player's down/previousDown sets. step() starts a simulation input tick. */
-export function createInputSystem(player = {}) {
+export function createInputSystem(player = {}, held = heldControls()) {
   player.down ??= new Set();
   player.previousDown ??= new Set();
+  const { pad, captured } = held;
   let profiles = new Map([["default", Object.create(null)]]),
     active = "default";
   let suppressed = new Map(),
-    oldPad = new Set(),
-    pad = new Set(),
+    oldPad = new Set(pad),
     pads = [],
     axes = {};
   let touch = (globalThis.navigator?.maxTouchPoints ?? 0) > 0;
@@ -54,8 +59,16 @@ export function createInputSystem(player = {}) {
       ([key, keys]) => nameValid(key) && validKeys(keys) && keys.length,
     );
   const bindings = () => profiles.get(active);
-  const current = () => new Set([...player.down, ...pad]);
-  const previous = () => new Set([...player.previousDown, ...oldPad]);
+  // Menus see physical controls. Gameplay cannot inherit an editor press or its release.
+  let gameplay = true, editing = false;
+  const hidden = (key) => gameplay && (editing || captured.has(key));
+  function visible(keys) {
+    if (gameplay && editing) return new Set();
+    if (gameplay) for (const key of captured) keys.delete(key);
+    return keys;
+  }
+  const current = () => visible(new Set([...player.down, ...pad]));
+  const previous = () => visible(new Set([...player.previousDown, ...oldPad]));
   const actionDown = (action, keys) =>
     Object.hasOwn(bindings(), action) && bindings()[action].some((key) => keys.has(key));
   const priorAction = (action) =>
@@ -138,9 +151,9 @@ export function createInputSystem(player = {}) {
     wasActionReleased: (name) => !actionDown(name, current()) && priorAction(name),
     isKeyDown: (key) => current().has(key),
     wasKeyPressed: (key) =>
-      player.pressed?.has(key) || (current().has(key) && !previous().has(key)),
+      !hidden(key) && (player.pressed?.has(key) || (current().has(key) && !previous().has(key))),
     wasKeyReleased: (key) =>
-      player.released?.has(key) || (!current().has(key) && previous().has(key)),
+      !hidden(key) && (player.released?.has(key) || (!current().has(key) && previous().has(key))),
     isMouseDown: (button) => api.isKeyDown(mouseName(button)),
     wasMousePressed: (button) => api.wasKeyPressed(mouseName(button)),
     wasMouseReleased: (button) => api.wasKeyReleased(mouseName(button)),
@@ -149,6 +162,7 @@ export function createInputSystem(player = {}) {
     scrollDelta: () => ({ ...(player.scroll ?? { x: 0, y: 0 }) }),
     axis(name) {
       if (name === "touchControls") return Number(touch);
+      if (gameplay && editing) return 0;
       if (name === "lookX" || name === "lookY")
         return (player.look?.[name === "lookX" ? "x" : "y"] ?? 0) + (axes[name] ?? 0);
       const supplied = player.axes instanceof Map ? player.axes.get(name) : player.axes?.[name];
@@ -181,7 +195,7 @@ export function createInputSystem(player = {}) {
         found = [];
       }
       pads = found;
-      pad = new Set();
+      pad.clear();
       axes = {};
       for (const controller of pads) {
         controller.buttons?.forEach((button, index) => {
@@ -234,7 +248,16 @@ export function createInputSystem(player = {}) {
     setTouch: (value) => {
       touch = Boolean(value);
     },
+    prepareGameplay(isEditing) {
+      editing = isEditing;
+      if (editing) for (const key of current()) captured.add(key);
+      gameplay = true;
+    },
     step(getGamepadsFn) {
+      gameplay = false;
+      // Keep a released key hidden for the release tick, then allow a new press.
+      for (const key of captured)
+        if (!player.previousDown.has(key) && !pad.has(key)) captured.delete(key);
       suppressed.clear();
       oldPad = new Set(pad);
       api.pollGamepads(getGamepadsFn);
@@ -1509,18 +1532,22 @@ export function createAudioMixer(player = {}, mixerOptions = {}) {
 }
 
 /** No event listeners are installed. The host owns event lifecycle and canvas sizing. */
-export function createUiAudioInput(player) {
-  const input = createInputSystem(player),
+export function createUiAudioInput(player, previous) {
+  const held = heldControls(previous?.held),
+    input = createInputSystem(player, held),
     menu = createMenuSystem(player),
     audio = createAudioMixer(player);
   return {
     menu,
     audio,
+    held,
     input,
     renderMenu: menu.renderMenu,
     step(viewport = {}) {
       input.step(viewport.getGamepads);
+      const wasEditing = menu.isEditing();
       menu.step(input, viewport);
+      return wasEditing || menu.isEditing();
     },
     applyTextInput: menu.applyTextInput,
   };

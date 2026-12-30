@@ -4,6 +4,56 @@ import { createGameplayRuntime, SceneStorage } from "./gameplay.mjs";
 import { createScriptSessionClient, createWorldNetworkAdapter } from "./net.mjs";
 import { createUiAudioInput } from "./ui_audio_input.mjs";
 
+// Query strings on entry scripts alone do not reset imported helpers. Keep
+// one module map per activation, sharing dependencies across script entries.
+async function loadSceneModules(player, urls, cacheBust) {
+  let load = (url) => import(url);
+  let hooks;
+  if (player.scene.isolate_modules && urls.length) {
+    if (typeof document !== "undefined") {
+      const frame = document.createElement("iframe");
+      frame.hidden = true;
+      player.moduleFrame = frame;
+      document.body.append(frame);
+      await new Promise((resolve, reject) => {
+        const loader = frame.contentDocument.createElement("script");
+        loader.onload = resolve;
+        loader.onerror = () => reject(new Error("Cannot load scene script loader"));
+        loader.src = new URL("./script_loader.js", import.meta.url).href;
+        frame.contentDocument.head.append(loader);
+      });
+      load = frame.contentWindow.importSceneScript;
+    } else {
+      // The Node replay harness has no windows. Propagate a unique URL key
+      // through just this graph while resolving its static imports.
+      const { registerHooks } = await import("node:module");
+      const id = crypto.randomUUID();
+      const key = "__kardynScene";
+      for (const url of urls) url.searchParams.set(key, id);
+      hooks = registerHooks({
+        resolve(specifier, context, nextResolve) {
+          const result = nextResolve(specifier, context);
+          if (!context.parentURL?.startsWith("file:") ||
+              new URL(context.parentURL).searchParams.get(key) !== id ||
+              !result.url.startsWith("file:")) return result;
+          const target = new URL(result.url);
+          target.searchParams.set(key, id);
+          return { ...result, url: target.href };
+        },
+      });
+    }
+  } else if (cacheBust) {
+    for (const url of urls) url.searchParams.set("run", cacheBust);
+  }
+  try {
+    const modules = [];
+    for (const url of urls) modules.push(await load(url.href));
+    return modules;
+  } finally {
+    hooks?.deregister();
+  }
+}
+
 // Dependency-free scene player. Simulation uses a fixed clock independent of rendering.
 function finiteTuple(value, length) {
   if (!Array.isArray(value) || value.length !== length) return false;
@@ -1135,7 +1185,7 @@ export class Player {
       this,
       previous?.gameplay.copyInventory(),
     );
-    this.controls = createUiAudioInput(this);
+    this.controls = createUiAudioInput(this, previous?.controls);
     this.world = this.makeWorld();
     if (previous) {
       for (const name of this.persistentEntities) {
@@ -1195,6 +1245,8 @@ export class Player {
     }
   }
   dispose() {
+    this.moduleFrame?.remove();
+    this.moduleFrame = null;
     this.netClient?.leave();
     this.setNetworkClient(null);
     this.stopMusic();
@@ -1544,15 +1596,32 @@ export class Player {
           this.clips.set(clip.name, { ...clip });
       }),
     );
-    for (const s of this.scene.scripts) {
-      const modUrl = new URL(s.path, this.assetBase);
-      if (cacheBust) modUrl.searchParams.set("run", cacheBust);
-      this.hooks.push(await import(modUrl.href));
+    const urls = this.scene.scripts.map((s) => new URL(s.path, this.assetBase));
+    try {
+      const modules = await loadSceneModules(this, urls, cacheBust);
+      for (const mod of modules) {
+        const hooks = {};
+        for (const name of ["onInit", "onFixedUpdate", "onCollision", "onAfterFixedUpdate"]) {
+          const fn = typeof mod[name] === "function" ? mod[name] : mod.default?.[name];
+          if (typeof fn === "function") hooks[name] = fn;
+        }
+        this.hooks.push(hooks);
+      }
+      this.storage.initialize(() => {
+        this.hooks.forEach((h) => h.onInit?.(this.world));
+        this.followCamera();
+      });
+    } catch (error) {
+      this.moduleFrame?.remove();
+      this.moduleFrame = null;
+      throw error;
     }
-    this.storage.initialize(() => {
-      this.hooks.forEach((h) => h.onInit?.(this.world));
-      this.followCamera();
-    });
+    // Native scene changes commit at the end of a fixed tick, even when
+    // requested during initialization. A later hook can replace this request.
+    if (this.nextScene) {
+      this.initialSceneRequest = this.nextScene;
+      this.nextScene = null;
+    }
   }
   spawnEntity(spec) {
     if (!spec?.name || this.entities.has(spec.name)) return false;
@@ -1695,16 +1764,19 @@ export class Player {
     // Consume the previous submission and receive state before scripts run.
     this.netClient?.step();
     this.hud = [];
-    this.controls.step({
+    const editing = this.controls.step({
       width: this.canvas.width,
       height: this.canvas.height,
       devicePixelRatio: this.pixelRatio ?? 1,
       safeArea: this.safeArea ?? {},
     });
+    this.controls.input.prepareGameplay(editing);
     this.hooks.forEach((h) => h.onFixedUpdate?.(this.world, this.dt));
     const paused = this.world.isPaused();
     this.gameplay.step(this.dt, paused);
-    if (!paused) {
+    if (paused) {
+      this.animation.clearFeedback();
+    } else {
       this.animation.step(this.dt);
       const collisions = [];
       this.physics.step((event) => collisions.push(event));
@@ -1717,9 +1789,13 @@ export class Player {
       this.advanceShake();
       for (const event of collisions)
         this.hooks.forEach((h) => h.onCollision?.(this.world, event));
+      this.hooks.forEach((h) => h.onAfterFixedUpdate?.(this.world, this.dt));
     }
-    this.hooks.forEach((h) => h.onAfterFixedUpdate?.(this.world, this.dt));
     this.followCamera();
+    if (this.initialSceneRequest) {
+      this.nextScene ??= this.initialSceneRequest;
+      this.initialSceneRequest = null;
+    }
     this.previousDown = new Set(this.down);
     this.pressed.clear();
     this.released.clear();

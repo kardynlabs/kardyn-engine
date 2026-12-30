@@ -162,6 +162,58 @@ test("sensors produce one enter callback without solver response; filters exclud
   advance(p);
   close(a.transform.position[0], 0);
 });
+test("2D simultaneous sensors report sensor first in creation order and rearm on exit", () => {
+  const circle = { shape: "circle", radius: 1 },
+    trigger = { ...circle, is_sensor: true },
+    ball = entity("ball", [0, 0, 5], circle, "dynamic"),
+    zulu = entity("zulu", [0, 1.5, 0], trigger),
+    alpha = entity("alpha", [0, -1.5, 0], trigger),
+    p = player([ball, zulu, alpha], "2d"),
+    events = [];
+  advance(p, 5, (e) => events.push(e));
+  assert.deepEqual(events, ["zulu", "alpha"].map((entityA) => ({
+    tick: 1,
+    entityA,
+    entityB: "ball",
+    point: { x: 0, y: 0, z: 0 },
+    normal: { x: 0, y: 0, z: 0 },
+    isSensor: true,
+  })));
+  ball.transform.position[0] = 10;
+  advance(p);
+  ball.transform.position[0] = 0;
+  zulu.collider.mask = 0;
+  advance(p, 1, (e) => events.push(e));
+  assert.deepEqual(events.slice(2), [{ ...events[1], tick: 7 }]);
+});
+test("2D overlapping sensors report every directed pair once, including static pairs", () => {
+  const names = ["ball", "block", "zebra", "acorn", "ocean"],
+    trigger = { shape: "circle", radius: 1, is_sensor: true },
+    entities = names.map((name, i) =>
+      entity(name, [0, i ? 1.5 : 0, 0], trigger, i ? "static" : "dynamic"),
+    ),
+    p = player(entities, "2d"),
+    events = [];
+  advance(p, 5, (e) => events.push([e.entityA, e.entityB, e.tick]));
+  assert.deepEqual(events, names.flatMap((a) => names.filter((b) => b !== a).map((b) => [a, b, 1])));
+});
+test("2D solid contacts precede sensor callbacks, which use the resolved visitor center", () => {
+  const gate = box("a", [0, 0, 0]),
+    ball = sphere("ball", [0, 0, 0]),
+    wall = box("wall", [0.8, 0, 0]),
+    p = player([gate, ball, wall], "2d"),
+    events = [];
+  gate.collider.is_sensor = true;
+  gate.collider.mask = 1;
+  wall.collider.layer = 2;
+  advance(p, 1, (e) => events.push(e));
+  assert.deepEqual(events.map((e) => [e.entityA, e.entityB, e.isSensor]), [
+    ["ball", "wall", false],
+    ["a", "ball", true],
+  ]);
+  assert.ok(ball.transform.position[0] < 0);
+  close(events[1].point.x, ball.transform.position[0]);
+});
 test("kinematic body moves and displaces a dynamic body without receiving impulses", () => {
   const a = box("mover", [-1, 0, 0], "kinematic"),
     b = box("dynamic", [0, 0, 0], "dynamic");

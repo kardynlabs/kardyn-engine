@@ -25,6 +25,18 @@ fn default_angle() -> f32 {
     60.
 }
 
+impl TargetArc {
+    pub(crate) fn bit_eq(&self, other: &Self) -> bool {
+        self.range.to_bits() == other.range.to_bits()
+            && self.half_angle_deg.to_bits() == other.half_angle_deg.to_bits()
+            && self.direction.map(|v| v.map(f32::to_bits))
+                == other.direction.map(|v| v.map(f32::to_bits))
+            && self.tag == other.tag
+            && self.layers == other.layers
+            && self.occluders == other.occluders
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeleeSpec {
@@ -52,6 +64,17 @@ pub struct Swing {
 }
 
 impl Swing {
+    fn bit_eq(&self, other: &Self) -> bool {
+        self.elapsed == other.elapsed
+            && self.struck == other.struck
+            && self.spec.hitbox.bit_eq(&other.spec.hitbox)
+            && self.spec.damage == other.spec.damage
+            && self.spec.knockback.to_bits() == other.spec.knockback.to_bits()
+            && self.spec.windup_ticks == other.spec.windup_ticks
+            && self.spec.active_ticks == other.spec.active_ticks
+            && self.spec.recovery_ticks == other.spec.recovery_ticks
+    }
+
     pub fn phase(&self) -> &'static str {
         let start = u32::from(self.spec.windup_ticks);
         let end = start + u32::from(self.spec.active_ticks);
@@ -85,6 +108,18 @@ pub struct CombatState {
 }
 
 impl CombatState {
+    pub(crate) fn bit_eq(&self, other: &Self) -> bool {
+        self.health == other.health
+            && self.hits == other.hits
+            && self.recoil.map(f32::to_bits) == other.recoil.map(f32::to_bits)
+            && self.abilities.bit_eq(&other.abilities)
+            && match (&self.swing, &other.swing) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.bit_eq(b),
+                _ => false,
+            }
+    }
+
     pub fn phase(&self) -> &'static str {
         self.swing.as_ref().map_or("idle", Swing::phase)
     }
