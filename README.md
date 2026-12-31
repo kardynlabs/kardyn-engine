@@ -32,7 +32,7 @@ Kardyn is built agent-first and headless-first, decoupling simulation from rende
 
 > **New in [v0.29.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.29.0)** Check that a desktop game still runs after you move it away from its source folder. Follow the [validation guide](docs/v0.29.0.md) to compare replays and track memory across a simulated day.
 
-**In development for v1.0.0-beta.** The source build adds stricter save recovery and MCP request checks. Keep a copy of your game and player data before running the [upgrade and rollback checks](docs/upgrade-checks.md). Share results from your own v0.29.0 projects in [issue #85](https://github.com/kardynlabs/kardyn-engine/issues/85).
+**[Try v1.0.0-beta](https://github.com/kardynlabs/kardyn-engine/releases/tag/v1.0.0-beta)** to find competing script requests with `order-check`, test native save recovery and replay your existing game. Extract the preview separately and use copies of your project and saves. Follow the [compatibility checklist](https://kardynlabs.github.io/docs/guide/road-to-1-0#beta-compatibility-checks) and [share your results](https://github.com/kardynlabs/kardyn-engine/issues/85).
 
 ### Browser player and crossplay in v0.18.0
 
@@ -327,7 +327,7 @@ KARDYN_WEB_EXPORTS='["/absolute/site/flappy-2d","/absolute/site/flappy-3d","/abs
 | `kardyn project-id [dir]` | Create or show the persistent project UUID. |
 | `kardyn verify <dir> [--signature file]` | Check bundle contents, compare the packaging executable, and verify Ed25519 release signatures. |
 | `kardyn telemetry <action>` | Show status, inspect pending events, enable or disable telemetry. |
-| `kardyn order-check <scene> [--ticks N] [--replay FILE]` | Report competing state writes and melee requests from different scripts on the same tick. In development for the beta. |
+| `kardyn order-check <scene> [--ticks N] [--replay FILE]` | Report competing state writes and melee requests from different scripts on the same tick. Available from v1.0.0-beta. |
 | `kardyn mcp` | Start a JSON-RPC stdio MCP server exposing `inspect`, `step`, `capture`, `mutate`, `raycast`, `profile`, `order_check`, and `determinism_diff`. |
 
 ### Compare captures
