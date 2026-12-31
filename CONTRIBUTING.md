@@ -25,7 +25,7 @@ If you use a coding agent to build games with Kardyn or contribute to the engine
 
 ## Check the proposed 1.0 contract
 
-The API freeze is in development. Use the checks below when changing a public command, the SDK or a project report.
+The v1.0.0-beta tag freezes the documented CLI, MCP schemas and SDK declarations marked `stable-candidate` for compatibility testing. Keep fixes compatible with this baseline. Document any unavoidable change and its migration steps before updating the tests. Experimental APIs can still change.
 
 ```sh
 cargo test --locked -p kardyn-cli --bin kardyn public_contract
@@ -37,7 +37,7 @@ The first test prints removed and added lines for the [command baseline](crates/
 
 The second test checks the SDK embedded in the CLI and in both sample projects. It also runs a metadata upgrade and reads the diagnostic, validation and replay reports. The SDK digest includes comments, target annotations and experimental declarations, with line endings normalized. A digest change calls for review. It does not grant stable status to experimental features.
 
-The MCP test starts the stdio server, compares all seven input schemas against the [tool baseline](crates/kardyn-cli/tests/contracts/mcp.json) and drives Signal Drift. It checks that rejected calls preserve the current tick and that continuing the replay agrees with a fresh CLI run.
+The MCP test starts the stdio server, compares all eight input schemas against the [tool baseline](crates/kardyn-cli/tests/contracts/mcp.json) and drives Signal Drift. It checks that rejected calls preserve the current tick and that continuing the replay agrees with a fresh CLI run.
 
 Compare the change against the previous published version. Include a reproducer, migration guidance and results from the [upgrade checks](docs/upgrade-checks.md) before changing a baseline. Preserve the existing project ID and test loading real saves on a copy. During the beta and release candidate, keep stable installer defaults on the last verified stable version.
 

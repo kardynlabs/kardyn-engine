@@ -18,7 +18,7 @@ The goal is a general-purpose 2D and 3D engine that developers can upgrade witho
 - **v0.27.0, platform reliability (released).** Verify installation, packaging and gameplay on Linux, Windows and macOS. Exercise the supported browser subset in real browsers.
 - **v0.28.0, developer experience (released).** Improve diagnostics, migration tools, debugging, SDK and guides based on integration failures.
 - **v0.29.0, production validation (released).** Exercise complete 2D and 3D projects and extended runs. Collect external developer results and resolve blocking failures.
-- **v1.0.0-beta (in development).** Check the [proposed CLI, SDK and MCP contracts](CONTRIBUTING.md#check-the-proposed-10-contract), [replay and restore previous projects](docs/upgrade-checks.md) and investigate [external test reports](https://github.com/kardynlabs/kardyn-engine/issues/85) before freezing the public API.
+- **[v1.0.0-beta](https://github.com/kardynlabs/kardyn-engine/releases/tag/v1.0.0-beta) (prerelease).** Test the [frozen CLI, SDK and MCP contracts](CONTRIBUTING.md#check-the-proposed-10-contract), [replay and restore previous projects](docs/upgrade-checks.md) and investigate [external test reports](https://github.com/kardynlabs/kardyn-engine/issues/85) before the release candidate.
 - **v1.0.0-rc.** Rehearse the release, including signed artifacts, clean installs, upgrades and recovery on supported platforms.
 - **v1.0.0.** Publish the verified API, support matrix, compatibility policy and recovery guarantees.
 
