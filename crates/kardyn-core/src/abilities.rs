@@ -133,6 +133,27 @@ impl<'de> Deserialize<'de> for AbilityState {
 }
 
 impl AbilityState {
+    pub(crate) fn bit_eq(&self, other: &Self) -> bool {
+        self.effects == other.effects
+            && self.learned.len() == other.learned.len()
+            && self
+                .learned
+                .iter()
+                .zip(&other.learned)
+                .all(|((id, a), (other_id, b))| {
+                    id == other_id
+                        && a.cooldown == b.cooldown
+                        && a.spec.cooldown_ticks == b.spec.cooldown_ticks
+                        && a.spec.damage == b.spec.damage
+                        && a.spec.effect == b.spec.effect
+                        && match (&a.spec.target, &b.spec.target) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => a.bit_eq(b),
+                            _ => false,
+                        }
+                })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.learned.is_empty() && self.effects.is_empty()
     }

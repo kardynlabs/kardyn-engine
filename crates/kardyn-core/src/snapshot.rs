@@ -535,19 +535,55 @@ fn f32_slice_bit_eq(a: &[f32], b: &[f32]) -> bool {
             .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
+fn heightfield_bit_eq(a: &Option<crate::ColliderShape>, b: &Option<crate::ColliderShape>) -> bool {
+    use crate::ColliderShape::Heightfield;
+    match (a, b) {
+        (
+            Some(Heightfield {
+                rows,
+                cols,
+                heights,
+                scale,
+            }),
+            Some(Heightfield {
+                rows: r,
+                cols: c,
+                heights: h,
+                scale: s,
+            }),
+        ) => rows == r && cols == c && f32_slice_bit_eq(scale, s) && f32_slice_bit_eq(heights, h),
+        _ => a == b,
+    }
+}
+
 impl EntitySnapshot {
     pub fn bit_eq(&self, other: &Self) -> bool {
         self.id == other.id
             && self.name == other.name
             && self.tags == other.tags
-            && self.npc == other.npc
-            && self.combat == other.combat
+            && match (&self.npc, &other.npc) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.mode == b.mode
+                        && a.target == b.target
+                        && a.waypoint == b.waypoint
+                        && a.cooldown_ticks == b.cooldown_ticks
+                        && a.memory_ticks == b.memory_ticks
+                        && opt_f32_3_bit_eq(a.last_seen, b.last_seen)
+                }
+                _ => false,
+            }
+            && match (&self.combat, &other.combat) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.bit_eq(b),
+                _ => false,
+            }
             && f32_slice_bit_eq(&self.position, &other.position)
             && f32_slice_bit_eq(&self.rotation, &other.rotation)
             && f32_slice_bit_eq(&self.scale, &other.scale)
             && f32_slice_bit_eq(&self.linear_velocity, &other.linear_velocity)
             && f32_slice_bit_eq(&self.angular_velocity, &other.angular_velocity)
-            && self.heightfield == other.heightfield
+            && heightfield_bit_eq(&self.heightfield, &other.heightfield)
             && self
                 .terrain
                 .iter()
@@ -922,20 +958,16 @@ impl WorldSnapshot {
                 detail: "impact configuration or response differs".into(),
             });
         }
-        if self.components != other.components {
-            let owner = self
-                .components
-                .keys()
-                .chain(other.components.keys())
-                .find(|id| self.components.get(*id) != other.components.get(*id))
-                .unwrap();
+        if let Some(owner) =
+            crate::components::first_component_diff(&self.components, &other.components)
+        {
             return Some(SnapshotDiff {
                 tick: self.tick,
                 field: format!("components.{owner}"),
                 detail: "component keys or values differ".into(),
             });
         }
-        if self.events != other.events {
+        if !self.events.bit_eq(&other.events) {
             return Some(SnapshotDiff {
                 tick: self.tick,
                 field: "events".into(),
@@ -1030,6 +1062,91 @@ mod tests {
             persistent_entities: Vec::new(),
             logs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn nested_entity_floats_distinguish_signed_zero() {
+        use serde_json::json;
+        let arc = json!({"range": 0.0, "halfAngleDeg": 0.0, "direction": [0.0, 0.0, 1.0]});
+        let entity = json!({
+            "id": {"index": 0, "generation": 1}, "name": "player",
+            "position": [0,0,0], "rotation": [0,0,0,1], "scale": [1,1,1],
+            "linear_velocity": [0,0,0], "angular_velocity": [0,0,0],
+            "color": [1,1,1,1], "render_size": [1,1,1],
+            "heightfield": {"shape":"heightfield", "rows":2, "cols":2,
+                "heights":[0.0, 1.0, 2.0, 3.0], "scale":[1.0, 1.0, 0.0]},
+            "npc": crate::npc::NpcState { last_seen: Some([0.;3]), ..Default::default() },
+            "combat": {
+                "hits": [], "recoil": [0.0, 0.0, 0.0],
+                "swing": {"elapsed":0, "struck":[],
+                    "spec":{"damage":1,"hitbox":arc,"knockback":0.0}},
+                "abilities": {"effects":{}, "learned":{"zap":{"cooldown":0,
+                    "spec":{"cooldownTicks":5,"damage":1,"target":arc}}}}
+            }
+        });
+        let mut a = base_snapshot();
+        a.entities
+            .push(serde_json::from_value(entity.clone()).unwrap());
+        assert!(a.bit_eq(&a.clone()));
+        for path in [
+            "/heightfield/heights/0",
+            "/heightfield/scale/2",
+            "/npc/lastSeen/1",
+            "/combat/recoil/2",
+            "/combat/swing/spec/knockback",
+            "/combat/swing/spec/hitbox/direction/0",
+            "/combat/swing/spec/hitbox/halfAngleDeg",
+            "/combat/abilities/learned/zap/spec/target/range",
+            "/combat/abilities/learned/zap/spec/target/direction/1",
+        ] {
+            let mut changed = entity.clone();
+            *changed.pointer_mut(path).unwrap() = json!(-0.0);
+            let mut b = base_snapshot();
+            b.entities.push(serde_json::from_value(changed).unwrap());
+            assert_eq!(
+                a.first_bit_diff(&b).map(|d| d.field).as_deref(),
+                Some("entity.player"),
+                "{path}"
+            );
+            assert!(!b.bit_eq(&a), "{path}");
+        }
+    }
+
+    #[test]
+    fn components_and_both_event_queues_compare_nested_numbers_exactly() {
+        use serde_json::json;
+        let mut a = base_snapshot();
+        let mut b = base_snapshot();
+        for (snapshot, zero) in [(&mut a, 0.0), (&mut b, -0.0)] {
+            let payload = json!({"samples":[{"x":zero}],"id":u64::MAX});
+            snapshot
+                .components
+                .entry("pilot".into())
+                .or_default()
+                .insert("data".into(), payload.clone());
+            assert!(snapshot.events.emit(4, "sample".into(), payload));
+            assert!(snapshot.bit_eq(&snapshot.clone()));
+        }
+        assert_eq!(a.first_bit_diff(&b).unwrap().field, "components.pilot");
+        b.components
+            .get_mut("pilot")
+            .unwrap()
+            .get_mut("data")
+            .unwrap()["samples"][0]["x"] = json!(0.0);
+        b.components
+            .get_mut("pilot")
+            .unwrap()
+            .get_mut("data")
+            .unwrap()["id"] = json!(u64::MAX - 1);
+        assert_eq!(a.first_bit_diff(&b).unwrap().field, "components.pilot");
+        b.components.clear();
+        assert_eq!(b.first_bit_diff(&a).unwrap().field, "components.pilot");
+        assert_eq!(a.first_bit_diff(&b).unwrap().field, "components.pilot");
+        a.components.clear();
+        assert_eq!(a.first_bit_diff(&b).unwrap().field, "events");
+        a.events.advance();
+        b.events.advance();
+        assert_eq!(a.first_bit_diff(&b).unwrap().field, "events");
     }
 
     #[test]

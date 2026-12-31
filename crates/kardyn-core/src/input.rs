@@ -276,6 +276,22 @@ impl InputState {
         Self::default()
     }
 
+    /// Start a scene with held controls, without replaying the source tick's
+    /// edges, text or motion. Editor captures last until physical release.
+    pub fn for_scene_transition(&self) -> Self {
+        Self {
+            current_keys: self.current_keys.clone(),
+            previous_keys: self.current_keys.clone(),
+            current_mouse_pos: self.current_mouse_pos,
+            previous_mouse_pos: self.current_mouse_pos,
+            gameplay_prepared: true,
+            gameplay_keys: self.gameplay_keys.clone(),
+            previous_gameplay_keys: self.gameplay_keys.clone(),
+            captured_keys: self.captured_keys.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Advance input state by one simulation tick with newly active keys and axes.
     pub fn advance(&mut self, keys_down: BTreeSet<String>, axes: BTreeMap<String, f32>) {
         self.advance_full(keys_down, axes, self.current_mouse_pos, [0.0, 0.0]);
@@ -680,6 +696,29 @@ mod tests {
         assert_eq!(input.action_state("jump"), (true, false));
         assert!(restored.apply_bindings(4, &mut input));
         assert_eq!(input.action_state("jump"), (false, false));
+    }
+
+    #[test]
+    fn scene_transition_keeps_editor_capture_until_release() {
+        let mut input = InputState::new();
+        let held = || ["GamepadSouth".to_owned()].into();
+        input.advance(held(), BTreeMap::new());
+        input.set_text_input("abc");
+        input.suppress_gameplay_input();
+        input.prepare_gameplay_input();
+
+        let mut next = input.for_scene_transition();
+        assert!(next.text_input().is_empty());
+        assert!(!next.is_key_down("GamepadSouth"));
+        next.advance(held(), BTreeMap::new());
+        next.prepare_gameplay_input();
+        assert!(!next.is_key_down("GamepadSouth"));
+        next.advance(BTreeSet::new(), BTreeMap::new());
+        next.prepare_gameplay_input();
+        assert!(!next.was_key_released("GamepadSouth"));
+        next.advance(held(), BTreeMap::new());
+        next.prepare_gameplay_input();
+        assert!(next.was_key_pressed("GamepadSouth"));
     }
 
     #[test]

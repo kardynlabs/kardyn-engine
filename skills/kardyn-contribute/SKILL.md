@@ -19,7 +19,7 @@ Keep changes scoped to the right crate and respect dependency direction (no circ
 | `crates/kardyn-script` | QuickJS-ng runtime, SWC in-process TypeScript transpiler, relative module loader, transactional hot reload, memory/timeout guards | Direct `wgpu` calls |
 | `crates/kardyn-render` | `wgpu` headless + windowed renderer (MSAA, CSM + spotlight shadows, IBL skybox, SSAO, alpha mask/blend, GPU skinning, instancing, HDR bloom, fog, particles, debug gizmos, HUD, gamepad) | Physics stepping or script execution |
 | `crates/kardyn-runtime` | Simulation orchestrator uniting core, physics, scripting, hierarchies/bone sockets, multi-scene transitions, save slots, hot reload, recording/replay, determinism diff | CLI argument parsing |
-| `crates/kardyn-cli` | `kardyn` binary, CLI subcommands, `kardyn package`, Ed25519 verification, local telemetry, and 7-tool stdio MCP server | Core simulation logic duplicated outside `kardyn-runtime` |
+| `crates/kardyn-cli` | `kardyn` binary, CLI subcommands, `kardyn package`, Ed25519 verification, local telemetry, and eight-tool stdio MCP server | Core simulation logic duplicated outside `kardyn-runtime` |
 | `crates/kardyn-wasm` | `wasm32-unknown-unknown` C-ABI runtime + `web/` browser runner | Native-only OS dependencies |
 | `sdk/kardyn.d.ts` | Authoritative TypeScript types for gameplay scripts | Runtime implementation |
 

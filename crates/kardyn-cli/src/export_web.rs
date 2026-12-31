@@ -15,9 +15,10 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>, force: bool) -
     for (path, (scene, scripts)) in std::mem::take(&mut graph.scenes) {
         let source = path.strip_prefix(base_dir)?;
         let descriptor = source.with_extension("json");
+        let has_imports = !scripts.resolved_imports.is_empty();
         ensure!(
             descriptors
-                .insert(descriptor.clone(), (source.to_owned(), scene))
+                .insert(descriptor.clone(), (source.to_owned(), scene, has_imports))
                 .is_none(),
             "scene output path collision: {}",
             descriptor.display()
@@ -82,7 +83,7 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>, force: bool) -
             files.insert(Path::new("assets").join(rel), js.into_bytes());
         }
     }
-    for (rel, (source, mut scene)) in descriptors {
+    for (rel, (source, mut scene, has_imports)) in descriptors {
         ensure!(
             rel == source || !staged.contains_key(&rel),
             "scene output path collision: {}",
@@ -95,6 +96,9 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>, force: bool) -
                 .replace('\\', "/");
         }
         let mut value = serde_json::to_value(&scene)?;
+        if has_imports {
+            value["isolate_modules"] = json!(true);
+        }
         let parent = rel.parent().unwrap_or(Path::new(""));
         // Preserve the full seed even when a JSON reader uses 53-bit integers.
         value["seed_u64"] = json!(scene.scene.seed.to_string());
@@ -122,6 +126,7 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>, force: bool) -
     }
     embed_web!(
         "kardyn.js",
+        "script_loader.js",
         "webgpu.mjs",
         "animation.mjs",
         "physics.mjs",

@@ -9,6 +9,49 @@ const PER_ENTITY: usize = 64;
 const TOTAL: usize = 8192;
 const PER_TICK: usize = 256;
 
+// Replay comparison preserves signed zeros without converting integer IDs to f64.
+fn payload_bit_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
+            a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| payload_bit_eq(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, x)| b.get(k).is_some_and(|y| payload_bit_eq(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
+pub(crate) fn first_component_diff<'a>(
+    a: &'a BTreeMap<String, ComponentMap>,
+    b: &'a BTreeMap<String, ComponentMap>,
+) -> Option<&'a str> {
+    let mut left = a.iter();
+    let mut right = b.iter();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return None,
+            (Some((id, _)), None) | (None, Some((id, _))) => return Some(id),
+            (Some((id, x)), Some((other_id, y))) => {
+                if id != other_id
+                    || x.len() != y.len()
+                    || !x
+                        .iter()
+                        .zip(y)
+                        .all(|((k, v), (key, val))| k == key && payload_bit_eq(v, val))
+                {
+                    return Some(id.min(other_id));
+                }
+            }
+        }
+    }
+}
+
 fn valid_name(s: &str) -> bool {
     s.len() <= 128 && !s.trim().is_empty() && !s.chars().any(char::is_control)
 }
@@ -158,6 +201,16 @@ impl TryFrom<EventQueues> for Events {
 }
 
 impl Events {
+    pub(crate) fn bit_eq(&self, other: &Self) -> bool {
+        fn queue_eq(a: &[GameEvent], b: &[GameEvent]) -> bool {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| {
+                    x.tick == y.tick && x.topic == y.topic && payload_bit_eq(&x.payload, &y.payload)
+                })
+        }
+        queue_eq(&self.current, &other.current) && queue_eq(&self.pending, &other.pending)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.current.is_empty() && self.pending.is_empty()
     }

@@ -1558,7 +1558,10 @@ export function createGameplayRuntime(player, progress = null) {
     syncEvents();
     for (const n of new Set([...rows.keys(), ...combat.keys(), ...leases.keys(), ...npcs.keys()]))
       if (!live(n)) onDespawn(n);
-    if (paused) return;
+    if (paused) {
+      for (const s of combat.values()) s.hits = [];
+      return;
+    }
     const deltaTime = Number.isFinite(dt) && dt >= 0 ? dt : 0;
     stepNpcs(deltaTime);
     const impacts = [];

@@ -30,6 +30,7 @@ Use one JSON-RPC 2.0 object per line on stdin/stdout. Include `"jsonrpc": "2.0"`
 | `mutate` | `scene`, `op` | `entity`, `value`, `spec` | Live-mutate the session: `set_position`, `set_velocity`, `apply_impulse`, `spawn_entity`, `despawn_entity`, `reload_scripts`. |
 | `raycast` | `scene`, `origin`, `direction` | `max_distance` (50.0) | Cast a physics ray into the active session and return the closest hit (`entity`, `point`, `normal`, `distance`). |
 | `profile` | `scene` | `ticks` (default 120), `replay` | Run an isolated pass and return per-subsystem timing (`script_ms`, `physics_ms`, ticks/sec). |
+| `order_check` | `scene` | `ticks` (default 120), `replay` | In a fresh test, identify the first two distinct script entries calling `state.set` on the same key or `startMelee` on the same actor in one tick. Review the hook names and melee acceptance. Check `truncated` before drawing conclusions. |
 | `determinism_diff` | `scene` | `ticks`, `replay` | Run two independent passes and report bit-exact parity or the first tick and field that diverged. |
 
 ## Session Semantics (Important)

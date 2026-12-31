@@ -190,6 +190,14 @@ enum Command {
         #[arg(long, default_value_t = 18)]
         crf: u8,
     },
+    /// Report competing state writes and melee requests in an isolated simulation.
+    OrderCheck {
+        scene: PathBuf,
+        #[arg(long, default_value_t = 120)]
+        ticks: u64,
+        #[arg(long)]
+        replay: Option<PathBuf>,
+    },
     /// Step a scene and print structured JSON state.
     Inspect {
         /// Include collider and joint geometry, one-tick velocities and contact normals.
@@ -265,7 +273,7 @@ enum Command {
         #[command(subcommand)]
         action: SkillsAction,
     },
-    /// Start a stdio JSON-RPC MCP server exposing inspect, step, capture, mutate, raycast, profile, and determinism_diff.
+    /// Start a stdio JSON-RPC MCP server exposing inspect, step, capture, mutate, raycast, profile, order_check, and determinism_diff.
     Mcp,
 }
 
@@ -575,6 +583,15 @@ fn execute(command: Command) -> Result<()> {
                 include_audio: !no_audio,
                 crf,
             })?;
+        }
+        Command::OrderCheck {
+            scene,
+            ticks,
+            replay,
+        } => {
+            let report =
+                Simulation::check_script_order(scene, ticks, load_replay(replay.as_ref())?)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Inspect {
             physics_debug,

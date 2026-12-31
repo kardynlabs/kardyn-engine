@@ -1,4 +1,4 @@
-//! Stdio JSON-RPC 2.0 MCP server exposing inspect, step, capture, mutate, raycast, profile, and determinism_diff.
+//! Stdio JSON-RPC 2.0 MCP server exposing inspect, step, capture, mutate, raycast, profile, order_check, and determinism_diff.
 
 use anyhow::Result;
 use kardyn_core::{EntitySnapshot, InputLog, Scene, WorldSnapshot};
@@ -285,6 +285,19 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "scene": { "type": "string" },
                     "ticks": { "type": "integer", "minimum": 1, "default": 120 },
+                    "replay": { "type": "string" }
+                },
+                "required": ["scene"]
+            }
+        },
+        {
+            "name": "order_check",
+            "description": "Find competing state.set and startMelee requests from distinct scripts within a tick. Runs independently of the active session. Check truncated before interpreting an empty result.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scene": { "type": "string" },
+                    "ticks": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 120 },
                     "replay": { "type": "string" }
                 },
                 "required": ["scene"]
@@ -1067,6 +1080,15 @@ fn handle_tool_call(
             let mut sim = super::load_sim(scene_path.as_ref(), false, replay)?;
             let stats = sim.profile_ticks(ticks)?;
             Ok(serde_json::to_value(stats)?)
+        }
+        "order_check" => {
+            let ticks = tick_count(args, 1)?.unwrap_or(120);
+            let replay = optional::<&str>(args, "replay")?
+                .map(InputLog::from_file)
+                .transpose()?;
+            Ok(serde_json::to_value(Simulation::check_script_order(
+                scene_path, ticks, replay,
+            )?)?)
         }
         "determinism_diff" => {
             let replay = optional::<&str>(args, "replay")?

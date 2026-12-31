@@ -1073,3 +1073,16 @@ test("pulse damage saturates at u32 and final expiry still deals damage", () => 
   assert.equal(a.combatState("hero").health, 0);
   assert.equal(a.abilities.status("hero", "one"), null);
 });
+
+test("paused ticks clear previous hits without advancing a swing", () => {
+  const { api: a, step } = fixture();
+  a.setHealth("enemy", 20);
+  assert.ok(a.startMelee("hero", attack({ activeTicks: 2 })));
+  step();
+  assert.equal(a.combatState("hero").hits.length, 1);
+  step(true);
+  assert.deepEqual(a.combatState("hero").hits, []);
+  assert.equal(a.combatState("hero").phase, "active");
+  step();
+  assert.equal(a.combatState("enemy").health, 16);
+});
