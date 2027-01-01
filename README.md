@@ -32,7 +32,7 @@ Kardyn is built agent-first and headless-first, decoupling simulation from rende
 
 > **New in [v0.29.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.29.0)** Check that a desktop game still runs after you move it away from its source folder. Follow the [validation guide](docs/v0.29.0.md) to compare replays and track memory across a simulated day.
 
-**[Try v1.0.0-beta](https://github.com/kardynlabs/kardyn-engine/releases/tag/v1.0.0-beta)** to find competing script requests with `order-check`, test native save recovery and replay your existing game. Extract the preview separately and use copies of your project and saves. Follow the [compatibility checklist](https://kardynlabs.github.io/docs/guide/road-to-1-0#beta-compatibility-checks) and [share your results](https://github.com/kardynlabs/kardyn-engine/issues/85).
+**[Try v1.0.0-rc](https://github.com/kardynlabs/kardyn-engine/releases/tag/v1.0.0-rc)** on a copy of your v0.29.0 or beta project. Extract the preview separately, compare a replay and check that a moved export restores your saves after restarting. Follow the [release candidate checklist](https://kardynlabs.github.io/docs/guide/road-to-1-0#release-candidate-rehearsal) and [share your results](https://github.com/kardynlabs/kardyn-engine/issues/85).
 
 ### Browser player and crossplay in v0.18.0
 
