@@ -365,7 +365,7 @@ def check_upgrade(baseline, candidate, baseline_version, negative):
             project = root / template
             source = snapshot_tree(project)
             check(candidate, project, env)
-            if baseline_version == "0.29.0":
+            if baseline_version in PUBLISHED:
                 replay, ticks = (("replay.json", 420) if template == "signal-drift"
                                  else ("ability-drill.json", 390))
                 compare_checkpoints(baseline, candidate, project, env, replay, ticks)
@@ -374,18 +374,30 @@ def check_upgrade(baseline, candidate, baseline_version, negative):
             check_broken_combat(candidate, root / "third-person-3d", root, env)
 
 
-def published_baseline(root):
+PUBLISHED = {
+    "0.29.0": {
+        "x86_64-pc-windows-msvc": "00d204995844647c5d7a08bc8f88ec4d5d3864341b2628dd2b688a1a2b516a75",
+        "x86_64-unknown-linux-gnu": "a1bb38b697ef080e54138d56edf5e8898a1072d5395800c344a950059ae41e91",
+    },
+    "1.0.0-beta": {
+        "x86_64-pc-windows-msvc": "77eb2f30bab196a195c74c10bdc81c4276fa6456220b6bda072a4659702fad9d",
+        "x86_64-unknown-linux-gnu": "a076a9283dc0fea896769c367d6924a6bb6a88ffac062cf77ff3f9e0f8f3239f",
+    },
+}
+
+
+def published_baseline(root, version):
+    require(version in PUBLISHED, f"No pinned release for {version}")
     if sys.platform == "win32":
         target, ext, binary = "x86_64-pc-windows-msvc", "zip", "kardyn.exe"
-        digest = "00d204995844647c5d7a08bc8f88ec4d5d3864341b2628dd2b688a1a2b516a75"
     elif sys.platform == "linux":
         target, ext, binary = "x86_64-unknown-linux-gnu", "tar.gz", "kardyn"
-        digest = "a1bb38b697ef080e54138d56edf5e8898a1072d5395800c344a950059ae41e91"
     else:
         raise GateFailure("Use --baseline to specify a local release for this platform")
-    base = f"kardyn-v0.29.0-{target}"
+    digest = PUBLISHED[version][target]
+    base = f"kardyn-v{version}-{target}"
     archive = root / f"{base}.{ext}"
-    url = f"https://github.com/kardynlabs/kardyn-engine/releases/download/v0.29.0/{archive.name}"
+    url = f"https://github.com/kardynlabs/kardyn-engine/releases/download/v{version}/{archive.name}"
     subprocess.run(["curl", "-fsSL", "--retry", "3", url, "-o", str(archive)],
                    check=True, timeout=180)
     require(file_digest(archive) == digest, f"Unexpected checksum for {archive.name}")
@@ -406,14 +418,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--baseline", type=Path, help="Published native Kardyn executable")
-    source.add_argument("--published", action="store_true", help="Fetch the pinned v0.29.0 archive for Linux or Windows x86-64")
+    source.add_argument("--published", action="store_true", help="Fetch the pinned stable or beta archive for Linux or Windows x86-64")
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate native Kardyn executable")
     parser.add_argument("--baseline-version", default="0.29.0", help="Expected baseline version (default: %(default)s)")
     parser.add_argument("--negative", action="store_true", help="Check that a zero-damage melee regression fails")
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory(prefix="kardyn-baseline-") as directory:
-            baseline = published_baseline(Path(directory)) if args.published else args.baseline
+            baseline = published_baseline(Path(directory), args.baseline_version) if args.published else args.baseline
             check_upgrade(baseline.resolve(strict=True), args.candidate.resolve(strict=True),
                           args.baseline_version, args.negative)
     except (GateFailure, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:

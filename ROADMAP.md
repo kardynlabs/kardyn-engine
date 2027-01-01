@@ -19,7 +19,7 @@ The goal is a general-purpose 2D and 3D engine that developers can upgrade witho
 - **v0.28.0, developer experience (released).** Improve diagnostics, migration tools, debugging, SDK and guides based on integration failures.
 - **v0.29.0, production validation (released).** Exercise complete 2D and 3D projects and extended runs. Collect external developer results and resolve blocking failures.
 - **[v1.0.0-beta](https://github.com/kardynlabs/kardyn-engine/releases/tag/v1.0.0-beta) (prerelease).** Test the [frozen CLI, SDK and MCP contracts](CONTRIBUTING.md#check-the-proposed-10-contract), [replay and restore previous projects](docs/upgrade-checks.md) and investigate [external test reports](https://github.com/kardynlabs/kardyn-engine/issues/85) before the release candidate.
-- **v1.0.0-rc.** Rehearse the release, including signed artifacts, clean installs, upgrades and recovery on supported platforms.
+- **v1.0.0-rc (in development).** Rehearse signed packaging, clean installation and [upgrades from v0.29.0 and v1.0.0-beta](docs/upgrade-checks.md). Check recovery and rollback on each desktop target.
 - **v1.0.0.** Publish the verified API, support matrix, compatibility policy and recovery guarantees.
 
 Keep stable downloads pinned until each release is verified. Update the versioned developer documentation and landing page together. Publish prereleases separately from stable downloads.

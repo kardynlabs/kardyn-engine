@@ -276,7 +276,16 @@ fn native_export_must_not_replace_the_only_metadata_backup() {
 ))]
 #[test]
 fn published_game_and_saves_survive_a_native_upgrade() {
-    let baseline = std::env::var_os("KARDYN_UPGRADE_BASELINE");
+    check_baseline("0.29.0", "KARDYN_UPGRADE_BASELINE");
+    check_baseline("1.0.0-beta", "KARDYN_UPGRADE_BETA");
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+fn check_baseline(version: &str, variable: &str) {
+    let baseline = std::env::var_os(variable);
     if baseline.is_none() && std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }
@@ -284,6 +293,8 @@ fn published_game_and_saves_survive_a_native_upgrade() {
     let python = if cfg!(windows) { "python" } else { "python3" };
     let mut cmd = Command::new(python);
     cmd.arg(root.join("scripts/check-upgrade.py"))
+        .arg("--baseline-version")
+        .arg(version)
         .arg("--candidate")
         .arg(env!("CARGO_BIN_EXE_kardyn"))
         .arg("--negative");
