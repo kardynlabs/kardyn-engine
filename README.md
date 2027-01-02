@@ -1,4 +1,9 @@
-<h1 align="center">Kardyn</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/kardyn-on-dark.svg">
+    <img alt="Kardyn Engine" width="315" src="docs/brand/kardyn-on-light.svg">
+  </picture>
+</p>
 
 <p align="center">
   <strong>A lightweight, fast, agent-first, headless-first 2D and 3D game engine powered by Rust and TypeScript.</strong><br />
