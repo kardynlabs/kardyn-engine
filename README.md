@@ -18,9 +18,9 @@
 </p>
 
 <p align="center">
-  <a href="https://kardynlabs.github.io/kardyn-engine/">Live Browser Demos</a>
+  <a href="#install">Install CLI</a>
   &nbsp;&middot;&nbsp;
-  <a href="#install">Install</a>
+  <a href="https://kardynlabs.github.io/kardyn-engine/">Live Browser Demos</a>
   &nbsp;&middot;&nbsp;
   <a href="#showcase">Showcase</a>
   &nbsp;&middot;&nbsp;
@@ -28,6 +28,67 @@
   &nbsp;&middot;&nbsp;
   <a href="#license">License</a>
 </p>
+
+## Install
+
+### Give your agent a game to build
+
+Copy this prompt into a coding agent with terminal access in an empty workspace. The Kardyn CLI includes a playable starter, the TypeScript API and replay inputs.
+
+```text
+Build me a playable 2D arcade game called Neon Relay with Kardyn v0.29.0.
+Use the terminal. Check kardyn --version first. If needed, install the CLI
+for my OS using https://kardynlabs.github.io/docs/v0.29.0/guides/installation
+and verify the version. Keep existing projects and other installs intact.
+
+Run kardyn init neon-relay --template signal-drift in a fresh workspace.
+Enter neon-relay and read AGENTS.md. Rename the game, give it a neon palette
+and add a FLAWLESS badge to the results screen for zero-hit wins.
+
+Run kardyn validate . and playtest with the bundled inputs.
+kardyn test --headless scene.toml --replay replay.json --ticks 420
+kardyn inspect scene.toml --replay replay.json --ticks 420 --compact
+Check for SIGNAL LOCKED, zero hits and the badge. Fix failures and rerun.
+
+Launch kardyn run scene.toml --window for me if a display is available.
+Give me the controls, project path, test results and command to play again.
+```
+
+### Install the CLI yourself
+
+Run the block for your platform. It installs the stable CLI and adds it to the current shell. Check for `kardyn 0.29.0` before creating a game.
+
+**Linux and macOS**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kardynlabs/kardyn-engine/v0.29.0/install.sh | KARDYN_VERSION=v0.29.0 sh
+export PATH="$HOME/.local/bin:$PATH"
+kardyn --version
+```
+
+**Windows PowerShell**
+
+```powershell
+$env:KARDYN_VERSION="v0.29.0"; irm https://raw.githubusercontent.com/kardynlabs/kardyn-engine/v0.29.0/install.ps1 | iex
+$env:Path = "$HOME\.kardyn\bin;$env:Path"
+kardyn --version
+```
+
+### Play the starter
+
+Use a fresh directory. These commands run Signal Drift with its original artwork and rules. Skip the last line on a machine without a display.
+
+```sh
+kardyn init neon-relay --template signal-drift
+cd neon-relay
+kardyn validate .
+kardyn test --headless scene.toml --replay replay.json --ticks 420
+kardyn run scene.toml --window
+```
+
+Press Enter to start. Move with WASD or the arrow keys, dash with Space and pause with P. [Customize the game](https://kardynlabs.github.io/docs/v0.29.0/guides/make-signal-drift) or see [installer options](#installer-options).
+
+## See Kardyn in action
 
 https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 
@@ -81,23 +142,9 @@ From the extracted desktop archive, start a two-player Sparkshift Crystal Race a
 
 The native preview supports two to eight players on trusted private networks. The [multiplayer guide](docs/multiplayer.md) covers LAN play, 2D and 3D replication, [hosted TypeScript](docs/network-scripting.md) and loopback tests. The hosted maze remains single-player. A separate [browser race client](docs/browser.md#sparkshift-crystal-race) can join a v0.18.0 host. See the [v0.17.0 upgrade notes](docs/v0.17.0.md) for compatibility and limits.
 
-## Install
+## Try a 3D game
 
-The installers download the prebuilt `kardyn` v0.29.0 CLI. For Sparkshift, Signal Drift, Relay Arena, the other examples, the SDK and offline guides, unpack a [native release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.29.0).
-
-**Linux / macOS:**
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/kardynlabs/kardyn-engine/main/install.sh | sh
-```
-
-**Windows (PowerShell):**
-
-```powershell
-irm https://raw.githubusercontent.com/kardynlabs/kardyn-engine/main/install.ps1 | iex
-```
-
-Try the third-person starter and inspect the combat result at tick 139.
+Create the third-person starter and inspect the combat result at tick 139.
 
 ```bash
 kardyn init my-game --template third-person-3d
@@ -107,10 +154,12 @@ kardyn capture my-game/scene.toml --replay my-game/abilities.json --ticks 139 --
 kardyn run my-game/scene.toml --window
 ```
 
-**Installer options**
+## Installer options
 
 - Set `KARDYN_VERSION` to a specific tag or use `KARDYN_VERSION=latest` for GitHub's latest stable release. To try a prerelease, specify its exact tag.
 - `KARDYN_INSTALL_DIR=/custom/bin` changes the install location (defaults to `~/.local/bin` on Unix and `%USERPROFILE%\.kardyn\bin` on Windows).
+
+For extra examples, the standalone SDK and offline guides, get the optional [full release archive](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.29.0).
 
 Native downloads support Linux (x86_64), macOS (Apple silicon and Intel) and Windows (x86_64). The separate wasm32 archive contains the browser runtime and the Sparkshift Crystal Race web client. Use the matching native archive for the host executable. All archives have SHA-256 checksums. See [signature verification](docs/fingerprints-and-telemetry.md#release-signatures) for the native executables.
 
