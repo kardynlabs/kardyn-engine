@@ -33,16 +33,17 @@ class UpgradeCheckTests(unittest.TestCase):
                 gate.published_baseline(Path("."), "latest")
             fetch.assert_not_called()
 
-    def test_beta_archive_requires_its_own_checksum_before_extraction(self):
+    def test_preview_archive_requires_its_own_checksum_before_extraction(self):
         for platform, suffix in [("win32", "x86_64-pc-windows-msvc.zip"),
                                  ("linux", "x86_64-unknown-linux-gnu.tar.gz")]:
-            with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
-                    patch.object(gate.subprocess, "run") as fetch, \
-                    patch.object(gate, "file_digest", return_value="wrong"):
-                with self.assertRaisesRegex(gate.GateFailure, "Unexpected checksum"):
-                    gate.published_baseline(Path("."), "1.0.0-beta")
-                self.assertIn(f"https://github.com/kardynlabs/kardyn-engine/releases/download/v1.0.0-beta/kardyn-v1.0.0-beta-{suffix}",
-                              fetch.call_args.args[0])
+            for version in ("1.0.0-beta", "1.0.0-rc"):
+                with self.subTest(platform=platform, version=version), patch.object(sys, "platform", platform), \
+                        patch.object(gate.subprocess, "run") as fetch, \
+                        patch.object(gate, "file_digest", return_value="wrong"):
+                    with self.assertRaisesRegex(gate.GateFailure, "Unexpected checksum"):
+                        gate.published_baseline(Path("."), version)
+                    self.assertIn(f"https://github.com/kardynlabs/kardyn-engine/releases/download/v{version}/kardyn-v{version}-{suffix}",
+                                  fetch.call_args.args[0])
 
     def test_intermediate_drift_and_truncated_traces_are_rejected(self):
         def trace(ticks, value=1):

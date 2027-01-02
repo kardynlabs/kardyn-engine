@@ -393,7 +393,7 @@ jobs:
             exit 1
           fi
           options=(--verify-tag --generate-notes)
-          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(beta|rc)$ ]]; then
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(beta|rc(\.[1-9][0-9]*)?)$ ]]; then
             options+=(--prerelease --latest=false)
           elif [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Unknown release channel for ${TAG}."

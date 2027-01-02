@@ -456,6 +456,10 @@ PUBLISHED = {
         "x86_64-pc-windows-msvc": "77eb2f30bab196a195c74c10bdc81c4276fa6456220b6bda072a4659702fad9d",
         "x86_64-unknown-linux-gnu": "a076a9283dc0fea896769c367d6924a6bb6a88ffac062cf77ff3f9e0f8f3239f",
     },
+    "1.0.0-rc": {
+        "x86_64-pc-windows-msvc": "2112e9137cfa9120df46cde30218a1cafc8f2528096e588bde22b7fd534c3ddf",
+        "x86_64-unknown-linux-gnu": "b01b50c7c4e116e5b19bdc1bccea21239f7692157f6a0e74f0d5748a01bc9936",
+    },
 }
 
 
@@ -491,7 +495,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--baseline", type=Path, help="Published native Kardyn executable")
-    source.add_argument("--published", action="store_true", help="Fetch the pinned stable or beta archive for Linux or Windows x86-64")
+    source.add_argument("--published", action="store_true", help="Fetch the pinned stable, beta or RC archive for Linux or Windows x86-64")
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate native Kardyn executable")
     parser.add_argument("--baseline-version", default="0.29.0", help="Expected baseline version (default: %(default)s)")
     parser.add_argument("--negative", action="store_true", help="Check that a zero-damage melee regression fails")

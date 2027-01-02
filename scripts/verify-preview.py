@@ -16,7 +16,7 @@ TARGETS = runpy.run_path(str(VERIFIER))["TARGETS"]
 REPO = "https://github.com/kardynlabs/kardyn-engine"
 API = "https://api.github.com/repos/kardynlabs/kardyn-engine"
 STABLE = "v0.29.0"
-PREVIEWS = ("v1.0.0-beta", "v1.0.0-rc")
+PREVIEWS = ("v1.0.0-beta", "v1.0.0-rc", "v1.0.0-rc.2")
 
 
 def fetch(path):
