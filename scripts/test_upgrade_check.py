@@ -16,6 +16,17 @@ spec.loader.exec_module(gate)
 
 
 class UpgradeCheckTests(unittest.TestCase):
+    def test_interruption_points_count_unrelated_syncs_and_reject_changed_layout(self):
+        def trace(*names):
+            return "\n".join(f"fsync(4</tmp/saves/.kardyn-init/{name}>) = 0" for name in names)
+
+        events = ("plan.json", "decision", "decision", "decision", "next", "other", "next")
+        self.assertEqual(gate.interruption_points(trace(*events)),
+                         {"prepared": 2, "committed": 4, "published-one": 7})
+        for bad in (events[:-1], (*events, "next"), ("next", *events[:-1]), ()):
+            with self.subTest(events=bad), self.assertRaises(gate.GateFailure):
+                gate.interruption_points(trace(*bad))
+
     def test_release_downloads_reject_unpinned_versions_before_fetch(self):
         with patch.object(gate.subprocess, "run") as fetch:
             with self.assertRaisesRegex(gate.GateFailure, "No pinned release"):

@@ -42,3 +42,22 @@ Run the focused Python tests independently of the binaries.
 ```sh
 python3 -B -m unittest discover -s scripts -p 'test_upgrade_check.py'
 ```
+
+## Test interrupted saves on Linux
+
+With `strace` installed and tracing permitted for child processes, add `--interrupt-saves` to either upgrade command. The test uses temporary projects, isolated player data and a packaged game. It never attaches to a running game.
+
+```sh
+python3 scripts/check-upgrade.py --published --candidate target/release/kardyn --interrupt-saves
+python3 scripts/check-upgrade.py --published --baseline-version 1.0.0-beta --candidate target/release/kardyn --interrupt-saves
+```
+
+A successful control write identifies where the game records its decision to commit both files. The test stops a fresh process at each stage and checks the on-disk state before recovery. It then launches the game twice with separate extraction caches.
+
+| Last completed step | Expected checkpoint | Expected preference |
+| --- | --- | --- |
+| Prepared, decision still empty | 43 | KeyK |
+| Committed, neither file published | 99 | KeyX |
+| Committed, one file published | 99 | KeyX |
+
+Each launch must recover both files byte for byte and leave no initialization journal. This exercise covers process termination during startup. Power loss and separate writes during gameplay need different tests.

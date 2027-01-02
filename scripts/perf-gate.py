@@ -746,7 +746,7 @@ def format_soak_markdown(verdict: dict[str, Any]) -> str:
         "| Mode | Ticks (warmup) | Transitions | Collisions | Pool reused | Sim ticks/s | RSS growth (KiB) | RSS slope (KiB/10k) | Rust live growth (KiB) | Result |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
-    for mode in soak.get("modes", []):
+    for mode, passed in zip(soak.get("modes", []), verdict["mode_passed"], strict=True):
         mem = mode["memory"]
         rss = mem.get("process_rss")
         rss_growth = f"{rss['growth_kib']:+.1f}" if rss else "n/a"
@@ -756,7 +756,7 @@ def format_soak_markdown(verdict: dict[str, Any]) -> str:
         lines.append(
             f"| {mode['mode']} | {mode['ticks']} ({mode['warmup_ticks']}) | {lc['transitions']} | "
             f"{lc['total_collisions']} | {lc['pool_reused']} | {mode['timing']['measured_ticks_per_sec']:.0f} | "
-            f"{rss_growth} | {rss_slope} | {rust_growth} | {'PASS' if mode['passed'] else 'FAIL'} |"
+            f"{rss_growth} | {rss_slope} | {rust_growth} | {'PASS' if passed else 'FAIL'} |"
         )
     if verdict["failures"]:
         lines += ["", "## Failures", ""]
@@ -989,12 +989,16 @@ def evaluate_soak_report(
     failures: list[str] = list(soak_report.get("failures") or [])
     if soak_report.get("schema_version") != 1:
         failures.append(f"unexpected soak schema_version: {soak_report.get('schema_version')!r}")
+    mode_passed: list[bool] = []
     modes = soak_report.get("modes")
     if not isinstance(modes, list) or not modes:
         failures.append("soak report has no executed modes")
     else:
         for mode in modes:
+            start = len(failures)
             label = mode.get("mode", "unknown")
+            if mode.get("passed") is not True:
+                failures.extend(mode.get("failures") or [f"{label}: native soak did not pass"])
             samples = mode.get("samples") or []
             if len(samples) < 2:
                 failures.append(f"{label}: expected at least 2 post-warmup samples, got {len(samples)}")
@@ -1006,12 +1010,15 @@ def evaluate_soak_report(
             if lc.get("pool_acquires", 0) < 1 or lc.get("pool_releases", 0) < 1:
                 failures.append(f"{label}: expected real entity pool churn during soak")
             if max_throughput_drop_pct is not None:
-                drift = float((mode.get("timing") or {}).get("throughput_drift_pct", 0.0))
-                if drift < -abs(max_throughput_drop_pct):
+                drift = (mode.get("timing") or {}).get("throughput_drift_pct")
+                if type(drift) not in (int, float) or not math.isfinite(drift):
+                    failures.append(f"{label}: missing or invalid throughput drift")
+                elif drift < -abs(max_throughput_drop_pct):
                     failures.append(
-                        f"{label}: second-half throughput dropped by {drift:.2f}% "
-                        f"(limit -{abs(max_throughput_drop_pct):.2f}%)"
+                        f"{label}: second-half throughput dropped by {-drift:.2f}% "
+                        f"(limit {abs(max_throughput_drop_pct):.2f}%)"
                     )
+            mode_passed.append(len(failures) == start)
 
     deduped = list(dict.fromkeys(failures))
     return {
@@ -1020,6 +1027,7 @@ def evaluate_soak_report(
         "host": host_metadata(),
         "passed": len(deduped) == 0 and bool(soak_report.get("passed", False)),
         "failures": deduped,
+        "mode_passed": mode_passed,
         "soak_report": soak_report,
     }
 
