@@ -6,10 +6,6 @@ configure_release_telemetry() {
     unset KARDYN_POSTHOG_PROJECT_TOKEN
     return 0
   fi
-  prepare_release_token
-}
-
-prepare_release_token() {
   if [[ ! "${KARDYN_POSTHOG_PROJECT_TOKEN:-}" =~ ^phc_[A-Za-z0-9_]+$ ]]; then
     echo "::error::Set KARDYN_POSTHOG_PROJECT_TOKEN to a public PostHog project token." >&2
     return 1
@@ -40,7 +36,7 @@ verify_release_telemetry() {
 # Intel can embed a string as several immediate loads. Compare the exact
 # include_str! input recorded for this executable, then check it offline.
 verify_mac_release_token() {
-  python3 - "${KARDYN_POSTHOG_TOKEN_FILE:?}" "$1" "$2" "${3:-}" <<'PYTHON'
+  python3 - "${KARDYN_POSTHOG_TOKEN_FILE:?}" "$1" "$2" <<'PYTHON'
 import json
 import os
 from pathlib import Path
@@ -65,10 +61,7 @@ if arch == "arm64" and expected not in binary.read_bytes():
     sys.exit("Missing project token in Apple Silicon CLI")
 if (arch == "x86_64" and sys.platform == "darwin"
         and subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"]).returncode):
-    if sys.argv[4] != "stage-only":
-        sys.exit("Rosetta is required to verify the Intel CLI before publishing")
-    print("Intel compiler input verified. Check the packaged CLI on a Rosetta host before publishing.")
-    sys.exit(0)
+    sys.exit("Rosetta is required to verify the Intel CLI before publishing")
 with tempfile.TemporaryDirectory() as home:
     env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home, KARDYN_TELEMETRY="0", DO_NOT_TRACK="1")
     result = subprocess.check_output([binary, "telemetry", "status"], env=env, timeout=30)

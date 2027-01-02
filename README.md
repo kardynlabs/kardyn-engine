@@ -101,9 +101,9 @@ Kardyn is built agent-first and headless-first, decoupling simulation from rende
 
 > **New in [v0.29.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.29.0)** Check that a desktop game still runs after you move it away from its source folder. Follow the [validation guide](docs/v0.29.0.md) to compare replays and track memory across a simulated day.
 
-**RC.2 is in development.** Try [desktop reflections, scripted camera angles and rounded HUD panels](docs/environment.md#desktop-planar-reflections-in-rc2) on a copy of your game. RC.2 also adds [interrupted save checks](docs/upgrade-checks.md#test-interrupted-saves-on-linux) and verifies desktop CLI telemetry settings during packaging. Stable installs remain on v0.29.0.
+**[Try v1.0.0-rc.2](https://github.com/kardynlabs/kardyn-engine/releases/tag/v1.0.0-rc.2)** on a copy of your project. Test [desktop reflections, camera zoom and rounded HUD panels](docs/environment.md#desktop-planar-reflections-in-rc2) or [check interrupted saves on Linux](docs/upgrade-checks.md#test-interrupted-saves-on-linux). Stable installs stay on v0.29.0.
 
-**[Try v1.0.0-rc](https://github.com/kardynlabs/kardyn-engine/releases/tag/v1.0.0-rc)** on a copy of your v0.29.0 or beta project. Extract the preview separately, compare a replay and check that a moved export restores your saves after restarting. Follow the [release candidate checklist](https://kardynlabs.github.io/docs/guide/road-to-1-0#release-candidate-rehearsal) and [share your results](https://github.com/kardynlabs/kardyn-engine/issues/85).
+Ask your agent to install the preview with `KARDYN_VERSION=v1.0.0-rc.2` and a separate `KARDYN_INSTALL_DIR`. Verify the installed CLI prints `kardyn 1.0.0-rc.2`. Desktop CLI [telemetry](docs/fingerprints-and-telemetry.md) is on by default. Run `kardyn telemetry disable` before opening a project to opt out. Follow the [release candidate checklist](https://kardynlabs.github.io/docs/guide/road-to-1-0#release-candidate-rehearsal) and [share your results](https://github.com/kardynlabs/kardyn-engine/issues/85).
 
 ### Browser player and crossplay in v0.18.0
 
