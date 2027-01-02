@@ -370,7 +370,7 @@ mod tests {
         let ref_masks = build_vec(&lights, proj, proj, [640, 480], true);
         assert_eq!(ref_masks[0], [u32::MAX, u32::MAX]);
         let normal_masks = build_vec(&lights, proj, proj, [640, 480], false);
-        assert!(normal_masks.iter().any(|&m| m == [u32::MAX, u32::MAX]));
+        assert!(normal_masks.contains(&[u32::MAX, u32::MAX]));
 
         // Verify off-center perspective safely falls back and keeps visible lights.
         let mut off_center = proj;
