@@ -27,6 +27,12 @@ KARDYN_TELEMETRY=0 kardyn bench examples/fps-3d/scene.toml \
   --render --no-gpu-timestamps > fps-render-cpu-only.json
 ```
 
+## Comparing render builds
+
+Replay the same inputs on the same GPU. Record the adapter, backend, internal resolution, sample count, camera transform and field of view. Include a close view and a wide view, then compare each view's p95 separately. Run the builds one at a time and repeat in reverse order to check for contention or thermal drift.
+
+The offscreen CLI benchmark includes pixel readback. If your own harness waits for GPU completion without copying pixels, compare it only with runs using that same method. Capture frames outside the timing loop at matching simulation ticks to check for missing geometry, changed shadows or reflection artifacts.
+
 ## Schema compatibility
 
 Reports keep `schema_version: 1` and keep top-level `units` unchanged (`{"time": "ms", "throughput": "ticks/s"}`). All profiling and memory sections are additive optional properties (`profiling`, `memory`, and `render.material_texture_bytes`, `render.cpu_ms`, `render.gpu`), each carrying its own explicit `units` and `coverage` metadata. Existing v1 benchmark reports remain valid against `docs/benchmarks/bench.schema.json`, and new reports remain readable by consumers expecting v1 required fields.
