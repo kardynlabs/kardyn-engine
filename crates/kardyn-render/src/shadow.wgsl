@@ -27,3 +27,21 @@ fn vs_shadow_instanced(input: ShadowVertexIn, inst: ShadowInstanceIn) -> @builti
     let world_pos = model * vec4<f32>(input.position, 1.0);
     return shadow_uniforms.light_view_proj * world_pos;
 }
+
+@group(0) @binding(0)
+var shadow_static_src: texture_depth_2d;
+
+@vertex
+fn vs_shadow_restore(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(positions[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fs_shadow_restore(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    return textureLoad(shadow_static_src, vec2<i32>(pos.xy), 0);
+}

@@ -7,7 +7,7 @@ struct SsaoUniforms {
 };
 
 @group(0) @binding(0)
-var depth_msaa: texture_depth_multisampled_2d;
+var depth_tex: texture_2d<f32>;
 @group(0) @binding(1)
 var<uniform> ssao_u: SsaoUniforms;
 
@@ -15,6 +15,21 @@ struct FullscreenOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
+
+const SSAO_KERNEL: array<vec3<f32>, 12> = array<vec3<f32>, 12>(
+    vec3<f32>( 0.14,  0.08, 0.18),
+    vec3<f32>(-0.22,  0.15, 0.24),
+    vec3<f32>( 0.12, -0.28, 0.22),
+    vec3<f32>(-0.35, -0.18, 0.30),
+    vec3<f32>( 0.42,  0.22, 0.35),
+    vec3<f32>(-0.16,  0.48, 0.32),
+    vec3<f32>( 0.30, -0.45, 0.40),
+    vec3<f32>(-0.55,  0.12, 0.45),
+    vec3<f32>( 0.18,  0.62, 0.48),
+    vec3<f32>(-0.48, -0.48, 0.52),
+    vec3<f32>( 0.66, -0.18, 0.56),
+    vec3<f32>(-0.25,  0.72, 0.62),
+);
 
 @vertex
 fn vs_ssao(@builtin(vertex_index) idx: u32) -> FullscreenOut {
@@ -37,7 +52,7 @@ fn vs_ssao(@builtin(vertex_index) idx: u32) -> FullscreenOut {
 fn load_depth(uv: vec2<f32>) -> f32 {
     let dims = vec2<i32>(i32(ssao_u.params.x), i32(ssao_u.params.y));
     let px = clamp(vec2<i32>(uv * ssao_u.params.xy), vec2<i32>(0), dims - vec2<i32>(1));
-    return textureLoad(depth_msaa, px, 0);
+    return textureLoad(depth_tex, px, 0).x;
 }
 
 fn view_pos_from_depth(uv: vec2<f32>, d: f32) -> vec3<f32> {
@@ -48,14 +63,6 @@ fn view_pos_from_depth(uv: vec2<f32>, d: f32) -> vec3<f32> {
 
 fn load_view_pos(uv: vec2<f32>) -> vec3<f32> {
     return view_pos_from_depth(uv, load_depth(uv));
-}
-
-fn depth_to_view_z(d: f32) -> f32 {
-    // Both perspective and orthographic inverse projections have zeros in columns 0 and 1
-    // of rows 2 and 3, so view-space Z depends only on depth.
-    let z_num = ssao_u.inv_proj[2].z * d + ssao_u.inv_proj[3].z;
-    let w = ssao_u.inv_proj[2].w * d + ssao_u.inv_proj[3].w;
-    return z_num / max(abs(w), 0.00001) * sign(w);
 }
 
 @fragment
@@ -82,14 +89,14 @@ fn fs_ssao(input: FullscreenOut) -> @location(0) vec4<f32> {
     var contact = 0.0;
     if (ssao_u.sun.w > 0.0 && dot(view_n, ssao_u.sun.xyz) > 0.04) {
         for (var step = 1; step <= 10; step++) {
-            let ray = p_c + view_n * 0.018 + ssao_u.sun.xyz * (0.045 * f32(step));
+            let ray = p_c + view_n * 0.018 + ssao_u.sun.xyz * (f32(step) * 0.045);
             let clip = ssao_u.proj * vec4<f32>(ray, 1.0);
             if (clip.w <= 0.0) { break; }
             let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
             if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { break; }
             let sd = load_depth(uv);
             if (sd >= ssao_u.params.w) {
-                let gap = depth_to_view_z(sd) - ray.z;
+                let gap = view_pos_from_depth(uv, sd).z - ray.z;
                 if (gap > 0.012 && gap < 0.14) {
                     contact = ssao_u.sun.w * (1.0 - f32(step) * 0.075);
                     break;
@@ -105,38 +112,23 @@ fn fs_ssao(input: FullscreenOut) -> @location(0) vec4<f32> {
     let px_f = floor(input.uv * ssao_u.params.xy);
     let hash = fract(sin(dot(px_f, vec2<f32>(12.9898, 78.233))) * 43758.5453);
     let angle = hash * 6.2831853;
-    let rand_vec = normalize(vec3<f32>(cos(angle), sin(angle), 0.0));
+    let rand_vec = vec3<f32>(cos(angle), sin(angle), 0.0);
     let tangent = normalize(rand_vec - view_n * dot(rand_vec, view_n));
     let bitangent = cross(view_n, tangent);
     let tbn = mat3x3<f32>(tangent, bitangent, view_n);
-
-    var kernel = array<vec3<f32>, 12>(
-        vec3<f32>( 0.14,  0.08, 0.18),
-        vec3<f32>(-0.22,  0.15, 0.24),
-        vec3<f32>( 0.12, -0.28, 0.22),
-        vec3<f32>(-0.35, -0.18, 0.30),
-        vec3<f32>( 0.42,  0.22, 0.35),
-        vec3<f32>(-0.16,  0.48, 0.32),
-        vec3<f32>( 0.30, -0.45, 0.40),
-        vec3<f32>(-0.55,  0.12, 0.45),
-        vec3<f32>( 0.18,  0.62, 0.48),
-        vec3<f32>(-0.48, -0.48, 0.52),
-        vec3<f32>( 0.66, -0.18, 0.56),
-        vec3<f32>(-0.25,  0.72, 0.62),
-    );
 
     let radius = ssao_u.params.z;
     let bias = 0.035;
     var occlusion: f32 = 0.0;
 
     for (var i: u32 = 0u; i < 12u; i = i + 1u) {
-        let sample_pos = p_c + (tbn * kernel[i]) * radius;
+        let sample_pos = p_c + (tbn * SSAO_KERNEL[i]) * radius;
         let offset = ssao_u.proj * vec4<f32>(sample_pos, 1.0);
         if (offset.w > 0.0001) {
-            let s_ndc = offset.xyz / offset.w;
+            let s_ndc = offset.xy / offset.w;
             let s_uv = vec2<f32>(s_ndc.x * 0.5 + 0.5, 0.5 - s_ndc.y * 0.5);
             if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
-                let sample_z = depth_to_view_z(load_depth(s_uv));
+                let sample_z = load_view_pos(s_uv).z;
                 let range_check = 1.0 - smoothstep(radius, radius * 1.8, abs(p_c.z - sample_z));
                 // Right-handed view space: closer surfaces have larger (less negative) z.
                 let occluded = select(0.0, 1.0, sample_z >= sample_pos.z + bias && sample_z < -0.099);

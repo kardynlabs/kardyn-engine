@@ -7,13 +7,16 @@ use std::collections::BTreeMap;
 
 /// Known render pass names emitted by `kardyn-render`, pre-registered to avoid
 /// per-frame map growth inside measured benchmark loops.
-const KNOWN_PASS_NAMES: [&str; 16] = [
+const KNOWN_PASS_NAMES: [&str; 19] = [
     "shadow_near",
     "shadow_far",
     "shadow_spot",
+    "planar_reflection_depth",
     "planar_reflection",
+    "depth_prepass",
     "main",
     "hdr_main",
+    "ssao_depth",
     "ssao",
     "ssao_blur_h",
     "ssao_blur_v",

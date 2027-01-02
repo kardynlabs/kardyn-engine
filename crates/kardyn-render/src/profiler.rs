@@ -16,8 +16,9 @@ const MAX_QUERIES_PER_FRAME: u32 = (MAX_TIMESTAMPED_PASSES * 2) as u32;
 const QUERY_BUFFER_BYTES: u64 = (MAX_QUERIES_PER_FRAME as u64) * (wgpu::QUERY_SIZE as u64);
 
 /// Worst-case non-blur render passes emitted in one frame by `RenderCore::render_into_view`:
-/// 3 shadow passes + `planar_reflection` + `hdr_main` + 3 SSAO passes + `bloom_extract` + `post_composite_hud`.
-const MAX_NON_BLUR_PASSES_PER_FRAME: usize = 10;
+/// 3 shadow passes + `planar_reflection_depth` + `planar_reflection` + `depth_prepass` + `hdr_main`
+/// + `ssao_depth` + 3 SSAO passes + `bloom_extract` + `post_composite_hud`.
+const MAX_NON_BLUR_PASSES_PER_FRAME: usize = 13;
 const _: () = assert!(
     MAX_NON_BLUR_PASSES_PER_FRAME + (crate::quality::MAX_BLOOM_BLUR_PASSES as usize) * 2
         <= MAX_TIMESTAMPED_PASSES
@@ -862,9 +863,12 @@ mod tests {
         assert_eq!(renderer.quality().bloom_blur_passes, MAX_BLOOM_BLUR_PASSES);
 
         let mut snap = sample_3d_snapshot();
+        // Exercise the worst-case pass budget including planar_reflection_depth (large scissor + masked draw).
+        snap.entities[0].alpha_mode = Some(kardyn_core::AlphaMode::Mask);
+        snap.entities[0].alpha_cutoff = 0.5;
         snap.lighting.planar_reflection = Some(kardyn_core::PlanarReflection {
             center: [0.0, 0.0, 0.0],
-            half_extents: [4.0, 0.1, 4.0],
+            half_extents: [8.0, 0.1, 8.0],
             strength: 0.8,
             ripple: 0.0,
             water: false,
@@ -882,7 +886,7 @@ mod tests {
 
         renderer.set_profiling_enabled(true);
         let _ = renderer
-            .render_to_rgba(&snap, &snap.camera, 160, 120, None)
+            .render_to_rgba(&snap, &snap.camera, 640, 480, None)
             .unwrap();
         let profile = renderer.last_frame_profile().expect("frame profile");
 
@@ -901,8 +905,11 @@ mod tests {
                 "shadow_near",
                 "shadow_far",
                 "shadow_spot",
+                "planar_reflection_depth",
                 "planar_reflection",
+                "depth_prepass",
                 "hdr_main",
+                "ssao_depth",
                 "ssao",
                 "ssao_blur_h",
                 "ssao_blur_v",

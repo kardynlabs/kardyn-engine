@@ -28,7 +28,6 @@ struct Uniforms {
     point_lights: array<PointLight, 64>,
     decals: array<Decal, 16>,
     cluster_scale: vec4<f32>,
-    clusters: array<vec4<u32>, 512>,
     mirror_center: vec4<f32>,   // w: capture (-1), disabled (0), or surface strength
     mirror_extent: vec4<f32>,   // xyz: receiver half extents, w: ripple
     mirror_clock: vec4<f32>,    // x: elapsed_secs, y: water, zw: inv main render dimensions
@@ -52,6 +51,7 @@ var env_tex: texture_2d<f32>;
 @group(0) @binding(4)
 var env_sampler: sampler;
 @group(0) @binding(5) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(6) var<storage, read> light_clusters: array<vec2<u32>>;
 
 @group(1) @binding(0)
 var albedo_tex: texture_2d<f32>;
@@ -175,54 +175,72 @@ fn sample_shadow_layer_pcf(
     return sample_shadow_ndc_pcf(light_clip.xyz / light_clip.w, layer, bias);
 }
 
-fn sample_csm_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, l: vec3<f32>) -> f32 {
+fn sample_csm_shadow(
+    world_pos: vec3<f32>,
+    world_normal: vec3<f32>,
+    l: vec3<f32>,
+    cam_dist: f32,
+) -> f32 {
     if (uniforms.light_color.w < 0.5) {
         return 1.0;
     }
     let ndotl = max(dot(world_normal, l), 0.0);
-    let offset_near = world_pos + world_normal * (0.022 + 0.028 * (1.0 - ndotl));
-    // Directional cascades use orthographic projections (clip.w == 1.0).
-    let near_ndc = (uniforms.light_view_proj_near * vec4<f32>(offset_near, 1.0)).xyz;
-    let near_edge = max(abs(near_ndc.x), abs(near_ndc.y));
-    let cam_dist = length(world_pos - uniforms.camera_pos.xyz);
     let split_dist = uniforms.fog_params.w;
 
     if (uniforms.mirror_center.w < 0.0) {
-        if (near_edge < 0.95 && cam_dist < split_dist) {
-            return sample_shadow_ndc_pcf(near_ndc, 0, 0.0008);
+        if (cam_dist < split_dist) {
+            let offset_near = world_pos + world_normal * (0.022 + 0.028 * (1.0 - ndotl));
+            let near_ndc = (uniforms.light_view_proj_near * vec4<f32>(offset_near, 1.0)).xyz;
+            let near_edge = max(abs(near_ndc.x), abs(near_ndc.y));
+            if (near_edge < 0.95) {
+                return sample_shadow_ndc_pcf(near_ndc, 0, 0.0008);
+            }
         }
         let offset_far = world_pos + world_normal * (0.055 + 0.06 * (1.0 - ndotl));
         let far_ndc = (uniforms.light_view_proj_far * vec4<f32>(offset_far, 1.0)).xyz;
         return sample_shadow_ndc_pcf(far_ndc, 1, 0.0014);
     }
 
-    if (near_edge < 0.85 && cam_dist < split_dist * 0.85) {
-        return sample_shadow_ndc_pcf(near_ndc, 0, 0.0008);
+    if (cam_dist < split_dist) {
+        let offset_near = world_pos + world_normal * (0.022 + 0.028 * (1.0 - ndotl));
+        // Directional cascades use orthographic projections (clip.w == 1.0).
+        let near_ndc = (uniforms.light_view_proj_near * vec4<f32>(offset_near, 1.0)).xyz;
+        let near_edge = max(abs(near_ndc.x), abs(near_ndc.y));
+        if (near_edge < 0.85 && cam_dist < split_dist * 0.85) {
+            return sample_shadow_ndc_pcf(near_ndc, 0, 0.0008);
+        }
+        let offset_far = world_pos + world_normal * (0.055 + 0.06 * (1.0 - ndotl));
+        let far_ndc = (uniforms.light_view_proj_far * vec4<f32>(offset_far, 1.0)).xyz;
+        let s_far = sample_shadow_ndc_pcf(far_ndc, 1, 0.0014);
+        if (near_edge < 0.98) {
+            let s_near = sample_shadow_ndc_pcf(near_ndc, 0, 0.0008);
+            let blend_edge = smoothstep(0.85, 0.98, near_edge);
+            let blend_dist = smoothstep(split_dist * 0.85, split_dist, cam_dist);
+            return mix(s_near, s_far, max(blend_edge, blend_dist));
+        }
+        return s_far;
     }
+
     let offset_far = world_pos + world_normal * (0.055 + 0.06 * (1.0 - ndotl));
     let far_ndc = (uniforms.light_view_proj_far * vec4<f32>(offset_far, 1.0)).xyz;
-    let s_far = sample_shadow_ndc_pcf(far_ndc, 1, 0.0014);
-    if (near_edge < 0.98 && cam_dist < split_dist) {
-        let s_near = sample_shadow_ndc_pcf(near_ndc, 0, 0.0008);
-        let blend_edge = smoothstep(0.85, 0.98, near_edge);
-        let blend_dist = smoothstep(split_dist * 0.85, split_dist, cam_dist);
-        return mix(s_near, s_far, max(blend_edge, blend_dist));
-    }
-    return s_far;
+    return sample_shadow_ndc_pcf(far_ndc, 1, 0.0014);
 }
 
-fn equirect_uv(dir: vec3<f32>) -> vec2<f32> {
-    let d = normalize(dir);
+fn equirect_uv_unit(d: vec3<f32>) -> vec2<f32> {
     let u = atan2(d.z, d.x) / (2.0 * PI) + 0.5 - uniforms.environment.z;
     let v = acos(clamp(d.y, -1.0, 1.0)) / PI;
     return vec2<f32>(u, v);
+}
+
+fn equirect_uv(dir: vec3<f32>) -> vec2<f32> {
+    return equirect_uv_unit(normalize(dir));
 }
 
 // Intersect the reflected ray with the nearest exit plane of a local box.
 // Sampling from the capture origin gives surfaces inside the box parallax.
 fn reflected_radiance(world: vec3<f32>, ray: vec3<f32>, roughness: f32) -> vec3<f32> {
     let level = roughness * 4.0;
-    let distant = textureSampleLevel(env_tex, env_sampler, equirect_uv(ray), level).rgb;
+    let distant = textureSampleLevel(env_tex, env_sampler, equirect_uv_unit(ray), level).rgb;
     let extent = uniforms.probe_extent.xyz;
     let local = world - uniforms.probe_center.xyz;
     if (any(abs(local) >= extent)) {
@@ -241,48 +259,34 @@ fn reflected_radiance(world: vec3<f32>, ray: vec3<f32>, roughness: f32) -> vec3<
     return mix(distant, projected, weight);
 }
 
-fn distribution_ggx(ndoth: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
-    return a2 / (PI * denom * denom + 0.0001);
-}
-
-fn geometry_schlick_ggx(ndotv: f32, roughness: f32) -> f32 {
-    let r = roughness + 1.0;
-    let k = (r * r) / 8.0;
-    return ndotv / (ndotv * (1.0 - k) + k + 0.0001);
-}
-
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     let x = clamp(1.0 - cos_theta, 0.0, 1.0);
     let x2 = x * x;
     return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
 }
 
-fn cook_torrance_brdf(
+fn cook_torrance_brdf_precomp(
     n: vec3<f32>,
     v: vec3<f32>,
     l: vec3<f32>,
-    albedo: vec3<f32>,
-    metallic: f32,
-    roughness: f32,
+    ndotl: f32,
     f0: vec3<f32>,
     ndotv: f32,
+    a2: f32,
+    k_g: f32,
+    g_v: f32,
+    diff_base: vec3<f32>,
 ) -> vec3<f32> {
-    let ndotl = max(dot(n, l), 0.0);
-    if (ndotl <= 0.0) {
-        return vec3<f32>(0.0);
-    }
     let h = normalize(v + l);
     let ndoth = max(dot(n, h), 0.0);
     let hdotv = max(dot(h, v), 0.0);
-    let ndf = distribution_ggx(ndoth, roughness);
-    let g = geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
+    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    let d0 = PI * denom * denom + 0.0001;
+    let d1 = ndotl * (1.0 - k_g) + k_g + 0.0001;
+    let d2 = 4.0 * ndotv * ndotl + 0.001;
     let f = fresnel_schlick(hdotv, f0);
-    let spec = (ndf * g * f) / (4.0 * ndotv * ndotl + 0.001);
-    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
-    let diffuse = kd * albedo / PI;
+    let spec = (a2 * g_v * ndotl / (d0 * d1 * d2)) * f;
+    let diffuse = (vec3<f32>(1.0) - f) * diff_base;
     return (diffuse + spec) * ndotl;
 }
 
@@ -296,11 +300,13 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 }
 
 fn eval_main_fragment(input: VertexOut, is_front: bool) -> vec4<f32> {
-    var tex_sample: vec4<f32>;
-    if (uniforms.mode_flags.x > 0.5) {
-        tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
-    } else {
-        tex_sample = textureSample(albedo_tex, albedo_sampler, input.uv);
+    var tex_sample = vec4<f32>(1.0);
+    if (material_u.tex_flags.x > 0.5) {
+        if (uniforms.mode_flags.x > 0.5) {
+            tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
+        } else {
+            tex_sample = textureSample(albedo_tex, albedo_sampler, input.uv);
+        }
     }
     let base_color = tex_sample * input.color;
     let alpha_mode = material_u.alpha_params.y;
@@ -335,7 +341,7 @@ fn eval_main_fragment(input: VertexOut, is_front: bool) -> vec4<f32> {
     return shade_surface(input, is_front, base_color);
 }
 
-fn capture_clipped(world_pos: vec3<f32>, world_normal: vec3<f32>, is_front: bool) -> bool {
+fn capture_clipped(world_pos: vec3<f32>, world_normal: vec3<f32>) -> bool {
     let local = world_pos - uniforms.mirror_center.xyz;
     // The Y tolerance identifies displaced receiver surfaces. It must not
     // raise the clipping plane across the entire reflected scene.
@@ -343,10 +349,7 @@ fn capture_clipped(world_pos: vec3<f32>, world_normal: vec3<f32>, is_front: bool
         return true;
     }
     if (all(abs(local) <= uniforms.mirror_extent.xyz)) {
-        let is_double_sided = material_u.alpha_params.z > 0.5;
-        let face_sign = select(1.0, select(-1.0, 1.0, is_front), is_double_sided);
-        let geom_n = normalize(world_normal) * face_sign;
-        if (abs(geom_n.y) > 0.75) {
+        if (world_normal.y * world_normal.y > 0.5625 * dot(world_normal, world_normal)) {
             return true;
         }
     }
@@ -361,7 +364,10 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
 // Opaque glTF and instanced primitive sections can use early depth testing, with no discard or blending.
 @fragment
 fn fs_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    let tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
+    var tex_sample = vec4<f32>(1.0);
+    if (material_u.tex_flags.x > 0.5) {
+        tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
+    }
     return shade_surface(input, is_front, tex_sample * input.color);
 }
 
@@ -369,7 +375,7 @@ fn fs_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @locatio
 // before issuing material texture fetches.
 @fragment
 fn fs_capture_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    if (capture_clipped(input.world_pos, input.world_normal, is_front)) {
+    if (capture_clipped(input.world_pos, input.world_normal)) {
         discard;
     }
     return eval_main_fragment(input, is_front);
@@ -377,31 +383,243 @@ fn fs_capture_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @
 
 @fragment
 fn fs_capture_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    if (capture_clipped(input.world_pos, input.world_normal, is_front)) {
+    if (capture_clipped(input.world_pos, input.world_normal)) {
         discard;
     }
-    let tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
+    var tex_sample = vec4<f32>(1.0);
+    if (material_u.tex_flags.x > 0.5) {
+        tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
+    }
     return shade_surface(input, is_front, tex_sample * input.color);
+}
+
+struct DepthPosIn {
+    @location(0) position: vec3<f32>,
+};
+
+struct DepthInstIn {
+    @location(6) model_0: vec4<f32>,
+    @location(7) model_1: vec4<f32>,
+    @location(8) model_2: vec4<f32>,
+    @location(9) model_3: vec4<f32>,
+};
+
+@vertex
+fn vs_depth_instanced(input: DepthPosIn, inst: DepthInstIn) -> @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
+    let world_pos = (model * vec4<f32>(input.position, 1.0)).xyz;
+    return uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+}
+
+struct DepthMaskIn {
+    @location(0) position: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) alpha: f32,
+};
+
+struct DepthMaskOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) alpha: f32,
+};
+
+@vertex
+fn vs_depth_mask_instanced(input: DepthMaskIn, inst: InstanceIn) -> DepthMaskOut {
+    let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
+    let world_pos = (model * vec4<f32>(input.position, 1.0)).xyz;
+    var out: DepthMaskOut;
+    out.clip_position = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+    out.uv = input.uv;
+    out.alpha = input.alpha * inst.tint.a;
+    return out;
+}
+
+@fragment
+fn fs_depth_mask(input: DepthMaskOut) {
+    var tex_a = 1.0;
+    if (material_u.tex_flags.x > 0.5) {
+        tex_a = textureSample(albedo_tex, pbr_sampler, input.uv).a;
+    }
+    let a = tex_a * input.alpha;
+    let alpha_mode = material_u.alpha_params.y;
+    let alpha_cutoff = material_u.alpha_params.x;
+    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
+        if (a < alpha_cutoff) {
+            discard;
+        }
+    } else if (a < 0.02) {
+        discard;
+    }
+}
+
+struct DepthDynOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) alpha: f32,
+    @location(2) material: vec2<f32>,
+};
+
+@vertex
+fn vs_depth_main(input: VertexIn) -> DepthDynOut {
+    var out: DepthDynOut;
+    out.clip_position = uniforms.view_proj * vec4<f32>(input.position, 1.0);
+    out.uv = input.uv;
+    out.alpha = input.color.a;
+    out.material = input.material;
+    return out;
+}
+
+@fragment
+fn fs_depth_main(input: DepthDynOut) {
+    var tex_a = 1.0;
+    if (material_u.tex_flags.x > 0.5) {
+        tex_a = textureSample(albedo_tex, pbr_sampler, input.uv).a;
+    }
+    let a = tex_a * input.alpha;
+    let alpha_mode = material_u.alpha_params.y;
+    let alpha_cutoff = material_u.alpha_params.x;
+    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
+        if (a < alpha_cutoff) {
+            discard;
+        }
+    } else if (a < 0.02) {
+        discard;
+    }
+    if (input.material.y < 0.01) {
+        let centered = (input.uv - vec2<f32>(0.5, 0.5)) * 2.0;
+        let radial = select(1.0 - dot(centered, centered), 1.0 - centered.x * centered.x, input.material.x < -0.5);
+        if (radial <= 0.0) {
+            discard;
+        }
+    }
+}
+
+struct DepthCaptureSolidOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+};
+
+@vertex
+fn vs_depth_capture_instanced(input: VertexIn, inst: InstanceIn) -> DepthCaptureSolidOut {
+    let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
+    let world_pos = (model * vec4<f32>(input.position, 1.0)).xyz;
+    let c0 = inst.model_0.xyz;
+    let c1 = inst.model_1.xyz;
+    let c2 = inst.model_2.xyz;
+    let det_sign = select(1.0, -1.0, dot(c0, cross(c1, c2)) < 0.0);
+    let normal_mat = mat3x3<f32>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+    let world_n_raw = (normal_mat * input.normal) * det_sign;
+    let world_n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(world_n_raw), dot(world_n_raw, world_n_raw) > 1e-8);
+    var out: DepthCaptureSolidOut;
+    out.clip_position = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_n;
+    return out;
+}
+
+@fragment
+fn fs_depth_capture_solid(input: DepthCaptureSolidOut) {
+    if (capture_clipped(input.world_pos, input.world_normal)) {
+        discard;
+    }
+}
+
+struct DepthCaptureMaskOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) alpha: f32,
+};
+
+@vertex
+fn vs_depth_capture_mask_instanced(input: VertexIn, inst: InstanceIn) -> DepthCaptureMaskOut {
+    let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
+    let world_pos = (model * vec4<f32>(input.position, 1.0)).xyz;
+    let c0 = inst.model_0.xyz;
+    let c1 = inst.model_1.xyz;
+    let c2 = inst.model_2.xyz;
+    let det_sign = select(1.0, -1.0, dot(c0, cross(c1, c2)) < 0.0);
+    let normal_mat = mat3x3<f32>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+    let world_n_raw = (normal_mat * input.normal) * det_sign;
+    let world_n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(world_n_raw), dot(world_n_raw, world_n_raw) > 1e-8);
+    var out: DepthCaptureMaskOut;
+    out.clip_position = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_n;
+    out.uv = input.uv;
+    out.alpha = input.color.a * inst.tint.a;
+    return out;
+}
+
+@fragment
+fn fs_depth_capture_mask(input: DepthCaptureMaskOut) {
+    if (capture_clipped(input.world_pos, input.world_normal)) {
+        discard;
+    }
+    var tex_a = 1.0;
+    if (material_u.tex_flags.x > 0.5) {
+        tex_a = textureSample(albedo_tex, pbr_sampler, input.uv).a;
+    }
+    let a = tex_a * input.alpha;
+    let alpha_mode = material_u.alpha_params.y;
+    let alpha_cutoff = material_u.alpha_params.x;
+    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
+        if (a < alpha_cutoff) {
+            discard;
+        }
+    } else if (a < 0.02) {
+        discard;
+    }
+}
+
+@fragment
+fn fs_depth_capture_main(input: VertexOut) {
+    if (capture_clipped(input.world_pos, input.world_normal)) {
+        discard;
+    }
+    var tex_a = 1.0;
+    if (material_u.tex_flags.x > 0.5) {
+        tex_a = textureSample(albedo_tex, pbr_sampler, input.uv).a;
+    }
+    let a = tex_a * input.color.a;
+    let alpha_mode = material_u.alpha_params.y;
+    let alpha_cutoff = material_u.alpha_params.x;
+    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
+        if (a < alpha_cutoff) {
+            discard;
+        }
+    } else if (a < 0.02) {
+        discard;
+    }
+    if (input.material.y < 0.01) {
+        let centered = (input.uv - vec2<f32>(0.5, 0.5)) * 2.0;
+        let radial = select(1.0 - dot(centered, centered), 1.0 - centered.x * centered.x, input.material.x < -0.5);
+        if (radial <= 0.0) {
+            discard;
+        }
+    }
 }
 
 fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec4<f32> {
     let alpha_mode = material_u.alpha_params.y;
     let ns = material_u.emissive_and_normal_scale.w;
-    // Issue normal and metallic-roughness fetches unconditionally so the GPU batches
-    // all three material texture loads in parallel (unbound slots use 1x1 fallback textures).
-    let map_n_sample = textureSample(normal_tex, pbr_sampler, input.uv).xyz;
-    let mr_sample = textureSample(mr_tex, pbr_sampler, input.uv);
+    var map_n_sample = vec3<f32>(0.5, 0.5, 1.0);
+    if (ns > 0.0 && material_u.pbr_factors.z > 0.5) {
+        map_n_sample = textureSample(normal_tex, pbr_sampler, input.uv).xyz;
+    }
+    var mr_sample = vec4<f32>(1.0);
+    if (material_u.pbr_factors.w > 0.5) {
+        mr_sample = textureSample(mr_tex, pbr_sampler, input.uv);
+    }
 
-    let plane = uniforms.mirror_center;
-    let extent = uniforms.mirror_extent;
-    let local = input.world_pos - plane.xyz;
     let is_double_sided = material_u.alpha_params.z > 0.5;
     let face_sign = select(1.0, select(-1.0, 1.0, is_front), is_double_sided);
     let geom_n = normalize(input.world_normal) * face_sign;
-    let within_plane = all(abs(local) <= extent.xyz);
     var n = geom_n;
 
-    if (ns > 0.0) {
+    if (ns > 0.0 && material_u.pbr_factors.z > 0.5) {
         let raw_t = input.world_tangent.xyz;
         let ortho_t = raw_t - geom_n * dot(geom_n, raw_t);
         let t_len = length(ortho_t);
@@ -414,7 +632,9 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
         }
     }
 
-    let v = normalize(uniforms.camera_pos.xyz - input.world_pos);
+    let to_cam = uniforms.camera_pos.xyz - input.world_pos;
+    let cam_dist = length(to_cam);
+    let v = to_cam / max(cam_dist, 1e-8);
     let l = uniforms.light_dir.xyz;
 
     var albedo = base_color.rgb;
@@ -438,22 +658,30 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     let ndotv = max(dot(n, v), 0.001);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let r_g = roughness + 1.0;
+    let k_g = (r_g * r_g) * 0.125;
+    let g_v = ndotv / (ndotv * (1.0 - k_g) + k_g + 0.0001);
+    let diff_base = (1.0 - metallic) * albedo * (1.0 / PI);
+
     var direct = vec3<f32>(0.0);
     let ndotl_sun = dot(n, l);
     if (ndotl_sun > 0.0 && uniforms.light_dir.w > 0.0) {
-        let shadow = sample_csm_shadow(input.world_pos, geom_n, l);
-        let radiance = uniforms.light_color.rgb * uniforms.light_dir.w;
-        direct = cook_torrance_brdf(n, v, l, albedo, metallic, roughness, f0, ndotv) * radiance * shadow;
+        let shadow = sample_csm_shadow(input.world_pos, geom_n, l, cam_dist);
+        if (shadow > 0.0) {
+            let radiance = uniforms.light_color.rgb * uniforms.light_dir.w;
+            direct = cook_torrance_brdf_precomp(n, v, l, ndotl_sun, f0, ndotv, a2, k_g, g_v, diff_base) * radiance * shadow;
+        }
     }
 
     if (uniforms.mode_flags.y > 0.5) {
-        // Fragment position.w is reciprocal eye depth. Each pair of tiles
-        // shares a uniform vec4, with two mask words per tile.
-        let tile = min(vec2<u32>(input.clip_position.xy * uniforms.cluster_scale.xy), vec2<u32>(15u,7u));
-        let slice = u32(clamp(1.0 - log2(input.clip_position.w), 0.0, 7.0));
-        let cell = (slice * 8u + tile.y) * 16u + tile.x;
-        let pair = uniforms.clusters[cell / 2u];
-        let mask = select(pair.xy, pair.zw, (cell & 1u) != 0u);
+        // Fragment position.w is reciprocal eye depth. Each cluster cell stores a 64-bit light mask.
+        let tile = min(vec2<u32>(input.clip_position.xy * uniforms.cluster_scale.xy), vec2<u32>(31u, 15u));
+        let slice = u32(clamp(3.0 - 3.0 * log2(input.clip_position.w), 0.0, 23.0));
+        let cell = (slice * 16u + tile.y) * 32u + tile.x;
+        let mask = light_clusters[cell];
+        let has_spot_shadow = uniforms.mode_flags.z >= -0.5;
         let spot_shadow_idx = i32(floor(uniforms.mode_flags.z + 0.5));
         // FXC cannot write through a dynamically indexed vector component.
         var low = mask.x;
@@ -469,26 +697,32 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
             }
             let pl = uniforms.point_lights[i];
             let to_light = pl.pos_range.xyz - input.world_pos;
-            let dist = length(to_light);
-            let range = max(pl.pos_range.w, 0.001);
-            if (dist < range && dist > 0.0001) {
-                let pl_dir = to_light / dist;
-                let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
-                var atten = (falloff * falloff) / (1.0 + dist * dist * 0.22);
+            let dist_sq = dot(to_light, to_light);
+            let range = pl.pos_range.w;
+            let n_dot_raw = dot(n, to_light);
+            if (dist_sq < range * range && dist_sq > 1e-8 && n_dot_raw > 0.0) {
+                let inv_dist = inverseSqrt(dist_sq);
+                let dist = dist_sq * inv_dist;
+                let pl_dir = to_light * inv_dist;
+                let falloff = clamp(1.0 - dist * pl.color_intensity.w, 0.0, 1.0);
+                var atten = (falloff * falloff) / (1.0 + dist_sq * 0.22);
                 if (pl.spot_dir_cos.w > -1.5) {
-                    let spot_cos = dot(-pl_dir, normalize(pl.spot_dir_cos.xyz));
+                    let spot_cos = dot(-pl_dir, pl.spot_dir_cos.xyz);
                     let outer_cos = pl.spot_dir_cos.w;
                     let inner_cos = mix(outer_cos, 1.0, 0.28);
                     atten *= smoothstep(outer_cos, inner_cos, spot_cos);
                 }
-                if (atten > 0.0001 && dot(n, pl_dir) > 0.0) {
+                if (atten > 0.0001) {
                     var spot_shadow: f32 = 1.0;
-                    if (i32(i) == spot_shadow_idx) {
+                    if (has_spot_shadow && i32(i) == spot_shadow_idx) {
                         let spot_offset = input.world_pos + geom_n * 0.035;
                         spot_shadow = sample_shadow_layer_pcf(uniforms.spot_view_proj, 2, spot_offset, 0.0012);
                     }
-                    let pl_rad = pl.color_intensity.rgb * pl.color_intensity.w * atten * spot_shadow;
-                    direct += cook_torrance_brdf(n, v, pl_dir, albedo, metallic, roughness, f0, ndotv) * pl_rad;
+                    if (spot_shadow > 0.0) {
+                        let pl_rad = pl.color_intensity.rgb * (atten * spot_shadow);
+                        let ndotl_pl = n_dot_raw * inv_dist;
+                        direct += cook_torrance_brdf_precomp(n, v, pl_dir, ndotl_pl, f0, ndotv, a2, k_g, g_v, diff_base) * pl_rad;
+                    }
                 }
             }
         }
@@ -505,7 +739,7 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
         let hemi_up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
         if (uniforms.probe_center.w > 0.5) {
             if (uniforms.environment.x > 0.0) {
-                let diff_env = textureSampleLevel(env_tex, env_sampler, equirect_uv(n), 4.0).rgb;
+                let diff_env = textureSampleLevel(env_tex, env_sampler, equirect_uv_unit(n), 4.0).rgb;
                 // Grounded hemisphere ambient attenuation so shadowed undersides & ground contacts read with natural depth.
                 let hemi_grounding = mix(0.68, 1.06, hemi_up);
                 let floor_amb = mix(vec3<f32>(0.05, 0.06, 0.07), vec3<f32>(0.10, 0.12, 0.16), hemi_up);
@@ -528,8 +762,7 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     }
 
     let fill_ndotl = max(dot(n, FILL_L), 0.0);
-    let kd_fill = (1.0 - metallic) * albedo / PI;
-    let fill = kd_fill * vec3<f32>(0.30, 0.38, 0.52) * fill_ndotl;
+    let fill = diff_base * vec3<f32>(0.30, 0.38, 0.52) * fill_ndotl;
 
     var emissive = material_u.emissive_and_normal_scale.xyz;
     if (material_u.tex_flags.y > 0.5 && any(emissive > vec3<f32>(0.0))) {
@@ -538,34 +771,43 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     var linear_color = ambient + env_spec + direct + fill + emissive;
     var fog_transmission = 1.0;
     if (uniforms.fog_color.w > 0.5) {
-        let cam_dist = length(uniforms.camera_pos.xyz - input.world_pos);
         let fog_range = max(uniforms.fog_params.y - uniforms.fog_params.x, 0.001);
         let fog_t = clamp((cam_dist - uniforms.fog_params.x) / fog_range, 0.0, 1.0);
-        let sun_scatter = pow(max(dot(-v, l), 0.0), 6.0);
+        let sun_dot = max(dot(-v, l), 0.0);
+        let sun_d2 = sun_dot * sun_dot;
+        let sun_scatter = sun_d2 * sun_d2 * sun_d2;
         let aerial_fog = mix(uniforms.fog_color.rgb, uniforms.light_color.rgb * 1.05, sun_scatter * 0.32);
-        linear_color = mix(linear_color, aerial_fog, fog_t * fog_t);
-        fog_transmission = 1.0 - fog_t * fog_t;
+        let fog_t2 = fog_t * fog_t;
+        linear_color = mix(linear_color, aerial_fog, fog_t2);
+        fog_transmission = 1.0 - fog_t2;
     }
-    if (plane.w > 0.0 && within_plane && geom_n.y > 0.75 && material_u.alpha_params.w == 0.0) {
-        let texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(mirror_tex));
-        let uv = input.clip_position.xy * uniforms.mirror_clock.zw;
-        let t = uniforms.mirror_clock.x;
-        let wave = vec2<f32>(sin(local.x * 5.3 + local.z * 1.7 + t),
-                             sin(local.x * 9.7 - local.z * 2.1 - 1.6 * t));
-        let drift = (wave + n.xz * 25.0) * extent.w;
-        // The shared equirectangular sampler repeats in U. Keep the linear
-        // footprint inside the capture even on small or scaled targets.
-        let sample_uv = clamp(vec2<f32>(uv.x, 1.0 - uv.y) + drift,
-                              0.5 * texel, vec2<f32>(1.0) - 0.5 * texel);
-        var reflected = textureSampleLevel(mirror_tex, env_sampler, sample_uv, 0.0).rgb;
-        if (uniforms.mirror_clock.y > 0.5) {
-            // Water retains its base color at normal incidence. Replace the
-            // existing environment highlight without adding it a second time.
-            let incidence = mix(max(dot(geom_n, v), 0.0), ndotv, 0.25);
-            let fresnel = 0.02 + 0.98 * pow(1.0 - clamp(incidence, 0.0, 1.0), 5.0);
-            reflected = mix(linear_color - env_spec * fog_transmission, reflected, fresnel);
+    let plane = uniforms.mirror_center;
+    if (plane.w > 0.0 && geom_n.y > 0.75 && material_u.alpha_params.w == 0.0) {
+        let extent = uniforms.mirror_extent;
+        let local = input.world_pos - plane.xyz;
+        if (all(abs(local) <= extent.xyz)) {
+            let texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(mirror_tex));
+            let uv = input.clip_position.xy * uniforms.mirror_clock.zw;
+            let t = uniforms.mirror_clock.x;
+            let wave = vec2<f32>(sin(local.x * 5.3 + local.z * 1.7 + t),
+                                 sin(local.x * 9.7 - local.z * 2.1 - 1.6 * t));
+            let drift = (wave + n.xz * 25.0) * extent.w;
+            // The shared equirectangular sampler repeats in U. Keep the linear
+            // footprint inside the capture even on small or scaled targets.
+            let sample_uv = clamp(vec2<f32>(uv.x, 1.0 - uv.y) + drift,
+                                  0.5 * texel, vec2<f32>(1.0) - 0.5 * texel);
+            var reflected = textureSampleLevel(mirror_tex, env_sampler, sample_uv, 0.0).rgb;
+            if (uniforms.mirror_clock.y > 0.5) {
+                // Water retains its base color at normal incidence. Replace the
+                // existing environment highlight without adding it a second time.
+                let incidence = mix(max(dot(geom_n, v), 0.0), ndotv, 0.25);
+                let f1 = 1.0 - clamp(incidence, 0.0, 1.0);
+                let f2 = f1 * f1;
+                let fresnel = 0.02 + 0.98 * (f2 * f2 * f1);
+                reflected = mix(linear_color - env_spec * fog_transmission, reflected, fresnel);
+            }
+            linear_color = mix(linear_color, reflected, plane.w);
         }
-        linear_color = mix(linear_color, reflected, plane.w);
     }
     let color = select(aces_tonemap(linear_color), linear_color, uniforms.fog_params.z > 0.5);
     let out_alpha = select(1.0, base_color.a, alpha_mode > 1.5);
