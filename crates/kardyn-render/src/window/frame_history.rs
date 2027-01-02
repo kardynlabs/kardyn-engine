@@ -650,6 +650,7 @@ fn emit_debug_hud(hud: &mut Vec<HudItem>, plan: &DebugHudPlan, viewport_w: u32, 
         fill_color: PANEL_FILL,
         border_color: PANEL_BORDER,
         border_px: 1.5,
+        roundness: 0.0,
     });
 
     if !plan.lines.is_empty() {

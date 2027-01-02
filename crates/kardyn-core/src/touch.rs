@@ -283,6 +283,7 @@ impl TouchInput {
                 fill_color,
                 border_color: [0.45, 0.91, 1., 0.8],
                 border_px: view.scale.max(1.),
+                roundness: 0.0,
             });
         };
         let dark = [0.01, 0.06, 0.1, 0.60];

@@ -55,7 +55,7 @@ test("WorldApi target annotations match browser player members", async () => {
   let checked = 0;
   for (const line of api.split("\n")) {
     if (/^ +\* @target desktop$/.test(line)) desktopOnly = true;
-    const member = line.match(/^  (?:readonly )?(\w+)([(:])/);
+    const member = line.match(/^  (?:readonly )?(\w+)\??([(:])/);
     if (!member) continue;
     const [, key, kind] = member;
     if (desktopOnly) absent.push(key);
@@ -65,7 +65,7 @@ test("WorldApi target annotations match browser player members", async () => {
     desktopOnly = false;
   }
   assert.ok(checked >= 96, "unexpectedly few top-level WorldApi declarations");
-  assert.deepEqual(absent.sort(), ["setEmitter", "setPostProcess", "setTrail"]);
+  assert.deepEqual(absent.sort(), ["setCameraFov", "setEmitter", "setPostProcess", "setTrail"]);
 });
 
 test("portrait framing keeps the horizontal view at the design aspect", () => {

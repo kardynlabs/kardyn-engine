@@ -4,7 +4,7 @@
 // - `@target desktop, web`: available in desktop builds (`kardyn run`, `kardyn test`,
 //   `kardyn export --native`) and browser exports (`kardyn export --web`).
 // - `@target desktop`: desktop runtime only; refused by `kardyn validate --target web`.
-//   Browser-absent visual hooks (`setPostProcess`, `setEmitter`, `setTrail`) may be
+//   Browser-absent visual hooks (`setCameraFov`, `setPostProcess`, `setEmitter`, `setTrail`) may be
 //   shared across targets when guarded with `typeof world.<method> === "function"`
 //   or optional chaining (`world.<method>?.(...)`).
 // - `@stability stable-candidate`: candidate v1.0 contract backed by deterministic
@@ -529,6 +529,14 @@ export interface HudApi {
   menuAction(): MenuAction | null;
   clear(): void;
   rect(x: number, y: number, w: number, h: number, color?: [number, number, number, number]): void;
+  /**
+   * Draw a filled panel with an inset border. On desktop, borderPx defaults to 2
+   * and is clamped to 0 through 24 pixels. The optional experimental roundness
+   * sets the corner radius as a fraction of the shorter side in pixels, clamped
+   * to 0 through 0.5. Zero (the default) keeps square corners. At 0.5 a square
+   * becomes a circle and a rectangle becomes a pill. Web panels stay square.
+   * Desktop skips the panel if either numeric style argument is non-finite.
+   */
   panel(
     x: number,
     y: number,
@@ -537,6 +545,7 @@ export interface HudApi {
     fillColor?: [number, number, number, number],
     borderColor?: [number, number, number, number],
     borderPx?: number,
+    roundness?: number,
   ): void;
   bar(
     x: number,
@@ -1076,6 +1085,14 @@ export interface WorldApi {
     target: [number, number, number],
     orthoHeight?: number,
   ): void;
+  /**
+   * Set the vertical field of view without moving the 3D camera or changing
+   * its aspect fitting. Only finite angles strictly between 1 and 179 degrees
+   * apply. Ignored in 2D. Use `world.setCameraFov?.(degrees)` in shared scripts.
+   * @target desktop
+   * @stability experimental
+   */
+  setCameraFov?(degrees: number): void;
   shakeCamera(intensity: number, duration: number): void;
   /**
    * Desktop 3D post-processing and projected decals (`undefined` in the browser player).

@@ -181,6 +181,7 @@ pub fn append_entity_inspector(
         fill_color: [0.025, 0.035, 0.055, 0.92],
         border_color: [1.0, 0.78, 0.08, 1.0],
         border_px: 2.0,
+        roundness: 0.0,
     });
     snapshot.hud.push(HudItem::Text {
         x: 0.027,

@@ -29,6 +29,9 @@ struct Uniforms {
     decals: array<Decal, 16>,
     cluster_scale: vec4<f32>,
     clusters: array<vec4<u32>, 512>,
+    mirror_center: vec4<f32>,   // w: capture (-1), disabled (0), or surface strength
+    mirror_extent: vec4<f32>,
+    mirror_clock: vec4<f32>,
 };
 
 struct MaterialUniforms {
@@ -48,6 +51,7 @@ var shadow_sampler: sampler_comparison;
 var env_tex: texture_2d<f32>;
 @group(0) @binding(4)
 var env_sampler: sampler;
+@group(0) @binding(5) var mirror_tex: texture_2d<f32>;
 
 @group(1) @binding(0)
 var albedo_tex: texture_2d<f32>;
@@ -318,7 +322,7 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
     return shade_surface(input, is_front, base_color);
 }
 
-// Opaque glTF and instanced primitive sections can use early depth testing, with no discard or blending.
+// Opaque glTF and instanced primitive sections skip alpha testing.
 @fragment
 fn fs_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
@@ -333,9 +337,19 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     let map_n_sample = textureSample(normal_tex, pbr_sampler, input.uv).xyz;
     let mr_sample = textureSample(mr_tex, pbr_sampler, input.uv);
 
+    let plane = uniforms.mirror_center;
+    let extent = uniforms.mirror_extent;
+    let local = input.world_pos - plane.xyz;
     let is_double_sided = material_u.alpha_params.z > 0.5;
     let face_sign = select(1.0, select(-1.0, 1.0, is_front), is_double_sided);
     let geom_n = normalize(input.world_normal) * face_sign;
+    let within_plane = all(abs(local) <= extent.xyz);
+    // The Y tolerance identifies displaced receiver surfaces. It must not
+    // raise the clipping plane across the entire reflected scene.
+    if (plane.w < 0.0 && (local.y <= 0.0 || material_u.alpha_params.w > 0.0 ||
+            (within_plane && abs(geom_n.y) > 0.75))) {
+        discard;
+    }
     var n = geom_n;
 
     if (ns > 0.0) {
@@ -473,6 +487,7 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
         emissive *= textureSampleLevel(emissive_tex, pbr_sampler, input.uv, 0.0).rgb;
     }
     var linear_color = ambient + env_spec + direct + fill + emissive;
+    var fog_transmission = 1.0;
     if (uniforms.fog_color.w > 0.5) {
         let cam_dist = length(uniforms.camera_pos.xyz - input.world_pos);
         let fog_range = max(uniforms.fog_params.y - uniforms.fog_params.x, 0.001);
@@ -480,6 +495,28 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
         let sun_scatter = pow(max(dot(-v, l), 0.0), 6.0);
         let aerial_fog = mix(uniforms.fog_color.rgb, uniforms.light_color.rgb * 1.05, sun_scatter * 0.32);
         linear_color = mix(linear_color, aerial_fog, fog_t * fog_t);
+        fog_transmission = 1.0 - fog_t * fog_t;
+    }
+    if (plane.w > 0.0 && within_plane && geom_n.y > 0.75 && material_u.alpha_params.w == 0.0) {
+        let texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(mirror_tex));
+        let uv = input.clip_position.xy * texel;
+        let t = uniforms.mirror_clock.x;
+        let wave = vec2<f32>(sin(local.x * 5.3 + local.z * 1.7 + t),
+                             sin(local.x * 9.7 - local.z * 2.1 - 1.6 * t));
+        let drift = (wave + n.xz * 25.0) * extent.w;
+        // The shared equirectangular sampler repeats in U. Keep the linear
+        // footprint inside the capture even on small or scaled targets.
+        let sample_uv = clamp(vec2<f32>(uv.x, 1.0 - uv.y) + drift,
+                              0.5 * texel, vec2<f32>(1.0) - 0.5 * texel);
+        var reflected = textureSampleLevel(mirror_tex, env_sampler, sample_uv, 0.0).rgb;
+        if (uniforms.mirror_clock.y > 0.5) {
+            // Water retains its base color at normal incidence. Replace the
+            // existing environment highlight without adding it a second time.
+            let incidence = mix(max(dot(geom_n, v), 0.0), ndotv, 0.25);
+            let fresnel = 0.02 + 0.98 * pow(1.0 - clamp(incidence, 0.0, 1.0), 5.0);
+            reflected = mix(linear_color - env_spec * fog_transmission, reflected, fresnel);
+        }
+        linear_color = mix(linear_color, reflected, plane.w);
     }
     let color = select(aces_tonemap(linear_color), linear_color, uniforms.fog_params.z > 0.5);
     let out_alpha = select(1.0, base_color.a, alpha_mode > 1.5);

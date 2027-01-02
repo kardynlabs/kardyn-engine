@@ -126,6 +126,9 @@ struct MainUniforms {
     decals: [[[f32; 4]; 3]; kardyn_core::scene::Decal::LIMIT],
     cluster_scale: [f32; 4],
     clusters: clusters::Masks,
+    mirror_center: [f32; 4],
+    mirror_extent: [f32; 4],
+    mirror_clock: [f32; 4],
 }
 
 #[repr(C)]
@@ -142,6 +145,7 @@ struct SsaoUniforms {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Frustum {
     planes: [glam::Vec4; 6],
+    mirror_y: Option<f32>,
 }
 
 impl Frustum {
@@ -163,10 +167,19 @@ impl Frustum {
             let len = Vec3::new(p.x, p.y, p.z).length();
             *dst = if len > 1e-6 { p / len } else { p };
         }
-        Self { planes }
+        Self {
+            planes,
+            mirror_y: None,
+        }
     }
 
     pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        self.contains_sphere(center, radius)
+            || self.mirror_y.is_some_and(|y| {
+                self.contains_sphere(Vec3::new(center.x, 2. * y - center.y, center.z), radius)
+            })
+    }
+    fn contains_sphere(&self, center: Vec3, radius: f32) -> bool {
         for p in &self.planes {
             let dist = p.x * center.x + p.y * center.y + p.z * center.z + p.w;
             if dist < -radius {
@@ -491,6 +504,7 @@ pub(crate) struct RenderCore {
     post_ubuf_comp: wgpu::Buffer,
     main_frame_bgl: wgpu::BindGroupLayout,
     main_ubuf: wgpu::Buffer,
+    mirror: Option<MirrorTargets>,
     default_main_frame_bg: wgpu::BindGroup,
     main_frame_bg: wgpu::BindGroup,
     env_sampler: wgpu::Sampler,
@@ -724,6 +738,16 @@ impl RenderCore {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -1950,6 +1974,7 @@ impl RenderCore {
             &shadow_sampler,
             &default_env_view,
             &env_sampler,
+            None,
         );
         let main_frame_bg = default_main_frame_bg.clone();
 
@@ -2092,6 +2117,7 @@ impl RenderCore {
             post_ubuf_comp,
             main_frame_bgl,
             main_ubuf,
+            mirror: None,
             default_main_frame_bg,
             main_frame_bg,
             env_sampler,
@@ -2617,6 +2643,7 @@ impl RenderCore {
                         &self.shadow_sampler,
                         &self.env_view,
                         &self.env_sampler,
+                        None,
                     );
                     self.env_cache_key = key;
                 }
@@ -2647,6 +2674,7 @@ impl RenderCore {
                     &self.shadow_sampler,
                     &self.env_view,
                     &self.env_sampler,
+                    None,
                 );
                 self.env_cache_key = key;
             }
@@ -2959,14 +2987,29 @@ impl RenderCore {
         }
 
         let shadows = is_3d && light.shadows;
+        let plane = light.planar_reflection.filter(|p| {
+            is_3d && p.strength > 0. && camera.position[1] > p.center[1] + p.half_extents[1] && {
+                let f = Frustum::from_view_proj(view_proj);
+                let half = Vec3::from_array(p.half_extents);
+                f.planes.iter().all(|v| {
+                    v.truncate().dot(Vec3::from_array(p.center))
+                        + v.w
+                        + v.truncate().abs().dot(half)
+                        >= 0.
+                })
+            }
+        });
         let views = [
-            is_3d.then(|| Frustum::from_view_proj(view_proj)),
+            is_3d.then(|| Frustum {
+                mirror_y: plane.map(|p| p.center[1]),
+                ..Frustum::from_view_proj(view_proj)
+            }),
             shadows.then(|| Frustum::from_view_proj(light_view_proj_near)),
             shadows.then(|| Frustum::from_view_proj(light_view_proj_far)),
             (spot_shadow_idx >= 0).then(|| Frustum::from_view_proj(spot_view_proj)),
         ];
         let mut occluders = std::mem::take(&mut self.scene_scratch.occluders);
-        if is_3d && !self.reference_mode {
+        if is_3d && plane.is_none() && !self.reference_mode {
             occlusion::collect_into(
                 snapshot,
                 Vec3::from_array(camera.position),
@@ -3211,6 +3254,22 @@ impl RenderCore {
                 0.,
             ],
             clusters,
+            mirror_center: plane
+                .map(|p| Vec3::from_array(p.center).extend(p.strength).to_array())
+                .unwrap_or_default(),
+            mirror_extent: plane
+                .map(|p| Vec3::from_array(p.half_extents).extend(p.ripple).to_array())
+                .unwrap_or_default(),
+            mirror_clock: [
+                snapshot.elapsed_secs as f32,
+                if plane.is_some_and(|p| p.water) {
+                    1.
+                } else {
+                    0.
+                },
+                0.,
+                0.,
+            ],
             decals,
         };
         self.queue
@@ -3583,16 +3642,89 @@ impl RenderCore {
                 );
             }
         };
+        // Mirror the world, then flip clip Y to preserve triangle winding. Reuse the main
+        // depth and MSAA attachments. Only the resolved reflection survives this pass.
+        if let Some(p) = plane {
+            if self
+                .mirror
+                .as_ref()
+                .is_none_or(|m| m.size != self.cached_size || m.env != self.env_cache_key)
+            {
+                let texture = self
+                    .device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("planar-reflection"),
+                        size: wgpu::Extent3d {
+                            width: render_width,
+                            height: render_height,
+                            depth_or_array_layers: 1,
+                        },
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        sample_count: 1,
+                        mip_level_count: 1,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    })
+                    .create_view(&Default::default());
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mirror-camera"),
+                    size: self.main_ubuf.size(),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind = |buf: &wgpu::Buffer, view: Option<&wgpu::TextureView>| {
+                    create_main_frame_bg(
+                        &self.device,
+                        &self.main_frame_bgl,
+                        buf,
+                        &self.shadow_array_view,
+                        &self.shadow_sampler,
+                        &self.env_view,
+                        &self.env_sampler,
+                        view,
+                    )
+                };
+                self.mirror = Some(MirrorTargets {
+                    size: self.cached_size,
+                    env: self.env_cache_key.clone(),
+                    capture: bind(&buffer, None),
+                    surface: bind(&self.main_ubuf, Some(&texture)),
+                    texture,
+                    buffer,
+                });
+            }
+            let flip = Mat4::from_scale(Vec3::new(1., -1., 1.));
+            let mirror_vp =
+                flip * view_proj * Mat4::from_translation(Vec3::Y * (2. * p.center[1])) * flip;
+            let mut reflected = main_uniforms;
+            reflected.camera_pos[1] = 2. * p.center[1] - camera.position[1];
+            reflected.view_proj = mirror_vp.to_cols_array_2d();
+            reflected.inv_view_proj = mirror_vp.inverse().to_cols_array_2d();
+            // Keep the capture linear even when the main pass tonemaps inline.
+            reflected.fog_params[2] = 1.;
+            reflected.mirror_center[3] = -1.;
+            reflected.clusters = clusters::build(
+                &gpu_lights[..active_lights],
+                mirror_vp,
+                proj_mat,
+                [render_width, render_height],
+                self.reference_mode,
+            );
+            self.queue.write_buffer(
+                &self.mirror.as_ref().unwrap().buffer,
+                0,
+                bytemuck::bytes_of(&reflected),
+            );
+        }
+        let mirror = self.mirror.as_ref().filter(|_| plane.is_some());
+        let surface_bg = mirror.map_or(&self.main_frame_bg, |m| &m.surface);
         // Pass 2+: Main MSAA render pass (with optional HDR bloom + SSAO + ACES composite).
         let msaa_depth_view = self.msaa_depth_view.as_ref().unwrap();
         let bg = snapshot.background;
         if use_post {
-            let hdr_resolve_view = self.hdr_resolve_view.as_ref().unwrap();
-            let bloom_a_view = self.bloom_a_view.as_ref().unwrap();
-            let bloom_b_view = self.bloom_b_view.as_ref().unwrap();
-            let ssao_a_view = self.ssao_a_view.as_ref().unwrap();
-            let ssao_b_view = self.ssao_b_view.as_ref().unwrap();
-
             // Blur offsets stay in half-resolution units to preserve the screen-space radius.
             let bw = (render_width / 2).max(1) as f32;
             let bh = (render_height / 2).max(1) as f32;
@@ -3647,15 +3779,27 @@ impl RenderCore {
                 .write_buffer(&self.post_ubuf_comp, 0, bytemuck::bytes_of(&u_comp));
             self.queue
                 .write_buffer(&self.ssao_ubuf, 0, bytemuck::bytes_of(&u_ssao));
+        }
 
-            // 2a. Render skybox + opaque/mask + GPU-skinned + sorted transparent 3D PBR scene into 4x MSAA HDR buffer.
-            {
+        // 2a. Only the capture needs HDR when post-processing is off. Leave the
+        // main pass on its original path so colors outside the plane stay identical.
+        if use_post || mirror.is_some() {
+            for capture in [true, false] {
+                let (frame_bg, resolve) = match (capture, mirror) {
+                    (true, Some(m)) => (&m.capture, &m.texture),
+                    (false, _) if use_post => (surface_bg, self.hdr_resolve_view.as_ref().unwrap()),
+                    _ => continue,
+                };
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("kardyn-hdr-main-pass"),
+                    label: Some(if capture {
+                        "kardyn-planar-reflection-pass"
+                    } else {
+                        "kardyn-hdr-main-pass"
+                    }),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: self.hdr_msaa_view.as_ref().unwrap_or(hdr_resolve_view),
+                        view: self.hdr_msaa_view.as_ref().unwrap_or(resolve),
                         depth_slice: None,
-                        resolve_target: (self.samples > 1).then_some(hdr_resolve_view),
+                        resolve_target: (self.samples > 1).then_some(resolve),
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color {
                                 r: bg[0].powf(2.2) as f64,
@@ -3674,7 +3818,7 @@ impl RenderCore {
                         view: msaa_depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
-                            store: if occlusion {
+                            store: if occlusion && !capture {
                                 wgpu::StoreOp::Store
                             } else {
                                 wgpu::StoreOp::Discard
@@ -3682,7 +3826,11 @@ impl RenderCore {
                         }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: self.profiler.pass_timestamp_writes("hdr_main"),
+                    timestamp_writes: if capture {
+                        None
+                    } else {
+                        self.profiler.pass_timestamp_writes("hdr_main")
+                    },
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -3698,7 +3846,7 @@ impl RenderCore {
 
                 // Opaque & Mask dynamic batches
                 rpass.set_pipeline(&self.main_hdr_pipeline);
-                rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                rpass.set_bind_group(0, frame_bg, &[]);
                 for slot in &opaque_slots {
                     let mat_bg = self
                         .material_bgs
@@ -3714,7 +3862,7 @@ impl RenderCore {
 
                 // Opaque & Mask instanced static meshes
                 if !instanced_opaque_slots.is_empty() {
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, frame_bg, &[]);
                     rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     let mut bound_kind = None;
                     for slot in &instanced_opaque_slots {
@@ -3754,7 +3902,7 @@ impl RenderCore {
                 // Opaque & Mask GPU-skinned meshes
                 if !skinned_opaque_slots.is_empty() {
                     rpass.set_pipeline(&self.skinned_hdr_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, frame_bg, &[]);
                     rpass.set_bind_group(2, &self.skin_bg, &[]);
                     rpass.set_vertex_buffer(1, self.skinned_instance_buf.slice(..));
                     for slot in &skinned_opaque_slots {
@@ -3780,13 +3928,16 @@ impl RenderCore {
                 // Sorted transparent instanced meshes (depth_write = false)
                 if has_env_sky {
                     rpass.set_pipeline(&self.sky_hdr_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, frame_bg, &[]);
                     rpass.draw(0..3, 0..1);
                 }
 
+                if capture {
+                    continue;
+                }
                 if !instanced_transparent_slots.is_empty() {
                     rpass.set_pipeline(&self.instanced_transparent_hdr_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, frame_bg, &[]);
                     rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     for slot in &instanced_transparent_slots {
                         if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
@@ -3813,7 +3964,7 @@ impl RenderCore {
                 // Sorted transparent GPU-skinned meshes (depth_write = false)
                 if !skinned_transparent_slots.is_empty() {
                     rpass.set_pipeline(&self.skinned_transparent_hdr_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, frame_bg, &[]);
                     rpass.set_bind_group(2, &self.skin_bg, &[]);
                     rpass.set_vertex_buffer(1, self.skinned_instance_buf.slice(..));
                     for slot in &skinned_transparent_slots {
@@ -3839,7 +3990,7 @@ impl RenderCore {
                 // Back-to-front sorted transparent primitives & glowing particle billboards
                 if !transparent_slots.is_empty() {
                     rpass.set_pipeline(&self.transparent_hdr_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, frame_bg, &[]);
                     for slot in &transparent_slots {
                         let mat_bg = self
                             .material_bgs
@@ -3856,11 +4007,18 @@ impl RenderCore {
 
                 if debug_vertex_count > 0 {
                     rpass.set_pipeline(&self.debug_hdr_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, frame_bg, &[]);
                     rpass.set_vertex_buffer(0, self.debug_buf.vb.slice(..));
                     rpass.draw(0..debug_vertex_count, 0..1);
                 }
             }
+        }
+
+        if use_post {
+            let bloom_a_view = self.bloom_a_view.as_ref().unwrap();
+            let bloom_b_view = self.bloom_b_view.as_ref().unwrap();
+            let ssao_a_view = self.ssao_a_view.as_ref().unwrap();
+            let ssao_b_view = self.ssao_b_view.as_ref().unwrap();
 
             // 2b. Screen-Space Ambient Occlusion (SSAO) from stored MSAA depth + 1 smooth blur pass.
             if occlusion {
@@ -4116,7 +4274,7 @@ impl RenderCore {
                 );
 
                 rpass.set_pipeline(&self.main_pipeline);
-                rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                rpass.set_bind_group(0, surface_bg, &[]);
                 for slot in &opaque_slots {
                     let mat_bg = self
                         .material_bgs
@@ -4131,7 +4289,7 @@ impl RenderCore {
                 }
 
                 if !instanced_opaque_slots.is_empty() {
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, surface_bg, &[]);
                     rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     let mut bound_kind = None;
                     for slot in &instanced_opaque_slots {
@@ -4170,7 +4328,7 @@ impl RenderCore {
 
                 if !skinned_opaque_slots.is_empty() {
                     rpass.set_pipeline(&self.skinned_main_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, surface_bg, &[]);
                     rpass.set_bind_group(2, &self.skin_bg, &[]);
                     rpass.set_vertex_buffer(1, self.skinned_instance_buf.slice(..));
                     for slot in &skinned_opaque_slots {
@@ -4195,13 +4353,13 @@ impl RenderCore {
 
                 if has_env_sky {
                     rpass.set_pipeline(&self.sky_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, surface_bg, &[]);
                     rpass.draw(0..3, 0..1);
                 }
 
                 if !instanced_transparent_slots.is_empty() {
                     rpass.set_pipeline(&self.instanced_transparent_main_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, surface_bg, &[]);
                     rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     for slot in &instanced_transparent_slots {
                         if let Some((_, mesh)) = self.static_meshes.get(&slot.mesh_key) {
@@ -4227,7 +4385,7 @@ impl RenderCore {
 
                 if !skinned_transparent_slots.is_empty() {
                     rpass.set_pipeline(&self.skinned_transparent_main_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, surface_bg, &[]);
                     rpass.set_bind_group(2, &self.skin_bg, &[]);
                     rpass.set_vertex_buffer(1, self.skinned_instance_buf.slice(..));
                     for slot in &skinned_transparent_slots {
@@ -4252,7 +4410,7 @@ impl RenderCore {
 
                 if !transparent_slots.is_empty() {
                     rpass.set_pipeline(&self.transparent_main_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, surface_bg, &[]);
                     for slot in &transparent_slots {
                         let mat_bg = self
                             .material_bgs
@@ -4269,7 +4427,7 @@ impl RenderCore {
 
                 if debug_vertex_count > 0 {
                     rpass.set_pipeline(&self.debug_pipeline);
-                    rpass.set_bind_group(0, &self.main_frame_bg, &[]);
+                    rpass.set_bind_group(0, surface_bg, &[]);
                     rpass.set_vertex_buffer(0, self.debug_buf.vb.slice(..));
                     rpass.draw(0..debug_vertex_count, 0..1);
                 }
@@ -4736,6 +4894,15 @@ fn upload_texture_view(
     upload_mips(device, queue, label, img, format, 10)
 }
 
+struct MirrorTargets {
+    size: (u32, u32),
+    env: EnvCacheKey,
+    texture: wgpu::TextureView,
+    buffer: wgpu::Buffer,
+    capture: wgpu::BindGroup,
+    surface: wgpu::BindGroup,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_main_frame_bg(
     device: &wgpu::Device,
@@ -4745,6 +4912,7 @@ fn create_main_frame_bg(
     shadow_sampler: &wgpu::Sampler,
     env_view: &wgpu::TextureView,
     env_sampler: &wgpu::Sampler,
+    mirror: Option<&wgpu::TextureView>,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("kardyn-main-frame-bg"),
@@ -4769,6 +4937,10 @@ fn create_main_frame_bg(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::Sampler(env_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(mirror.unwrap_or(env_view)),
             },
         ],
     })
