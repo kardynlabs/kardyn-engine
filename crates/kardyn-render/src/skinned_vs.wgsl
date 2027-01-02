@@ -30,13 +30,13 @@ fn vs_main_skinned(input: SkinnedVertexIn, inst: SkinnedInstanceIn) -> VertexOut
     let sp = skin_position(base, input.position, input.joints, input.weights);
     let world_pos = (model * sp).xyz;
     var skin = joint_mats[base + input.joints.x] * input.weights.x;
-    if (input.weights.y > 0.0) {
+    if (input.weights.y != 0.0) {
         skin += joint_mats[base + input.joints.y] * input.weights.y;
     }
-    if (input.weights.z > 0.0) {
+    if (input.weights.z != 0.0) {
         skin += joint_mats[base + input.joints.z] * input.weights.z;
     }
-    if (input.weights.w > 0.0) {
+    if (input.weights.w != 0.0) {
         skin += joint_mats[base + input.joints.w] * input.weights.w;
     }
     let m3 = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz)
@@ -71,24 +71,26 @@ struct SkinnedDepthIn {
 fn skin_position(base: u32, position: vec3<f32>, joints: vec4<u32>, weights: vec4<f32>) -> vec4<f32> {
     let p = vec4<f32>(position, 1.0);
     var sp = (joint_mats[base + joints.x] * p) * weights.x;
-    if (weights.y > 0.0) {
+    if (weights.y != 0.0) {
         sp += (joint_mats[base + joints.y] * p) * weights.y;
     }
-    if (weights.z > 0.0) {
+    if (weights.z != 0.0) {
         sp += (joint_mats[base + joints.z] * p) * weights.z;
     }
-    if (weights.w > 0.0) {
+    if (weights.w != 0.0) {
         sp += (joint_mats[base + joints.w] * p) * weights.w;
     }
     return sp;
 }
 
 @vertex
-fn vs_depth_skinned(input: SkinnedDepthIn, inst: SkinnedInstanceIn) -> @builtin(position) vec4<f32> {
+fn vs_depth_skinned(input: SkinnedDepthIn, inst: SkinnedInstanceIn) -> DepthPosOut {
     let sp = skin_position(inst.joint_offset, input.position, input.joints, input.weights);
     let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
     let world_pos = (model * sp).xyz;
-    return uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+    var out: DepthPosOut;
+    out.clip_position = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+    return out;
 }
 
 @vertex
@@ -110,13 +112,13 @@ fn vs_depth_capture_skinned(input: SkinnedVertexIn, inst: SkinnedInstanceIn) -> 
     let sp = skin_position(base, input.position, input.joints, input.weights);
     let world_pos = (model * sp).xyz;
     var skin = joint_mats[base + input.joints.x] * input.weights.x;
-    if (input.weights.y > 0.0) {
+    if (input.weights.y != 0.0) {
         skin += joint_mats[base + input.joints.y] * input.weights.y;
     }
-    if (input.weights.z > 0.0) {
+    if (input.weights.z != 0.0) {
         skin += joint_mats[base + input.joints.z] * input.weights.z;
     }
-    if (input.weights.w > 0.0) {
+    if (input.weights.w != 0.0) {
         skin += joint_mats[base + input.joints.w] * input.weights.w;
     }
     let m3 = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz)

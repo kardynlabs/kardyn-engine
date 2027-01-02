@@ -373,7 +373,8 @@ fn planar_reflection_capture_bounds_handle_clipping_ripples_and_culling() {
     assert!(!main_frustum.intersects_aabb(high_pos, Vec3::splat(0.5)));
     assert!(down_cap.intersects_aabb(high_pos, Vec3::splat(0.5)));
 
-    // Ripples must expand the conservative scissor rect so perturbed UVs stay covered.
+    // Ripples must expand the conservative scissor rect so perturbed UVs stay covered,
+    // regardless of ripple sign.
     let rippled = compute_planar_capture(
         kardyn_core::PlanarReflection {
             ripple: 0.02,
@@ -387,6 +388,47 @@ fn planar_reflection_capture_bounds_handle_clipping_ripples_and_culling() {
     )
     .unwrap();
     assert!(rippled.scissor[3] > cap.scissor[3]);
+    let neg_rippled = compute_planar_capture(
+        kardyn_core::PlanarReflection {
+            ripple: -0.02,
+            ..still
+        },
+        Vec3::from_array(cam.position),
+        view_proj,
+        inv_view_proj,
+        mirror_vp,
+        (640, 360),
+    )
+    .unwrap();
+    assert_eq!(neg_rippled.scissor, rippled.scissor);
+
+    // Non-finite reflection parameters and negative receiver extents are rejected cleanly.
+    for invalid in [
+        kardyn_core::PlanarReflection {
+            ripple: f32::NAN,
+            ..still
+        },
+        kardyn_core::PlanarReflection {
+            strength: f32::NAN,
+            ..still
+        },
+        kardyn_core::PlanarReflection {
+            half_extents: [6.0, -0.1, 8.0],
+            ..still
+        },
+    ] {
+        assert!(
+            compute_planar_capture(
+                invalid,
+                Vec3::from_array(cam.position),
+                view_proj,
+                inv_view_proj,
+                mirror_vp,
+                (640, 360),
+            )
+            .is_none()
+        );
+    }
 
     // A receiver straddling the camera near plane must clip cleanly without dropping out.
     let near_straddle = compute_planar_capture(
@@ -660,4 +702,120 @@ fn planar_reflection_preserves_quality_modes_ripples_occlusion_and_profiler_pass
         0,
         "skinned mesh below plane should be culled from main and reflection"
     );
+}
+
+#[test]
+fn planar_reflection_invalidates_mirror_env_on_skybox_eviction_and_resize() {
+    let dir = std::env::temp_dir().join(format!(
+        "kardyn-mirror-env-invalidate-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sky_path = dir.join("sky.png");
+    write_solid_png(&sky_path, 64, 32, [240, 20, 20, 255]);
+
+    let floor = make_entity(
+        EntityId::new(0, 1),
+        "floor",
+        [0.0, -0.1, 0.0],
+        RenderPrimitive::Box,
+        [0.02, 0.02, 0.02, 1.0],
+        [6.0, 0.1, 6.0],
+    );
+    let cam = CameraDesc {
+        position: [0.0, 2.0, 5.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 48.0,
+        ..Default::default()
+    };
+    let plane = kardyn_core::PlanarReflection {
+        center: [0.0, 0.0, 0.0],
+        half_extents: [6.0, 0.12, 6.0],
+        strength: 1.0,
+        ripple: 0.0,
+        water: false,
+    };
+    let mut snap = WorldSnapshot {
+        scene_name: "mirror-env-invalidate".into(),
+        font: None,
+        mode: PhysicsMode::Mode3D,
+        tick: 1,
+        elapsed_secs: 0.016,
+        background: [0.0, 0.0, 0.0, 1.0],
+        camera: cam.clone(),
+        lighting: LightingDesc {
+            intensity: 0.0,
+            shadows: false,
+            skybox: Some("sky.png".into()),
+            planar_reflection: Some(plane),
+            ..Default::default()
+        },
+        post_process: kardyn_core::PostProcessDesc {
+            tonemap: true,
+            ..Default::default()
+        },
+        point_lights: vec![],
+        entities: vec![floor],
+        tile_visuals: vec![],
+        particles: vec![],
+        trails: vec![],
+        debug_lines: vec![],
+        hud: vec![],
+        collisions: vec![],
+        audio_events: vec![],
+        state: Default::default(),
+        inventories: Default::default(),
+        impacts: Default::default(),
+        components: Default::default(),
+        events: Default::default(),
+        persistent_entities: vec![],
+        logs: vec![],
+    };
+    let red_count = |buf: &[u8]| {
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > p[1].saturating_add(40) && p[0] > p[2].saturating_add(40))
+            .count()
+    };
+    let blue_count = |buf: &[u8]| {
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[2] > p[0].saturating_add(40) && p[2] > p[1].saturating_add(40))
+            .count()
+    };
+
+    let mut renderer = HeadlessRenderer::new().unwrap();
+    let red_px = renderer
+        .render_to_rgba(&snap, &cam, 128, 96, Some(&dir))
+        .unwrap();
+    assert!(renderer.core.mirror.is_some());
+    let half = 48 * 128 * 4;
+    assert!(red_count(&red_px[half..]) > 100);
+    assert_eq!(blue_count(&red_px[half..]), 0);
+
+    // Invalidating the skybox must drop cached mirror bind groups immediately so the
+    // evicted environment texture is released and cannot be reused after a reload.
+    assert!(renderer.invalidate_asset(&sky_path));
+    assert!(renderer.core.mirror.is_none());
+
+    write_solid_png(&sky_path, 64, 32, [20, 20, 240, 255]);
+    let blue_px = renderer
+        .render_to_rgba(&snap, &cam, 128, 96, Some(&dir))
+        .unwrap();
+    assert!(renderer.core.mirror.is_some());
+    assert!(blue_count(&blue_px[half..]) > 100);
+    assert_eq!(red_count(&blue_px[half..]), 0);
+
+    // Resizing when reflections are disabled must release stale-sized mirror targets.
+    snap.lighting.planar_reflection = None;
+    let _ = renderer
+        .render_to_rgba(&snap, &cam, 160, 120, Some(&dir))
+        .unwrap();
+    assert!(renderer.core.mirror.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

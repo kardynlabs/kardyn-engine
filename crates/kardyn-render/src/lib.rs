@@ -324,15 +324,20 @@ fn compute_planar_capture(
     capture_size: (u32, u32),
 ) -> Option<PlanarCapture> {
     let (cw, ch) = capture_size;
-    if plane.strength <= 0.0
+    let center = Vec3::from_array(plane.center);
+    let half = Vec3::from_array(plane.half_extents);
+    if !plane.strength.is_finite()
+        || plane.strength <= 0.0
+        || !plane.ripple.is_finite()
+        || !center.is_finite()
+        || !half.is_finite()
+        || half.min_element() < 0.0
         || cw == 0
         || ch == 0
         || camera_pos.y <= plane.center[1] + plane.half_extents[1]
     {
         return None;
     }
-    let center = Vec3::from_array(plane.center);
-    let half = Vec3::from_array(plane.half_extents);
     let corners: [glam::Vec4; 8] = std::array::from_fn(|i| {
         let sx = if i & 1 != 0 { 1.0 } else { -1.0 };
         let sy = if i & 2 != 0 { 1.0 } else { -1.0 };
@@ -434,10 +439,11 @@ fn compute_planar_capture(
 
     // Main-pass screen UV is (0.5 + 0.5*nx, 0.5 - 0.5*ny), and the receiver reads
     // capture UV (u, 1 - v) + drift = (0.5 + 0.5*nx, 0.5 + 0.5*ny) + drift.
-    // Max drift per axis is |sin + 25*n.xz| * ripple <= 26 * ripple.
+    // Max drift per axis is |sin + 25*n.xz| * |ripple| <= 26 * |ripple|.
     // Add 2 capture texels for bilinear footprint and subpixel edge coverage.
-    let pad_u = 26.0 * plane.ripple + 2.0 / cw as f32;
-    let pad_v = 26.0 * plane.ripple + 2.0 / ch as f32;
+    let ripple = plane.ripple.abs();
+    let pad_u = 26.0 * ripple + 2.0 / cw as f32;
+    let pad_v = 26.0 * ripple + 2.0 / ch as f32;
     let u0 = (0.5 + 0.5 * min_nx - pad_u).clamp(0.0, 1.0);
     let u1 = (0.5 + 0.5 * max_nx + pad_u).clamp(0.0, 1.0);
     let v0 = (0.5 + 0.5 * min_ny - pad_v).clamp(0.0, 1.0);
@@ -3839,6 +3845,7 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) f32 {
         self.msaa_depth_view = Some(msaa_depth_view);
         self.hdr_msaa_view = hdr_msaa;
         self.hdr_resolve_view = Some(hdr_resolve_view);
+        self.mirror = None;
         self.scaled_color_view = None;
         self.post_bg_resample = None;
         self.bloom_a_view = Some(bloom_a_view);
@@ -4082,6 +4089,21 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) f32 {
         self.env_view = self.default_env_view.clone();
         self.main_frame_bg = self.default_main_frame_bg.clone();
         self.env_cache_key = EnvCacheKey::Default;
+        self.mirror = None;
+    }
+
+    pub(crate) fn clear_shadow_cache(&mut self, drop_static_tex: bool) {
+        self.shadow_signatures = [None; 3];
+        self.shadow_static_signatures = [None; 3];
+        self.shadow_prev_rigid_signatures = [None; 3];
+        for rects in &mut self.shadow_dirty_rects {
+            rects.clear();
+        }
+        if drop_static_tex {
+            self.shadow_static_tex = None;
+            self.shadow_static_layer_views = None;
+            self.shadow_static_restore_bgs = None;
+        }
     }
 
     fn ensure_static_skinned_meshes(&mut self, canon_key: &str, stamp: u64, loaded: &LoadedMesh) {
@@ -4977,6 +4999,7 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) f32 {
                 for slot in &instanced_opaque_slots {
                     if !slot.shadows[layer].is_empty() {
                         slot.mesh_key.hash(&mut hash);
+                        (slot.kind as u8).hash(&mut hash);
                         self.static_meshes[&slot.mesh_key].0.hash(&mut hash);
                         slot.shadows[layer].len().hash(&mut hash);
                         for i in slot.shadows[layer].clone() {
@@ -12330,6 +12353,511 @@ mod tests {
             assert!(
                 !names.contains(&"ssao_depth"),
                 "1x MSAA must sample depth directly without ssao_depth resolve"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_static_cache_invalidates_on_asset_eviction_and_cull_mode_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "kardyn_render_shadow_invalidation_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let push_f32s = |bin: &mut Vec<u8>, data: &[f32]| -> (usize, usize) {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let off = bin.len();
+            for &f in data {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+            (off, bin.len() - off)
+        };
+        let write_pillar = |dir: &Path, x_offset: f32| {
+            let mut bin = Vec::new();
+            let x0 = x_offset - 0.6;
+            let x1 = x_offset + 0.6;
+            let (pos_off, pos_len) = push_f32s(
+                &mut bin,
+                &[x0, 0.0, 0.0, x1, 0.0, 0.0, x1, 2.4, 0.0, x0, 2.4, 0.0],
+            );
+            let (nrm_off, nrm_len) = push_f32s(
+                &mut bin,
+                &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            );
+            let idx_off = bin.len();
+            for idx in [0u16, 1, 2, 0, 2, 3] {
+                bin.extend_from_slice(&idx.to_le_bytes());
+            }
+            let idx_len = bin.len() - idx_off;
+            std::fs::write(dir.join("pillar.bin"), &bin).unwrap();
+            std::fs::write(
+                dir.join("pillar.gltf"),
+                format!(
+                    r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0] }}],
+  "nodes": [{{ "mesh": 0 }}],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0, "NORMAL": 1 }},
+      "indices": 2,
+      "mode": 4
+    }}]
+  }}],
+  "buffers": [{{ "uri": "pillar.bin", "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": {pos_off}, "byteLength": {pos_len} }},
+    {{ "buffer": 0, "byteOffset": {nrm_off}, "byteLength": {nrm_len} }},
+    {{ "buffer": 0, "byteOffset": {idx_off}, "byteLength": {idx_len} }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [{x0:.2}, 0.00, 0.00], "max": [{x1:.2}, 2.40, 0.00] }},
+    {{ "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3" }},
+    {{ "bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR" }}
+  ]
+}}"#,
+                    bin.len()
+                ),
+            )
+            .unwrap();
+        };
+        write_pillar(&dir, -2.0);
+
+        let mut sk_bin = Vec::new();
+        let (pos_off, pos_len) =
+            push_f32s(&mut sk_bin, &[-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 2.0, 0.0]);
+        let (nrm_off, nrm_len) =
+            push_f32s(&mut sk_bin, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        let j_off = sk_bin.len();
+        sk_bin.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        let j_len = sk_bin.len() - j_off;
+        let (w_off, w_len) = push_f32s(
+            &mut sk_bin,
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        );
+        let ibms: Vec<f32> = [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, -0.8, 0.0)),
+        ]
+        .iter()
+        .flat_map(|m| m.to_cols_array())
+        .collect();
+        let (ibm_off, ibm_len) = push_f32s(&mut sk_bin, &ibms);
+        let (t_off, t_len) = push_f32s(&mut sk_bin, &[0.0, 1.0]);
+        let q0 = Quat::IDENTITY.to_array();
+        let q1 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4).to_array();
+        let (r_off, r_len) = push_f32s(
+            &mut sk_bin,
+            &[q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]],
+        );
+        std::fs::write(dir.join("caster.bin"), &sk_bin).unwrap();
+        std::fs::write(
+            dir.join("caster.gltf"),
+            format!(
+                r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0, 1] }}],
+  "nodes": [
+    {{ "mesh": 0, "skin": 0 }},
+    {{ "translation": [0, 0, 0], "children": [2] }},
+    {{ "name": "top", "translation": [0, 0.8, 0] }}
+  ],
+  "skins": [{{ "joints": [1, 2], "inverseBindMatrices": 4 }}],
+  "animations": [{{
+    "name": "swing",
+    "channels": [{{ "sampler": 0, "target": {{ "node": 2, "path": "rotation" }} }}],
+    "samplers": [{{ "input": 5, "interpolation": "LINEAR", "output": 6 }}]
+  }}],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3 }},
+      "mode": 4
+    }}]
+  }}],
+  "buffers": [{{ "uri": "caster.bin", "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": {pos_off}, "byteLength": {pos_len} }},
+    {{ "buffer": 0, "byteOffset": {nrm_off}, "byteLength": {nrm_len} }},
+    {{ "buffer": 0, "byteOffset": {j_off}, "byteLength": {j_len} }},
+    {{ "buffer": 0, "byteOffset": {w_off}, "byteLength": {w_len} }},
+    {{ "buffer": 0, "byteOffset": {ibm_off}, "byteLength": {ibm_len} }},
+    {{ "buffer": 0, "byteOffset": {t_off}, "byteLength": {t_len} }},
+    {{ "buffer": 0, "byteOffset": {r_off}, "byteLength": {r_len} }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.5, 0, 0], "max": [0.5, 2.0, 0] }},
+    {{ "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" }},
+    {{ "bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4" }},
+    {{ "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" }},
+    {{ "bufferView": 4, "componentType": 5126, "count": 2, "type": "MAT4" }},
+    {{ "bufferView": 5, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1] }},
+    {{ "bufferView": 6, "componentType": 5126, "count": 2, "type": "VEC4" }}
+  ]
+}}"#,
+                sk_bin.len()
+            ),
+        )
+        .unwrap();
+
+        let cam = CameraDesc {
+            position: [0.0, 6.5, 9.0],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 50.0,
+            ..Default::default()
+        };
+        let mut ground = make_entity(
+            EntityId::new(1, 1),
+            "ground",
+            [0.0, -0.25, 0.0],
+            RenderPrimitive::Box,
+            [0.75, 0.78, 0.72, 1.0],
+            [16.0, 0.5, 16.0],
+        );
+        ground.cast_shadow = true;
+        let mut pillar = make_entity(
+            EntityId::new(2, 1),
+            "pillar",
+            [0.0, 0.0, 0.0],
+            RenderPrimitive::Mesh,
+            [0.65, 0.55, 0.45, 1.0],
+            [1.0, 1.0, 1.0],
+        );
+        pillar.mesh_path = Some("pillar.gltf".into());
+        pillar.cast_shadow = true;
+        pillar.double_sided = true;
+        let mut caster = make_entity(
+            EntityId::new(3, 1),
+            "caster",
+            [0.0, 0.0, 0.0],
+            RenderPrimitive::Mesh,
+            [0.9, 0.3, 0.2, 1.0],
+            [1.0, 1.0, 1.0],
+        );
+        caster.mesh_path = Some("caster.gltf".into());
+        caster.cast_shadow = true;
+        caster.animation = Some(AnimationState {
+            clip: Some("swing".into()),
+            playing: true,
+            looping: true,
+            speed: 1.0,
+            time: 0.2,
+            ..Default::default()
+        });
+        let snap = WorldSnapshot {
+            scene_name: "shadow-invalidation".into(),
+            font: None,
+            mode: PhysicsMode::Mode3D,
+            tick: 1,
+            elapsed_secs: 0.016,
+            background: [0.05, 0.07, 0.1, 1.0],
+            camera: cam.clone(),
+            lighting: LightingDesc {
+                shadows: true,
+                intensity: 2.0,
+                direction: [-0.4, -1.0, -0.2],
+                ..Default::default()
+            },
+            post_process: kardyn_core::PostProcessDesc {
+                ssao_intensity: 0.0,
+                contact_shadows: 0.0,
+                bloom_intensity: 0.0,
+                tonemap: true,
+                ..Default::default()
+            },
+            point_lights: vec![],
+            entities: vec![ground.clone(), pillar, caster],
+            tile_visuals: vec![],
+            particles: vec![],
+            trails: vec![],
+            debug_lines: vec![],
+            hud: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            inventories: Default::default(),
+            impacts: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: vec![],
+            logs: vec![],
+        };
+
+        let mut cached = HeadlessRenderer::new().expect("cached renderer");
+        let _ = cached
+            .render_to_rgba(&snap, &cam, 160, 120, Some(&dir))
+            .unwrap();
+        let _ = cached
+            .render_to_rgba(&snap, &cam, 160, 120, Some(&dir))
+            .unwrap();
+        assert!(cached.core.shadow_static_tex.is_some());
+        assert!(cached.core.shadow_static_signatures[0].is_some());
+        assert!(!cached.core.shadow_dirty_rects[0].is_empty());
+
+        // Single-asset invalidation must clear all cached static shadow signatures and dirty rects.
+        assert!(cached.invalidate_asset(dir.join("pillar.gltf")));
+        assert_eq!(cached.core.shadow_signatures, [None; 3]);
+        assert_eq!(cached.core.shadow_static_signatures, [None; 3]);
+        assert_eq!(cached.core.shadow_prev_rigid_signatures, [None; 3]);
+        assert!(cached.core.shadow_dirty_rects.iter().all(Vec::is_empty));
+
+        write_pillar(&dir, 2.0);
+        let after_reload = cached
+            .render_to_rgba(&snap, &cam, 160, 120, Some(&dir))
+            .unwrap();
+        let mut fresh = HeadlessRenderer::new().expect("fresh renderer");
+        let ref_px = fresh
+            .render_to_rgba(&snap, &cam, 160, 120, Some(&dir))
+            .unwrap();
+        assert_eq!(
+            after_reload, ref_px,
+            "reloaded rigid shadow caster must not reuse stale static shadow cache"
+        );
+
+        // Rebake static cache, then verify full asset invalidation drops the lazy static shadow texture.
+        let _ = cached
+            .render_to_rgba(&snap, &cam, 160, 120, Some(&dir))
+            .unwrap();
+        assert!(cached.core.shadow_static_signatures[0].is_some());
+        cached.invalidate_all_assets();
+        assert_eq!(cached.core.shadow_signatures, [None; 3]);
+        assert_eq!(cached.core.shadow_static_signatures, [None; 3]);
+        assert_eq!(cached.core.shadow_prev_rigid_signatures, [None; 3]);
+        assert!(cached.core.shadow_dirty_rects.iter().all(Vec::is_empty));
+        assert!(cached.core.shadow_static_tex.is_none());
+
+        // Toggling double_sided on the sole rigid shadow caster changes its shadow pipeline
+        // culling state without changing mesh_key, stamp, count, or transform, and must
+        // invalidate the cached rigid shadow signature.
+        let mut ground_no_shadow = ground;
+        ground_no_shadow.cast_shadow = false;
+        let mut bx = make_entity(
+            EntityId::new(4, 1),
+            "box",
+            [0.0, 1.0, 0.0],
+            RenderPrimitive::Box,
+            [0.7, 0.4, 0.3, 1.0],
+            [0.8, 1.0, 0.8],
+        );
+        bx.cast_shadow = true;
+        bx.double_sided = false;
+        let mut rigid_snap = WorldSnapshot {
+            entities: vec![ground_no_shadow, bx],
+            ..snap
+        };
+        let _ = cached
+            .render_to_rgba(&rigid_snap, &cam, 160, 120, None)
+            .unwrap();
+        let sig_single = cached.core.shadow_signatures[0].expect("single-sided shadow signature");
+        rigid_snap.entities[1].double_sided = true;
+        let _ = cached
+            .render_to_rgba(&rigid_snap, &cam, 160, 120, None)
+            .unwrap();
+        assert_ne!(
+            cached.core.shadow_signatures[0],
+            Some(sig_single),
+            "changing double_sided must invalidate cached rigid shadow signature"
+        );
+        assert!(cached.instance_stats().draws[1] > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn negative_skin_weights_render_and_cast_shadows_under_depth_prepass() {
+        let dir = std::env::temp_dir().join(format!(
+            "kardyn_render_neg_skin_weights_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut bin = Vec::new();
+        let push_f32s = |bin: &mut Vec<u8>, data: &[f32]| -> (usize, usize) {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let off = bin.len();
+            for &f in data {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+            (off, bin.len() - off)
+        };
+        // Rest triangle sits on the left half (x in [-1.5, -0.5]). With weights [1.5, -0.5]
+        // and joint 1 translating by -6 on X, 1.5*p - 0.5*(p - 6) = p + 3 shifts it cleanly
+        // into the right half (x in [+1.5, +2.5]). Dropping negative weights leaves it on the left.
+        let (pos_off, pos_len) =
+            push_f32s(&mut bin, &[-1.5, 0.2, 0.0, -0.5, 0.2, 0.0, -1.0, 1.8, 0.0]);
+        let (nrm_off, nrm_len) =
+            push_f32s(&mut bin, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        let j_off = bin.len();
+        bin.extend_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0]);
+        let j_len = bin.len() - j_off;
+        let (w_off, w_len) = push_f32s(
+            &mut bin,
+            &[
+                1.5, -0.5, 0.0, 0.0, 1.5, -0.5, 0.0, 0.0, 1.5, -0.5, 0.0, 0.0,
+            ],
+        );
+        let ibms: Vec<f32> = [Mat4::IDENTITY, Mat4::IDENTITY]
+            .iter()
+            .flat_map(|m| m.to_cols_array())
+            .collect();
+        let (ibm_off, ibm_len) = push_f32s(&mut bin, &ibms);
+        let (t_off, t_len) = push_f32s(&mut bin, &[0.0, 1.0]);
+        let (tr_off, tr_len) = push_f32s(&mut bin, &[-6.0, 0.0, 0.0, -6.0, 0.0, 0.0]);
+        std::fs::write(dir.join("neg_skin.bin"), &bin).unwrap();
+        let gltf_path = dir.join("neg_skin.gltf");
+        std::fs::write(
+            &gltf_path,
+            format!(
+                r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0, 1] }}],
+  "nodes": [
+    {{ "mesh": 0, "skin": 0 }},
+    {{ "translation": [0, 0, 0], "children": [2] }},
+    {{ "name": "shift_joint", "translation": [-6, 0, 0] }}
+  ],
+  "skins": [{{ "joints": [1, 2], "inverseBindMatrices": 4 }}],
+  "animations": [{{
+    "name": "shift",
+    "channels": [{{ "sampler": 0, "target": {{ "node": 2, "path": "translation" }} }}],
+    "samplers": [{{ "input": 5, "interpolation": "LINEAR", "output": 6 }}]
+  }}],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3 }},
+      "mode": 4
+    }}]
+  }}],
+  "buffers": [{{ "uri": "neg_skin.bin", "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": {pos_off}, "byteLength": {pos_len} }},
+    {{ "buffer": 0, "byteOffset": {nrm_off}, "byteLength": {nrm_len} }},
+    {{ "buffer": 0, "byteOffset": {j_off}, "byteLength": {j_len} }},
+    {{ "buffer": 0, "byteOffset": {w_off}, "byteLength": {w_len} }},
+    {{ "buffer": 0, "byteOffset": {ibm_off}, "byteLength": {ibm_len} }},
+    {{ "buffer": 0, "byteOffset": {t_off}, "byteLength": {t_len} }},
+    {{ "buffer": 0, "byteOffset": {tr_off}, "byteLength": {tr_len} }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-1.5, 0.2, 0], "max": [-0.5, 1.8, 0] }},
+    {{ "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" }},
+    {{ "bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4" }},
+    {{ "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" }},
+    {{ "bufferView": 4, "componentType": 5126, "count": 2, "type": "MAT4" }},
+    {{ "bufferView": 5, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1] }},
+    {{ "bufferView": 6, "componentType": 5126, "count": 2, "type": "VEC3" }}
+  ]
+}}"#,
+                bin.len()
+            ),
+        )
+        .unwrap();
+
+        let mut cache = AssetCache::new();
+        let (_, loaded) = cache.load_gltf(&gltf_path).expect("load neg_skin.gltf");
+        assert!(
+            loaded.skinned_joint_bounds[0].is_none(),
+            "negative weights must disable convex-hull joint bounds"
+        );
+
+        let cam = CameraDesc {
+            position: [0.0, 1.5, 6.0],
+            target: [0.0, 1.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 50.0,
+            ..Default::default()
+        };
+        let mut ent = make_entity(
+            EntityId::new(1, 1),
+            "neg_skin",
+            [0.0, 0.0, 0.0],
+            RenderPrimitive::Mesh,
+            [1.0, 0.1, 0.1, 1.0],
+            [1.0, 1.0, 1.0],
+        );
+        ent.mesh_path = Some("neg_skin.gltf".into());
+        ent.cast_shadow = true;
+        ent.double_sided = true;
+        ent.animation = Some(AnimationState {
+            clip: Some("shift".into()),
+            playing: true,
+            looping: true,
+            speed: 1.0,
+            time: 0.5,
+            ..Default::default()
+        });
+        let mut snap = WorldSnapshot {
+            scene_name: "neg-skin-weights".into(),
+            font: None,
+            mode: PhysicsMode::Mode3D,
+            tick: 1,
+            elapsed_secs: 0.5,
+            background: [0.0, 0.0, 0.0, 1.0],
+            camera: cam.clone(),
+            lighting: LightingDesc {
+                shadows: true,
+                intensity: 2.0,
+                direction: [0.0, 0.5, 1.0],
+                ..Default::default()
+            },
+            post_process: Default::default(),
+            point_lights: vec![],
+            entities: vec![ent],
+            tile_visuals: vec![],
+            particles: vec![],
+            trails: vec![],
+            debug_lines: vec![],
+            hud: vec![],
+            collisions: vec![],
+            audio_events: vec![],
+            state: Default::default(),
+            inventories: Default::default(),
+            impacts: Default::default(),
+            components: Default::default(),
+            events: Default::default(),
+            persistent_entities: vec![],
+            logs: vec![],
+        };
+
+        let mut renderer = HeadlessRenderer::new().expect("headless renderer");
+        for tonemap in [true, false] {
+            snap.post_process.tonemap = tonemap;
+            let px = renderer
+                .render_to_rgba(&snap, &cam, 160, 120, Some(&dir))
+                .unwrap();
+            let mut left_red = 0usize;
+            let mut right_red = 0usize;
+            for y in 0..120usize {
+                for x in 0..160usize {
+                    let i = (y * 160 + x) * 4;
+                    if px[i] > px[i + 1].saturating_add(40) && px[i] > px[i + 2].saturating_add(40)
+                    {
+                        if x < 80 {
+                            left_red += 1;
+                        } else {
+                            right_red += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                left_red, 0,
+                "negative skin weight should move triangle out of left half (tonemap={tonemap})"
+            );
+            assert!(
+                right_red > 100,
+                "negative skin weight should render visibly in right half under depth prepass (tonemap={tonemap}, right_red={right_red})"
             );
         }
 

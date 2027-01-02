@@ -27,13 +27,13 @@ fn vs_shadow_skinned(input: SkinnedShadowIn, inst: SkinnedShadowInstanceIn) -> @
     let base = inst.joint_offset;
     let p = vec4<f32>(input.position, 1.0);
     var sp = (joint_mats[base + input.joints.x] * p) * input.weights.x;
-    if (input.weights.y > 0.0) {
+    if (input.weights.y != 0.0) {
         sp += (joint_mats[base + input.joints.y] * p) * input.weights.y;
     }
-    if (input.weights.z > 0.0) {
+    if (input.weights.z != 0.0) {
         sp += (joint_mats[base + input.joints.z] * p) * input.weights.z;
     }
-    if (input.weights.w > 0.0) {
+    if (input.weights.w != 0.0) {
         sp += (joint_mats[base + input.joints.w] * p) * input.weights.w;
     }
     let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);

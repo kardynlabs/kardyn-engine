@@ -81,6 +81,7 @@ pub(super) fn build_into(
 ) {
     debug_assert_eq!(masks.len(), CELLS);
     masks.fill([0, 0]);
+    let lights = &lights[..lights.len().min(64)];
     if lights.is_empty() {
         return;
     }
@@ -99,7 +100,9 @@ pub(super) fn build_into(
     // flooding all tiles whenever a nearby light crosses `z <= 0`.
     let fx = proj.x_axis.x;
     let fy = proj.y_axis.y;
-    let is_perspective = proj.z_axis.w < -0.5
+    let is_perspective = (proj.z_axis.w + 1.0).abs() < 1e-5
+        && proj.z_axis.x.abs() < 1e-5
+        && proj.z_axis.y.abs() < 1e-5
         && proj.w_axis.w.abs() < 1e-5
         && fx > 1e-6
         && fy > 1e-6
@@ -354,5 +357,45 @@ mod tests {
         let masks = build_vec(&[light], mirror_vp, proj, [960, 640], false);
         let total: u32 = masks.iter().map(|m| m[0].count_ones()).sum();
         assert!(total > 0 && total < (CELLS as u32) / 4);
+    }
+
+    #[test]
+    fn build_into_clamps_excess_lights_and_matches_flipped_mirror_tiles() {
+        let proj = crate::perspective_rh(1.0, 1.5, 0.1, 200.);
+        let mut lights = vec![GpuPointLight::zeroed(); 70];
+        for light in &mut lights {
+            light.pos_range = [0.0, 0.0, -5.0, 2.0];
+            light.spot_dir_cos = [0.0, -1.0, 0.0, -2.0];
+        }
+        let ref_masks = build_vec(&lights, proj, proj, [640, 480], true);
+        assert_eq!(ref_masks[0], [u32::MAX, u32::MAX]);
+        let normal_masks = build_vec(&lights, proj, proj, [640, 480], false);
+        assert!(normal_masks.iter().any(|&m| m == [u32::MAX, u32::MAX]));
+
+        // Verify off-center perspective safely falls back and keeps visible lights.
+        let mut off_center = proj;
+        off_center.z_axis.x = 0.25;
+        let oc_masks = build_vec(&lights[..1], off_center, off_center, [640, 480], false);
+        assert!(oc_masks.iter().any(|&m| m[0] & 1 != 0));
+
+        // Verify the exact renderer planar-reflection matrix (outer + inner Y flip)
+        // assigns a light above y = 0 to the same tile and slice the fragment shader reads.
+        let view = Mat4::from_translation(Vec3::new(0.0, -2.0, -5.0));
+        let flip = Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
+        let mirror_vp = flip * (proj * view) * flip;
+        let mut mirror_light = GpuPointLight::zeroed();
+        mirror_light.pos_range = [0.0, 3.0, -5.0, 1.5];
+        mirror_light.spot_dir_cos = [0.0, -1.0, 0.0, -2.0];
+        let size = [640u32, 480u32];
+        let masks = build_vec(&[mirror_light], mirror_vp, proj, size, false);
+        let clip = mirror_vp * Vec3::new(0.0, 3.0, -5.0).extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        let frag_x = (0.5 + 0.5 * ndc.x) * size[0] as f32;
+        let frag_y = (0.5 - 0.5 * ndc.y) * size[1] as f32;
+        let tile_x = ((frag_x * X as f32 / size[0] as f32) as usize).min(X - 1);
+        let tile_y = ((frag_y * Y as f32 / size[1] as f32) as usize).min(Y - 1);
+        let slice_idx = ((3.0 - 3.0 * (1.0 / clip.w).log2()).clamp(0.0, (Z - 1) as f32)) as usize;
+        let cell = (slice_idx * Y + tile_y) * X + tile_x;
+        assert_eq!(masks[cell], [1, 0]);
     }
 }

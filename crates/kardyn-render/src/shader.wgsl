@@ -78,6 +78,16 @@ struct VertexIn {
 };
 
 struct VertexOut {
+    @invariant @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) material: vec2<f32>,
+    @location(5) world_tangent: vec4<f32>,
+};
+
+struct FragmentIn {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
@@ -299,7 +309,7 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn eval_main_fragment(input: VertexOut, is_front: bool) -> vec4<f32> {
+fn eval_main_fragment(input: FragmentIn, is_front: bool) -> vec4<f32> {
     var tex_sample = vec4<f32>(1.0);
     if (material_u.tex_flags.x > 0.5) {
         if (uniforms.mode_flags.x > 0.5) {
@@ -357,13 +367,13 @@ fn capture_clipped(world_pos: vec3<f32>, world_normal: vec3<f32>) -> bool {
 }
 
 @fragment
-fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+fn fs_main(input: FragmentIn, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     return eval_main_fragment(input, is_front);
 }
 
 // Opaque glTF and instanced primitive sections can use early depth testing, with no discard or blending.
 @fragment
-fn fs_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+fn fs_solid(input: FragmentIn, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     var tex_sample = vec4<f32>(1.0);
     if (material_u.tex_flags.x > 0.5) {
         tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
@@ -374,7 +384,7 @@ fn fs_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @locatio
 // Planar reflection capture entry points clip below the plane and on the receiver surface
 // before issuing material texture fetches.
 @fragment
-fn fs_capture_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+fn fs_capture_main(input: FragmentIn, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     if (capture_clipped(input.world_pos, input.world_normal)) {
         discard;
     }
@@ -382,7 +392,7 @@ fn fs_capture_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @
 }
 
 @fragment
-fn fs_capture_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+fn fs_capture_solid(input: FragmentIn, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     if (capture_clipped(input.world_pos, input.world_normal)) {
         discard;
     }
@@ -397,6 +407,10 @@ struct DepthPosIn {
     @location(0) position: vec3<f32>,
 };
 
+struct DepthPosOut {
+    @invariant @builtin(position) clip_position: vec4<f32>,
+};
+
 struct DepthInstIn {
     @location(6) model_0: vec4<f32>,
     @location(7) model_1: vec4<f32>,
@@ -405,10 +419,12 @@ struct DepthInstIn {
 };
 
 @vertex
-fn vs_depth_instanced(input: DepthPosIn, inst: DepthInstIn) -> @builtin(position) vec4<f32> {
+fn vs_depth_instanced(input: DepthPosIn, inst: DepthInstIn) -> DepthPosOut {
     let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
     let world_pos = (model * vec4<f32>(input.position, 1.0)).xyz;
-    return uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+    var out: DepthPosOut;
+    out.clip_position = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+    return out;
 }
 
 struct DepthMaskIn {
@@ -418,7 +434,12 @@ struct DepthMaskIn {
 };
 
 struct DepthMaskOut {
-    @builtin(position) clip_position: vec4<f32>,
+    @invariant @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) alpha: f32,
+};
+
+struct DepthMaskFragIn {
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
 };
@@ -435,7 +456,7 @@ fn vs_depth_mask_instanced(input: DepthMaskIn, inst: InstanceIn) -> DepthMaskOut
 }
 
 @fragment
-fn fs_depth_mask(input: DepthMaskOut) {
+fn fs_depth_mask(input: DepthMaskFragIn) {
     var tex_a = 1.0;
     if (material_u.tex_flags.x > 0.5) {
         tex_a = textureSample(albedo_tex, pbr_sampler, input.uv).a;
@@ -453,7 +474,13 @@ fn fs_depth_mask(input: DepthMaskOut) {
 }
 
 struct DepthDynOut {
-    @builtin(position) clip_position: vec4<f32>,
+    @invariant @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) alpha: f32,
+    @location(2) material: vec2<f32>,
+};
+
+struct DepthDynFragIn {
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
     @location(2) material: vec2<f32>,
@@ -470,7 +497,7 @@ fn vs_depth_main(input: VertexIn) -> DepthDynOut {
 }
 
 @fragment
-fn fs_depth_main(input: DepthDynOut) {
+fn fs_depth_main(input: DepthDynFragIn) {
     var tex_a = 1.0;
     if (material_u.tex_flags.x > 0.5) {
         tex_a = textureSample(albedo_tex, pbr_sampler, input.uv).a;
@@ -495,7 +522,12 @@ fn fs_depth_main(input: DepthDynOut) {
 }
 
 struct DepthCaptureSolidOut {
-    @builtin(position) clip_position: vec4<f32>,
+    @invariant @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+};
+
+struct DepthCaptureSolidFragIn {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
 };
@@ -519,14 +551,21 @@ fn vs_depth_capture_instanced(input: VertexIn, inst: InstanceIn) -> DepthCapture
 }
 
 @fragment
-fn fs_depth_capture_solid(input: DepthCaptureSolidOut) {
+fn fs_depth_capture_solid(input: DepthCaptureSolidFragIn) {
     if (capture_clipped(input.world_pos, input.world_normal)) {
         discard;
     }
 }
 
 struct DepthCaptureMaskOut {
-    @builtin(position) clip_position: vec4<f32>,
+    @invariant @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) alpha: f32,
+};
+
+struct DepthCaptureMaskFragIn {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
@@ -554,7 +593,7 @@ fn vs_depth_capture_mask_instanced(input: VertexIn, inst: InstanceIn) -> DepthCa
 }
 
 @fragment
-fn fs_depth_capture_mask(input: DepthCaptureMaskOut) {
+fn fs_depth_capture_mask(input: DepthCaptureMaskFragIn) {
     if (capture_clipped(input.world_pos, input.world_normal)) {
         discard;
     }
@@ -575,7 +614,7 @@ fn fs_depth_capture_mask(input: DepthCaptureMaskOut) {
 }
 
 @fragment
-fn fs_depth_capture_main(input: VertexOut) {
+fn fs_depth_capture_main(input: FragmentIn) {
     if (capture_clipped(input.world_pos, input.world_normal)) {
         discard;
     }
@@ -602,7 +641,7 @@ fn fs_depth_capture_main(input: VertexOut) {
     }
 }
 
-fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec4<f32> {
+fn shade_surface(input: FragmentIn, is_front: bool, base_color: vec4<f32>) -> vec4<f32> {
     let alpha_mode = material_u.alpha_params.y;
     let ns = material_u.emissive_and_normal_scale.w;
     var map_n_sample = vec3<f32>(0.5, 0.5, 1.0);
