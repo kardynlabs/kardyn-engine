@@ -42,6 +42,7 @@ Build me a playable 2D arcade game called Neon Relay with Kardyn v0.29.0.
 Use the terminal. Check kardyn --version first. If needed, install the CLI
 for my OS using https://kardynlabs.github.io/docs/v0.29.0/guides/installation
 and verify the version. Keep existing projects and other installs intact.
+Run kardyn telemetry status and respect my existing telemetry settings.
 
 Run kardyn init neon-relay --template signal-drift in a fresh workspace.
 Enter neon-relay and read AGENTS.md. Rename the game, give it a neon palette
@@ -99,6 +100,8 @@ https://github.com/user-attachments/assets/6806f088-79d5-4bf5-8d5a-4797446c117a
 Kardyn is built agent-first and headless-first, decoupling simulation from rendering so every scene can be inspected, driven, and tested over JSON/MCP or CI, render offscreen PNGs or 60 fps stereo videos, export directly to the browser or a standalone native binary, or launch in an interactive desktop window with live hot reload.
 
 > **New in [v0.29.0](https://github.com/kardynlabs/kardyn-engine/releases/tag/v0.29.0)** Check that a desktop game still runs after you move it away from its source folder. Follow the [validation guide](docs/v0.29.0.md) to compare replays and track memory across a simulated day.
+
+**RC.2 is in development.** It adds [interrupted save checks](docs/upgrade-checks.md#test-interrupted-saves-on-linux) and verifies desktop CLI telemetry settings during packaging. Stable installs remain on v0.29.0.
 
 **[Try v1.0.0-rc](https://github.com/kardynlabs/kardyn-engine/releases/tag/v1.0.0-rc)** on a copy of your v0.29.0 or beta project. Extract the preview separately, compare a replay and check that a moved export restores your saves after restarting. Follow the [release candidate checklist](https://kardynlabs.github.io/docs/guide/road-to-1-0#release-candidate-rehearsal) and [share your results](https://github.com/kardynlabs/kardyn-engine/issues/85).
 

@@ -278,6 +278,7 @@ fn native_export_must_not_replace_the_only_metadata_backup() {
 fn published_game_and_saves_survive_a_native_upgrade() {
     check_baseline("0.29.0", "KARDYN_UPGRADE_BASELINE");
     check_baseline("1.0.0-beta", "KARDYN_UPGRADE_BETA");
+    check_baseline("1.0.0-rc", "KARDYN_UPGRADE_RC");
 }
 
 #[cfg(all(
