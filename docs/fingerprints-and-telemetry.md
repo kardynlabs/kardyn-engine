@@ -121,6 +121,14 @@ when present. Embedded tokens take precedence and are visible in the
 binary. Never use a personal API key. Review notice and consent
 requirements before distributing a telemetry-enabled build.
 
+### Official desktop releases
+
+The release workflow on this branch expects the GitHub Actions repository secret `KARDYN_POSTHOG_PROJECT_TOKEN` on official version tags. Supply only the public ingestion token from the Kardyn US project. The workflow checks that each Linux, Windows and Mac CLI contains that token before uploading the binaries. Missing or invalid configuration fails the official build. The Mac build embeds the token before the separate signing job. Manual branch builds, WebAssembly and ordinary source builds do not receive this secret.
+
+This change applies to future tags built with the updated workflow. Existing release binaries are unchanged. Check a clean installation with `kardyn telemetry status`. The `configured` field reports token availability, while `enabled` also accounts for the user's preference and environment.
+
+### Reading the dashboard
+
 For private PostHog reporting, count unique distinct IDs on project.active
 for active installations and unique non-null project IDs for active games.
 Do the same for project.created and project.packaged. These measure

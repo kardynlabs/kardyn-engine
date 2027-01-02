@@ -148,12 +148,19 @@ pub struct LoadedMesh {
     pub(crate) reduced: Vec<Option<MeshSection>>,
     /// Rest-pose bounds per rigid section, in mesh coordinates.
     pub(crate) bounds: Vec<(Vec3, f32)>,
+    /// Rest-pose axis-aligned bounds `(center, half_extents)` per rigid section.
+    pub(crate) aabbs: Vec<(Vec3, Vec3)>,
     /// Bind-pose skinned sections used directly by the GPU skinning pipeline when all instances are skinned.
     pub skinned_sections: Vec<SkinnedMeshSection>,
+    /// Per-joint bind-space AABBs `(joint_idx, center, half_extents)` for conservative animated culling.
+    /// `None` if a section has negative weights and cannot use convex-hull bounds.
+    pub(crate) skinned_joint_bounds: Vec<Option<Vec<(usize, Vec3, Vec3)>>>,
     /// Local-space sections for rigid hierarchical animated glTFs (zero skins, animated node TRS).
     pub(crate) rigid_node_sections: Vec<MeshSection>,
     /// Local-space bounding spheres matching `rigid_node_sections`.
     pub(crate) rigid_node_bounds: Vec<(Vec3, f32)>,
+    /// Local-space axis-aligned bounds `(center, half_extents)` matching `rigid_node_sections`.
+    pub(crate) rigid_node_aabbs: Vec<(Vec3, Vec3)>,
     /// Node-to-section draws evaluated via GPU instancing when animating rigid hierarchies.
     pub(crate) rigid_node_draws: Vec<RigidNodeDraw>,
     nodes: Vec<GltfNodeData>,
@@ -1056,6 +1063,7 @@ pub(crate) fn decode_gltf_file_with_deps(
     let rest_worlds = compute_world_matrices(&nodes, &root_nodes, &rest_locals);
     let sections = evaluate_instances(&instances, &raw_meshes, &skins, &rest_worlds);
     let mut skinned_sections = Vec::new();
+    let mut skinned_joint_bounds = Vec::new();
     for inst in &instances {
         let Some(skin_idx) = inst.skin_idx else {
             continue;
@@ -1066,6 +1074,7 @@ pub(crate) fn decode_gltf_file_with_deps(
         let Some(prims) = raw_meshes.get(inst.mesh_idx) else {
             continue;
         };
+        let joint_count = skins[skin_idx].joints.len();
         for prim in prims {
             let (Some(joints_arr), Some(weights_arr)) = (&prim.joints, &prim.weights) else {
                 continue;
@@ -1074,6 +1083,8 @@ pub(crate) fn decode_gltf_file_with_deps(
                 continue;
             }
             let mut vertices = Vec::with_capacity(prim.positions.len());
+            let mut joint_minmax: Vec<Option<(Vec3, Vec3)>> = vec![None; joint_count];
+            let mut convex_weights = joint_count > 0;
             for i in 0..prim.positions.len() {
                 let j = joints_arr[i];
                 let w = weights_arr[i];
@@ -1083,6 +1094,27 @@ pub(crate) fn decode_gltf_file_with_deps(
                 } else {
                     [1.0, 0.0, 0.0, 0.0]
                 };
+                if convex_weights {
+                    let p = prim.positions[i];
+                    if !p.is_finite() || norm_w.iter().any(|&v| !v.is_finite() || v < 0.0) {
+                        convex_weights = false;
+                    } else {
+                        for k in 0..4 {
+                            if norm_w[k] > 0.0 {
+                                let ji = j[k] as usize;
+                                if let Some(slot) = joint_minmax.get_mut(ji) {
+                                    *slot = Some(match *slot {
+                                        Some((mn, mx)) => (mn.min(p), mx.max(p)),
+                                        None => (p, p),
+                                    });
+                                } else {
+                                    convex_weights = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 vertices.push(SkinnedVertex {
                     position: prim.positions[i].to_array(),
                     normal: prim.normals[i].to_array(),
@@ -1094,6 +1126,17 @@ pub(crate) fn decode_gltf_file_with_deps(
                     weights: norm_w,
                 });
             }
+            let section_joint_bounds = convex_weights.then(|| {
+                joint_minmax
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(ji, mm)| {
+                        let (mn, mx) = mm?;
+                        Some((ji, (mn + mx) * 0.5, (mx - mn) * 0.5))
+                    })
+                    .collect()
+            });
+            skinned_joint_bounds.push(section_joint_bounds);
             skinned_sections.push(SkinnedMeshSection {
                 vertices,
                 indices: prim.indices.clone(),
@@ -1117,7 +1160,10 @@ pub(crate) fn decode_gltf_file_with_deps(
         )));
     }
 
-    let section_bounds = |section: &MeshSection| -> (Vec3, f32) {
+    let section_aabb = |section: &MeshSection| -> (Vec3, Vec3) {
+        if section.vertices.is_empty() {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
         for vertex in &section.vertices {
@@ -1125,13 +1171,14 @@ pub(crate) fn decode_gltf_file_with_deps(
             min = min.min(p);
             max = max.max(p);
         }
-        ((min + max) * 0.5, (max - min).length() * 0.5)
+        ((min + max) * 0.5, (max - min) * 0.5)
     };
 
     // Build deduplicated local-space rigid node meshes for unskinned animated glTFs
     // (such as hierarchical character rigs) so they render through GPU instancing.
     let mut rigid_node_sections = Vec::new();
     let mut rigid_node_bounds = Vec::new();
+    let mut rigid_node_aabbs = Vec::new();
     let mut rigid_node_draws = Vec::new();
     if skins.is_empty() && !animations.is_empty() && instances.iter().all(|i| i.skin_idx.is_none())
     {
@@ -1181,10 +1228,11 @@ pub(crate) fn decode_gltf_file_with_deps(
                             alpha_cutoff: prim.alpha_cutoff,
                             double_sided: prim.double_sided,
                         };
-                        let bounds = section_bounds(&sec);
+                        let (center, half) = section_aabb(&sec);
                         let idx = rigid_node_sections.len();
                         rigid_node_sections.push(sec);
-                        rigid_node_bounds.push(bounds);
+                        rigid_node_bounds.push((center, half.length()));
+                        rigid_node_aabbs.push((center, half));
                         idx
                     });
                 rigid_node_draws.push(RigidNodeDraw {
@@ -1195,6 +1243,8 @@ pub(crate) fn decode_gltf_file_with_deps(
         }
     }
 
+    let aabbs: Vec<(Vec3, Vec3)> = sections.iter().map(section_aabb).collect();
+    let bounds: Vec<(Vec3, f32)> = aabbs.iter().map(|&(c, h)| (c, h.length())).collect();
     Ok((
         LoadedMesh {
             reduced: if std::env::var("KARDYN_LOD").as_deref() == Ok("1")
@@ -1205,11 +1255,14 @@ pub(crate) fn decode_gltf_file_with_deps(
             } else {
                 Vec::new()
             },
-            bounds: sections.iter().map(section_bounds).collect(),
+            bounds,
+            aabbs,
             sections,
             skinned_sections,
+            skinned_joint_bounds,
             rigid_node_sections,
             rigid_node_bounds,
+            rigid_node_aabbs,
             rigid_node_draws,
             nodes,
             root_nodes,

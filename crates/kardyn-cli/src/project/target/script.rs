@@ -59,8 +59,36 @@ fn key(member: &MemberExpr) -> Option<&str> {
     }
 }
 
+fn runtime_expr(expr: &Expr) -> &Expr {
+    expr.unwrap_with(|e| match e {
+        Expr::Paren(p) => Some(&p.expr),
+        Expr::TsAs(t) => Some(&t.expr),
+        Expr::TsNonNull(t) => Some(&t.expr),
+        Expr::TsTypeAssertion(t) => Some(&t.expr),
+        Expr::TsSatisfies(t) => Some(&t.expr),
+        _ => None,
+    })
+}
+
+fn prop_name(key: &PropName) -> Option<&str> {
+    match key {
+        PropName::Ident(id) => Some(id.sym.as_ref()),
+        PropName::Str(s) => s.value.as_str(),
+        PropName::Computed(k) => static_key(&k.expr),
+        _ => None,
+    }
+}
+
+fn hook_parameter(expr: &Expr) -> Option<&Pat> {
+    match runtime_expr(expr) {
+        Expr::Arrow(f) => f.params.first(),
+        Expr::Fn(f) => f.function.params.first().map(|p| &p.pat),
+        _ => None,
+    }
+}
+
 fn member_of(expr: &Expr) -> Option<&MemberExpr> {
-    match expr.unwrap_parens() {
+    match runtime_expr(expr) {
         Expr::Member(m) => Some(m),
         Expr::OptChain(chain) => match &*chain.base {
             OptChainBase::Member(m) => Some(m),
@@ -87,7 +115,7 @@ fn guards(expr: &Expr, truth: bool, found: &mut Vec<Guard>) {
                     && u.op == UnaryOp::TypeOf
                     && let Some(member) = member_of(&u.arg)
                     && let Some(method) = key(member)
-                    && let Expr::Ident(id) = member.obj.unwrap_parens()
+                    && let Expr::Ident(id) = runtime_expr(&member.obj)
                     && static_key(value) == Some(if positive { "function" } else { "undefined" })
                 {
                     found.push((id.sym.to_string(), method.to_owned()));
@@ -103,15 +131,26 @@ fn guards(expr: &Expr, truth: bool, found: &mut Vec<Guard>) {
 
 impl Checker<'_> {
     fn receiver(&self, expr: &Expr) -> bool {
-        match expr.unwrap_parens() {
+        match runtime_expr(expr) {
             Expr::Ident(id) => self
                 .worlds
                 .iter()
                 .any(|name| name.as_str() == id.sym.as_ref()),
-            Expr::TsAs(cast) => self.receiver(&cast.expr),
-            Expr::TsNonNull(n) => self.receiver(&n.expr),
             _ => false,
         }
+    }
+
+    fn visit_hook(&mut self, name: &str, param: Option<&Pat>, body: &impl VisitWith<Self>) {
+        let size = self.worlds.len();
+        if matches!(
+            name,
+            "onInit" | "onFixedUpdate" | "onAfterFixedUpdate" | "onCollision"
+        ) && let Some(Pat::Ident(id)) = param
+        {
+            self.worlds.push(id.sym.to_string());
+        }
+        body.visit_with(self);
+        self.worlds.truncate(size);
     }
 
     fn check(&mut self, method: &str, span: Span, receiver: Option<&str>) {
@@ -151,19 +190,35 @@ impl Visit for Checker<'_> {
     // Keep ordinary objects with methods such as setTrail out of the report.
     // Recognize named lifecycle parameters, WorldApi annotations and simple aliases.
     fn visit_fn_decl(&mut self, decl: &FnDecl) {
-        let size = self.worlds.len();
-        if matches!(
-            decl.ident.sym.as_ref(),
-            "onInit" | "onFixedUpdate" | "onAfterFixedUpdate" | "onCollision"
-        ) && let Some(Param {
-            pat: Pat::Ident(id),
-            ..
-        }) = decl.function.params.first()
-        {
-            self.worlds.push(id.sym.to_string());
+        self.visit_hook(
+            &decl.ident.sym,
+            decl.function.params.first().map(|p| &p.pat),
+            &decl.function,
+        );
+    }
+
+    // The browser also registers methods and arrow functions on a default
+    // export. Avoid treating ordinary objects with similar keys as scripts.
+    fn visit_export_default_expr(&mut self, export: &ExportDefaultExpr) {
+        let Expr::Object(obj) = runtime_expr(&export.expr) else {
+            export.visit_children_with(self);
+            return;
+        };
+        for item in &obj.props {
+            if let PropOrSpread::Prop(prop) = item {
+                let (key, param) = match &**prop {
+                    Prop::Method(m) => (&m.key, m.function.params.first().map(|p| &p.pat)),
+                    Prop::KeyValue(kv) => (&kv.key, hook_parameter(&kv.value)),
+                    _ => {
+                        item.visit_with(self);
+                        continue;
+                    }
+                };
+                self.visit_hook(prop_name(key).unwrap_or_default(), param, item);
+            } else {
+                item.visit_with(self);
+            }
         }
-        decl.function.visit_with(self);
-        self.worlds.truncate(size);
     }
 
     fn visit_function(&mut self, func: &Function) {
@@ -189,6 +244,14 @@ impl Visit for Checker<'_> {
     }
 
     fn visit_var_declarator(&mut self, decl: &VarDeclarator) {
+        if let Pat::Ident(id) = &decl.name
+            && let Some(init) = &decl.init
+            && let Some(param) = hook_parameter(init)
+        {
+            decl.name.visit_with(self);
+            self.visit_hook(&id.sym, Some(param), init);
+            return;
+        }
         if let Some(init) = &decl.init
             && self.receiver(init)
         {
@@ -198,12 +261,7 @@ impl Visit for Checker<'_> {
                     for prop in &obj.props {
                         let name = match prop {
                             ObjectPatProp::Assign(a) => Some(a.key.sym.as_ref()),
-                            ObjectPatProp::KeyValue(kv) => match &kv.key {
-                                PropName::Ident(id) => Some(id.sym.as_ref()),
-                                PropName::Str(s) => s.value.as_str(),
-                                PropName::Computed(k) => static_key(&k.expr),
-                                _ => None,
-                            },
+                            ObjectPatProp::KeyValue(kv) => prop_name(&kv.key),
                             _ => None,
                         };
                         if let Some(name) = name {
@@ -286,9 +344,7 @@ impl Visit for Checker<'_> {
         if self.receiver(&member.obj)
             && let Some(method) = key(member)
         {
-            let receiver = member
-                .obj
-                .unwrap_parens()
+            let receiver = runtime_expr(&member.obj)
                 .as_ident()
                 .map(|id| id.sym.as_ref());
             self.check(method, member.prop.span(), receiver);
@@ -304,6 +360,45 @@ mod tests {
         let mut out = Vec::new();
         check_web_script(Path::new("player.ts"), "player.ts", source, &mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn fov_checks_cover_named_and_default_hooks_without_leaking_receivers() {
+        let hits = inspect(
+            r#"export const onInit = (ctx: any) => ctx.setCameraFov(55);
+            export const onCollision = function(api) { api["setCameraFov"](62); };
+            export default {
+                onFixedUpdate(view) { view.setCameraFov!(58); },
+                onAfterFixedUpdate: (engine) => engine?.setCameraFov(45),
+            };
+            const other = { onInit(ctx) { ctx.setCameraFov(65); } };
+            function ordinary(view) { view.setCameraFov(65); }"#,
+        );
+        assert_eq!(
+            hits.iter()
+                .map(|h| (h.capability, h.line.unwrap()))
+                .collect::<Vec<_>>(),
+            [
+                ("camera_fov", 1),
+                ("camera_fov", 2),
+                ("camera_fov", 4),
+                ("camera_fov", 5)
+            ]
+        );
+    }
+
+    #[test]
+    fn optional_fov_guards_survive_type_erasure_but_still_check_arguments() {
+        let hits = inspect(
+            r#"export const onInit = (ctx: any) => {
+                (ctx.setCameraFov as any)?.(45);
+                if (typeof (ctx as WorldApi).setCameraFov === "function") ctx!.setCameraFov(45);
+                ctx.setCameraFov?.(ctx.setCameraFov(55));
+            }"#,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, Some(4));
+        assert_eq!(hits[0].capability, "camera_fov");
     }
 
     #[test]

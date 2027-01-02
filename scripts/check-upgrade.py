@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -347,7 +348,77 @@ def check_broken_combat(candidate, project, root, env):
     print("PASS deliberate zero-damage regression failed Beacon 03's gameplay assertion")
 
 
-def check_upgrade(baseline, candidate, baseline_version, negative):
+def interruption_points(trace):
+    # Discover the calls on this filesystem. Do not guess a syscall index if
+    # the journal layout changes or strace cannot decode the descriptors.
+    syncs = [line for line in trace.splitlines() if line.startswith("fsync(")]
+    decision = [i for i, line in enumerate(syncs, 1) if "/.kardyn-init/decision>" in line]
+    publish = [i for i, line in enumerate(syncs, 1) if "/.kardyn-init/next>" in line]
+    require(len(decision) == 3 and len(publish) == 2 and decision[-1] < publish[0],
+            "Cannot identify the initialization journal commit and publish steps")
+    return {"prepared": decision[0], "committed": decision[-1], "published-one": publish[-1]}
+
+
+def check_interrupted_saves(candidate, root, env):
+    # Reuse the upgrade fixture's project ID and staged writes, allowing
+    # startup to finish this time so the journal reaches its commit point.
+    source = root / "broken-init"
+    failure = b'throw new Error("upgrade-check intentional initialization failure");'
+    require(FAILED_INIT_SCRIPT.count(failure) == 1, "Initialization fixture changed")
+    (source / "start.ts").write_bytes(FAILED_INIT_SCRIPT.replace(failure, b"return;"))
+    output = root / "writer"
+    run(candidate, "export", "--native", "scene.toml", "--out", output,
+        "--name", "writer", cwd=source, env=env)
+    data = Path(env["KARDYN_GAME_DATA_HOME"])
+    original = snapshot_tree(data)
+
+    def interrupt(case, index=None):
+        tree = root / case
+        shutil.copytree(data, tree)
+        test_env = {**env, "KARDYN_GAME_DATA_HOME": str(tree)}
+        trace = root / f"{case}.trace"
+        args = ["strace", "-qq", "-y", "-e", "trace=fsync", "-o", str(trace)]
+        if index is not None:
+            args.extend(["-e", f"inject=fsync:signal=SIGKILL:when={index}"])
+        result = subprocess.run([*args, output / "writer", "--headless", "--ticks", "1"],
+                                cwd=root, env=test_env, timeout=60, capture_output=True, text=True)
+        require(result.returncode == (0 if index is None else -signal.SIGKILL),
+                f"{case}: unexpected exit {result.returncode}: {result.stderr}")
+        return tree, trace
+
+    control, trace = interrupt("control")
+    completed = snapshot_tree(control)
+    for case, index in interruption_points(trace.read_text()).items():
+        tree, _ = interrupt(case, index)
+        saves, = tree.glob("kardyn/games/*/saves")
+        journal = saves / ".kardyn-init"
+        prepared = case == "prepared"
+        require((journal / "decision").read_bytes() == (b"" if prepared else b"\x01"),
+                f"{case}: wrong journal decision")
+        # Count complete files before recovery to prove the interruption
+        # actually happened at the intended stage, including a partial publish.
+        published = 0
+        for name in ("preferences/settings.json", "progress.json"):
+            key = (saves / name).relative_to(tree).as_posix()
+            digest = file_digest(tree / key)
+            require(original[key] != completed[key] and digest in (original[key], completed[key]),
+                    f"{case}: missing update or torn file at {name}")
+            published += int(digest == completed[key])
+        require(published == int(case == "published-one"), f"{case}: unexpected publish count")
+        for launch in (1, 2):
+            restart = {**env, **temporary_env(root / f"{case}-temp-{launch}"),
+                       "KARDYN_GAME_DATA_HOME": str(tree)}
+            result = run(root / "native/checkpoint", "--headless", "--ticks", "1",
+                         cwd=root, env=restart)
+            expected = "43 fireKey=KeyK" if prepared else "99 fireKey=KeyX"
+            require_game_log(result, f"resume checkpoint={expected}", case)
+            require_unchanged(tree, original if prepared else completed, case)
+            require(not journal.exists(), f"{case}: journal still present")
+        print(f"PASS {case} recovered both files across two cold starts")
+    require_unchanged(data, original, "Original candidate saves")
+
+
+def check_upgrade(baseline, candidate, baseline_version, negative, interrupt_saves=False):
     with tempfile.TemporaryDirectory(prefix="kardyn-upgrade-") as directory:
         root = Path(directory).resolve()
         env = isolated_env(root)
@@ -360,6 +431,8 @@ def check_upgrade(baseline, candidate, baseline_version, negative):
         print(f"Baseline {old_version} ({baseline})\nCandidate {new_version} ({candidate})", flush=True)
 
         check_native_rebuild(baseline, candidate, root, env)
+        if interrupt_saves:
+            check_interrupted_saves(candidate, root, env)
         for template, check in (("signal-drift", check_signal_drift), ("third-person-3d", check_beacon)):
             run(baseline, "init", template, "--template", template, cwd=root, env=env)
             project = root / template
@@ -382,6 +455,10 @@ PUBLISHED = {
     "1.0.0-beta": {
         "x86_64-pc-windows-msvc": "77eb2f30bab196a195c74c10bdc81c4276fa6456220b6bda072a4659702fad9d",
         "x86_64-unknown-linux-gnu": "a076a9283dc0fea896769c367d6924a6bb6a88ffac062cf77ff3f9e0f8f3239f",
+    },
+    "1.0.0-rc": {
+        "x86_64-pc-windows-msvc": "2112e9137cfa9120df46cde30218a1cafc8f2528096e588bde22b7fd534c3ddf",
+        "x86_64-unknown-linux-gnu": "b01b50c7c4e116e5b19bdc1bccea21239f7692157f6a0e74f0d5748a01bc9936",
     },
 }
 
@@ -418,16 +495,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--baseline", type=Path, help="Published native Kardyn executable")
-    source.add_argument("--published", action="store_true", help="Fetch the pinned stable or beta archive for Linux or Windows x86-64")
+    source.add_argument("--published", action="store_true", help="Fetch the pinned stable, beta or RC archive for Linux or Windows x86-64")
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate native Kardyn executable")
     parser.add_argument("--baseline-version", default="0.29.0", help="Expected baseline version (default: %(default)s)")
     parser.add_argument("--negative", action="store_true", help="Check that a zero-damage melee regression fails")
+    parser.add_argument("--interrupt-saves", action="store_true",
+                        help="Use Linux strace to interrupt a packaged game during save initialization")
     args = parser.parse_args()
+    if args.interrupt_saves and (sys.platform != "linux" or not shutil.which("strace")):
+        parser.error("--interrupt-saves requires Linux and strace")
     try:
         with tempfile.TemporaryDirectory(prefix="kardyn-baseline-") as directory:
             baseline = published_baseline(Path(directory), args.baseline_version) if args.published else args.baseline
             check_upgrade(baseline.resolve(strict=True), args.candidate.resolve(strict=True),
-                          args.baseline_version, args.negative)
+                          args.baseline_version, args.negative, args.interrupt_saves)
     except (GateFailure, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         print(f"FAIL upgrade check: {error}", file=sys.stderr)
         return 1

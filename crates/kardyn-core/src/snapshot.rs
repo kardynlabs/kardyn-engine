@@ -253,6 +253,9 @@ pub enum HudItem {
         border_color: [f32; 4],
         #[serde(default = "default_border_px")]
         border_px: f32,
+        /// Desktop corner radius as a fraction of the shorter side.
+        #[serde(default, skip_serializing_if = "square_panel")]
+        roundness: f32,
     },
     Bar {
         x: f32,
@@ -272,6 +275,10 @@ pub enum HudItem {
         #[serde(default)]
         align: TextAlign,
     },
+}
+
+fn square_panel(value: &f32) -> bool {
+    value.to_bits() == 0
 }
 
 fn default_border_px() -> f32 {
@@ -313,6 +320,7 @@ impl HudItem {
                     fill_color: af,
                     border_color: ab,
                     border_px: ap,
+                    roundness: ar,
                 },
                 Self::Panel {
                     x: bx,
@@ -322,6 +330,7 @@ impl HudItem {
                     fill_color: bf,
                     border_color: bb,
                     border_px: bp,
+                    roundness: br,
                 },
             ) => {
                 ax.to_bits() == bx.to_bits()
@@ -331,6 +340,7 @@ impl HudItem {
                     && f32_slice_bit_eq(af, bf)
                     && f32_slice_bit_eq(ab, bb)
                     && ap.to_bits() == bp.to_bits()
+                    && ar.to_bits() == br.to_bits()
             }
             (
                 Self::Bar {
@@ -669,6 +679,17 @@ fn lighting_bit_eq(a: &LightingDesc, b: &LightingDesc) -> bool {
         && a.ibl_diffuse.to_bits() == b.ibl_diffuse.to_bits()
         && a.ibl_specular.to_bits() == b.ibl_specular.to_bits()
         && a.environment_yaw_deg.to_bits() == b.environment_yaw_deg.to_bits()
+        && match (a.planar_reflection, b.planar_reflection) {
+            (Some(x), Some(y)) => {
+                f32_slice_bit_eq(&x.center, &y.center)
+                    && f32_slice_bit_eq(&x.half_extents, &y.half_extents)
+                    && x.strength.to_bits() == y.strength.to_bits()
+                    && x.ripple.to_bits() == y.ripple.to_bits()
+                    && x.water == y.water
+            }
+            (None, None) => true,
+            _ => false,
+        }
         && match (&a.reflection_probe, &b.reflection_probe) {
             (Some(x), Some(y)) => {
                 f32_slice_bit_eq(&x.center, &y.center)
@@ -1158,6 +1179,7 @@ mod tests {
             "ibl_specular",
             "environment_yaw_deg",
             "reflection_probe",
+            "planar_reflection",
         ] {
             assert!(original["lighting"].get(key).is_none());
         }
@@ -1186,6 +1208,58 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&changed).unwrap()).unwrap();
             assert_eq!(changed.first_bit_diff(&copy), None);
             assert_eq!(base.first_bit_diff(&copy).unwrap().field, "lighting");
+        }
+    }
+
+    #[test]
+    fn planar_reflection_snapshots_preserve_every_field_by_bits() {
+        let mut base = base_snapshot();
+        base.lighting.planar_reflection = Some(crate::PlanarReflection {
+            center: [0.; 3],
+            half_extents: [1.; 3],
+            strength: 0.,
+            ripple: 0.,
+            water: false,
+        });
+        for i in 0..6 {
+            let mut changed = base.clone();
+            let plane = changed.lighting.planar_reflection.as_mut().unwrap();
+            match i {
+                0 => plane.center[1] = -0.,
+                1 => plane.half_extents[2] = 3.,
+                2 => plane.strength = -0.,
+                3 => plane.ripple = -0.,
+                4 => plane.water = true,
+                _ => changed.lighting.planar_reflection = None,
+            }
+            let copy: WorldSnapshot =
+                serde_json::from_slice(&serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert_eq!(changed.first_bit_diff(&copy), None);
+            assert_eq!(base.first_bit_diff(&copy).unwrap().field, "lighting");
+        }
+    }
+
+    #[test]
+    fn legacy_hud_panels_stay_square_and_roundness_is_bit_exact() {
+        let mut base = base_snapshot();
+        let legacy = serde_json::json!({
+            "kind": "panel", "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0,
+            "fill_color": [0.0,0.0,0.0,1.0], "border_color": [1.0,1.0,1.0,1.0],
+            "border_px": 2.0
+        });
+        base.hud
+            .push(serde_json::from_value(legacy.clone()).unwrap());
+        assert_eq!(serde_json::to_value(&base.hud[0]).unwrap(), legacy);
+        for radius in [0.25, -0.0] {
+            let mut changed = base.clone();
+            let HudItem::Panel { roundness, .. } = &mut changed.hud[0] else {
+                unreachable!()
+            };
+            *roundness = radius;
+            let copy: WorldSnapshot =
+                serde_json::from_slice(&serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert_eq!(changed.first_bit_diff(&copy), None);
+            assert_eq!(base.first_bit_diff(&copy).unwrap().field, "hud");
         }
     }
 

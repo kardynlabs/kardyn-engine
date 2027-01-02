@@ -244,6 +244,7 @@ impl Flat {
             size,
             FrameViews {
                 frusta: &[None, None, None, None],
+                mirror: None,
                 occluders: &[],
             },
             Some(root),

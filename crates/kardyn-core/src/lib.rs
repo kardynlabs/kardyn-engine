@@ -38,9 +38,9 @@ pub use rng::DeterministicRng;
 pub use scene::{
     AlphaMode, AnimationDesc, BodyDesc, BodyType, CameraDesc, ColliderDesc, ColliderShape,
     EntityDesc, JointDesc, JointKind, LightingDesc, ParticleEmitterDesc, PhysicsMode,
-    PointLightDesc, PostProcessDesc, PrefabFile, PrefabTemplate, ReflectionProbe, RenderDesc,
-    RenderPrimitive, Scene, SceneError, SceneMeta, ScriptDesc, SpriteAtlasDesc, TileColliderSpan,
-    TileRenderCell, TilemapDesc, TrailDesc, TransformDesc, ValidationIssue,
+    PlanarReflection, PointLightDesc, PostProcessDesc, PrefabFile, PrefabTemplate, ReflectionProbe,
+    RenderDesc, RenderPrimitive, Scene, SceneError, SceneMeta, ScriptDesc, SpriteAtlasDesc,
+    TileColliderSpan, TileRenderCell, TilemapDesc, TrailDesc, TransformDesc, ValidationIssue,
 };
 pub use snapshot::{
     AnimationState, CollisionEvent, DebugLine, EntitySnapshot, HudItem, ParticleSnapshot, RaySpan,

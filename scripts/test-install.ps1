@@ -24,7 +24,7 @@ function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {
 function Expand-Archive {
     throw "reached extraction"
 }
-foreach ($scenario in "missing", "incorrect", "valid", "default", "v1.0.0-beta", "v1.0.0-rc", "v1.0.0", "latest") {
+foreach ($scenario in "missing", "incorrect", "valid", "default", "v1.0.0-beta", "v1.0.0-rc", "v1.0.0-rc.2", "v1.0.0", "latest") {
     $expectedTag = if ($scenario.StartsWith("v1.")) { $scenario } else { "v0.0.0" }
     $env:KARDYN_VERSION = if ($scenario -eq "latest") { "latest" } else { $expectedTag }
     if ($scenario -eq "default") {
@@ -38,6 +38,7 @@ foreach ($scenario in "missing", "incorrect", "valid", "default", "v1.0.0-beta",
         "default" { "reached extraction" }
         "v1.0.0-beta" { "reached extraction" }
         "v1.0.0-rc" { "reached extraction" }
+        "v1.0.0-rc.2" { "reached extraction" }
         "v1.0.0" { "reached extraction" }
         "latest" { "reached extraction" }
         default { throw "Unknown installer test scenario: $scenario" }

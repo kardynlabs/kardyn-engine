@@ -389,6 +389,8 @@ pub trait ScriptHost {
     fn set_parent(&mut self, _child: &str, _parent: Option<&str>, _bone: Option<&str>) -> bool {
         false
     }
+    /// Change only the vertical field of view of a 3D camera, in degrees.
+    fn set_camera_fov(&mut self, _degrees: f32) {}
     fn set_camera(&mut self, _pos: [f32; 3], _target: [f32; 3], _ortho_height: Option<f32>) {}
     fn shake_camera(&mut self, _intensity: f32, _duration: f32) {}
     fn set_post_process(&mut self, _spec: PostProcessUpdateSpec) {}
@@ -580,6 +582,21 @@ pub trait ScriptHost {
         _border: [f32; 4],
         _border_px: f32,
     ) {
+    }
+    /// Hosts without rounded geometry can keep drawing their regular panel.
+    #[allow(clippy::too_many_arguments)]
+    fn hud_rounded_panel(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: [f32; 4],
+        border: [f32; 4],
+        px: f32,
+        _roundness: f32,
+    ) {
+        self.hud_panel(x, y, w, h, fill, border, px);
     }
     #[allow(clippy::too_many_arguments)]
     fn hud_bar(
@@ -1085,6 +1102,11 @@ impl ScriptHost for SwitchableHost {
             .as_ref()
             .is_some_and(|h| h.borrow_mut().set_parent(child, parent, bone))
     }
+    fn set_camera_fov(&mut self, degrees: f32) {
+        if let Some(h) = &self.live {
+            h.borrow_mut().set_camera_fov(degrees);
+        }
+    }
     fn set_camera(&mut self, pos: [f32; 3], target: [f32; 3], ortho_height: Option<f32>) {
         if let Some(h) = &self.live {
             h.borrow_mut().set_camera(pos, target, ortho_height);
@@ -1398,6 +1420,22 @@ impl ScriptHost for SwitchableHost {
         if let Some(host) = &self.live {
             host.borrow_mut()
                 .hud_panel(x, y, w, h_sz, fill, border, border_px);
+        }
+    }
+    fn hud_rounded_panel(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: [f32; 4],
+        border: [f32; 4],
+        px: f32,
+        roundness: f32,
+    ) {
+        if let Some(host) = &self.live {
+            host.borrow_mut()
+                .hud_rounded_panel(x, y, w, h, fill, border, px, roundness);
         }
     }
     fn hud_bar(
@@ -2545,22 +2583,29 @@ fn install_in_ctx<'js>(
                   h_val: f64,
                   fill: rquickjs::function::Opt<Value<'js>>,
                   border: rquickjs::function::Opt<Value<'js>>,
-                  border_px: rquickjs::function::Opt<Value<'js>>| {
+                  args: rquickjs::function::Rest<Value<'js>>| {
                 let f_col = js_color_or(fill.0, [0.06, 0.09, 0.14, 0.82]);
                 let b_col = js_color_or(border.0, [0.35, 0.72, 1.0, 0.9]);
-                let b_px = match border_px.0 {
-                    None => 2.0,
-                    Some(v) if v.is_undefined() => 2.0,
-                    Some(v) => v.as_number().map_or(f32::NAN, |n| n as f32),
+                // QuickJS's FromParams supports seven positional parameters.
+                let style = |index: usize, default: f32| match args.0.get(index) {
+                    None => default,
+                    Some(v) if v.is_undefined() => default,
+                    Some(v) => js_val_to_f32(v).unwrap_or(f32::NAN),
                 };
-                h.borrow_mut().hud_panel(
+                let border_px = style(0, 2.0);
+                let roundness = style(1, 0.0);
+                if !border_px.is_finite() || !roundness.is_finite() {
+                    return;
+                }
+                h.borrow_mut().hud_rounded_panel(
                     x as f32,
                     y as f32,
                     w as f32,
                     h_val as f32,
                     f_col,
                     b_col,
-                    b_px,
+                    border_px,
+                    roundness,
                 );
             },
         )
@@ -2924,6 +2969,19 @@ fn install_in_ctx<'js>(
         )
         .map_err(js_err)?;
         bridge.set("setCamera", f).map_err(js_err)?;
+    }
+    {
+        let h = host.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |degrees: rquickjs::function::Opt<Value<'js>>| {
+                if let Some(degrees) = degrees.0.as_ref().and_then(js_val_to_f32) {
+                    h.borrow_mut().set_camera_fov(degrees);
+                }
+            },
+        )
+        .map_err(js_err)?;
+        bridge.set("setCameraFov", f).map_err(js_err)?;
     }
     {
         let h = host.clone();
@@ -4613,6 +4671,7 @@ mod tests {
         spawned: Vec<SpawnEntitySpec>,
         despawned: Vec<String>,
         sounds: Vec<String>,
+        panel_borders: Vec<f32>,
         logs: Vec<String>,
         assertion_failure: Option<String>,
     }
@@ -4670,6 +4729,18 @@ mod tests {
         fn play_sound(&mut self, clip: String, _vol: f32, _pitch: f32) {
             self.sounds.push(clip);
         }
+        fn hud_panel(
+            &mut self,
+            _x: f32,
+            _y: f32,
+            _w: f32,
+            _h: f32,
+            _fill: [f32; 4],
+            _border: [f32; 4],
+            border_px: f32,
+        ) {
+            self.panel_borders.push(border_px);
+        }
         fn is_key_down(&self, key: &str) -> bool {
             key == "KeyD"
         }
@@ -4709,6 +4780,23 @@ mod tests {
         fn take_assertion_failure(&mut self) -> Option<String> {
             self.assertion_failure.take()
         }
+    }
+
+    #[test]
+    fn rounded_panels_fall_back_to_existing_panel_hosts() {
+        let host = Rc::new(RefCell::new(MockHost::default()));
+        let mut rt = ScriptRuntime::new(host.clone()).unwrap();
+        rt.load_source(
+            "panel.ts",
+            r#"export function onInit(w) {
+                w.ui.panel(0, 0, 1, 1);
+                w.ui.panel(0, 0, 1, 1, undefined, undefined, 6, 0.5);
+                w.ui.panel(0, 0, 1, 1, undefined, undefined, 3, "invalid");
+            }"#,
+        )
+        .unwrap();
+        rt.call_init().unwrap();
+        assert_eq!(host.borrow().panel_borders, [2., 6.]);
     }
 
     #[test]

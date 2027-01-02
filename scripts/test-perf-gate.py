@@ -330,7 +330,22 @@ class PerfGateUnitTests(unittest.TestCase):
         self.assertTrue(ok["passed"])
         fail = pg.evaluate_soak_report(soak, max_throughput_drop_pct=10.0)
         self.assertFalse(fail["passed"])
-        self.assertTrue(any("throughput dropped" in f for f in fail["failures"]))
+        self.assertTrue(any("throughput dropped by 18.00%" in f for f in fail["failures"]))
+        # The native result alone does not account for the Python throughput gate.
+        mode = soak["modes"][0]
+        soak["modes"].append({**mode, "mode": "3d", "timing": {
+            **mode["timing"], "throughput_drift_pct": -10.0}})
+        mixed = pg.evaluate_soak_report(soak, max_throughput_drop_pct=10.0)
+        rows = [line for line in pg.format_soak_markdown(mixed).splitlines()
+                if line.startswith(("| 2d ", "| 3d "))]
+        self.assertEqual([r.split("|")[-2].strip() for r in rows], ["FAIL", "PASS"])
+        self.assertTrue(mode["passed"])
+        for value in (None, False, float("nan"), float("inf")):
+            mode["timing"]["throughput_drift_pct"] = value
+            with self.subTest(value=value):
+                self.assertFalse(pg.evaluate_soak_report(soak, 25.0)["passed"])
+        mode["passed"] = False
+        self.assertFalse(pg.evaluate_soak_report(soak)["passed"])
 
 
 class PerfGateCliTests(unittest.TestCase):

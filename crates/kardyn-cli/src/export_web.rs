@@ -9,6 +9,7 @@ pub fn export_web(source: &Path, out: &Path, title: Option<&str>, force: bool) -
     crate::publication::check_output(out, &canonical_scene, force)?;
     let base_dir = canonical_scene.parent().context("scene has no parent")?;
     let mut graph = crate::project::Graph::discover(&canonical_scene, Some(out), true)?;
+    graph.check_web_export(&canonical_scene)?;
     let entry_name = graph.scenes[&canonical_scene].0.scene.name.clone();
     let mut descriptors = BTreeMap::new();
     let mut snapshots = Vec::new();

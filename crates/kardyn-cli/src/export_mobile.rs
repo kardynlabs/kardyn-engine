@@ -44,7 +44,9 @@ fn stage_project(
         .file_name()
         .and_then(|n| n.to_str())
         .context("invalid scene name")?;
-    let (files, _) = crate::package::collect_dependencies(&scene, None, Some(out))?;
+    let graph = crate::project::Graph::discover(&scene, Some(out), true)?;
+    graph.check_mobile_export(if android { "Android" } else { "iOS" })?;
+    let (files, _) = crate::package::collect_from_graph(graph, &scene, None)?;
     crate::publication::protect_sources(out, files.values())?;
     let staging = crate::publication::staging_for(out)?;
     let ready = staging.path().join("ready");

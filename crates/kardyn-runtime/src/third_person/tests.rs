@@ -593,3 +593,44 @@ export function onFixedUpdate(w) {
         );
     }
 }
+
+#[test]
+fn camera_fov_changes_preserve_pose_and_reject_bad_angles() {
+    let mut sim = scene(
+        "[camera]\nfit_aspect = 1.5",
+        r#"
+export function onInit(w) { w.setCamera([2,3,4], [0,0,0]); w.setCameraFov(42); }
+export function onFixedUpdate(w) {
+    if (w.tick === 1) {
+        for (const f of [-50, 1, 179, 360, NaN, Infinity, -Infinity, null, "60"]) w.setCameraFov(f);
+    } else w.setCameraFov(w.tick === 2 ? 1.5 : 178.5);
+}
+"#,
+    );
+    let mut expected = sim.camera();
+    assert_eq!(expected.fov_deg, 42.);
+    assert_eq!(expected.position, [2., 3., 4.]);
+    assert_eq!(expected.fit_aspect, Some(1.5));
+    for fov in [42., 1.5, 178.5] {
+        sim.step_once().unwrap();
+        expected.fov_deg = fov;
+        assert_eq!(sim.camera(), expected);
+        assert_eq!(sim.snapshot().camera, expected);
+    }
+}
+
+#[test]
+fn camera_fov_ignores_2d_scenes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("camera.ts"),
+        "export function onInit(w) { w.setCameraFov(72); }",
+    )
+    .unwrap();
+    let scene = Scene::from_toml_str(
+        "[scene]\nname='ortho'\nmode='2d'\n[camera]\nfov_deg=48\n[[scripts]]\npath='camera.ts'",
+    )
+    .unwrap();
+    let sim = Simulation::from_scene(scene, dir.path()).unwrap();
+    assert_eq!(sim.camera().fov_deg, 48.);
+}

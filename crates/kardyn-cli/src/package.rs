@@ -236,7 +236,15 @@ pub(crate) fn collect_dependencies(
     replay: Option<InputLog>,
     output: Option<&Path>,
 ) -> Result<(BTreeMap<PathBuf, PathBuf>, kardyn_core::Scene)> {
-    let mut graph = crate::project::Graph::discover(canonical_scene, output, true)?;
+    let graph = crate::project::Graph::discover(canonical_scene, output, true)?;
+    collect_from_graph(graph, canonical_scene, replay)
+}
+
+pub(crate) fn collect_from_graph(
+    mut graph: crate::project::Graph<'_>,
+    canonical_scene: &Path,
+    replay: Option<InputLog>,
+) -> Result<(BTreeMap<PathBuf, PathBuf>, kardyn_core::Scene)> {
     let (scene, scripts) = graph
         .scenes
         .remove(canonical_scene)

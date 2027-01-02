@@ -1587,6 +1587,12 @@ impl ScriptHost for SimCore {
         self.set_parent_by_name(child, parent, bone)
     }
 
+    fn set_camera_fov(&mut self, degrees: f32) {
+        if self.scene.scene.mode == PhysicsMode::Mode3D && degrees > 1.0 && degrees < 179.0 {
+            self.camera.fov_deg = degrees;
+        }
+    }
+
     fn set_camera(&mut self, pos: [f32; 3], target: [f32; 3], ortho_height: Option<f32>) {
         let pos_ok = pos.iter().all(|v| v.is_finite());
         let target_ok = target.iter().all(|v| v.is_finite());
@@ -2293,12 +2299,27 @@ impl ScriptHost for SimCore {
         border_color: [f32; 4],
         border_px: f32,
     ) {
+        self.hud_rounded_panel(x, y, w, h, fill_color, border_color, border_px, 0.);
+    }
+
+    fn hud_rounded_panel(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill_color: [f32; 4],
+        border_color: [f32; 4],
+        border_px: f32,
+        roundness: f32,
+    ) {
         if self.hud.len() < MAX_HUD_ITEMS
             && x.is_finite()
             && y.is_finite()
             && w.is_finite()
             && h.is_finite()
             && border_px.is_finite()
+            && roundness.is_finite()
             && fill_color.iter().all(|v| v.is_finite())
             && border_color.iter().all(|v| v.is_finite())
         {
@@ -2310,6 +2331,12 @@ impl ScriptHost for SimCore {
                 fill_color,
                 border_color,
                 border_px: border_px.clamp(0.0, 24.0),
+                // Square panels omit this field on the wire, so canonicalize -0.
+                roundness: if roundness <= 0.0 {
+                    0.0
+                } else {
+                    roundness.min(0.5)
+                },
             });
         }
     }
@@ -5983,6 +6010,67 @@ render = { primitive = "sphere", size = [0.15, 0.15, 0.15] }
             moved > 0.15,
             "bone-socket child beacon should follow animated Tip joint (moved={moved:.3}, p0={beacon0:?}, p30={beacon30:?})"
         );
+    }
+
+    #[test]
+    fn panels_preserve_legacy_snapshots_and_bound_desktop_styles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("panels.ts"),
+            r#"export function onFixedUpdate(w) {
+                w.ui.panel(0, 0, 1, 1);
+                const panel = (border, radius) =>
+                    w.ui.panel(0, 0, 1, 1, undefined, undefined, border, radius);
+                panel(undefined, undefined);
+                panel(undefined, -0);
+                panel(-10, -1);
+                panel(42, 1);
+                panel(5, 0.125);
+                for (const bad of [NaN, Infinity, -Infinity, "2", null]) {
+                    panel(bad, 0.5);
+                    panel(2, bad);
+                }
+            }"#,
+        )
+        .unwrap();
+        let scene = Scene::from_toml_str(
+            "[scene]\nname='panels'\nmode='2d'\n[[scripts]]\npath='panels.ts'",
+        )
+        .unwrap();
+        let mut sim = Simulation::from_scene(scene, dir.path()).unwrap();
+        sim.step_once().unwrap();
+        let hud = sim.snapshot().hud;
+        let styles = hud
+            .iter()
+            .map(|item| {
+                let HudItem::Panel {
+                    border_px,
+                    roundness,
+                    ..
+                } = item
+                else {
+                    panic!("unexpected item {item:?}");
+                };
+                (*border_px, *roundness)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            styles,
+            [
+                (2., 0.),
+                (2., 0.),
+                (2., 0.),
+                (0., 0.),
+                (24., 0.5),
+                (5., 0.125)
+            ]
+        );
+        for item in hud {
+            let json = serde_json::to_value(&item).unwrap();
+            let square = matches!(item, HudItem::Panel { roundness: 0.0, .. });
+            assert_eq!(json.get("roundness").is_none(), square);
+            assert!(item.bit_eq(&serde_json::from_value(json).unwrap()));
+        }
     }
 
     #[test]

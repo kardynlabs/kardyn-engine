@@ -246,6 +246,24 @@ pub struct LightingDesc {
     pub environment_yaw_deg: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflection_probe: Option<ReflectionProbe>,
+    /// Opt-in desktop reflection of opaque geometry across a horizontal surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planar_reflection: Option<PlanarReflection>,
+}
+
+/// One bounded horizontal mirror. Thickness is the allowed displacement above and below center.y.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanarReflection {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+    pub strength: f32,
+    /// UV displacement for animated water. Zero gives a still surface.
+    #[serde(default)]
+    pub ripple: f32,
+    /// Attenuate reflected radiance with the Fresnel response of water.
+    #[serde(default)]
+    pub water: bool,
 }
 
 fn neutral_ibl(value: &f32) -> bool {
@@ -497,6 +515,7 @@ impl Default for LightingDesc {
             ibl_specular: default_ibl_intensity(),
             environment_yaw_deg: 0.0,
             reflection_probe: None,
+            planar_reflection: None,
         }
     }
 }
@@ -1330,6 +1349,38 @@ impl Scene {
                     path: "lighting.environment_yaw_deg".into(),
                     message: "must be finite".into(),
                 });
+            }
+            if let Some(plane) = light.planar_reflection {
+                if self.scene.mode != PhysicsMode::Mode3D {
+                    issues.push(ValidationIssue {
+                        path: "lighting.planar_reflection".into(),
+                        message: "requires a 3D scene".into(),
+                    });
+                }
+                if !all_finite(&plane.center) {
+                    issues.push(ValidationIssue {
+                        path: "lighting.planar_reflection.center".into(),
+                        message: "coordinates must be finite".into(),
+                    });
+                }
+                if !all_finite(&plane.half_extents) || plane.half_extents.iter().any(|&v| v <= 0.0)
+                {
+                    issues.push(ValidationIssue {
+                        path: "lighting.planar_reflection.half_extents".into(),
+                        message: "each half extent must be finite and positive".into(),
+                    });
+                }
+                for (name, value, maximum) in [
+                    ("strength", plane.strength, 1.0),
+                    ("ripple", plane.ripple, 0.1),
+                ] {
+                    if !(0.0..=maximum).contains(&value) {
+                        issues.push(ValidationIssue {
+                            path: format!("lighting.planar_reflection.{name}"),
+                            message: format!("must be finite and in [0, {maximum}]"),
+                        });
+                    }
+                }
             }
             if let Some(probe) = &light.reflection_probe {
                 if self.scene.mode != PhysicsMode::Mode3D
@@ -2950,6 +3001,80 @@ cone_deg = 180.0
         let err = Scene::from_toml_str(invalid).unwrap_err().to_string();
         assert!(err.contains("lights[0].direction"));
         assert!(err.contains("lights[0].cone_deg"));
+    }
+
+    #[test]
+    fn planar_reflection_requires_bounded_3d_surface() {
+        let valid = r#"[scene]
+name = "lake"
+mode = "3d"
+[lighting.planar_reflection]
+center = [0, 0, 0]
+half_extents = [4, 0.1, 4]
+strength = 0.7
+"#;
+        let scene = Scene::from_toml_str(valid).unwrap();
+        let plane = scene.lighting.unwrap().planar_reflection.unwrap();
+        assert_eq!(plane.ripple, 0.0);
+        assert!(!plane.water);
+
+        let invalid = valid
+            .replace("3d", "2d")
+            .replace("[0, 0, 0]", "[nan, 0, 0]")
+            .replace("[4, 0.1, 4]", "[4, 0, inf]")
+            .replace("0.7", "-0.7");
+        let SceneError::Validation(count, report) =
+            Scene::from_toml_str(&format!("{invalid}ripple = nan")).unwrap_err()
+        else {
+            panic!("expected validation diagnostics");
+        };
+        assert_eq!(count, 5);
+        for suffix in ["", ".center", ".half_extents", ".strength", ".ripple"] {
+            let path = format!("lighting.planar_reflection{suffix}");
+            assert!(report.0.iter().any(|issue| issue.path == path), "{path}");
+        }
+        for malformed in [
+            valid.replace("0.1", "0.0"),
+            valid.replace("0.7", "1.1"),
+            valid.replace("0.7", "nan"),
+            valid.replace("[0, 0, 0]", "[0, 0]"),
+            valid.replace("strength", "strenght"),
+            format!("{valid}ripple = 0.11"),
+            format!("{valid}ripple = -0.01"),
+            format!("{valid}water = 1"),
+            format!("{valid}unknown = true"),
+        ] {
+            assert!(Scene::from_toml_str(&malformed).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn planar_reflection_is_optional_and_round_trips_in_json() {
+        let mut scene = serde_json::json!({
+            "scene": {"name":"lake", "mode":"3d"},
+            "lighting": {}
+        });
+        let legacy = Scene::from_json_str(&scene.to_string()).unwrap();
+        let encoded = serde_json::to_value(legacy).unwrap();
+        assert!(encoded["lighting"].get("planar_reflection").is_none());
+        assert!(encoded["scene"].get("schema_version").is_none());
+
+        scene["lighting"]["planar_reflection"] = serde_json::json!({
+            "center": [0, 1, 0], "half_extents": [4, 0.1, 4],
+            "strength": 1, "ripple": 0.1, "water": true
+        });
+        let water = Scene::from_json_str(&scene.to_string()).unwrap();
+        let copy = Scene::from_json_str(&serde_json::to_string(&water).unwrap()).unwrap();
+        assert_eq!(water.lighting, copy.lighting);
+        scene["lighting"]["planar_reflection"]["strength"] = serde_json::json!(0);
+        assert!(Scene::from_json_str(&scene.to_string()).is_ok());
+        scene["lighting"]["planar_reflection"]["half_extents"] = serde_json::json!([1, -1, 1]);
+        let error = Scene::from_json_str(&scene.to_string()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("lighting.planar_reflection.half_extents")
+        );
     }
 
     #[test]

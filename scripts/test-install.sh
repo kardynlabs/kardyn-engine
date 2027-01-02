@@ -39,7 +39,7 @@ done
 expected_tag=v0.29.0
 (unset KARDYN_VERSION; scenario=valid sh install.sh)
 test "$("$KARDYN_INSTALL_DIR/kardyn" --version)" = "fixture-$expected_tag"
-for expected_tag in v0.0.0 v1.0.0-beta v1.0.0-rc v1.0.0; do
+for expected_tag in v0.0.0 v1.0.0-beta v1.0.0-rc v1.0.0-rc.2 v1.0.0; do
   KARDYN_VERSION="$expected_tag" scenario=valid sh install.sh
   test "$("$KARDYN_INSTALL_DIR/kardyn" --version)" = "fixture-$expected_tag"
 done

@@ -46,7 +46,7 @@ class PreviewTests(unittest.TestCase):
         self.enterContext(patch.object(preview, "fetch", side_effect=responses.__getitem__))
 
     def test_signed_preview_and_exclusive_output(self):
-        for tag in preview.PREVIEWS:
+        for tag in ("v1.0.0-beta", "v1.0.0-rc", "v1.0.0-rc.2"):
             self.fixture(tag)
             with patch.object(preview.subprocess, "run") as verify:
                 preview.verify(*self.args)
@@ -66,7 +66,7 @@ class PreviewTests(unittest.TestCase):
                 (self.ref["object"], dict(sha="b" * 40)),
                 (self.release, dict(draft=True)), (self.release, dict(prerelease=False)),
                 (self.release, dict(published_at="2999-01-01T00:00:00Z")),
-                (self.latest, dict(tag_name="v1.0.0-rc")),
+                (self.latest, dict(tag_name="v1.0.0-rc.2")),
                 (self.assets[0], dict(browser_download_url="https://example.org/file")),
                 (self.assets[0], dict(name="../file")), (self.assets[0], dict(state="new")),
                 (self.assets[0], dict(size=0)), (self.assets[0], dict(digest="sha256:bad")),

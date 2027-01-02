@@ -2040,7 +2040,7 @@ impl RenderCore {
         if matches!(self.env_cache_key, EnvCacheKey::File(_, _)) {
             self.reset_env_to_default();
         }
-        self.shadow_signatures = [None; 3];
+        self.clear_shadow_cache(true);
     }
 
     fn evict_gpu_asset(&mut self, canon_str: &str) -> bool {
@@ -2075,7 +2075,7 @@ impl RenderCore {
 
         if removed {
             self.material_bgs.clear();
-            self.shadow_signatures = [None; 3];
+            self.clear_shadow_cache(false);
         }
         removed
     }
