@@ -31,7 +31,7 @@ fn sdk_matches_the_reviewed_declarations_and_starter() {
     // Compare with the previous declarations before accepting a new digest.
     assert_eq!(
         hex::encode(digest(&SHA256, sdk.as_bytes())),
-        "c6ae2be085aeb98d007669b5692a2d496b40df80a7001aa4c2381545616a717e",
+        "1d0d6034a4e9b1e450a659df6eb0a5274128b81f6876928218988e2ef937f09c",
         "review sdk/kardyn.d.ts for changes to the TypeScript contract"
     );
     assert_eq!(
@@ -150,4 +150,44 @@ fn project_reports_and_replay_stream_keep_their_public_shapes() {
         })
         .collect();
     assert_eq!(ticks, [0, 60, 120, 121]);
+}
+
+#[test]
+fn desktop_rendering_options_are_visible_in_inspect_and_preserve_legacy_defaults() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let scene = "[scene]\nname='mirror'\nmode='3d'\n[[scripts]]\npath='camera.ts'\n";
+    let plane =
+        "[lighting.planar_reflection]\ncenter=[0,0,0]\nhalf_extents=[4,0.05,4]\nstrength=0.75\n";
+    let inspect = || -> Value {
+        serde_json::from_str(&run(root, &["inspect", "scene.toml", "--ticks", "2"], true)).unwrap()
+    };
+    std::fs::write(root.join("scene.toml"), scene).unwrap();
+    std::fs::write(
+        root.join("camera.ts"),
+        "export function onFixedUpdate(w) { w.ui.panel(0,0,0.3,0.2); }",
+    )
+    .unwrap();
+    let legacy = inspect();
+    assert!(legacy["lighting"].get("planar_reflection").is_none());
+    assert!(legacy["hud"][0].get("roundness").is_none());
+    assert_eq!(legacy["hud"][0]["border_px"], 2.0);
+
+    std::fs::write(root.join("scene.toml"), format!("{scene}{plane}")).unwrap();
+    std::fs::write(
+        root.join("camera.ts"),
+        r#"
+        export function onFixedUpdate(w) {
+            w.setCameraFov?.(42);
+            w.ui.panel(0,0,0.3,0.2,[0,0,0,1],[1,1,1,1],2,0.25);
+        }
+    "#,
+    )
+    .unwrap();
+    let styled = inspect();
+    assert_eq!(styled["lighting"]["planar_reflection"]["strength"], 0.75);
+    assert_eq!(styled["camera"]["fov_deg"], 42.0);
+    assert_eq!(styled["camera"]["position"], legacy["camera"]["position"]);
+    assert_eq!(styled["hud"][0]["roundness"], 0.25);
+    assert_eq!(styled, inspect());
 }

@@ -82,7 +82,7 @@ Present when `--render` is set. Units: `time` in `ms`, `timestamp_period` in `ns
 - `passes_ms`: Per-pass distributions keyed by pass name:
   - `shadow_near`, `shadow_far`, `shadow_spot`: Shadow map cascades and spotlight shadow map. Cached rigid shadow layers that are skipped on a frame do not emit timestamps for that frame, which is reflected in each pass distribution's `count`.
   - `planar_reflection_depth` prepares depth for a capture with masked geometry when its scissor covers at least 48,000 capture pixels. Smaller captures skip this pass.
-  - `planar_reflection` measures the experimental desktop reflection color pass at half the internal width and height. Its `count` excludes frames without a capture. Shading the reflective surface itself is part of the main scene pass.
+  - `planar_reflection` measures the opt-in desktop reflection color pass at half the internal width and height. Its `count` excludes frames without a capture. Shading the reflective surface itself is part of the main scene pass.
   - `depth_prepass` draws depth before shading opaque and masked geometry. Include this work when comparing the main scene against an older renderer.
   - `hdr_main` or `main`: Main scene geometry, skybox, transparent, and debug pass.
   - `ssao_depth` copies depth sample zero into a single-sample texture for ambient occlusion when MSAA is enabled. Single-sample rendering skips this pass.

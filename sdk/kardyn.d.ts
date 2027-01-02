@@ -531,11 +531,12 @@ export interface HudApi {
   rect(x: number, y: number, w: number, h: number, color?: [number, number, number, number]): void;
   /**
    * Draw a filled panel with an inset border. On desktop, borderPx defaults to 2
-   * and is clamped to 0 through 24 pixels. The optional experimental roundness
+   * and is clamped to 0 through 24 pixels. The optional roundness
    * sets the corner radius as a fraction of the shorter side in pixels, clamped
    * to 0 through 0.5. Zero (the default) keeps square corners. At 0.5 a square
    * becomes a circle and a rectangle becomes a pill. Web panels stay square.
    * Desktop skips the panel if either numeric style argument is non-finite.
+   * @stability stable-candidate
    */
   panel(
     x: number,
@@ -1090,7 +1091,7 @@ export interface WorldApi {
    * its aspect fitting. Only finite angles strictly between 1 and 179 degrees
    * apply. Ignored in 2D. Use `world.setCameraFov?.(degrees)` in shared scripts.
    * @target desktop
-   * @stability experimental
+   * @stability stable-candidate
    */
   setCameraFov?(degrees: number): void;
   shakeCamera(intensity: number, duration: number): void;

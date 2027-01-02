@@ -37,3 +37,25 @@ For each surface point inside the box, the shader finds where the reflected ray 
 `fade` ranges from 0 to 1 and defaults to 0.15. A value of 0.2 fades over the outer 20 percent of each half extent. Zero gives a hard boundary. Surface roughness selects progressively softer texture levels and reduces the local correction by a factor of `1 - roughness²`. A fully rough surface uses the distant lookup throughout the box.
 
 The probe reuses the sky image. Moving characters, lights and geometry do not appear in the reflected image unless they were part of that capture. These controls apply to native rendering. The standalone browser player does not simulate local reflections.
+
+## Desktop planar reflections in RC.2
+
+Use one horizontal plane to reflect moving objects, the sky and opaque or alpha-tested scenery on water or a floor. A reflection probe samples a static panorama. Keep the probe for surfaces outside the plane. The plane does not create geometry. Place a visible, upward-facing surface inside its bounds.
+
+```toml
+[lighting.planar_reflection]
+center = [0, 0, 0]
+half_extents = [20, 0.04, 12]
+strength = 0.8
+water = true
+ripple = 0.0013
+```
+
+The center sets the plane height. Each half extent must be positive. Keep the Y range tight to avoid reflecting on unrelated geometry. Set strength from 0 to 1. Water mode varies the reflection with the viewing angle. Ripple ranges from 0 to 0.1. Omit both for a still mirror. The capture uses half the internal width and height, rounded up, and excludes transparent objects and HUD overlays. [Check the GPU timings](profiling.md) with the same camera and replay, then compare with strength zero.
+
+### Compatibility
+
+- Existing scenes keep their original lighting. Omit the entire table for browser or mobile exports, and before opening a copy with an earlier engine. Older parsers reject the new field even when strength is zero.
+- Call `world.setCameraFov?.(42)` with the RC.2 SDK for a vertical 3D angle in degrees. Values must be finite and strictly between 1 and 179. The optional call keeps the scene angle on a browser player or older runtime without the method.
+- The optional eighth argument to `world.ui.panel` sets the corner radius as a fraction of the shorter side. Use 0 for square corners or 0.5 for a pill. The browser keeps square corners.
+- Rust integrations that construct `LightingDesc` or `HudItem::Panel` directly should supply `planar_reflection: None` and `roundness: 0.0` respectively to retain the previous appearance. Existing scene and snapshot data load with those defaults.
