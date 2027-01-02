@@ -242,7 +242,7 @@ jobs:
             if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
             CMAKE_OSX_ARCHITECTURES="$arch" cargo build --release --locked --target "$target" \
               -p kardyn-cli --bin kardyn -p kardyn-runtime --example sparkshift
-            verify_release_telemetry "target/$target/release/kardyn"
+            verify_release_telemetry "target/$target/release/kardyn" "$arch"
             out="mac-binaries/$target"
             mkdir -p "$out/examples"
             for bin in kardyn examples/sparkshift; do
