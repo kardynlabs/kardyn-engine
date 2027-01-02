@@ -31,6 +31,8 @@
 
 ## Install
 
+Configured CLI builds report pseudonymous project activity to PostHog US by default. To opt out, tell your agent to run `kardyn telemetry disable` before creating a project. [What gets sent](#development-telemetry)
+
 ### Give your agent a game to build
 
 Copy this prompt into a coding agent with terminal access in an empty workspace. The Kardyn CLI includes a playable starter, the TypeScript API and replay inputs.
@@ -165,7 +167,7 @@ Native downloads support Linux (x86_64), macOS (Apple silicon and Intel) and Win
 
 ### Development telemetry
 
-The development CLI reports pseudonymous usage to PostHog US by default when configured. Run `kardyn telemetry disable` before opening a project to opt out. Exported games do not send telemetry. See [project IDs, fingerprints and telemetry](docs/fingerprints-and-telemetry.md).
+Check `kardyn telemetry status` to see whether your build is configured and enabled. On first use, the CLI shows a notice and queues events locally. A later command can upload them. Use `kardyn telemetry inspect` to review the queue or `kardyn telemetry disable` to clear it and opt out. Exported games do not send telemetry. See [project IDs, fingerprints and telemetry](docs/fingerprints-and-telemetry.md).
 
 ## Build and contribute
 

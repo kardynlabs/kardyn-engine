@@ -72,11 +72,17 @@ jobs:
       - name: Build and package release archive
         shell: bash
         env:
+          KARDYN_POSTHOG_PROJECT_TOKEN: ${{ secrets.KARDYN_POSTHOG_PROJECT_TOKEN }}
           KARDYN_SIGNING_KEY_FILE: ${{ steps.signing.outputs.key_file }}
           CMAKE_OSX_ARCHITECTURES: ${{ matrix.cmake_osx_arch }}
         run: |
           set -euo pipefail
+          source scripts/release-telemetry.sh
+          configure_release_telemetry
           bash ./scripts/package-release.sh dist "${{ matrix.target }}"
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          verify_release_telemetry "target/${{ matrix.target }}/release/kardyn$suffix"
 
       - name: Remove temporary signing key
         if: always()
@@ -101,6 +107,11 @@ jobs:
           export KARDYN_TELEMETRY=0
           cd "$(dirname "$bin")"
           test "$("$bin" --version)" = "kardyn ${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REPOSITORY" == kardynlabs/kardyn-engine ]]; then
+            status="$("$bin" telemetry status)"
+            grep -Fq '"configured":true' <<< "$status"
+            grep -Fq '"enabled":false' <<< "$status"
+          fi
           "$bin" init "$tmp/relay-garden" --template top-down-2d
           cmp sdk/kardyn.d.ts "$tmp/relay-garden/sdk/kardyn.d.ts"
           "$bin" validate "$tmp/relay-garden"
@@ -220,13 +231,18 @@ jobs:
 
       - name: Compile and check both Mac architectures
         shell: bash
+        env:
+          KARDYN_POSTHOG_PROJECT_TOKEN: ${{ github.ref_type == 'tag' && secrets.KARDYN_POSTHOG_PROJECT_TOKEN || '' }}
         run: |
           set -euo pipefail
+          source scripts/release-telemetry.sh
+          configure_release_telemetry
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             arch="${target%%-*}"
             if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
             CMAKE_OSX_ARCHITECTURES="$arch" cargo build --release --locked --target "$target" \
               -p kardyn-cli --bin kardyn -p kardyn-runtime --example sparkshift
+            verify_release_telemetry "target/$target/release/kardyn"
             out="mac-binaries/$target"
             mkdir -p "$out/examples"
             for bin in kardyn examples/sparkshift; do

@@ -28,6 +28,8 @@ else
     cat <<GUIDE
 ## Run the bundled CLI
 
+Run \`$bin telemetry status\` to check configuration. Configured developer CLIs report pseudonymous project activity to PostHog US by default. Run \`$bin telemetry disable\` before your first project to opt out. Exported games do not report. [Telemetry details](docs/fingerprints-and-telemetry.md)
+
 Extract the entire archive, open a terminal in the extracted directory and use the included executable. This keeps the [SDK](sdk/kardyn.d.ts) and [examples](examples/) on the same version as the engine.
 
 \`\`\`text
