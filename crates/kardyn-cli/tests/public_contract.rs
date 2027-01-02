@@ -31,7 +31,7 @@ fn sdk_matches_the_reviewed_declarations_and_starter() {
     // Compare with the previous declarations before accepting a new digest.
     assert_eq!(
         hex::encode(digest(&SHA256, sdk.as_bytes())),
-        "ebc6b968feb17e75128e443c37a09706ab9e4337642404ca9c9d8860ad02496a",
+        "c6ae2be085aeb98d007669b5692a2d496b40df80a7001aa4c2381545616a717e",
         "review sdk/kardyn.d.ts for changes to the TypeScript contract"
     );
     assert_eq!(

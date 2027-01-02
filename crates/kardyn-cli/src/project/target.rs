@@ -62,6 +62,39 @@ pub(crate) struct TargetReport {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+impl Graph<'_> {
+    pub(crate) fn check_web_export(&self, entry: &Path) -> Result<()> {
+        // Preserve the export behavior of older games. The full set of browser
+        // diagnostics remains available through validate and doctor.
+        let mut report = validate_target(self, Target::Web)?;
+        report
+            .diagnostics
+            .retain(|d| matches!(d.capability, "planar_reflection" | "camera_fov"));
+        if !report.diagnostics.is_empty() {
+            report.compatible = false;
+            report.error_count = report.diagnostics.len();
+            anyhow::bail!("{}", format_failure(&self.relative(entry)?, &report));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_mobile_export(&self, platform: &str) -> Result<()> {
+        for (path, (scene, _)) in &self.scenes {
+            if scene
+                .lighting
+                .as_ref()
+                .is_some_and(|l| l.planar_reflection.is_some())
+            {
+                anyhow::bail!(
+                    "{}: lighting.planar_reflection requires the desktop 3D renderer. Omit it for {platform} exports.",
+                    self.relative(path)?
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn validate_target(graph: &Graph<'_>, target: Target) -> Result<TargetReport> {
     let mut diagnostics = Vec::new();
     match target {
@@ -251,6 +284,25 @@ fn check_web_scene(rel_scene: &str, scene: &Scene, out: &mut Vec<Diagnostic>) {
         });
     }
 
+    if scene
+        .lighting
+        .as_ref()
+        .and_then(|l| l.planar_reflection.as_ref())
+        .is_some()
+    {
+        out.push(Diagnostic {
+            file: rel_scene.to_owned(),
+            line: None,
+            column: None,
+            capability: "planar_reflection",
+            severity: Severity::Error,
+            location: Some("lighting.planar_reflection".into()),
+            symbol: "lighting.planar_reflection".into(),
+            message: "planar reflections require the desktop 3D renderer and are not supported on target 'web'".into(),
+            help: "Export with '--native', or omit 'lighting.planar_reflection' for browser builds.".into(),
+        });
+    }
+
     if let Some(pp) = &scene.post_process
         && !pp.decals.is_empty()
     {
@@ -394,6 +446,13 @@ const WEB_SCRIPT_RULES: &[ScriptRule] = &[
         symbol: "world.setEmitter",
         message: "persistent entity particle emitters and lifetime curves are not implemented in the browser runtime ('world.setEmitter' is undefined on target 'web')",
         help: "Validate and export for '--target desktop', use one-shot 'world.spawnParticles(...)' bursts on web, or guard optional emitter calls with 'typeof world.setEmitter === \"function\"' or 'world.setEmitter?.(...)'.",
+    },
+    ScriptRule {
+        method: "setCameraFov",
+        capability: "camera_fov",
+        symbol: "world.setCameraFov",
+        message: "runtime field of view changes are not supported on target 'web'",
+        help: "Set camera.fov_deg in the scene or guard world.setCameraFov?.(degrees) for web builds.",
     },
     ScriptRule {
         method: "setPostProcess",

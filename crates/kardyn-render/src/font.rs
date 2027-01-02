@@ -504,11 +504,81 @@ pub fn build_hud_geometry(
                 fill_color,
                 border_color,
                 border_px,
+                roundness,
             } => {
                 let px = (x * w_f).round();
                 let py = (y * h_f).round();
                 let pw = (w * w_f).round();
                 let ph = (h * h_f).round();
+                if pw <= 0.
+                    || ph <= 0.
+                    || !(px + pw).is_finite()
+                    || !(py + ph).is_finite()
+                    || !roundness.is_finite()
+                    || !border_px.is_finite()
+                {
+                    continue;
+                }
+                // A triangle fan plus a border strip also covers pills and circular maps.
+                // Keep the original quad path for all existing square panels.
+                let radius = roundness.clamp(0., 0.5) * pw.min(ph);
+                if radius >= 0.5 {
+                    let thickness = border_px.clamp(0., 24.).min(pw.min(ph) * 0.5);
+                    let draw_border = thickness > 0. && border_color[3] > 0.;
+                    if !draw_border && fill_color[3] <= 0. {
+                        continue;
+                    }
+                    let segments = (radius * 0.45).ceil().clamp(4., 24.) as u32;
+                    let base = verts.len() as u32;
+                    let vertex = |x: f32, y: f32, color| HudVertex {
+                        pos_ndc: [x / w_f * 2. - 1., 1. - y / h_f * 2.],
+                        color,
+                        uv: SOLID_UV,
+                    };
+                    verts.push(vertex(px + pw * 0.5, py + ph * 0.5, *fill_color));
+                    // Once the border exceeds the radius the inner corners
+                    // become square, but its straight edges still move inward.
+                    let inner_radius = (radius - thickness).max(0.);
+                    let inner_offset = radius.max(thickness);
+                    for (corner, (x, y, sx, sy)) in [
+                        (px + pw, py + ph, -1., -1.),
+                        (px, py + ph, 1., -1.),
+                        (px, py, 1., 1.),
+                        (px + pw, py, -1., 1.),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        for i in 0..=segments {
+                            let (dy, dx) = ((corner as f32 + i as f32 / segments as f32)
+                                * std::f32::consts::FRAC_PI_2)
+                                .sin_cos();
+                            let edge = |offset: f32, r: f32, c| {
+                                vertex(x + sx * offset + r * dx, y + sy * offset + r * dy, c)
+                            };
+                            verts.push(edge(radius, radius, *fill_color));
+                            verts.push(edge(radius, radius, *border_color));
+                            verts.push(edge(inner_offset, inner_radius, *border_color));
+                        }
+                    }
+                    let count = 4 * (segments + 1);
+                    let outer = |i: u32| base + 1 + i % count * 3;
+                    // Composite the entire fill first. A wide border can
+                    // overlap several neighboring triangles of the fan.
+                    if fill_color[3] > 0. {
+                        for i in 0..count {
+                            indices.extend_from_slice(&[base, outer(i + 1), outer(i)]);
+                        }
+                    }
+                    if draw_border {
+                        for i in 0..count {
+                            let a = outer(i);
+                            let b = outer(i + 1);
+                            indices.extend_from_slice(&[a + 1, a + 2, b + 1, b + 1, a + 2, b + 2]);
+                        }
+                    }
+                    continue;
+                }
                 push_solid_rect(&mut verts, &mut indices, px, py, pw, ph, *fill_color);
                 let b = border_px.clamp(0.0, 24.0).round();
                 if b > 0.0 && border_color[3] > 0.0 {
@@ -791,11 +861,67 @@ pub(crate) mod tests {
             fill_color: [0.05, 0.08, 0.12, 0.85],
             border_color: [0.3, 0.7, 1.0, 1.0],
             border_px: 2.0,
+            roundness: 0.0,
         }];
         let (pv, pi) = build_hud_geometry(&panel, 800, 600, &atlas);
         // 1 fill quad + 4 border quads = 5 quads = 20 verts, 30 indices.
         assert_eq!(pv.len(), 20);
         assert_eq!(pi.len(), 30);
+        let mut round = panel;
+        if let HudItem::Panel { roundness, .. } = &mut round[0] {
+            *roundness = 0.5;
+        }
+        let (v, i) = build_hud_geometry(&round, 800, 600, &atlas);
+        assert!(v.len() > 20 && i.iter().all(|j| (*j as usize) < v.len()));
+        // The exact upper left corner falls outside the rounded shape.
+        assert!(
+            v.iter()
+                .all(|p| p.pos_ndc[0] > -0.899 || p.pos_ndc[1] < 0.899)
+        );
+    }
+
+    #[test]
+    fn rounded_panels_keep_thick_borders_inside_and_over_the_fill() {
+        let atlas = FontAtlas::embedded_default();
+        let fill = [0., 0., 1., 0.8];
+        let border = [1., 0., 0., 0.5];
+        let panel = |w, h, border_px, fill_color, border_color| HudItem::Panel {
+            x: 0.,
+            y: 0.,
+            w,
+            h,
+            fill_color,
+            border_color,
+            border_px,
+            roundness: 0.04,
+        };
+        // A 100 by 50 pixel panel has a 2 pixel radius and a 12 pixel border.
+        let (verts, indices) =
+            build_hud_geometry(&[panel(0.5, 0.5, 12., fill, border)], 200, 100, &atlas);
+        let mut saw_border = false;
+        let mut saw_inner_corner = false;
+        for i in indices {
+            let v = verts[i as usize];
+            let x = (v.pos_ndc[0] + 1.) * 100.;
+            let y = (1. - v.pos_ndc[1]) * 50.;
+            assert!((-0.001..=100.001).contains(&x) && (-0.001..=50.001).contains(&y));
+            if v.color == border {
+                saw_border = true;
+                saw_inner_corner |= (x - 12.).abs() < 0.001 && (y - 12.).abs() < 0.001;
+            } else {
+                assert!(!saw_border, "fill must precede all border triangles");
+                assert_eq!(v.color, fill);
+            }
+        }
+        assert!(saw_inner_corner);
+        let hidden = [
+            panel(0., 0.5, 4., fill, border),
+            panel(0.5, -0.5, 4., fill, border),
+            panel(0.5, 0.5, 0., [0.; 4], border),
+            panel(0.5, 0.5, 4., [0.; 4], [0.; 4]),
+        ];
+        let (v, i) = build_hud_geometry(&hidden, 200, 100, &atlas);
+        assert!(v.is_empty() && i.is_empty());
     }
 
     #[test]

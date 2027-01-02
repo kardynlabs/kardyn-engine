@@ -7,12 +7,16 @@ use std::collections::BTreeMap;
 
 /// Known render pass names emitted by `kardyn-render`, pre-registered to avoid
 /// per-frame map growth inside measured benchmark loops.
-const KNOWN_PASS_NAMES: [&str; 15] = [
+const KNOWN_PASS_NAMES: [&str; 19] = [
     "shadow_near",
     "shadow_far",
     "shadow_spot",
+    "planar_reflection_depth",
+    "planar_reflection",
+    "depth_prepass",
     "main",
     "hdr_main",
+    "ssao_depth",
     "ssao",
     "ssao_blur_h",
     "ssao_blur_v",
@@ -345,9 +349,13 @@ mod tests {
                 },
                 gpu: Some(GpuFrameTimings {
                     timestamp_period_ns: 10.0,
-                    total_pass_ms: 0.9 * scale,
-                    span_ms: 0.85 * scale,
+                    total_pass_ms: 1.15 * scale,
+                    span_ms: 1.1 * scale,
                     passes: vec![
+                        GpuPassTiming {
+                            name: "planar_reflection",
+                            duration_ms: 0.25 * scale,
+                        },
                         GpuPassTiming {
                             name: "hdr_main",
                             duration_ms: 0.5 * scale,
@@ -377,6 +385,10 @@ mod tests {
         assert_eq!(gpu["available"], true);
         assert_eq!(gpu["frames_measured"], 2);
         assert_eq!(gpu["timestamp_period_ns"], 10.0);
+        let reflection = &gpu["passes_ms"]["planar_reflection"];
+        assert_eq!(reflection["count"], 2);
+        assert_eq!(reflection["min"], 0.25);
+        assert_eq!(reflection["max"], 0.5);
         // Repeated bloom_blur_h passes summed within each frame: 0.4 ms and 0.8 ms.
         assert_eq!(gpu["passes_ms"]["bloom_blur_h"]["count"], 2);
         assert!((gpu["passes_ms"]["bloom_blur_h"]["min"].as_f64().unwrap() - 0.4).abs() < 1e-9);

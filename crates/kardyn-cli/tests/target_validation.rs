@@ -270,7 +270,7 @@ name = "hero"
     // scene capabilities (`heightfield`, `cone` joint, `reflection_probe`, `decals`, and `.mjs` collision).
     fs::write(
         root.join("sub/helper.ts"),
-        "export function helper(w: any) {\n  w.setEmitter('hero', { rate: 10 });\n}\n",
+        "export function helper(w: any) {\n  w.setEmitter('hero', { rate: 10 });\n  w.setCameraFov(42);\n}\n",
     )
     .unwrap();
     fs::write(root.join("entry.mjs"), "export const extra = 1;\n").unwrap();
@@ -282,6 +282,7 @@ mode = "3d"
 
 [lighting]
 sky_top = [0.1, 0.2, 0.4]
+planar_reflection = {center = [0, 0, 0], half_extents = [4, 0.1, 4], strength = 0.7}
 reflection_probe = { center = [0, 1, 0], half_extents = [4, 2, 4] }
 
 [post_process]
@@ -341,6 +342,8 @@ swing_deg = [30, 30]
     for expected in [
         "web_output_collision",
         "reflection_probe",
+        "planar_reflection",
+        "camera_fov",
         "projected_decals",
         "heightfield_terrain",
         "particle_emitter",
@@ -362,4 +365,101 @@ swing_deg = [30, 30]
         !diags.iter().any(|d| d["file"] == "unused.ts"),
         "unreferenced module must not appear in diagnostics: {diags:#?}"
     );
+}
+
+#[test]
+fn planar_reflection_in_linked_scene_blocks_non_desktop_exports_before_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("scene.toml"),
+        "[scene]\nname='start'\nmode='3d'\nscenes=['lake.json']\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("lake.json"),
+        json!({
+            "scene": {"name":"lake", "mode":"3d"},
+            "lighting": {"planar_reflection": {
+                "center": [0, 0, 0], "half_extents": [4, 0.1, 4], "strength": 1,
+                "water": true, "ripple": 0.01
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    success(root, &["validate", ".", "--target", "desktop"]);
+    let check = invoke(root, &["validate", ".", "--target", "web", "--json"]);
+    assert!(!check.status.success());
+    let report: Value = serde_json::from_slice(&check.stdout).unwrap();
+    let result = &report["target_validation"];
+    assert_eq!(result["error_count"], 1);
+    assert_eq!(result["diagnostics"][0]["file"], "lake.json");
+    assert_eq!(
+        result["diagnostics"][0]["location"],
+        "lighting.planar_reflection"
+    );
+
+    fs::create_dir(root.join("dist")).unwrap();
+    fs::write(root.join("dist/keep"), "previous").unwrap();
+    for target in ["--web", "--android", "--ios"] {
+        let attempt = invoke(root, &["export", target, ".", "--out", "dist", "--force"]);
+        assert!(!attempt.status.success(), "{target}");
+        let err = String::from_utf8_lossy(&attempt.stderr);
+        assert!(
+            err.contains("lake.json") && err.contains("lighting.planar_reflection"),
+            "{target}: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dist/keep")).unwrap(),
+            "previous"
+        );
+    }
+}
+
+#[test]
+fn web_export_checks_camera_fov_in_imports_and_preserves_existing_fallbacks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("scene.toml"),
+        "[scene]\nname='start'\nmode='3d'\n[[scripts]]\npath='main.ts'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.ts"),
+        "import { zoom } from './camera'; export function onInit(w: any) { zoom(w); }",
+    )
+    .unwrap();
+    let camera = root.join("camera.ts");
+    fs::write(
+        &camera,
+        "export function zoom(w: any) { w.setCameraFov(45); }",
+    )
+    .unwrap();
+    let attempt = invoke(root, &["export", "--web", ".", "--out", "dist"]);
+    assert!(!attempt.status.success());
+    let err = String::from_utf8_lossy(&attempt.stderr);
+    assert!(
+        err.contains("camera.ts:1:") && err.contains("world.setCameraFov"),
+        "{err}"
+    );
+    assert!(!root.join("dist").exists());
+
+    fs::write(
+        &camera,
+        r#"export function zoom(w: any) {
+        w.setCameraFov?.(45);
+        if (typeof w.setCameraFov === "function") w.setCameraFov(60);
+    }"#,
+    )
+    .unwrap();
+    success(root, &["validate", ".", "--target", "web"]);
+    // Existing optional target diagnostics must not become mandatory at export.
+    fs::write(
+        &camera,
+        "export function zoom(w: any) { w.setCameraFov?.(45); w.setTrail('hero', null); }",
+    )
+    .unwrap();
+    success(root, &["export", "--web", ".", "--out", "dist"]);
 }
