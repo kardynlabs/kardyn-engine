@@ -81,12 +81,17 @@ Present when `--render` is set. Units: `time` in `ms`, `timestamp_period` in `ns
 - `span_ms`: Elapsed GPU clock from the earliest pass start timestamp to the latest pass end timestamp in a frame.
 - `passes_ms`: Per-pass distributions keyed by pass name:
   - `shadow_near`, `shadow_far`, `shadow_spot`: Shadow map cascades and spotlight shadow map. Cached rigid shadow layers that are skipped on a frame do not emit timestamps for that frame, which is reflected in each pass distribution's `count`.
-  - `planar_reflection` measures the experimental desktop reflection capture at half the internal width and height. Its `count` excludes frames without a capture. Shading the reflective surface itself is part of the main scene pass.
+  - `planar_reflection_depth` prepares depth for a capture with masked geometry when its scissor covers at least 48,000 capture pixels. Smaller captures skip this pass.
+  - `planar_reflection` measures the experimental desktop reflection color pass at half the internal width and height. Its `count` excludes frames without a capture. Shading the reflective surface itself is part of the main scene pass.
+  - `depth_prepass` draws depth before shading opaque and masked geometry. Include this work when comparing the main scene against an older renderer.
   - `hdr_main` or `main`: Main scene geometry, skybox, transparent, and debug pass.
+  - `ssao_depth` copies depth sample zero into a single-sample texture for ambient occlusion when MSAA is enabled. Single-sample rendering skips this pass.
   - `ssao`, `ssao_blur_h`, `ssao_blur_v`, `ssao_clear`: Screen-space ambient occlusion passes.
   - `bloom_extract`, `bloom_blur_h`, `bloom_blur_v`, `bloom_clear`: Bloom extraction and blur passes. When multiple blur iterations run in one frame, same-named pass durations sum into that frame's entry.
   - `post_composite_hud`: HDR tone-map composite and HUD overlay pass.
   - `scale_resample_hud`: Resolution-scale resample and HUD pass when rendering at non-1.0 scale without post-processing.
+
+Use `span_ms` for comparisons across builds. Adding individual p95 values can overstate the total because the slowest samples can occur in different frames. Scenes with both moving and stationary shadow casters can cache a second three-layer depth texture after two identical rigid-shadow inputs. With 2048 × 2048 maps and 32-bit depth this costs 48 MiB of GPU memory.
 
 ### Graceful absence
 
