@@ -75,6 +75,7 @@ Present when `--render` is set. Units: `time` in `ms`, `timestamp_period` in `ns
 - `span_ms`: Elapsed GPU clock from the earliest pass start timestamp to the latest pass end timestamp in a frame.
 - `passes_ms`: Per-pass distributions keyed by pass name:
   - `shadow_near`, `shadow_far`, `shadow_spot`: Shadow map cascades and spotlight shadow map. Cached rigid shadow layers that are skipped on a frame do not emit timestamps for that frame, which is reflected in each pass distribution's `count`.
+  - `planar_reflection` measures the experimental desktop reflection capture at half the internal width and height. Its `count` excludes frames without a capture. Shading the reflective surface itself is part of the main scene pass.
   - `hdr_main` or `main`: Main scene geometry, skybox, transparent, and debug pass.
   - `ssao`, `ssao_blur_h`, `ssao_blur_v`, `ssao_clear`: Screen-space ambient occlusion passes.
   - `bloom_extract`, `bloom_blur_h`, `bloom_blur_v`, `bloom_clear`: Bloom extraction and blur passes. When multiple blur iterations run in one frame, same-named pass durations sum into that frame's entry.

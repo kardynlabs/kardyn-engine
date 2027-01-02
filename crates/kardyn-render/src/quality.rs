@@ -26,7 +26,7 @@ pub const MAX_RENDER_SCALE: f32 = 2.0;
 /// Maximum separable ping-pong bloom blur iterations allowed by [`QualitySettings::sanitized`].
 ///
 /// Each iteration encodes two render passes (`bloom_blur_h` and `bloom_blur_v`). Capping at 8
-/// keeps worst-case per-frame render passes (9 non-blur plus 16 blur = 25) within
+/// keeps worst-case per-frame render passes (10 non-blur plus 16 blur = 26) within
 /// [`crate::profiler::MAX_TIMESTAMPED_PASSES`] (32) and guards against runaway blur loops.
 pub const MAX_BLOOM_BLUR_PASSES: u32 = 8;
 

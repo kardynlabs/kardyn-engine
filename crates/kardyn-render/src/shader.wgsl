@@ -30,8 +30,8 @@ struct Uniforms {
     cluster_scale: vec4<f32>,
     clusters: array<vec4<u32>, 512>,
     mirror_center: vec4<f32>,   // w: capture (-1), disabled (0), or surface strength
-    mirror_extent: vec4<f32>,
-    mirror_clock: vec4<f32>,
+    mirror_extent: vec4<f32>,   // xyz: receiver half extents, w: ripple
+    mirror_clock: vec4<f32>,    // x: elapsed_secs, y: water, zw: inv main render dimensions
 };
 
 struct MaterialUniforms {
@@ -144,13 +144,18 @@ fn sample_shadow_ndc_pcf(ndc: vec3<f32>, layer: i32, bias: f32) -> f32 {
         return 1.0;
     }
 
+    let z = depth - bias;
+    // Planar reflection capture uses a single hardware-filtered comparison tap.
+    if (uniforms.mirror_center.w < 0.0) {
+        return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, layer, z);
+    }
+
     // Each linear comparison averages four neighboring depths. A rotated
     // four-point pattern gives a soft kernel without a dynamic tap loop.
     let inv_size = uniforms.cluster_scale.z;
     let step = vec2<f32>(select(1.0, 1.25, layer == 1) * inv_size);
     let a = vec2<f32>(0.55, 1.24) * step;
     let b = vec2<f32>(1.24, -0.55) * step;
-    let z = depth - bias;
     return 0.25 * (textureSampleCompareLevel(shadow_map, shadow_sampler, uv+a, layer, z)
         + textureSampleCompareLevel(shadow_map, shadow_sampler, uv-a, layer, z)
         + textureSampleCompareLevel(shadow_map, shadow_sampler, uv+b, layer, z)
@@ -181,6 +186,15 @@ fn sample_csm_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, l: vec3<f32>
     let near_edge = max(abs(near_ndc.x), abs(near_ndc.y));
     let cam_dist = length(world_pos - uniforms.camera_pos.xyz);
     let split_dist = uniforms.fog_params.w;
+
+    if (uniforms.mirror_center.w < 0.0) {
+        if (near_edge < 0.95 && cam_dist < split_dist) {
+            return sample_shadow_ndc_pcf(near_ndc, 0, 0.0008);
+        }
+        let offset_far = world_pos + world_normal * (0.055 + 0.06 * (1.0 - ndotl));
+        let far_ndc = (uniforms.light_view_proj_far * vec4<f32>(offset_far, 1.0)).xyz;
+        return sample_shadow_ndc_pcf(far_ndc, 1, 0.0014);
+    }
 
     if (near_edge < 0.85 && cam_dist < split_dist * 0.85) {
         return sample_shadow_ndc_pcf(near_ndc, 0, 0.0008);
@@ -281,8 +295,7 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-@fragment
-fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+fn eval_main_fragment(input: VertexOut, is_front: bool) -> vec4<f32> {
     var tex_sample: vec4<f32>;
     if (uniforms.mode_flags.x > 0.5) {
         tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
@@ -322,9 +335,51 @@ fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location
     return shade_surface(input, is_front, base_color);
 }
 
-// Opaque glTF and instanced primitive sections skip alpha testing.
+fn capture_clipped(world_pos: vec3<f32>, world_normal: vec3<f32>, is_front: bool) -> bool {
+    let local = world_pos - uniforms.mirror_center.xyz;
+    // The Y tolerance identifies displaced receiver surfaces. It must not
+    // raise the clipping plane across the entire reflected scene.
+    if (local.y <= 0.0 || material_u.alpha_params.w > 0.0) {
+        return true;
+    }
+    if (all(abs(local) <= uniforms.mirror_extent.xyz)) {
+        let is_double_sided = material_u.alpha_params.z > 0.5;
+        let face_sign = select(1.0, select(-1.0, 1.0, is_front), is_double_sided);
+        let geom_n = normalize(world_normal) * face_sign;
+        if (abs(geom_n.y) > 0.75) {
+            return true;
+        }
+    }
+    return false;
+}
+
+@fragment
+fn fs_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    return eval_main_fragment(input, is_front);
+}
+
+// Opaque glTF and instanced primitive sections can use early depth testing, with no discard or blending.
 @fragment
 fn fs_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
+    return shade_surface(input, is_front, tex_sample * input.color);
+}
+
+// Planar reflection capture entry points clip below the plane and on the receiver surface
+// before issuing material texture fetches.
+@fragment
+fn fs_capture_main(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    if (capture_clipped(input.world_pos, input.world_normal, is_front)) {
+        discard;
+    }
+    return eval_main_fragment(input, is_front);
+}
+
+@fragment
+fn fs_capture_solid(input: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    if (capture_clipped(input.world_pos, input.world_normal, is_front)) {
+        discard;
+    }
     let tex_sample = textureSample(albedo_tex, pbr_sampler, input.uv);
     return shade_surface(input, is_front, tex_sample * input.color);
 }
@@ -344,12 +399,6 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     let face_sign = select(1.0, select(-1.0, 1.0, is_front), is_double_sided);
     let geom_n = normalize(input.world_normal) * face_sign;
     let within_plane = all(abs(local) <= extent.xyz);
-    // The Y tolerance identifies displaced receiver surfaces. It must not
-    // raise the clipping plane across the entire reflected scene.
-    if (plane.w < 0.0 && (local.y <= 0.0 || material_u.alpha_params.w > 0.0 ||
-            (within_plane && abs(geom_n.y) > 0.75))) {
-        discard;
-    }
     var n = geom_n;
 
     if (ns > 0.0) {
@@ -499,7 +548,7 @@ fn shade_surface(input: VertexOut, is_front: bool, base_color: vec4<f32>) -> vec
     }
     if (plane.w > 0.0 && within_plane && geom_n.y > 0.75 && material_u.alpha_params.w == 0.0) {
         let texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(mirror_tex));
-        let uv = input.clip_position.xy * texel;
+        let uv = input.clip_position.xy * uniforms.mirror_clock.zw;
         let t = uniforms.mirror_clock.x;
         let wave = vec2<f32>(sin(local.x * 5.3 + local.z * 1.7 + t),
                              sin(local.x * 9.7 - local.z * 2.1 - 1.6 * t));
