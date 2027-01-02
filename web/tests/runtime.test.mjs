@@ -68,6 +68,34 @@ test("WorldApi target annotations match browser player members", async () => {
   assert.deepEqual(absent.sort(), ["setCameraFov", "setEmitter", "setPostProcess", "setTrail"]);
 });
 
+test("guarded desktop FOV and rounded panels keep browser camera and square HUD", () => {
+  const source = scene([], "3d");
+  source.scene.background = [0, 0, 0, 1];
+  source.camera = { position: [0, 0, 5], target: [0, 0, 0], fov_deg: 61 };
+  const canvas = fakeCanvas();
+  const rectangles = [];
+  canvas.getContext = () => ({
+    clearRect() {},
+    fillRect(...coords) {
+      if (coords[0] !== 0) rectangles.push(["fill", ...coords]);
+    },
+    strokeRect(...coords) {
+      rectangles.push(["stroke", ...coords, this.lineWidth]);
+    },
+  });
+  const player = new Player(source, canvas);
+  const { world } = player;
+  world.setCameraFov?.(42);
+  if (typeof world.setCameraFov === "function") world.setCameraFov(55);
+  assert.equal(player.renderCamera.fov_deg, 61);
+  world.ui.panel(0.25, 0.25, 0.5, 0.5, [0, 0, 0, 1], [1, 1, 1, 1], 3, 0.5);
+  player.render();
+  assert.deepEqual(rectangles, [
+    ["fill", 320, 180, 640, 360],
+    ["stroke", 320, 180, 640, 360, 3],
+  ]);
+});
+
 test("portrait framing keeps the horizontal view at the design aspect", () => {
   const canvas = fakeCanvas();
   let pixel;
