@@ -966,9 +966,21 @@ fn websocket_partial_upgrade_and_frames_wait_without_blocking() {
     // A queued data frame must still be delivered when TCP EOF follows it.
     client.frame(2, true, b"final");
     client.socket.shutdown(std::net::Shutdown::Write).unwrap();
-    let (messages, closed) = transport.poll(5).unwrap();
-    assert_eq!(messages[0].1, b"final");
-    assert_eq!(closed.len(), 1);
+    // The kernel can deliver the last frame and FIN in different reads.
+    // Hold the simulation tick fixed so a peer timeout cannot mask a missed FIN.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut messages = Vec::new();
+    loop {
+        let (batch, closed) = transport.poll(5).unwrap();
+        messages.extend(batch);
+        if !closed.is_empty() {
+            assert_eq!(closed.len(), 1);
+            assert_eq!(messages, [(closed[0], b"final".to_vec())]);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "missing TCP EOF");
+        std::thread::yield_now();
+    }
 }
 
 #[test]
